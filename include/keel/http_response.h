@@ -118,7 +118,8 @@ int kl_http_response_header(KlHttpResponse *res, const char *name, const char *v
  * @brief Set a buffered body (pointer is borrowed, not copied).
  *
  * The body setters below (this one, kl_http_response_body_copy(), kl_http_response_file(),
- * kl_http_response_json(), kl_http_response_error()) refuse a response whose stream has begun
+ * kl_http_response_json(), kl_http_response_error()) and kl_http_response_body_compress()
+ * (http_compress.h) refuse a response whose stream has begun
  * (kl_http_response_begin_stream() succeeded): they change nothing, and those that return a value
  * return -1. The stream is that response's body.
  *
@@ -159,6 +160,10 @@ int kl_http_response_body_copy(KlHttpResponse *res, const char *data, size_t len
  * @param res  Response.
  * On Windows open it in binary mode (`_O_BINARY`): a text-mode descriptor translates CRLF and stops
  * at 0x1A, so it reads fewer bytes than `size`, and the response fails (HTTP/2 answers 500).
+ *
+ * A size the send paths cannot count (more than SIZE_MAX bytes: a file of 4 GiB or more on a 32-bit
+ * build) is refused when the response is sent: nothing is written and the send fails (the server
+ * closes the connection), rather than a truncated Content-Length and body.
  *
  * @param fd   Open file descriptor (ownership transferred to response; closed by kl_http_response_free).
  * @param size File size in bytes.

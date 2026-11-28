@@ -1,5 +1,5 @@
 #include <keel/http_compress.h>
-#include "http_response_internal.h"   /* kl_http_response_stream_admit */
+#include "http_response_internal.h"   /* kl_http_response_stream_admit, _stream_begun */
 #include <stdint.h>
 #include <string.h>
 
@@ -29,6 +29,8 @@ int kl_http_response_body_compress(KlHttpResponse *res, KlCompressConfig *cfg,
                                const char *data, size_t len) {
     if (!res || !cfg || !cfg->factory) return -1;
     if (len > 0 && !data) return -1;
+    /* Refused before the codec is made or anything changes: a begun stream is the body. */
+    if (kl_http_response_stream_begun(res)) return -1;
 
     KlAllocator *alloc = res->alloc;
 

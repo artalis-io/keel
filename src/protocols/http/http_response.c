@@ -132,6 +132,17 @@ static int format_uint(char *p, size_t n) {
     return ndigits;
 }
 
+/* The largest file body the send paths can carry: they count the head's Content-Length and the
+ * bytes still to send in size_t, so on a 32-bit build a larger file would be announced and sent
+ * truncated (2^32 + N bytes as N). Such a response is refused at its head, before any byte goes
+ * out: the send fails and the connection closes. A variable, not a constant, so the 32-bit bound
+ * can be exercised on a 64-bit host (http_response_internal.h). */
+uint64_t kl_http_response_file_max = (uint64_t)SIZE_MAX;
+
+static int res_file_size_ok(const KlHttpResponse *res) {
+    return res->file_size <= kl_http_response_file_max;
+}
+
 /* "Content-Length: <n>\r\n" into buf, returns total length */
 static int format_content_length(char *buf, size_t n) {
     memcpy(buf, "Content-Length: ", 16);
@@ -295,13 +306,13 @@ int kl_http_response_header(KlHttpResponse *res, const char *name, const char *v
 /* A begun stream's body is the stream. A buffered or file body set afterwards would replace a
  * response whose head is already out: on HTTP/2 it turned the open stream into one that could
  * never end (its writes refused, END_STREAM never sent). */
-static int res_stream_begun(const KlHttpResponse *res) {
+int kl_http_response_stream_begun(const KlHttpResponse *res) {
     return res->body_mode == KL_HTTP_BODY_STREAM && res->headers_sent;
 }
 
 void kl_http_response_body_borrow(KlHttpResponse *res, const char *data, size_t len) {
     if (len > 0 && !data) return;
-    if (res_stream_begun(res)) return;
+    if (kl_http_response_stream_begun(res)) return;
     res->body_mode = KL_HTTP_BODY_BUFFER;
     res->body = data;
     res->body_len = len;
@@ -309,7 +320,7 @@ void kl_http_response_body_borrow(KlHttpResponse *res, const char *data, size_t 
 
 int kl_http_response_body_copy(KlHttpResponse *res, const char *data, size_t len) {
     if (len > 0 && !data) return -1;
-    if (res_stream_begun(res)) return -1;
+    if (kl_http_response_stream_begun(res)) return -1;
 
     /* Free previous owned body if any */
     if (res->body_owned) {
@@ -337,7 +348,7 @@ int kl_http_response_body_copy(KlHttpResponse *res, const char *data, size_t len
 }
 
 void kl_http_response_file(KlHttpResponse *res, int fd, uint64_t size) {
-    if (res_stream_begun(res)) return;
+    if (kl_http_response_stream_begun(res)) return;
     res->body_mode = KL_HTTP_BODY_FILE;
     res->file_fd = fd;
     res->file_size = size;
@@ -345,7 +356,7 @@ void kl_http_response_file(KlHttpResponse *res, int fd, uint64_t size) {
 }
 
 int kl_http_response_json(KlHttpResponse *res, int code, const char *json, size_t len) {
-    if (res_stream_begun(res)) return -1;    /* refused before anything changes */
+    if (kl_http_response_stream_begun(res)) return -1;    /* refused before anything changes */
     kl_http_response_status(res, code);
     if (kl_http_response_header(res, "Content-Type", "application/json") < 0)
         return -1;
@@ -354,7 +365,7 @@ int kl_http_response_json(KlHttpResponse *res, int code, const char *json, size_
 }
 
 int kl_http_response_error(KlHttpResponse *res, int code, const char *message) {
-    if (res_stream_begun(res)) return -1;    /* refused before anything changes */
+    if (kl_http_response_stream_begun(res)) return -1;    /* refused before anything changes */
     kl_http_response_status(res, code);
     if (kl_http_response_header(res, "Content-Type", "text/plain") < 0)
         return -1;
@@ -528,6 +539,8 @@ int kl_http_response_build_iovec(KlHttpResponse *res, KlIoVec *iov, int cap,
         return -1;
     if (cap < 7)
         return -1;
+    if (is_file && !res_file_size_ok(res))
+        return -1;
 
     KlStatusLine sl = status_line_for(res->status);
     size_t clen = is_file ? (size_t)res->file_size : res->body_len;
@@ -630,6 +643,7 @@ int kl_http_response_send_driven(KlHttpResponse *res) {
         char cl_buf[48];
         int cl_len = 0;
         if (res->body_mode == KL_HTTP_BODY_FILE) {
+            if (!res_file_size_ok(res)) return -1;   /* before any byte of the head */
             cl_len = format_content_length(cl_buf, (size_t)res->file_size);
         }
 

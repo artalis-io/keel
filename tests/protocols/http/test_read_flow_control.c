@@ -15,6 +15,7 @@
 #include "net_compat.h"
 #include "atomic_flags.h"    /* reader state set on the loop, checked by the test thread */
 #include "platform_thread.h"   /* Keel PAL threads: portable to MSVC */
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -213,6 +214,114 @@ UTEST(read_flow_control, shutdown_while_paused) {
     kl_http_server_stop(&g_srv);
     kl_plat_thread_join(&tid);
     kl_http_server_free(&g_srv);
+}
+
+/* Pause/resume after an early answer. The documented flow: on_data pauses the upload, the handler
+ * answers before the body ends, a timer later resumes (or pauses again). Outside READING_BODY
+ * the calls only set the flag, so the answer keeps its write interest and is delivered whole even
+ * when the client reads nothing for a while (the answer backs up into the socket). */
+#define RFC_BIG (8u << 20)
+static char         *g_big;
+static KlHttpRequest *g_ea_req;
+static int           g_ea_mode;     /* 1 = resume from the timer, 2 = pause from the timer */
+static int           g_ea_fired;
+
+static void rfc_ea_timer(void *ud) {
+    (void)ud;
+    if (g_ea_mode == 1) kl_http_request_resume_body(g_ea_req);
+    else                kl_http_request_pause_body(g_ea_req);
+    g_ea_fired = 1;
+}
+
+static int rfc_ea_on_data(KlHttpBodyReader *self, const char *data, size_t len) {
+    (void)data; (void)len;
+    PauseReader *r = (PauseReader *)self;
+    if (r->paused) return 0;
+    r->paused = 1;
+    if (g_ea_mode == 1) kl_http_request_pause_body(r->req);   /* sink full: stop the upload */
+    KlHttpConn *c = kl_http_request_conn(r->req);
+    KlHttpResponse *res = kl_http_conn_response(c);
+    kl_http_response_status(res, 200);
+    kl_http_response_body_borrow(res, g_big, RFC_BIG);        /* answer before the upload ends */
+    kl_http_request_send_response(r->req);
+    kl_timer_add(c->stream.ctx, 50, rfc_ea_timer, NULL);
+    return 0;
+}
+static KlHttpBodyReader *rfc_ea_factory(KlAllocator *alloc, const KlHttpRequest *req, void *ud) {
+    (void)ud;
+    PauseReader *r = kl_malloc(alloc, sizeof(*r));
+    if (!r) return NULL;
+    memset(r, 0, sizeof(*r));
+    r->alloc = alloc; r->req = (KlHttpRequest *)req;
+    r->base.on_data = rfc_ea_on_data;
+    r->base.on_complete = rfc_on_complete;
+    r->base.on_error = rfc_on_error;
+    r->base.destroy = rfc_destroy;
+    return &r->base;
+}
+static void rfc_ea_handler(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)res; (void)ud;
+    g_ea_req = req;
+    kl_http_request_await_body(req);
+}
+
+/* Returns the number of answer body bytes the client received. */
+static size_t rfc_early_answer_run(int mode, int port) {
+    g_ea_mode = mode; g_ea_fired = 0;
+    if (!g_big) { g_big = malloc(RFC_BIG); if (!g_big) return 0; memset(g_big, 'a', RFC_BIG); }
+    KlHttpServerConfig cfg = { .port = port, .bind_addr = "127.0.0.1",
+                               .read_timeout_ms = 1000, .body_timeout_ms = 60000,
+                               .header_timeout_ms = -1 };
+    if (kl_http_server_init(&g_srv, &cfg) != 0) return 0;
+    kl_http_server_route_streaming_async(&g_srv, "POST", "/up", rfc_ea_handler, NULL, rfc_ea_factory);
+    KlPlatThread tid;
+    if (kl_plat_thread_create(&tid, rfc_srv_thread, NULL) != 0) { kl_http_server_free(&g_srv); return 0; }
+    for (int i = 0; i < 200 && g_srv.bound_port == 0; i++) rfc_nap(5);
+    size_t body = 0;
+    int fd = rfc_connect(g_srv.bound_port);
+    if (fd >= 0) {
+        const char *hdr = "POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: 1000000\r\n\r\n";
+        (void)kl_test_sockwrite(fd, hdr, strlen(hdr));
+        rfc_nap(20);
+        static char part[100];
+        memset(part, 'b', sizeof(part));
+        (void)kl_test_sockwrite(fd, part, sizeof(part));   /* first upload bytes, then wait */
+        rfc_nap(300);                                        /* read nothing: the answer backs up */
+        static char buf[1 << 16];
+        static char head[4096];
+        size_t hlen = 0; int in_body = 0;
+        while (body < RFC_BIG) {
+            if (kl_test_poll1(fd, 0, 2500) <= 0) break;
+            long n = kl_test_sockread(fd, buf, sizeof(buf));
+            if (n <= 0) break;
+            size_t off = 0;
+            if (!in_body) {
+                while (off < (size_t)n && hlen < sizeof(head) - 1) {
+                    head[hlen++] = buf[off++];
+                    head[hlen] = 0;
+                    if (hlen >= 4 && memcmp(head + hlen - 4, "\r\n\r\n", 4) == 0) { in_body = 1; break; }
+                }
+            }
+            if (in_body) body += (size_t)n - off;
+        }
+        kl_test_closesock(fd);
+    }
+    kl_http_server_stop(&g_srv);
+    kl_plat_thread_join(&tid);
+    kl_http_server_free(&g_srv);
+    free(g_big);
+    g_big = NULL;
+    return body;
+}
+
+UTEST(read_flow_control, resume_after_early_answer_keeps_sending) {
+    ASSERT_EQ((size_t)RFC_BIG, rfc_early_answer_run(1, RFC_PORT + 2));
+    ASSERT_EQ(1, g_ea_fired);
+}
+
+UTEST(read_flow_control, pause_after_early_answer_keeps_sending) {
+    ASSERT_EQ((size_t)RFC_BIG, rfc_early_answer_run(2, RFC_PORT + 3));
+    ASSERT_EQ(1, g_ea_fired);
 }
 
 UTEST_MAIN();

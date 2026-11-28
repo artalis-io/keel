@@ -93,6 +93,7 @@ typedef struct {
     /* Streamed responses: 1 = the factory installs submit_stream_response / resume_body /
      * reset_stream. */
     int with_stream;
+    int stream_submit_fail;           /* submit_stream_response refuses (no memory, say) */
     int stream_submit_count;
     int resume_count;
     int reset_count;
@@ -282,7 +283,7 @@ static int mock_submit_stream_response(KlHttp2ServerSession *self, uint32_t stre
     m->stream_submit_count++;
     m->last_stream_id = stream_id;
     m->last_status = status;
-    return 0;
+    return m->stream_submit_fail ? -1 : 0;
 }
 
 static int mock_resume_body(KlHttp2ServerSession *self, uint32_t stream_id) {
@@ -5497,6 +5498,124 @@ UTEST(h2, request_write_leaves_other_states_alone) {
     test_teardown();
     ASSERT_EQ(0, other);
     ASSERT_EQ(1, h2);
+}
+
+static int g_begin_rc;
+
+/* A begin the session refuses (no memory, say) leaves the response uncommitted, so the handler may
+ * still answer it another way, as on HTTP/1.1. The header fields the refused begin read are the
+ * ones that answer goes out with: the begin split the header block in place for the session and
+ * the fallback re-read the split block, sending one field, "X-A: text/plain". */
+static void begin_refused_then_error(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)req; (void)ud;
+    handler_called++;
+    kl_http_response_header(res, "X-A", "one");
+    kl_http_response_header(res, "X-B", "two");
+    KlHttpResponseWriteFn w; void *wc;
+    g_begin_rc = kl_http_response_begin_stream(res, 200, &w, &wc);
+    kl_http_response_error(res, 503, "fallback");
+}
+
+UTEST(h2, a_refused_begin_leaves_the_headers_for_the_fallback) {
+    StreamRig r;
+    rig_open(&r);
+    r.mock.stream_submit_fail = 1;
+    g_begin_rc = 0;
+    kl_http_router_add(&test_router, "GET", "/s", begin_refused_then_error, NULL, NULL);
+    kl_http2_server_upgrade(&r.conn, &test_router, &test_h2_cfg, NULL, 0);
+    ASSERT_EQ(0, r.mock.callbacks.on_request(r.mock.cb_user_data, 1, "GET", 3, "/s", 2,
+                                             NULL, 0, NULL, NULL, NULL, NULL, 0));
+    ASSERT_EQ(0, r.mock.callbacks.on_stream_end(r.mock.cb_user_data, 1));
+    int n = r.mock.last_num_headers, status = r.mock.last_status, submits = r.mock.submit_count;
+    int xa = 0, xb = 0, ct = 0;
+    for (int i = 0; i < n && i < 16; i++) {
+        const char *k = r.mock.last_hdr_names[i], *v = r.mock.last_hdr_values[i];
+        if (strcmp(k, "X-A") == 0 && strcmp(v, "one") == 0) xa++;
+        if (strcmp(k, "X-B") == 0 && strcmp(v, "two") == 0) xb++;
+        if (strcmp(k, "Content-Type") == 0 && strcmp(v, "text/plain") == 0) ct++;
+    }
+    rig_close(&r);
+    ASSERT_EQ(-1, g_begin_rc);
+    ASSERT_EQ(1, submits);
+    ASSERT_EQ(503, status);
+    ASSERT_EQ(3, n);                              /* was 1 */
+    ASSERT_EQ(1, xa);
+    ASSERT_EQ(1, xb);
+    ASSERT_EQ(1, ct);
+}
+
+/* An h2c upgrade whose stream-1 answer could not be flushed (the session failed) closes in that
+ * event: the leftover bytes the upgrade carried are not parsed (their requests would run handlers
+ * for answers that could only be the close), and the open stream's producer hears of it now. */
+UTEST(h2, an_upgrade_on_a_failed_session_parses_no_leftover_and_ends_its_streams) {
+    test_setup();
+    g_nsres = 0;
+    MockH2Session mock;
+    mock_init(&mock);
+    mock.with_upgrade = 1;
+    mock.with_stream = 1;
+    mock.want_write_return = 1;
+    mock.flush_return = -1;                       /* stream 1's flush fails (peer reset) */
+    g_mock_session = &mock;
+    kl_http_router_add(&test_router, "GET", "/test", streaming_handler, NULL, NULL);
+    int pfd[2];
+    ASSERT_EQ(kl_test_socketpair(pfd), 0);
+    KlHttpConn conn;
+    memset(&conn, 0, sizeof(conn));
+    conn.stream.fd = pfd[1];
+    conn.stream.alloc = &test_alloc;
+    h2c_req(&conn, "AAMAAABk", 0);
+    int st = kl_http2_server_upgrade_from_h1(&conn, &test_router, &test_h2_cfg, "PRI * leftover", 14);
+    int failed = conn.h2 ? conn.h2->failed : -1;
+    int recvs = mock.recv_count;
+    int opened = g_nsres, closes = g_sclose_calls[0], completed = g_sclose_completed[0];
+    int left = conn.h2 ? conn.h2->num_streams : -1;
+    kl_http2_server_cleanup(&conn);
+    kl_test_closesock(pfd[0]);
+    kl_test_closesock(pfd[1]);
+    test_teardown();
+    ASSERT_EQ((int)KL_HTTP_CONN_CLOSED, st);
+    ASSERT_EQ(1, failed);
+    ASSERT_EQ(0, recvs);                          /* was 1: the leftover was parsed */
+    ASSERT_EQ(1, opened);
+    ASSERT_EQ(1, closes);                         /* was 0 until the connection's cleanup */
+    ASSERT_EQ(0, completed);
+    ASSERT_EQ(0, left);
+}
+
+/* A fatal session error on the upgrade's leftover bytes closes in that event too, and ends the
+ * streams there, as kl_http2_server_feed does. */
+UTEST(h2, an_upgrade_leftover_session_error_ends_its_streams) {
+    test_setup();
+    g_nsres = 0;
+    MockH2Session mock;
+    mock_init(&mock);
+    mock.with_upgrade = 1;
+    mock.with_stream = 1;
+    mock.recv_return = -1;                        /* the leftover is a protocol error */
+    g_mock_session = &mock;
+    kl_http_router_add(&test_router, "GET", "/test", streaming_handler, NULL, NULL);
+    int pfd[2];
+    ASSERT_EQ(kl_test_socketpair(pfd), 0);
+    KlHttpConn conn;
+    memset(&conn, 0, sizeof(conn));
+    conn.stream.fd = pfd[1];
+    conn.stream.alloc = &test_alloc;
+    h2c_req(&conn, "AAMAAABk", 0);
+    int st = kl_http2_server_upgrade_from_h1(&conn, &test_router, &test_h2_cfg, "bad", 3);
+    int recvs = mock.recv_count;
+    int opened = g_nsres, closes = g_sclose_calls[0], completed = g_sclose_completed[0];
+    int left = conn.h2 ? conn.h2->num_streams : -1;
+    kl_http2_server_cleanup(&conn);
+    kl_test_closesock(pfd[0]);
+    kl_test_closesock(pfd[1]);
+    test_teardown();
+    ASSERT_EQ((int)KL_HTTP_CONN_CLOSED, st);
+    ASSERT_EQ(1, recvs);
+    ASSERT_EQ(1, opened);
+    ASSERT_EQ(1, closes);                         /* was 0 until the connection's cleanup */
+    ASSERT_EQ(0, completed);
+    ASSERT_EQ(0, left);
 }
 
 UTEST_MAIN();
