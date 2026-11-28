@@ -56,6 +56,17 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ### Fixed
 
+- **A slow reader now gets the whole tail of a finished HTTP/2 session on a completion loop.** On
+  io_uring, IOCP and pollcomp a session can be done while up to about 1 MiB of its last output is
+  still on the connection's output queue. The lingering half-close's time bound
+  (`read_timeout_ms`) started when the session finished, so a client that read steadily but more
+  slowly than that cut-off allowed lost the queued tail: its deadline cancelled the send, and the
+  client saw a clean FIN after a truncated answer, over TLS without close_notify. As documented,
+  the bound now counts from when the output is out and the half-close done, and while the output
+  is still queued a send that moved restarts it. A client that never reads is still released at
+  the same deadline. The sweep also no longer ends an HTTP/2 connection again while it is already
+  being released (its posted ops cancelled). Readiness loops are unchanged: a session is done
+  there only once the kernel took its output.
 - **The OpenSSL TLS adapter builds against OpenSSL 4.** `integrations/tls/openssl` (and the
   LibreSSL/BoringSSL builds of the same source) failed to compile with `-Werror` against OpenSSL 4.x,
   whose certificate-name getters return const and which deprecates `ASN1_STRING_length` (4.1) and

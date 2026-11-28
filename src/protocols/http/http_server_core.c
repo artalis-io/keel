@@ -739,9 +739,11 @@ void kl_http_server_sweep_conn_timeouts(KlHttpServer *s, uint64_t now, int compl
          * re-posts the rest of a partial send itself), so without this a long download that keeps
          * moving was cut off at the read timeout: checked first, so a connection closing once its
          * output is out (a streamed response ends that way) is covered too. */
+        int progressed = 0;
         if (completion_loop && tc->stream.send_progress != tc->comp_progress_seen) {
             tc->comp_progress_seen = tc->stream.send_progress;
             tc->last_active_ms = now;
+            progressed = 1;
         }
         /* Completion: a connection closing once its queued TLS output is out stays in the pool
          * until that output goes; a client that never reads must not hold the slot for good. */
@@ -762,8 +764,13 @@ void kl_http_server_sweep_conn_timeouts(KlHttpServer *s, uint64_t now, int compl
             /* Completion: the posted receive is what drains (comp_on_read), so only the deadline is
              * checked here. kl_http_conn_drain_step reads the socket synchronously, which on io_uring
              * and IOCP (blocking accepted sockets) parked the whole loop on a client that went quiet,
-             * and with TLS took ciphertext away from the engine. */
+             * and with TLS took ciphertext away from the engine. The deadline counts from when the
+             * drain's output is out: while that output is still queued ahead of the half-close
+             * (comp_tlsq_then_shutwr), a send that moved since the last sweep restarts it, so a
+             * client still reading the tail is not cut off under it. Output that does not move
+             * leaves the deadline as it was set, and a client that never reads is released then. */
             if (completion_loop) {
+                if (progressed && tc->comp_tlsq_then_shutwr) kl_http_conn_drain_restart(tc, now);
                 if (now >= tc->drain_deadline_ms)
                     kl_http_server_conn_release(s, tc);   /* cancels the receive; released by its completion */
                 continue;
@@ -817,6 +824,10 @@ void kl_http_server_sweep_conn_timeouts(KlHttpServer *s, uint64_t now, int compl
          * A forced end (the drain deadline, a second stop, kl_http_server_free) releases whatever is
          * left, lingering or not, and delivery is not guaranteed then. */
         if (tc->state == KL_HTTP_CONN_HTTP2) {
+            /* A completion connection already being released (comp_closing: its posted ops are
+             * cancelled, the last completion releases it) keeps its state until then: it is not
+             * ended again, as the settle due check does not count it either. */
+            if (tc->comp_closing) continue;
             const KlHttp2ServerHooks *h2h = kl_http2_server_hooks();
             if (!h2h) continue;
             int done = h2h->done && h2h->done(tc);

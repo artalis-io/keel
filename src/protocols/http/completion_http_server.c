@@ -398,6 +398,9 @@ static int comp_tlsq_settle(struct KlHttpServer *s, KlHttpConn *c) {
         c->comp_tlsq_then_shutwr = 0;
         const KlSocketProvider *sp = c->stream.ctx ? c->stream.ctx->sockets : NULL;
         (void)kl_sock_shutdown(sp, c->stream.fd, KL_SHUT_WR);
+        /* The drain's output is out now: its time bound starts here, not when the drain began
+         * with the output still queued. */
+        kl_http_conn_drain_restart(c, kl_monotonic_ms());
     }
     if (c->comp_tlsq_then_recv) {
         c->comp_tlsq_then_recv = 0;
