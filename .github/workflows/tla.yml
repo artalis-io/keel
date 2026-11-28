@@ -1,0 +1,32 @@
+name: TLA+ models
+on:
+  pull_request:
+    paths:
+      - 'verification/**'
+      - 'tools/check_tla.sh'
+      - 'tools/check_tla_sync.sh'
+      - 'src/protocols/http/http_connection.c'
+      - 'src/protocols/http/http_conn_internal.h'
+      - 'src/protocols/http/http_server_core.c'
+      - 'src/protocols/http/http_server.c'
+      - 'src/protocols/http/completion_http_server.c'
+      - 'src/protocols/http2/completion_http2.c'
+      - 'src/protocols/http2/http2_server.c'
+      - 'include/keel/stream_detail.h'
+  push:
+    branches: [main]
+    paths: ['verification/**', 'tools/check_tla*.sh', 'src/protocols/http/**', 'src/protocols/http2/**', 'include/keel/stream_detail.h']
+permissions:
+  contents: read
+jobs:
+  tla:
+    name: TLA+ models (TLC + model sync)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Model-sync gate (cited symbols exist; modeled files match the reviewed base)
+        run: make check-tla-sync
+      - name: TLC (pinned tla2tools v1.7.4, SHA-256 verified)
+        timeout-minutes: 5
+        run: make check-tla
