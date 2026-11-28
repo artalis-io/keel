@@ -1427,6 +1427,7 @@ clean:
 	      integrations/tls/mbedtls/tests/smoke_tls_completion integrations/tls/mbedtls/tests/smoke_tls_completion.exe \
 	      integrations/tls/mbedtls/tests/smoke_tls_completion_e2e integrations/tls/mbedtls/tests/smoke_tls_completion_e2e.exe
 	rm -f $(WIN_TEST_BIN) tests/test_*.exe tests/net_compat_posix.o tests/net_compat_win.o
+	rm -f $(FUZZ_REPLAY_BIN) fuzz/replay_*.d
 	# Nested protocol-test artifacts (§9): $(TEST_BIN) already covers the extensionless
 	# binaries; these globs sweep ONLY the Windows .exe, dep files, and macOS .dSYM bundles
 	# (never .c/.h; a `test_*` glob would delete the sources too).
@@ -2161,6 +2162,19 @@ decompress-miniz-test: $(KEEL_LIB)
 fuzz: fuzz/fuzz_parser fuzz/fuzz_multipart fuzz/fuzz_websocket fuzz/fuzz_response_parser fuzz/fuzz_dns \
       fuzz/fuzz_proxy fuzz/fuzz_url
 
+# Corpus replay without libFuzzer: each harness linked with fuzz/replay_main.c against the plain
+# libkeel.a and run once over its checked-in corpus. Any compiler, any word size; the memory check
+# comes from the flags the library and harness are built with, e.g. the 32-bit CI job's
+#   make fuzz-replay KEEL_EXTRA_CFLAGS="-m32 -fsanitize=address,undefined ..." KEEL_EXTRA_LDFLAGS=...
+FUZZ_REPLAY_TARGETS = parser multipart websocket response_parser dns proxy url
+FUZZ_REPLAY_BIN = $(FUZZ_REPLAY_TARGETS:%=fuzz/replay_%$(EXE))
+fuzz/replay_%$(EXE): fuzz/fuzz_%.c fuzz/replay_main.c $(KEEL_LIB)
+	$(CC) $(CFLAGS) -o $@ $< fuzz/replay_main.c $(LD_SEP) $(LD_KEEL) $(LDFLAGS)
+fuzz-replay: $(FUZZ_REPLAY_BIN)
+	@for t in $(FUZZ_REPLAY_TARGETS); do \
+	  printf '%s: ' "$$t"; ./fuzz/replay_$$t$(EXE) fuzz/corpus_$$t/* || exit 1; \
+	done
+
 # API documentation (requires Doxygen)
 docs:
 	doxygen Doxyfile
@@ -2833,7 +2847,7 @@ uefi-dgram-gate:
 	echo "== uefi-dgram-gate OK ($$got/$$want arch(es): datagram [tcp4+udp4+event_efi] + TCP-only [tcp4+event_efi]) =="
 
 .PHONY: check-backend-isolation check-state-dispatch check-state-dispatch-selftest check-tla check-tla-sync check-tla-sync-selftest FORCE version-sync check-version-drift release check-release-artifacts check-release-artifacts-strict check-workflows rc-validate check-install check-installed-consumer check-public-headers check-public-coverage check-allocator-boundaries check-sockaddr-neutral check-tier1-boundary check-pipe-seam check-no-dgram-life check-cloexec check-doc-refs check-test-layout check-no-kludp check-no-httplegacy check-substrate-purity check-protocol-no-integration check-integration-seam check-protocol-home check-old-layout check-no-milestones check-no-em-dash check-no-eventloop-fd check-no-fsnode-in-protocols check-site freestanding-headers freestanding-lib freestanding-lib-dgram freestanding-dgram freestanding-dgram-link freestanding-lib-dns freestanding-dns freestanding-dns-link freestanding-dns-harness uefi-dgram-gate freestanding-lib-selfcontained freestanding-lib-server freestanding-lib-server-selfcontained freestanding-lib-dns-selfcontained freestanding-lib-dgram-selfcontained freestanding-link freestanding-harness
-.PHONY: all test clean examples debug debug-test analyze cppcheck fuzz docs smoke \
+.PHONY: all test clean examples debug debug-test analyze cppcheck fuzz fuzz-replay docs smoke \
         smoke-tcp smoke-dns install uninstall coverage bench bench-build \
         smoke-completion-inject smoke-completion-inject-asan
 

@@ -131,6 +131,13 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   stopped opening its window, say) without waiting for a writable edge. The stream's buffer is
   dropped, RST_STREAM CANCEL goes out on the next loop iteration, and the close notification fires
   once with `completed` 0; the connection's other streams are unaffected.
+- **A 32-bit Linux CI lane.** Job `Linux 32-bit (i386, epoll, ASan + UBSan)` builds the library and
+  examples with gcc `-m32` and the release flags, runs every unit suite under ASan + UBSan at 32 bits,
+  and replays the parser fuzz corpora there. It covers integer-width, struct-size, alignment and
+  large-file assumptions the 64-bit lanes cannot see; TLS, nghttp2 and io_uring stay out of it.
+- **`make fuzz-replay`**: runs each parser fuzz harness once over its checked-in corpus through a
+  small driver (`fuzz/replay_main.c`) instead of libFuzzer, so any compiler at any word size can
+  memory-check the parsers against the seeds under whatever sanitizer flags the build carries.
 
 ### Changed
 
