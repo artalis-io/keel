@@ -113,6 +113,7 @@ typedef struct {
                                        * (100 ms): the session is done with the socket (or queue)
                                        * exactly full */
     int fill_waits;
+    uint64_t out_done_ms;             /* when the last of out_total was taken (the session is done) */
     int pin_sndbuf;                   /* > 0: pin the connection's send buffer to this when the
                                        * marker arrives, so the queue, not the kernel, holds output */
 
@@ -228,6 +229,7 @@ static int mock_flush(KlHttp2ServerSession *self) {
         }
         m->fill_waits = 0;
         m->out_sent += (size_t)w;
+        if (m->out_sent >= m->out_total) m->out_done_ms = kl_monotonic_ms();
     }
     if (m->on_flush) m->on_flush();
     return m->flush_return;
@@ -3578,6 +3580,70 @@ UTEST(h2, a_done_tls_session_lingers_on_the_servers_loop) {
         ASSERT_EQ(eof_b, 1);
         ASSERT_TRUE(closed_b >= 0);
     }
+}
+
+/* Completion: a client that never reads but keeps sending (a PING every 100 ms) while a done
+ * session's output is queued. Its frames complete the linger's receive, which checks the deadline
+ * too. Once the deadline passes with the output not having moved for a whole window, that receive
+ * releases the connection at once, as the sweep would: it used to close only once the stalled output
+ * was out, which left the slot to the closing connection's own idle timeout, one more
+ * read_timeout_ms. The release is seen by the client as the reset its next frame gets. The window
+ * (2 s) runs from the output's last movement, which can come a little after the session's end (a
+ * kernel may still take some of the queue: up to about 0.7 s on macOS loopback), so the bound below
+ * leaves room for that and for the frame that sees the release, and still separates the two ends:
+ * measured about 2.9 s against about 4.9 s before. */
+static KlHttpServer g_sn_srv;
+static void sn_server_thread(void *arg) { (void)arg; kl_http_server_run(&g_sn_srv); }
+UTEST(h2, a_sending_never_reader_is_released_at_the_linger_deadline) {
+    test_setup();
+    mock_init(&g_lg_mock);
+    g_lg_mock.with_want_read = 1;
+    g_lg_mock.want_read_return = 1;
+    g_lg_mock.done_marker = "DONE!";
+    g_lg_mock.live_out[0] = 900u * 1024u;
+    g_lg_mock.pin_sndbuf = 4096;
+    g_mock_session = &g_lg_mock;
+    kl_atomic_store_int(&g_mock_destroys, 0);
+    KlHttpServerConfig cfg = { .port = 0, .bind_addr = "127.0.0.1", .h2 = &test_h2_cfg,
+                               .read_timeout_ms = 2000, .max_connections = 2 };
+    ASSERT_EQ(kl_http_server_init(&g_sn_srv, &cfg), 0);
+    int comp = (kl_event_caps(&g_sn_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    if (!comp) {        /* a readiness session is not done before the kernel takes its output */
+        kl_http_server_free(&g_sn_srv);
+        test_teardown();
+        UTEST_SKIP("a readiness loop: no output is queued behind a done session");
+    }
+    KlPlatThread t;
+    kl_plat_thread_create(&t, sn_server_thread, NULL);
+    for (int i = 0; i < 200 && g_sn_srv.bound_port == 0; i++) kl_test_sleep_ms(10);
+
+    int fd = sr_connect(g_sn_srv.bound_port, 4096);
+    uint64_t t0 = kl_monotonic_ms(), released = 0, last_send = t0;
+    while (fd >= 0 && kl_monotonic_ms() - t0 < 8000) {
+        uint64_t now = kl_monotonic_ms();
+        if (now - last_send >= 100) {
+            if (kl_test_sockwrite(fd, "\0\0\x08\x06\0\0\0\0\0PINGPING", 17) < 0) {
+                released = now;                            /* reset: the slot was released */
+                break;
+            }
+            last_send = now;
+        }
+        kl_test_sleep_ms(5);
+    }
+    if (fd >= 0) kl_test_closesock(fd);
+    kl_http_server_stop(&g_sn_srv);
+    kl_plat_thread_join(&t);
+    kl_http_server_free(&g_sn_srv);
+    test_teardown();
+    uint64_t done = g_lg_mock.out_done_ms;                 /* read after the join */
+    long held = (done && released > done) ? (long)(released - done) : -1;
+    printf("  sending never-reader: done at %ld ms, released %ld ms later (seen by the next frame)\n",
+           done ? (long)(done - t0) : -1L, held);
+    ASSERT_TRUE(done > 0);
+    ASSERT_TRUE(released > 0);
+    ASSERT_TRUE(held >= 1800);                             /* held to its deadline (2000 ms) ... */
+    ASSERT_TRUE(held < 3900);                              /* ... and released by it: was one more */
+                                                           /* read_timeout_ms later */
 }
 
 /* A close_notify that a full socket refuses (readiness: WANT_WRITE, pending, the half-close waiting

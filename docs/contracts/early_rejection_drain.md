@@ -136,7 +136,15 @@ GOAWAY or a rejection.
 
 - **A client that stops reading** is released W after its output last moved, plus up to about a
   second of sweep cadence (measured: about 1.1 s for a 600 ms window). For a client that never reads,
-  the last movement is the start of the drain. The release cancels what is still queued.
+  the last movement is the start of the drain. The release cancels what is still queued. That holds
+  whichever check finds the deadline passed: the sweep, or the drain's own receive when the client
+  sends meanwhile (`comp_drain_ingest_closed`). Both count the progress first, so a deadline that
+  still passed means the output did not move for a whole window.
+- **A drain that ends for another reason with output still queued** (after a rejection, its framing
+  complete and a short receive) closes once that output is out. Meanwhile it posts no further
+  receive, so bytes the client sends in that time stay unread, and the final close can then be a
+  reset. A Linux client still reads the tail it already received; a Windows client may discard it.
+  This is no worse than the immediate close it replaces, which cut the tail itself.
 - **What counts as movement is what the backend reports.** io_uring and pollcomp count bytes as a
   send moves, including partial sends. IOCP counts them only when a send completes, and each send
   carries at most 256 KiB of the queue. So on IOCP the window runs from the last completed send, and

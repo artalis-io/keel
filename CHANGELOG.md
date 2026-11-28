@@ -66,10 +66,15 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   is out and the half-close done, and while the output is still queued a send that moved restarts
   it, wherever the deadline is checked. A client whose output stops moving is released the bound
   after its last movement (on IOCP, the last completed send of at most 256 KiB), plus up to about
-  a second of sweep cadence; one that never reads, that long after the session finished. The sweep
-  also no longer ends an HTTP/2 connection again while it is already being released (its posted
-  ops cancelled). Readiness loops are unchanged: a session is done there only once the kernel took
-  its output.
+  a second of sweep cadence; one that never reads, that long after the session finished. That
+  holds also when the drain's own receive, not the sweep, finds the deadline passed (a client that
+  sends but does not read). A drain that ends otherwise with output still queued (a rejection's
+  framing complete) closes once that output is out, posting no further receive meanwhile: client
+  bytes sent in that time stay unread, and the final close can be a reset, which a Windows client
+  may answer by discarding the tail; the immediate close it replaces cut the tail itself. The
+  sweep also no longer ends an HTTP/2 connection again while it is already being released (its
+  posted ops cancelled). Readiness loops are unchanged: a session is done there only once the
+  kernel took its output.
 - **The OpenSSL TLS adapter builds against OpenSSL 4.** `integrations/tls/openssl` (and the
   LibreSSL/BoringSSL builds of the same source) failed to compile with `-Werror` against OpenSSL 4.x,
   whose certificate-name getters return const and which deprecates `ASN1_STRING_length` (4.1) and

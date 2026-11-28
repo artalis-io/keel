@@ -74,7 +74,7 @@ spec's `Models:` block and action map tie each action to its source symbol.
 | `MC_Buggy_DeadlineNoOpCheck` | `NoReleaseWithOp` | the completion deadline returns the slot with ops posted | |
 | `MC_Buggy_DeadlineWaitsForAlert` | `Termination` | the readiness deadline waits for an alert that never goes | `h2.a_close_notify_refused_until_the_deadline_ends_in_one_bounded_release` |
 | `MC_Buggy_DeadlineIgnoresProgress` | `TailNotCut` | the completion deadline counts from the linger's start only (no `kl_http_conn_drain_restart`) | `h2.a_slow_reader_gets_the_queued_tail_of_a_done_session` |
-| `MC_Buggy_RecvClosesOverTail` | `TailNotCut` | the drain's plaintext receive checks the deadline without counting progress, and closes over the queued output | `h1_tls_drain.a_send_that_moved_restarts_a_drain_whose_output_is_queued` (the rule); no live test (see below) |
+| `MC_Buggy_RecvClosesOverTail` | `TailNotCut` | the drain's receive checks the deadline without counting progress, and releases over the queued output | `h1_tls_drain.a_send_that_moved_restarts_a_drain_whose_output_is_queued` (the rule); no live test (see below) |
 | `MC_Witness_*` | the named `W_*` | reachability witnesses: the disputed states exist (a pending alert at the deadline, a closing slot with a send posted, the writable-tries cap, a stale event, queued output that moved when the deadline passes) | |
 
 **`TailNotCut` mirrors the guard; it is not a real-time property.** `progress` means that a send moved
@@ -125,9 +125,10 @@ bounded by `Q`, because each needs a send that moved, so `Termination` holds wit
   drift gate covers them.
 - The sweep's HTTP2 branch, including its skip of a `comp_closing` connection. That skip is covered by
   its unit test, `h2.the_sweep_leaves_a_closing_connection_alone`, **not** by this spec.
-- TLS versus plaintext in the drain's receive. Both branches of `comp_on_read` count progress first
-  and close through `kl_comp_close_after_output`, so `CRecv` is one action for both.
-  `BugRecvClosesOverTail` selects the plaintext branch as it was.
+- TLS versus plaintext in the drain's receive. Both branches of `comp_on_read` count progress first,
+  then release at once when the deadline still passed (`comp_drain_ingest_closed`) and close after
+  the output on any other end, so `CRecv` is one action for both. `BugRecvClosesOverTail` selects the
+  receive that did not count progress first.
 - How often progress is reported (per partial send on io_uring and pollcomp, per completed send of at
   most 256 KiB on IOCP).
 - The idle rule that ends an HTTP/2 connection whose session is idle while output is still queued.

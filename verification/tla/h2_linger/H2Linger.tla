@@ -17,7 +17,7 @@
 \*   src/protocols/http/http_conn_internal.h: drain_deadline_ms drain_window_ms tls_shutdown_sent tls_shutdown_pending tls_shutdown_tries comp_tlsq_then_shutwr comp_tlsq_then_close comp_closing comp_ops comp_progress_seen comp_gen
 \*   src/protocols/http/http_server_core.c: kl_http_server_conn_release kl_http_server_sweep_conn_timeouts server_h2_finish kl_http_server_free kl_http_conn_comp_note_progress
 \*   src/protocols/http/http_server.c: kl_http_server_run event_gen comp_gen kl_http_conn_drain_on_writable kl_http_conn_drain_step
-\*   src/protocols/http/completion_http_server.c: comp_drain_receive kl_http_comp_linger comp_tlsq_settle comp_on_write comp_on_read kl_comp_tls_read_failed kl_comp_close_after_output kl_http_conn_drain_restart kl_http_conn_comp_note_progress
+\*   src/protocols/http/completion_http_server.c: comp_drain_receive kl_http_comp_linger comp_tlsq_settle comp_on_write comp_on_read comp_drain_ingest_closed kl_comp_tls_read_failed kl_comp_close_after_output kl_http_conn_drain_restart kl_http_conn_comp_note_progress
 \*   src/protocols/http2/http2_server.c: h2_session_done h2_finish_done kl_http2_server_feed kl_http2_server_on_readable kl_http2_server_on_writable kl_http2_server_done_hook kl_http2_server_finish_hook
 \*   src/protocols/http2/completion_http2.c: kl_comp_http2_drive kl_http_comp_linger kl_comp_tls_read_failed
 \*   include/keel/stream_detail.h: send_progress
@@ -46,8 +46,9 @@
 \*   CDoneClosing    comp_on_write / comp_on_read of a comp_closing connection; the last releases
 \*   CRecv           comp_on_read (closing, EOF, CLOSED, the DRAINING branches, kl_comp_tls_read_failed,
 \*                   conn_drain_ingest's deadline, the linger's cap). Both DRAINING branches (TLS and
-\*                   plaintext) first count send progress (kl_http_conn_comp_note_progress) and close
-\*                   through kl_comp_close_after_output, so one action stands for both
+\*                   plaintext) first count send progress (kl_http_conn_comp_note_progress); a
+\*                   deadline that still passed releases now (comp_drain_ingest_closed), any other end
+\*                   closes after output (kl_comp_close_after_output), so one action stands for both
 \*   CSweepDeadline  kl_http_server_sweep_conn_timeouts, DRAINING branch, completion: a send that
 \*                   moved while comp_tlsq_then_shutwr restarts the deadline
 \*                   (kl_http_conn_comp_note_progress -> kl_http_conn_drain_restart), else the deadline
@@ -274,11 +275,11 @@ CRecv ==
             ELSE IF res = "error" THEN cut' = cut /\ ReqRel(sendPosted, FALSE)
             ELSE IF res \in {"eof", "close_notify"}
                  THEN cut' = cut /\ CloseAfterOutput(sendPosted, FALSE)
-            ELSE IF exp \/ InputComplete       \* deadline-ingest / complete + short read
-                 THEN IF BugRecvClosesOverTail        \* the plaintext close before the fix
-                      THEN /\ cut' = (cut \/ (exp /\ progress /\ thenShutwr /\ sendPosted))
-                           /\ ReqRel(sendPosted, FALSE)
-                      ELSE cut' = cut /\ CloseAfterOutput(sendPosted, FALSE)
+            ELSE IF exp                        \* deadline-ingest: the output stalled a window
+                 THEN /\ cut' = (cut \/ (progress /\ thenShutwr /\ sendPosted))   \* (only with the bug)
+                      /\ ReqRel(sendPosted, FALSE)    \* released now (comp_drain_ingest_closed)
+            ELSE IF InputComplete               \* complete + short read: close after the output
+                 THEN cut' = cut /\ CloseAfterOutput(sendPosted, FALSE)
             ELSE /\ cut' = cut
                  /\ expired' = exp                   \* restarted, or as it was
                  /\ \E stop \in BOOLEAN:            \* past the linger's cap?
