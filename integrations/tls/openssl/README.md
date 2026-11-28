@@ -40,13 +40,16 @@ just compile it against their respective library. The public API is the
 
 | Library | Status | Notes |
 |---------|--------|-------|
-| OpenSSL 3.x | Verified (e2e, both axes) | Primary target; validated on 3.6.x. |
+| OpenSSL 4.x | Verified (e2e, both axes) | Validated on 4.1.0. Builds without deprecated APIs (`ASN1_STRING_get_length` guarded to 4.1+; const name/entry getters taken as const). |
+| OpenSSL 3.x | Verified (e2e, both axes) | Primary target; validated on 3.0.x and 3.6.x. |
 | LibreSSL | Verified (e2e, both axes) | Validated on 4.3.2 (Homebrew). See `integrations/tls/libressl/`. |
-| OpenSSL 1.1.x | Supported | The peer-cert accessor guard covers `< 3.0.0` (`SSL_get_peer_certificate`); `ASN1_TIME_to_tm` is 1.1.1+. |
+| OpenSSL 1.1.x | Supported | The peer-cert accessor guard covers `< 3.0.0` (`SSL_get_peer_certificate`), as does the non-const `X509_NAME_get_index_by_NID`; `ASN1_TIME_to_tm` is 1.1.1+. |
 | BoringSSL | Same adapter; build-gated | One `OPENSSL_IS_BORINGSSL` guard; see `integrations/tls/boringssl/`. |
 
-> Uses OpenSSL 3.x non-deprecated APIs (`SSL_get1_peer_certificate`,
-> `X509_get0_notBefore`, `SSL_set1_host`, `ASN1_TIME_to_tm`, `EVP_*`).
+> Uses OpenSSL 3.x/4.x non-deprecated APIs (`SSL_get1_peer_certificate`,
+> `X509_get0_notBefore`, `X509_VERIFY_PARAM_set1_host` (what OpenSSL 4's
+> `SSL_set1_dnsname` replacement for the deprecated `SSL_set1_host` calls),
+> `ASN1_TIME_to_tm`, `EVP_*`).
 
 ## Build
 
