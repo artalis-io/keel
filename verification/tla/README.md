@@ -118,8 +118,11 @@ bounded by `Q`, because each needs a send that moved, so `Termination` holds wit
 - Partial alert records. KlTls reports no partial progress, and the release's 1 + 4 shutdown retries
   are one step. A client that receives part of an alert record and then the FIN reports what it
   reports for no alert at all: OpenSSL 3 says "unexpected eof while reading" for every prefix.
-- Byte counts. The read budget and the linger's cap are a nondeterministic "stopped" choice. Queued
+- Byte counts. The linger's cap is a nondeterministic "stopped" choice. Queued
   output is `Q` pieces, not bytes.
+- The drain's byte budget as an end. `CRecv`'s nondeterministic "stop" covers only the linger's cap
+  (reading stops, the drain stays). A rejection drain that exhausts its budget, and so closes after
+  its output (`comp_drain_ingest_closed`'s other branch), is not modelled.
 - The HTTP/2 session itself (frames, streams, GOAWAY). The model starts where the session is done or
   timed out; the paths that get there (`h2_finish_done` and its callers) are cited in `Models:` so the
   drift gate covers them.

@@ -69,12 +69,14 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   a second of sweep cadence; one that never reads, that long after the session finished. That
   holds also when the drain's own receive, not the sweep, finds the deadline passed (a client that
   sends but does not read). A drain that ends otherwise with output still queued (a rejection's
-  framing complete) closes once that output is out, posting no further receive meanwhile: client
-  bytes sent in that time stay unread, and the final close can be a reset, which a Windows client
-  may answer by discarding the tail; the immediate close it replaces cut the tail itself. The
-  sweep also no longer ends an HTTP/2 connection again while it is already being released (its
-  posted ops cancelled). Readiness loops are unchanged: a session is done there only once the
-  kernel took its output.
+  framing complete and a short receive, a rejection's byte budget exhausted, or, as before, the
+  client's end of stream) closes once that output is out, posting no further receive meanwhile:
+  client bytes sent in that time stay unread, and the final close can be a reset. A Linux client
+  normally still returns what it had received; a Windows client may discard the tail (untested).
+  For the rejection ends this replaces an immediate close that cut the tail itself. The sweep also
+  no longer ends an HTTP/2 connection again while it is already being released (its posted ops
+  cancelled). Readiness loops are unchanged: a session is done there only once the kernel took its
+  output.
 - **The OpenSSL TLS adapter builds against OpenSSL 4.** `integrations/tls/openssl` (and the
   LibreSSL/BoringSSL builds of the same source) failed to compile with `-Werror` against OpenSSL 4.x,
   whose certificate-name getters return const and which deprecates `ASN1_STRING_length` (4.1) and

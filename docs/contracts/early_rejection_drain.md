@@ -140,11 +140,17 @@ GOAWAY or a rejection.
   whichever check finds the deadline passed: the sweep, or the drain's own receive when the client
   sends meanwhile (`comp_drain_ingest_closed`). Both count the progress first, so a deadline that
   still passed means the output did not move for a whole window.
-- **A drain that ends for another reason with output still queued** (after a rejection, its framing
-  complete and a short receive) closes once that output is out. Meanwhile it posts no further
-  receive, so bytes the client sends in that time stay unread, and the final close can then be a
-  reset. A Linux client still reads the tail it already received; a Windows client may discard it.
-  This is no worse than the immediate close it replaces, which cut the tail itself.
+- **A drain that ends for another reason with output still queued** closes once that output is out.
+  Those ends are:
+  - after a rejection, its framing complete and a short receive;
+  - after a rejection (not a linger), its byte budget exhausted;
+  - the client's end of stream (its FIN, or over TLS its close_notify), as before this change.
+
+  Meanwhile the drain posts no further receive, so bytes the client sends in that time stay unread,
+  and the final close can then be a reset. A Linux client normally returns the data it already
+  received before it reports the reset; a Windows client may discard it. Neither is tested here.
+  For the first two ends this is no worse than the immediate close it replaces, which cut the tail
+  itself.
 - **What counts as movement is what the backend reports.** io_uring and pollcomp count bytes as a
   send moves, including partial sends. IOCP counts them only when a send completes, and each send
   carries at most 256 KiB of the queue. So on IOCP the window runs from the last completed send, and
