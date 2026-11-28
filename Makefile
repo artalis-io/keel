@@ -184,7 +184,7 @@ else
     endif
     CFLAGS += -D_DEFAULT_SOURCE
     VENDOR_CFLAGS += -D_DEFAULT_SOURCE
-    FUZZ_PLATFORM_CFLAGS += -D_DEFAULT_SOURCE
+    FUZZ_PLATFORM_CFLAGS += -D_DEFAULT_SOURCE $(KEEL_LFS_DEFS)
     # Linux linker hardening: RELRO + BIND_NOW + non-executable stack.
     # ld64 (macOS) rejects -z flags, so gate to Linux.
     LDFLAGS += -lpthread -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack
@@ -201,6 +201,21 @@ else
       EVENT_SRC = src/event_kqueue.c
     endif
     FILE_IO_SRC = src/file_io.c
+  endif
+endif
+
+# Large-file support, build-wide on Linux: a 64-bit off_t (and the pread / sendfile / fstat that
+# take it) in every TU, so a file offset past 2 GiB reaches the kernel intact on a 32-bit build. It
+# is a no-op where off_t is already 64 bits (every 64-bit target, musl). Applied with `override`
+# below, like the embedder hooks, so it survives the debug / coverage sub-makes that set CFLAGS on
+# the command line: off_t must not differ between TUs. No public header uses off_t or struct stat
+# (file offsets and sizes are uint64_t), so a consumer's own _FILE_OFFSET_BITS does not change
+# Keel's ABI.
+ifeq ($(UNAME_S),Linux)
+  ifndef WINDOWS
+    ifndef COSMO
+      KEEL_LFS_DEFS = -D_FILE_OFFSET_BITS=64
+    endif
   endif
 endif
 
@@ -345,6 +360,9 @@ COMPRESS_MINIZ_OBJ ?=
 # is worse than losing them outright: under LTO it yields an archive of mixed
 # LTO and non-LTO objects, which is exactly the state the hook exists to avoid.
 # KEEL_EXTRA_* reaches the sub-make on its own, via MAKEFLAGS.
+# Large-file support (KEEL_LFS_DEFS, above) rides the same override, ahead of the hooks.
+override CFLAGS        += $(KEEL_LFS_DEFS)
+override VENDOR_CFLAGS += $(KEEL_LFS_DEFS)
 override CFLAGS        += $(KEEL_EXTRA_CFLAGS)
 override VENDOR_CFLAGS += $(KEEL_EXTRA_CFLAGS)
 override LDFLAGS       += $(KEEL_EXTRA_LDFLAGS)
@@ -1471,7 +1489,7 @@ endif
 # usleep, strnlen) on glibc.
 SMOKE_SAN_DEFS =
 ifeq ($(UNAME_S),Linux)
-  SMOKE_SAN_DEFS = -D_DEFAULT_SOURCE
+  SMOKE_SAN_DEFS = -D_DEFAULT_SOURCE $(KEEL_LFS_DEFS)
 endif
 DEBUG_LDFLAGS = -fsanitize=address,undefined
 

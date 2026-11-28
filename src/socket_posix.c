@@ -28,6 +28,7 @@ extern const KlDatagramOps kl_socket_posix_dgram_ops;
 const struct KlDatagramOps *kl_sockdef_dgram(void) { return &kl_socket_posix_dgram_ops; }
 
 #include <fcntl.h>
+#include <limits.h>   /* CHAR_BIT (KL_OFF_T_MAX) */
 #include <unistd.h>
 #include <netinet/tcp.h>   /* IPPROTO_TCP / TCP_NODELAY */
 #if defined(__linux__)
@@ -216,9 +217,16 @@ kl_ssize_t kl_sockdef_writev(KlSocketHandle fd, const KlIoVec *iov, int iovcnt) 
     return writev((int)fd, sysv, iovcnt);
 }
 
+/* The largest value of the signed off_t this TU was built with. The build defines
+ * _FILE_OFFSET_BITS=64 (see the Makefile), so this is INT64_MAX on every supported target; were a
+ * build to leave off_t at 32 bits, an offset past 2 GiB is refused here rather than wrapped onto
+ * the wrong file bytes. */
+#define KL_OFF_T_MAX ((uint64_t)(((uint64_t)1 << (sizeof(off_t) * CHAR_BIT - 1)) - 1u))
+
 kl_ssize_t kl_sockdef_sendfile(KlSocketHandle out_fd, int in_fd, uint64_t *offset, size_t count) {
     /* The seam offset is uint64_t; translate to the platform off_t here so off_t
      * never crosses the provider boundary. */
+    if (*offset > KL_OFF_T_MAX) { errno = EOVERFLOW; return -1; }
     off_t soff = (off_t)*offset;
 #if defined(__linux__)
     kl_ssize_t ret = sendfile((int)out_fd, in_fd, &soff, count);   /* advances soff */
