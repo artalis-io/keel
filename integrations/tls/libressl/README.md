@@ -16,7 +16,7 @@ re-exports `../openssl/keel_tls_openssl.h`.
 Exactly **one** site: OpenSSL 3.0 renamed the ref-taking peer-cert accessor to
 `SSL_get1_peer_certificate`; LibreSSL (like BoringSSL) keeps
 `SSL_get_peer_certificate` (ref-taking, `X509_free`d after use). Everything else,
-the custom `BIO_METHOD`, `SSL_CTX`/`SSL` lifecycle, ALPN, `SSL_set1_host`,
+the custom `BIO_METHOD`, `SSL_CTX`/`SSL` lifecycle, ALPN, `X509_VERIFY_PARAM_set1_host`,
 `ASN1_TIME_to_tm`, the memory-BIO feed/drain rings, is shared verbatim.
 
 ## Bring your own LibreSSL

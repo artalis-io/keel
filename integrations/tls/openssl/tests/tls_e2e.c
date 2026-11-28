@@ -60,6 +60,34 @@ static char *bio_to_str(BIO *b) {
     return out;
 }
 
+/* Give `crt` a subject holding the CN `cn` (`len` bytes, or -1 for a C string).
+ * The name is built on its own and copied in, since OpenSSL 4 returns a
+ * certificate's subject as const. Returns X509_NAME_add_entry_by_txt's result
+ * (a CN over the library's length bound is refused, leaving the subject empty).
+ * The caller frees `*out`, which also serves as the issuer of a self-signed cert. */
+static int set_subject_cn(X509 *crt, int type, const unsigned char *cn, int len,
+                          X509_NAME **out)
+{
+    X509_NAME *name = X509_NAME_new();
+    assert(name);
+    int rc = X509_NAME_add_entry_by_txt(name, "CN", type, cn, len, -1, 0);
+    assert(X509_set_subject_name(crt, name) == 1);
+    *out = name;
+    return rc;
+}
+
+/* Copy `len` bytes into an ASN1_STRING. OpenSSL 4.1 deprecates ASN1_STRING_set
+ * for ASN1_STRING_set1_data, the same copy with a size_t length. */
+static int asn1_string_set_bytes(ASN1_STRING *s, const unsigned char *data, size_t len)
+{
+#if !defined(OPENSSL_IS_BORINGSSL) && !defined(LIBRESSL_VERSION_NUMBER) && \
+    defined(OPENSSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x40100000L
+    return ASN1_STRING_set1_data(s, data, len);
+#else
+    return ASN1_STRING_set(s, data, (int)len);
+#endif
+}
+
 /* Generate an EC P-256 key + an X.509 cert for `cn`. If `issuer_key`/`issuer_crt`
  * are NULL the cert is self-signed (a CA); otherwise it is signed by them. */
 static void gen_cert(const char *cn, int is_ca,
@@ -86,12 +114,10 @@ static void gen_cert(const char *cn, int is_ca,
     X509_gmtime_adj(X509_getm_notAfter(crt), 3600 * 24 * 365);
     X509_set_pubkey(crt, pkey);
 
-    X509_NAME *name = X509_get_subject_name(crt);
-    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
-                               (const unsigned char *)cn, -1, -1, 0);
-
-    X509_NAME *iname = issuer_crt ? X509_get_subject_name(issuer_crt) : name;
-    X509_set_issuer_name(crt, iname);
+    X509_NAME *name = NULL;
+    (void)set_subject_cn(crt, MBSTRING_ASC, (const unsigned char *)cn, -1, &name);
+    X509_set_issuer_name(crt, issuer_crt ? X509_get_subject_name(issuer_crt) : name);
+    X509_NAME_free(name);
 
     /* Extensions via the programmatic X509_add1_ext_i2d, portable across OpenSSL,
      * LibreSSL, and BoringSSL (the CONF-string X509V3_EXT_conf_nid path is absent in
@@ -106,7 +132,7 @@ static void gen_cert(const char *cn, int is_ca,
         GENERAL_NAME    *gn  = GENERAL_NAME_new();
         ASN1_IA5STRING  *ia5 = ASN1_IA5STRING_new();
         assert(gn && ia5);
-        assert(ASN1_STRING_set(ia5, cn, -1) == 1);
+        assert(asn1_string_set_bytes(ia5, (const unsigned char *)cn, strlen(cn)) == 1);
         GENERAL_NAME_set0_value(gn, GEN_DNS, ia5);      /* gn takes ownership of ia5 */
         GENERAL_NAMES *gens = sk_GENERAL_NAME_new_null();
         assert(gens && sk_GENERAL_NAME_push(gens, gn) > 0);
@@ -158,10 +184,10 @@ static void gen_cert_ip_san(const char *ip_asc,
     X509_gmtime_adj(X509_getm_notAfter(crt), 3600 * 24 * 365);
     X509_set_pubkey(crt, pkey);
 
-    X509_NAME *name = X509_get_subject_name(crt);
-    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
-                               (const unsigned char *)ip_asc, -1, -1, 0);
+    X509_NAME *name = NULL;
+    (void)set_subject_cn(crt, MBSTRING_ASC, (const unsigned char *)ip_asc, -1, &name);
     X509_set_issuer_name(crt, issuer_crt ? X509_get_subject_name(issuer_crt) : name);
+    X509_NAME_free(name);
 
     /* iPAddress SAN: pack the literal into 4 (v4) or 16 (v6) octets. */
     unsigned char raw[16];
@@ -203,7 +229,7 @@ static void push_dns_san(GENERAL_NAMES *gens, const unsigned char *bytes, int le
     GENERAL_NAME   *gn  = GENERAL_NAME_new();
     ASN1_IA5STRING *ia5 = ASN1_IA5STRING_new();
     assert(gn && ia5);
-    assert(ASN1_STRING_set(ia5, bytes, len) == 1);
+    assert(asn1_string_set_bytes(ia5, bytes, (size_t)len) == 1);
     GENERAL_NAME_set0_value(gn, GEN_DNS, ia5);       /* gn takes ownership of ia5 */
     assert(sk_GENERAL_NAME_push(gens, gn) > 0);
 }
@@ -236,9 +262,9 @@ static void gen_cert_evil(EVP_PKEY *ca_key, X509 *ca_crt, PemPair *out)
     /* CN with an embedded NUL. UTF8String stores 0x00 verbatim; the length is
      * explicit so it is not treated as a C terminator. */
     static const unsigned char evil_cn[] = "trusted-user\0attacker";
-    X509_NAME *name = X509_get_subject_name(crt);
-    assert(X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_UTF8,
-                                      evil_cn, (int)(sizeof(evil_cn) - 1), -1, 0) == 1);
+    X509_NAME *name = NULL;
+    assert(set_subject_cn(crt, MBSTRING_UTF8, evil_cn, (int)(sizeof(evil_cn) - 1), &name) == 1);
+    X509_NAME_free(name);
     X509_set_issuer_name(crt, X509_get_subject_name(ca_crt));
 
     GENERAL_NAMES *gens = sk_GENERAL_NAME_new_null();

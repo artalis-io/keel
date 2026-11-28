@@ -56,6 +56,14 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ### Fixed
 
+- **The OpenSSL TLS adapter builds against OpenSSL 4.** `integrations/tls/openssl` (and the
+  LibreSSL/BoringSSL builds of the same source) failed to compile with `-Werror` against OpenSSL 4.x,
+  whose certificate-name getters return const and which deprecates `ASN1_STRING_length` (4.1) and
+  `SSL_set1_host` (4.0). The adapter now takes those values as const, reads string lengths with
+  `ASN1_STRING_get_length` on 4.1 and later, and sets the expected server name with
+  `X509_VERIFY_PARAM_set1_host`, the call OpenSSL 4's replacement `SSL_set1_dnsname` makes.
+  Hostname verification, SNI and the exposed peer-certificate fields are unchanged on every
+  supported library (OpenSSL 1.1.1 to 4.x, LibreSSL, BoringSSL).
 - **Concurrent `kl_http_server_stop` calls.** Two stops that overlapped (a SIGTERM and a stop from
   another thread, say) could both see the server not yet draining and both enter the drain, each
   writing the 64-bit drain deadline while the run loop might be reading it: a data race, and on a

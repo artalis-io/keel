@@ -24,11 +24,12 @@ The shared adapter (`../openssl/tls_openssl.c`) needs exactly **two**
    `ASN1_TIME_to_time_t` (a direct Unix-seconds conversion), which the guard uses
    instead of the OpenSSL/LibreSSL `ASN1_TIME_to_tm` + civil-date path.
 
-(The SAN dNSName accessor needed no guard: all three expose
-`ASN1_STRING_get0_data` / `ASN1_STRING_length` identically.)
+(The SAN dNSName accessor needs no BoringSSL guard: BoringSSL, LibreSSL and
+OpenSSL before 4.1 expose `ASN1_STRING_get0_data` / `ASN1_STRING_length`
+identically; only OpenSSL 4.1+ takes `ASN1_STRING_get_length`.)
 
 Everything else (the custom `BIO_METHOD`, `SSL_CTX`/`SSL` lifecycle, ALPN
-(`SSL_CTX_set_alpn_protos` / `SSL_CTX_set_alpn_select_cb`), `SSL_set1_host`, the
+(`SSL_CTX_set_alpn_protos` / `SSL_CTX_set_alpn_select_cb`), `X509_VERIFY_PARAM_set1_host`, the
 memory-BIO feed/drain rings) is shared verbatim.
 
 **Link note:** BoringSSL is written in C++, so its static libs pull in the C++

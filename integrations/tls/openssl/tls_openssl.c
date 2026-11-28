@@ -546,28 +546,57 @@ static int dns_san_bytes_safe(const unsigned char *p, size_t len)
     return 1;
 }
 
+/* Index of the next commonName attribute after `lastpos`, or -1. OpenSSL 3.0+
+ * takes the name as const. OpenSSL before 3.0 declares the parameter non-const
+ * although it only reads the name, and LibreSSL/BoringSSL declarations differ
+ * across releases, so those builds pass it through a read-only cast. */
+static int x509_name_cn_index(const X509_NAME *name, int lastpos)
+{
+#if defined(OPENSSL_IS_BORINGSSL) || defined(LIBRESSL_VERSION_NUMBER) || \
+    (defined(OPENSSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER < 0x30000000L)
+    return X509_NAME_get_index_by_NID((X509_NAME *)name, NID_commonName, lastpos);
+#else
+    return X509_NAME_get_index_by_NID(name, NID_commonName, lastpos);
+#endif
+}
+
+/* Byte length of an ASN1_STRING. OpenSSL 4.1 replaces the int-returning
+ * ASN1_STRING_length() with the size_t ASN1_STRING_get_length(), which reports
+ * the same stored length (a negative one as 0); every other version keeps the
+ * int form, mapped the same way here. Callers reject a 0 length. */
+static size_t asn1_string_len(const ASN1_STRING *s)
+{
+#if !defined(OPENSSL_IS_BORINGSSL) && !defined(LIBRESSL_VERSION_NUMBER) && \
+    defined(OPENSSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x40100000L
+    return ASN1_STRING_get_length(s);
+#else
+    int n = ASN1_STRING_length(s);
+    return n > 0 ? (size_t)n : 0u;
+#endif
+}
+
 /* Copy the CN of an X509_NAME into a NUL-terminated buffer. Fail closed (buffer
  * left empty) when the CN could yield an ambiguous or spoofable identity; see the
  * canonicalization note above: an embedded NUL/control char, a value that would
  * not fit (truncation is itself ambiguous), or more than one CN attribute (which
  * one is authoritative is undefined). */
-static void x509_name_cn(X509_NAME *name, char *out, size_t outlen)
+static void x509_name_cn(const X509_NAME *name, char *out, size_t outlen)
 {
     if (outlen == 0)
         return;
     out[0] = '\0';
     if (!name)
         return;
-    int idx = X509_NAME_get_index_by_NID(name, NID_commonName, -1);
+    int idx = x509_name_cn_index(name, -1);
     if (idx < 0)
         return;
     /* Multiple CN attributes → ambiguous; omit rather than pick the first. */
-    if (X509_NAME_get_index_by_NID(name, NID_commonName, idx) >= 0)
+    if (x509_name_cn_index(name, idx) >= 0)
         return;
-    X509_NAME_ENTRY *e = X509_NAME_get_entry(name, idx);
+    const X509_NAME_ENTRY *e = X509_NAME_get_entry(name, idx);
     if (!e)
         return;
-    ASN1_STRING *s = X509_NAME_ENTRY_get_data(e);
+    const ASN1_STRING *s = X509_NAME_ENTRY_get_data(e);
     if (!s)
         return;
     unsigned char *utf8 = NULL;
@@ -608,10 +637,7 @@ static void x509_extract_san(X509 *crt, char *out, size_t outlen)
 
         if (gn->type == GEN_DNS) {
             const unsigned char *dns = ASN1_STRING_get0_data(gn->d.dNSName);
-            int dlen = ASN1_STRING_length(gn->d.dNSName);
-            if (dlen < 0)
-                continue;
-            size_t dl = (size_t)dlen;
+            size_t dl = asn1_string_len(gn->d.dNSName);
             /* Omit (don't truncate) a malformed or over-long DNS SAN; surfacing a
              * partial/ambiguous name would defeat the canonicalization guarantee. */
             if (!dns_san_bytes_safe(dns, dl) || dl > sizeof(item) - 5)
@@ -621,7 +647,7 @@ static void x509_extract_san(X509 *crt, char *out, size_t outlen)
             item[4 + dl] = '\0';
         } else if (gn->type == GEN_IPADD) {
             const unsigned char *ip = ASN1_STRING_get0_data(gn->d.iPAddress);
-            int iplen = ASN1_STRING_length(gn->d.iPAddress);
+            size_t iplen = asn1_string_len(gn->d.iPAddress);
             char ipstr[INET6_ADDRSTRLEN];
             if (iplen == 4 && inet_ntop(AF_INET, ip, ipstr, sizeof(ipstr)))
                 snprintf(item, sizeof(item), "IP:%s", ipstr);
@@ -862,8 +888,14 @@ int kl_tls_openssl_set_hostname(KlTls *tls, const char *hostname)
 
     /* Enable hostname verification against the peer cert. Harmless when the ctx
      * is verify-none (no chain is checked, so the host param is simply unused).
-     * SSL_set1_host both sets the expected name and turns on the check. */
-    if (SSL_set1_host(t->ssl, hostname) != 1)
+     * Setting the expected DNS name on the session's verify param both replaces
+     * any previous name and turns on the check. SSL_set1_dnsname (the OpenSSL 4
+     * replacement for the deprecated SSL_set1_host) is exactly this call, and
+     * SSL_set1_host makes it for a name that is not an IP literal (this branch
+     * only); the param call is available on every supported library. The length
+     * is explicit: OpenSSL reads 0 as "use strlen", BoringSSL as an empty name. */
+    X509_VERIFY_PARAM *vp = SSL_get0_param(t->ssl);
+    if (!vp || X509_VERIFY_PARAM_set1_host(vp, hostname, strlen(hostname)) != 1)
         return -1;
 
     return 0;
@@ -1067,7 +1099,7 @@ static void load_client_ca_names(SSL_CTX *sc, const unsigned char *pem, size_t l
         return;
     X509 *ca;
     while ((ca = PEM_read_bio_X509(bio, NULL, NULL, NULL)) != NULL) {
-        X509_NAME *nm = X509_get_subject_name(ca);
+        const X509_NAME *nm = X509_get_subject_name(ca);
         if (nm)
             SSL_CTX_add_client_CA(sc, ca);   /* copies the name */
         X509_free(ca);

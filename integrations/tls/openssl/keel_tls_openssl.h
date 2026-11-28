@@ -187,7 +187,7 @@ KlTls *kl_tls_openssl_create(KlTlsCtx *ctx, KlAllocator *alloc);
  * @brief Set the expected server hostname for SNI + verification (client mode).
  *
  * Sets the SNI server_name and, when the client ctx verifies, enables OpenSSL
- * hostname matching (SSL_set1_host / X509_VERIFY_PARAM). Call after
+ * hostname matching (X509_VERIFY_PARAM host, or IP for an IP literal). Call after
  * kl_tls_openssl_create() and before handshake().
  *
  * @param tls      TLS session from kl_tls_openssl_create().
