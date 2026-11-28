@@ -380,6 +380,11 @@ KlEventMask kl_http_conn_drain_interest(const KlHttpConn *c, int can_hangup);
  * sweep). Output that does not move leaves the bound set when the drain started, so a client that
  * never reads is released at that deadline. No-op unless DRAINING. */
 void kl_http_conn_drain_restart(KlHttpConn *c, uint64_t now_ms);
+/* Completion: a posted send that moved since the last look (stream.send_progress past
+ * comp_progress_seen) is activity: last_active_ms is now, and a drain whose output is still queued
+ * ahead of its half-close (comp_tlsq_then_shutwr) restarts its deadline. The one rule for the sweep
+ * and for the drain's receive, both of which check the deadline. 1 if it moved. */
+int kl_http_conn_comp_note_progress(KlHttpConn *c, uint64_t now_ms);
 
 /* One bounded, non-blocking drain read. Returns DRAINING to stay, or CLOSED on body consumed,
  * peer EOF, budget exhaustion, deadline expiry or socket error. */

@@ -1289,6 +1289,11 @@ static void comp_on_read(struct KlHttpServer *s, const KlCompletionEvent *ev) {
     /* Post-rejection drain (#278): the bytes that just arrived are leftover request body after a
      * final response, so account for them and discard, never parse them as a new request. One
      * bounded recv was posted per completion, so this is the non-blocking drain progression. */
+    /* The drain's deadline is checked below as well as by the sweep: count a send that moved since
+     * the sweep last looked first, as the sweep would (kl_http_conn_comp_note_progress restarts the
+     * deadline while the drain's output is still queued), so a receive that lands between sweeps
+     * does not end a drain whose tail is still going out. */
+    if (c->state == KL_HTTP_CONN_DRAINING) (void)kl_http_conn_comp_note_progress(c, c->last_active_ms);
     if (c->state == KL_HTTP_CONN_DRAINING && c->tls) {
         /* TLS: the bytes are ciphertext in comp_cipher. Decrypt into read_buf and drain the
          * plaintext, so the framing (a terminal chunk) is seen as on any other transport. */
@@ -1322,10 +1327,15 @@ static void comp_on_read(struct KlHttpServer *s, const KlCompletionEvent *ev) {
          * counting bytes. Never parsed as a new request. */
         KlHttpConnState st = kl_http_conn_drain_ingest(c, ev->bytes, kl_monotonic_ms());
         c->stream.read_len = 0;
-        if (st == KL_HTTP_CONN_CLOSED) { kl_comp_close(s, c); return; }
+        /* As for TLS above: close once what is still queued (an answer, a done session's last
+         * frames) is out, not over it. */
+        if (st == KL_HTTP_CONN_CLOSED) { kl_comp_close_after_output(s, c); return; }
         if (c->answer_linger_stopped) return;   /* past the linger's cap: held to the deadline */
         /* As for TLS above: framing complete and a short receive means nothing more is queued. */
-        if (c->request_body_complete && ev->bytes < c->stream.read_cap) { kl_comp_close(s, c); return; }
+        if (c->request_body_complete && ev->bytes < c->stream.read_cap) {
+            kl_comp_close_after_output(s, c);
+            return;
+        }
         if (kl_comp_post_recv(c) < 0) kl_comp_close(s, c);
         return;
     }

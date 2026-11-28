@@ -168,10 +168,12 @@ typedef struct KlHttpServerConfig {
      * and half-closes, then discards what the client still sends (PING, WINDOW_UPDATE) until the
      * client's FIN, past the cap the hang-up, or read_timeout_ms (after an idle timeout's GOAWAY:
      * reject_drain_max_bytes and reject_drain_timeout_ms). reject_drain_disable makes it close at
-     * once instead. On a completion loop that output can still be queued when the session ends:
-     * the time bound then counts from when it is out, and a send that moves restarts it meanwhile,
-     * so a client still reading the tail is not cut off. Output that moves nothing for the bound is
-     * given up: a client that never reads is released that long after the session ended.
+     * once instead. On a completion loop that output can still be queued when the session ends
+     * (up to about 1 MiB plus the send in flight): the time bound then counts from when it is out,
+     * and a send that moves restarts it meanwhile, so a client still reading the tail is not cut
+     * off. Output that stops moving is given up the bound after its last movement (on IOCP, the
+     * last completed send), plus up to about a second of sweep cadence; for a client that never
+     * reads, after the session ended.
      *
      * Full contract, including why the byte-cap regression test deliberately does not assert
      * delivery: docs/contracts/early_rejection_drain.md */

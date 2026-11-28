@@ -120,20 +120,33 @@ nothing to do waits up to about a second per iteration: a linger can end up to a
 its deadline.
 
 **The deadline counts from when the output is out.** On a completion loop a session can be done with
-its last output still on the connection's output queue: up to the queue's producer bound, about
-1 MiB, plus one frame. The linger's time bound then starts when that output is out and the half-close
-done (`comp_tlsq_settle`, `kl_http_conn_drain_restart`). While the output is still queued, every
-sweep that sees a send that moved restarts it, so a client that reads steadily but slowly gets the
-whole tail, then the FIN. It used to start when the session finished, and its deadline cancelled the
-queued tail under such a client: a clean FIN after a truncated answer, and over TLS no close_notify.
-The bound on a client that does not read is unchanged. Output that moves nothing leaves the deadline
-as it was set when the drain began, so a client that never reads holds its slot for the drain's
-time bound (`read_timeout_ms` after a done session, `reject_drain_timeout_ms` after a timeout's
-GOAWAY or a rejection), plus up to a second of sweep cadence. Then the release cancels what is
-queued. A client that keeps reading holds the slot while it does, at most that bound past its last
-progress, and then that bound again once the output is out. This is the exposure any download has
-under `read_timeout_ms`, over output the queue's bound already caps. On a readiness loop the session
-is done only once the kernel took its output, so its deadline already counts from then.
+its last output still on the connection's output queue. That is at most the queue's producer bound of
+output not yet posted (`KL_COMP_STREAM_QUEUE_MAX`, 1 MiB) plus the send in flight (at most 256 KiB). A
+custom session's single frame larger than that bound is still taken whole, so for such a session the
+amount is not bounded. The linger's time bound (its window W) then starts when that output is out
+and the half-close done (`comp_tlsq_settle`, `kl_http_conn_drain_restart`). While the output is
+still queued, a send that moved restarts it wherever the deadline is checked: in the sweep, and in
+the drain's own receive (`kl_http_conn_comp_note_progress`). So a client that reads steadily but
+slowly gets the whole tail, then the FIN. The window used to start when the session finished, and its
+deadline cancelled the queued tail under such a client: a clean FIN after a truncated answer, and over
+TLS no close_notify.
+
+The window is `read_timeout_ms` after a done session, or `reject_drain_timeout_ms` after a timeout's
+GOAWAY or a rejection.
+
+- **A client that stops reading** is released W after its output last moved, plus up to about a
+  second of sweep cadence (measured: about 1.1 s for a 600 ms window). For a client that never reads,
+  the last movement is the start of the drain. The release cancels what is still queued.
+- **What counts as movement is what the backend reports.** io_uring and pollcomp count bytes as a
+  send moves, including partial sends. IOCP counts them only when a send completes, and each send
+  carries at most 256 KiB of the queue. So on IOCP the window runs from the last completed send, and
+  a client is seen moving only once it has taken a whole send within W.
+- **A client that keeps reading** holds the slot while it does: until W past its last movement, then W
+  again once the output is out. This is the exposure any download has under `read_timeout_ms`, over
+  output the queue's bound caps.
+
+On a readiness loop the session is done only once the kernel took its output, so its deadline already
+counts from then.
 
 ### The transport end: TLS close_notify, then the half-close
 

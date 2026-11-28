@@ -2104,6 +2104,43 @@ UTEST(h1_tls_drain, the_drain_interest_is_total_over_its_inputs) {
     ASSERT_EQ(rows, 8);
 }
 
+/* The completion progress rule the sweep and the drain's receive share: a send that moved since the
+ * last look is activity, and restarts the deadline of a drain whose output is still queued ahead of
+ * its half-close, from the drain's own window. Output that did not move, a drain whose output is
+ * out, and a connection that is not draining keep their deadline. The drain's receive checks the
+ * deadline too, so it counts this first: it used to close a drain over its moving tail whenever
+ * its deadline had passed since the sweep last looked. */
+UTEST(h1_tls_drain, a_send_that_moved_restarts_a_drain_whose_output_is_queued) {
+    KlHttpConn c;
+    memset(&c, 0, sizeof c);
+    c.state = KL_HTTP_CONN_DRAINING;
+    c.drain_window_ms = 600;
+    c.drain_deadline_ms = 100;                             /* passed */
+    c.comp_tlsq_then_shutwr = 1;                           /* the output is still queued */
+    c.stream.send_progress = 4096;
+    int moved = kl_http_conn_comp_note_progress(&c, 1000);
+    uint64_t dl = c.drain_deadline_ms, active = c.last_active_ms, seen = c.comp_progress_seen;
+    int again = kl_http_conn_comp_note_progress(&c, 1500);  /* nothing moved since */
+    uint64_t dl_again = c.drain_deadline_ms;
+    c.comp_tlsq_then_shutwr = 0;                           /* the output is out: its own restart */
+    c.stream.send_progress += 10;
+    (void)kl_http_conn_comp_note_progress(&c, 1700);
+    uint64_t dl_out = c.drain_deadline_ms;
+    c.state = KL_HTTP_CONN_SENDING;                        /* not draining: no deadline to move */
+    c.comp_tlsq_then_shutwr = 1;
+    c.stream.send_progress += 10;
+    (void)kl_http_conn_comp_note_progress(&c, 1800);
+    ASSERT_EQ(moved, 1);
+    ASSERT_EQ(dl, (uint64_t)1600);                         /* was left passed: the receive closed */
+    ASSERT_EQ(active, (uint64_t)1000);
+    ASSERT_EQ(seen, (uint64_t)4096);
+    ASSERT_EQ(again, 0);
+    ASSERT_EQ(dl_again, (uint64_t)1600);
+    ASSERT_EQ(dl_out, (uint64_t)1600);
+    ASSERT_EQ(c.drain_deadline_ms, (uint64_t)1600);
+    ASSERT_EQ(c.last_active_ms, (uint64_t)1800);
+}
+
 /* Giving up on the alert never costs output already admitted: the alert is only attempted once
  * the session's output is out (all of it handed to the socket on readiness), so a refusal for good
  * cuts nothing but the alert itself. Here a done HTTP/2 session's last output, then an engine that

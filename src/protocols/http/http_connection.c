@@ -1690,6 +1690,15 @@ void kl_http_conn_drain_restart(KlHttpConn *c, uint64_t now_ms) {
     DRAIN_TRACE(c, "deadline-restart");
 }
 
+int kl_http_conn_comp_note_progress(KlHttpConn *c, uint64_t now_ms) {
+    if (c->stream.send_progress == c->comp_progress_seen) return 0;
+    c->comp_progress_seen = c->stream.send_progress;
+    c->last_active_ms = now_ms;                /* a send that moves is not idle */
+    if (c->comp_tlsq_then_shutwr)              /* a drain's output still queued: not out yet */
+        kl_http_conn_drain_restart(c, now_ms);
+    return 1;
+}
+
 KlEventMask kl_http_conn_drain_interest(const KlHttpConn *c, int can_hangup) {
     /* Past the linger's cap it reads no more: only the hang-up is watched (where the loop can), else
      * nothing until the deadline. A close_notify still to finish needs writability. */
