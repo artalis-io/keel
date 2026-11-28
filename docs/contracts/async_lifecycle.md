@@ -78,8 +78,11 @@ newer suspension has overwritten names the newer suspension, so the copy must be
    op unless that check shows its own suspension still pending.
 6. **No silent loss.** `kl_http_server_free()` cancels every still-pending suspension, so `on_cancel`
    runs and the caller's async context is always cleaned up. This guarantee is specific to `KlAsyncOp`,
-   which the server cancels explicitly **before** it frees its own loop. Freeing an event loop by
-   itself delivers no callbacks to anything still attached (see `kl_event_ctx_free` in `event_ctx.h`).
+   which the server cancels explicitly **before** it frees its own loop, as it does the WebSocket
+   `on_close` and the HTTP/2 stream close notifications (what those callbacks may do there is listed
+   on `kl_http_server_free` in `http_server.h`; a suspension started from one of them is refused).
+   Freeing an event loop by itself delivers no callbacks to anything still attached (see
+   `kl_event_ctx_free` in `event_ctx.h`).
 7. **A connection that dies cancels its suspension.** When a suspended connection is released because
    it died (on a completion loop, a send posted while it was suspended, such as a stream chunk, failed
    because the client went), its suspension is cancelled then: `on_cancel` runs from inside the loop's

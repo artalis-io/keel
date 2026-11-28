@@ -264,7 +264,9 @@ compressed writers, `kl_http_response_end_stream`). The differences follow from 
 - **Termination: the close notification.** `kl_http_response_stream_on_close` fires exactly once
   when the stream is released: `completed` 1 once the ended body went out, 0 when the client reset
   the stream, the connection closed or the server was freed. A reset cancels only that stream's
-  producer. After it the response pointer is not the producer's; no writable edge follows it.
+  producer. After it the response pointer is not the producer's; no writable edge follows it. At
+  `kl_http_server_free` it fires before the server's event context is freed, so the producer can
+  still cancel its timers and watchers; what it arms there is released without being delivered.
 - **Abort.** `kl_http_response_stream_abort` is the producer's way to give up on a stream, typically
   one whose client stopped opening its window (its writable edge never fires again). It needs no
   edge or other progress: the stream's buffer is dropped at once and RST_STREAM CANCEL goes out on

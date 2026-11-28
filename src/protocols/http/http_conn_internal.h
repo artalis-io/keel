@@ -273,7 +273,11 @@ KlHttpConn *kl_http_conn_acquire(KlHttpConnPool *pool, KlSocketHandle fd);
 /* Release a connection back to the pool (closes fd). */
 void    kl_http_conn_release(KlHttpConnPool *pool, KlHttpConn *c);
 
-/* Free all pool resources. */
+/* End every slot's WebSocket / HTTP-2 session, firing their terminal callbacks; marks every slot
+ * closing first. Idempotent. kl_http_server_free runs it before the event context is freed. */
+void    kl_http_conn_pool_end_sessions(KlHttpConnPool *pool);
+
+/* Free all pool resources (ends any session still open first). */
 void    kl_http_conn_pool_free(KlHttpConnPool *pool);
 
 /* Readiness/completion driver entry points (server-internal) ------------------------------------- */

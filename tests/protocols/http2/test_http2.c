@@ -5618,4 +5618,95 @@ UTEST(h2, an_upgrade_leftover_session_error_ends_its_streams) {
     ASSERT_EQ(0, left);
 }
 
+/* ── Server teardown: the streams' close notifications run while the loop is alive ───────────────
+ * kl_http_server_free tells every open stream's producer it was cut short (completed 0). It used to
+ * do so after it had freed the event context, so a producer that cancelled its timer found no heap
+ * and one that armed a timer allocated a heap nothing freed again. The notifications now run
+ * before the context is freed: a producer's timer is still there to cancel, and a timer or watcher
+ * it arms is released by the free without ever being delivered. A suspension it tries is refused,
+ * since every connection is already closing. A notification may also stop the server and write to
+ * another stream. */
+static KlHttpResponse *g_td_res[2];
+static int64_t g_td_timer[2];
+static int g_td_n, g_td_closes, g_td_completed_sum, g_td_cancel_rc[2], g_td_fired;
+static int g_td_add_ok, g_td_watch_rc, g_td_suspend_rc, g_td_on_cancel;
+static KlHttpConn *g_td_h1;
+static KlAsyncOp g_td_op;
+static KlAsyncToken g_td_tok;
+static KlSocketHandle g_td_wfd;
+static void td_timer_fn(void *ud) { (void)ud; g_td_fired++; }
+static void td_watch_fn(KlSocketHandle fd, KlEventMask m, void *ud) {
+    (void)fd; (void)m; (void)ud; g_td_fired++;
+}
+static void td_on_cancel(KlAsyncOp *op, void *ud) { (void)op; (void)ud; g_td_on_cancel++; }
+static void td_stream_close(void *ctx, int completed) {
+    int i = (int)(intptr_t)ctx;
+    g_td_completed_sum += completed;
+    g_td_cancel_rc[i] = kl_timer_cancel(&h2_sweep_srv.ev, g_td_timer[i]);
+    if (g_td_closes++ > 0) return;
+    /* The first notification uses the loop and the server. */
+    g_td_add_ok = kl_timer_add(&h2_sweep_srv.ev, 0, td_timer_fn, NULL) >= 0;
+    g_td_watch_rc = kl_watcher_add(&h2_sweep_srv.ev, g_td_wfd, KL_EVENT_READ, td_watch_fn, NULL);
+    (void)kl_http_response_stream_try_write(g_td_res[1 - i], "x", 1);   /* the other stream */
+    kl_http_server_stop(&h2_sweep_srv);
+    memset(&g_td_op, 0, sizeof g_td_op);
+    g_td_op.on_cancel = td_on_cancel;
+    g_td_suspend_rc = kl_async_suspend(&h2_sweep_srv, g_td_h1, &g_td_op, &g_td_tok);
+}
+static void td_handler(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)req; (void)ud;
+    KlHttpResponseWriteFn w; void *wc;
+    if (kl_http_response_begin_stream(res, 200, &w, &wc) < 0) return;
+    int i = g_td_n++;
+    g_td_res[i] = res;
+    kl_http_response_stream_on_close(res, td_stream_close, (void *)(intptr_t)i);
+    g_td_timer[i] = kl_timer_add(&h2_sweep_srv.ev, 60000, td_timer_fn, NULL);   /* the producer's */
+}
+UTEST(h2, server_free_notifies_producers_while_the_loop_is_alive) {
+    test_setup();
+    MockH2Session mock;
+    mock_init(&mock);
+    mock.with_stream = 1;
+    g_mock_session = &mock;
+    kl_http_router_add(&test_router, "GET", "/s", td_handler, NULL, NULL);
+    g_td_n = g_td_closes = g_td_completed_sum = g_td_fired = 0;
+    g_td_add_ok = g_td_on_cancel = 0;
+    g_td_cancel_rc[0] = g_td_cancel_rc[1] = g_td_watch_rc = g_td_suspend_rc = 99;
+    int pfd[2], hfd[2], wfd[2];
+    ASSERT_EQ(kl_test_socketpair(pfd), 0);
+    ASSERT_EQ(kl_test_socketpair(hfd), 0);
+    ASSERT_EQ(kl_test_socketpair(wfd), 0);
+    ASSERT_EQ(1L, kl_test_sockwrite((KlSocketHandle)wfd[1], "w", 1)); /* the watched socket is readable */
+    g_td_wfd = (KlSocketHandle)wfd[0];
+    int comp = 0;
+    KlHttpConn *c = h2_sweep_setup(pfd, &comp);
+    ASSERT_TRUE(c != NULL);
+    g_td_h1 = kl_http_conn_acquire(&h2_sweep_srv.pool, (KlSocketHandle)hfd[1]);
+    ASSERT_TRUE(g_td_h1 != NULL);
+    g_td_h1->state = KL_HTTP_CONN_PROCESSING;              /* an HTTP/1.1 request in progress */
+    ASSERT_EQ(0, sweep_open_stream(&mock, 1));
+    ASSERT_EQ(0, sweep_open_stream(&mock, 3));
+    ASSERT_EQ(2, g_td_n);
+
+    kl_http_server_free(&h2_sweep_srv);
+    int heap_left = h2_sweep_srv.ev.timers != NULL || h2_sweep_srv.ev.timer_count != 0;
+    int watchers_left = h2_sweep_srv.ev.watchers != NULL;
+    kl_test_closesock(pfd[0]);
+    kl_test_closesock(hfd[0]);
+    kl_test_closesock(wfd[0]);
+    kl_test_closesock(wfd[1]);
+    test_teardown();
+    ASSERT_EQ(2, g_td_closes);
+    ASSERT_EQ(0, g_td_completed_sum);                      /* both cut short */
+    ASSERT_EQ(0, g_td_cancel_rc[0]);                       /* was -1: the heap was already gone */
+    ASSERT_EQ(0, g_td_cancel_rc[1]);
+    ASSERT_TRUE(g_td_add_ok);
+    ASSERT_EQ(0, g_td_watch_rc);
+    ASSERT_EQ(0, g_td_fired);                              /* nothing armed there is delivered */
+    ASSERT_FALSE(heap_left);                               /* was 1: a heap nothing freed */
+    ASSERT_FALSE(watchers_left);
+    ASSERT_EQ(-1, g_td_suspend_rc);                        /* every connection is closing */
+    ASSERT_EQ(0, g_td_on_cancel);
+}
+
 UTEST_MAIN();
