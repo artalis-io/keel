@@ -58,6 +58,8 @@ typedef struct {
 
 _Static_assert(sizeof(KlUnixNodeState) <= KL_UNIX_NODE_STORAGE,
                "KL_UNIX_NODE_STORAGE must bound KlUnixNodeState");
+_Static_assert(_Alignof(KlUnixNodeState) <= KL_UNIX_NODE_STORAGE_ALIGN,
+               "KL_UNIX_NODE_STORAGE_ALIGN must bound KlUnixNodeState's alignment");
 _Static_assert(sizeof(((struct sockaddr_un *)0)->sun_path) <= KL_UNIX_NODE_PATH_MAX,
                "KL_UNIX_NODE_PATH_MAX must bound sockaddr_un.sun_path");
 

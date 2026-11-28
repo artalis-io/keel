@@ -290,6 +290,13 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   Content-Length and the bytes still to send were counted in `size_t`, so a file of 2^32 + N bytes
   went out as `Content-Length: N`. Such a response is now refused at its head: nothing is written,
   the send fails and the connection closes.
+- **Keel builds for 32-bit x86 (i386) again.** A compile-time check held the opaque
+  `KlHttpServer.unix_node` storage to `max_align_t`'s alignment, which on i386 glibc is 16 while the
+  union's members (and everything stored in it) are 4-aligned, so the library failed to compile
+  there. The storage now has to satisfy, and is checked against, the alignment the AF_UNIX
+  node-cleanup state it holds actually needs (that of a 64-bit integer or a pointer), and a separate
+  check pins the union's published alignment so `KlHttpServer`'s layout cannot move. No layout
+  changes on any target: the union is unchanged.
 - **Concurrent `kl_http_server_stop` calls.** Two stops that overlapped (a SIGTERM and a stop from
   another thread, say) could both see the server not yet draining and both enter the drain, each
   writing the 64-bit drain deadline while the run loop might be reading it: a data race, and on a

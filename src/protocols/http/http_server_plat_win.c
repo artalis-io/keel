@@ -23,6 +23,8 @@
 
 _Static_assert(sizeof(((KlHttpServer *)0)->unix_node) >= KL_UNIX_NODE_STORAGE,
                "KlHttpServer.unix_node is too small for the AF_UNIX node-cleanup state");
+_Static_assert(_Alignof(union KlHttpServerUnixNode) >= KL_UNIX_NODE_STORAGE_ALIGN,
+               "KlHttpServer.unix_node is under-aligned for the AF_UNIX node-cleanup state");
 
 /* ── Signal handling (console control handler) ───────────────────────── */
 

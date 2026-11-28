@@ -18,10 +18,19 @@
 
 struct KlSocketProvider;      /* socket seam; the node module binds through it */
 
-/* Bytes the caller reserves (aligned to a max-align type) for the opaque per-bind lifecycle state.
- * The concrete state struct is defined only in the platform implementation, which asserts its
- * sizeof against this bound. Callers treat the storage as opaque and pass its address. */
+/* Bytes the caller reserves for the opaque per-bind lifecycle state. The concrete state struct is
+ * defined only in the platform implementation, which asserts its sizeof against this bound.
+ * Callers treat the storage as opaque and pass its address. */
 #define KL_UNIX_NODE_STORAGE 192
+
+/* The alignment the caller's storage must have. The state holds descriptors, handles, native
+ * identity integers (dev_t / ino_t / uid_t, a 64-bit volume serial) and a name buffer, so it needs
+ * no more than the alignment of a 64-bit integer or a pointer; each platform implementation asserts
+ * its state against this, and each caller asserts its storage. It is deliberately not max_align_t:
+ * nothing else is ever placed in the storage, and max_align_t is wider than any of these on some
+ * ABIs (16 on i386 glibc, where long long and pointers are 4) and absent from MSVC's C mode. */
+typedef union { long long ll; void *p; } KlUnixNodeStorageAlign;
+#define KL_UNIX_NODE_STORAGE_ALIGN _Alignof(KlUnixNodeStorageAlign)
 
 /* HTTP-neutral, cross-platform outcome. The caller maps these to its own error taxonomy + logging;
  * this module never logs and never touches caller state. */
