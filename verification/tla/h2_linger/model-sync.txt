@@ -1,7 +1,9 @@
-spec H2Linger.tla 1700156438-20092
-file src/protocols/http/http_connection.c 1014657843-112295 initial
-file src/protocols/http/http_conn_internal.h 516059488-26208 initial
-file src/protocols/http/http_server_core.c 3330893613-65214 initial
+spec H2Linger.tla 2285712111-22016
+file src/protocols/http/http_connection.c 1721696396-112729 spec updated: kl_http_conn_comp_note_progress, the one progress rule, cited and modeled in CSweepDeadline and CRecv
+file src/protocols/http/http_conn_internal.h 2041988966-26649 spec updated: its declaration; no field changed
+file src/protocols/http/http_server_core.c 3490700793-64996 spec updated: the sweep calls kl_http_conn_comp_note_progress (CSweepDeadline unchanged in behaviour)
 file src/protocols/http/http_server.c 4052958794-45896 initial
-file src/protocols/http/completion_http_server.c 1719695075-97633 initial
+file src/protocols/http/completion_http_server.c 351465063-98294 spec updated: both DRAINING receive branches count progress and close after output (CRecv, BugRecvClosesOverTail)
+file src/protocols/http2/http2_server.c 1400177272-61389 spec updated: newly cited: the paths into the linger (Enter)
+file src/protocols/http2/completion_http2.c 3660935715-4473 spec updated: newly cited: the completion drive into the linger (Enter)
 file include/keel/stream_detail.h 935269513-5685 initial

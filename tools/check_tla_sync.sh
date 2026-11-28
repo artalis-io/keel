@@ -6,14 +6,16 @@
 # Each spec carries a Models: block of `\*   <path>: <symbol> ...` lines, ended by `\* End of models.`
 # Each model directory carries model-sync.txt, the reviewed base:
 #   spec <Spec>.tla <cksum>
-#   file <path> <cksum> <note>          note: initial | spec updated | model unchanged: <reason>
+#   file <path> <cksum> <note>          note: initial | spec updated: <reason> | model unchanged: <reason>
 #
 #   S1  every symbol a Models: line cites still occurs (as a whole word) in its file;
 #   S2  the spec and every modeled file match their recorded checksum, and model-sync.txt lists
 #       exactly the files the Models: block names. A modeled file that changed fails until the base
-#       is re-recorded, and recording accepts a changed file only together with a changed spec
-#       ("spec updated") or a per-file reason ("model unchanged: <reason>"), which the record keeps,
-#       so the review is visible in the diff.
+#       is re-recorded, and recording accepts a changed file only when it is named with its own
+#       reason: "spec updated: <reason>" if the spec changed too, else "model unchanged: <reason>".
+#       A spec edit alone never vouches for the files that changed with it. The record keeps each
+#       reason, so the review is visible in the diff. Whole files are checksummed: any edit to a
+#       modeled file asks for a re-record (expected churn; see verification/tla/README.md).
 #
 # Usage:
 #   tools/check_tla_sync.sh                       check (after its selftest)
@@ -76,7 +78,7 @@ check_root() {
             fi
             note=$(echo "$line" | cut -d' ' -f4-)
             case "$note" in
-            initial|"spec updated"|"model unchanged: "?*) ;;
+            initial|"spec updated: "?*|"model unchanged: "?*) ;;
             *) echo "TLA-SYNC VIOLATION (S2): $path has no valid note in ${rel_dir}model-sync.txt"; bad=1 ;;
             esac
             [ -f "$ROOT/$path" ] || continue
@@ -120,16 +122,16 @@ record() {
         if [ -z "$old" ] && [ -z "$old_spec" ]; then note="initial"
         elif [ -n "$old" ] && [ "$(echo "$old" | awk '{print $3}')" = "$sum" ]; then
             note=$(echo "$old" | cut -d' ' -f4-)       # unchanged: keep its note
-        elif [ "$old_spec" != "$new_spec" ]; then note="spec updated"
-        elif [ -n "$reason" ]; then note="model unchanged: $reason"
-        else refuse="$refuse $path"; continue
+        elif [ -z "$reason" ]; then refuse="$refuse $path"; continue
+        elif [ "$old_spec" != "$new_spec" ]; then note="spec updated: $reason"
+        else note="model unchanged: $reason"
         fi
         out="$out
 file $path $sum $note"
     done
     if [ -n "$refuse" ]; then
-        echo "check-tla-sync: not recorded: these modeled files changed, the spec did not, and no reason was given:"
-        for p in $refuse; do echo "    $p    (pass '$p=<why the model still holds>')"; done
+        echo "check-tla-sync: not recorded: these modeled files changed and were not named with a reason:"
+        for p in $refuse; do echo "    $p    (pass '$p=<how the spec covers it, or why the model still holds>')"; done
         exit 1
     fi
     printf '%s\n' "$out" > "$rec"
@@ -164,8 +166,9 @@ selftest() {
     printf '%s\n' '---- MODULE M ----' '\* Models:' '\*   src/a.c: kl_foo' '\* End of models.' '\* edited' '====' \
         > "$t/verification/tla/m/M.tla"
     expect "a changed spec, not recorded"    1 run --check-only
-    expect "recording with the spec changed" 0 run --record m
-    grep -q 'src/a.c .* spec updated' "$t/verification/tla/m/model-sync.txt" ||
+    expect "a spec edit does not vouch for a changed file" 1 run --record m
+    expect "recording with the spec changed, named" 0 run --record m 'src/a.c=kl_bar is gone from the model'
+    grep -q 'src/a.c .* spec updated: kl_bar is gone from the model' "$t/verification/tla/m/model-sync.txt" ||
         { echo "check-tla-sync: SELF-TEST FAILED: the spec change was not noted"; fail=1; }
     expect "clean after the spec update"     0 run --check-only
     printf 'file src/b.c 1-1 initial\n' >> "$t/verification/tla/m/model-sync.txt"

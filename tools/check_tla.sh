@@ -15,7 +15,8 @@
 #
 # TLC is the pinned tla2tools.jar below, taken from $KEEL_TLA_JAR, or a cache ($KEEL_TLA_CACHE,
 # default ~/.cache/keel-tla), downloaded there when missing; its SHA-256 is verified either way.
-# Needs a JDK 11+ (`java`, or $JAVA). TLC_TIMEOUT (seconds, default 600) bounds each config.
+# Needs a JDK 11+ (`java`, or $JAVA). TLC_TIMEOUT (seconds, default 600) bounds each config through
+# timeout(1) or gtimeout, and the run fails if neither exists (TLC_TIMEOUT=0: no bound, explicitly).
 set -eu
 
 TLA_VERSION=1.7.4
@@ -39,6 +40,12 @@ if [ -z "$jar" ]; then
         echo "check-tla: fetching tla2tools.jar v$TLA_VERSION into $cache"
         if command -v curl >/dev/null 2>&1; then curl -fsSL -o "$jar.part" "$TLA_URL"
         else wget -q -O "$jar.part" "$TLA_URL"; fi
+        got=$(sha256_of "$jar.part")          # verified before it enters the cache
+        if [ "$got" != "$TLA_SHA256" ]; then
+            rm -f "$jar.part"
+            echo "check-tla: FAILED: the download has SHA-256 $got, want $TLA_SHA256 (tla2tools v$TLA_VERSION)"
+            exit 1
+        fi
         mv "$jar.part" "$jar"
     fi
 fi
@@ -51,7 +58,16 @@ if ! "$JAVA" -version >/dev/null 2>&1; then
     echo "check-tla: FAILED: no working JDK ($JAVA -version failed); set JAVA"
     exit 1
 fi
-if command -v timeout >/dev/null 2>&1; then TO="timeout $TLC_TIMEOUT"; else TO=""; fi
+# The per-config bound needs timeout(1) (GNU coreutils; `gtimeout` from Homebrew coreutils on macOS).
+# Without one the run fails rather than go unbounded, unless TLC_TIMEOUT=0 asks for no bound.
+if [ "$TLC_TIMEOUT" = 0 ]; then TO=""
+elif command -v timeout >/dev/null 2>&1; then TO="timeout $TLC_TIMEOUT"
+elif command -v gtimeout >/dev/null 2>&1; then TO="gtimeout $TLC_TIMEOUT"
+else
+    echo "check-tla: FAILED: no timeout(1) or gtimeout to bound each TLC run; install coreutils, or set"
+    echo "  TLC_TIMEOUT=0 to run without a bound"
+    exit 1
+fi
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/keel-tla.XXXXXX")
 trap 'rm -rf "$work"' EXIT INT TERM

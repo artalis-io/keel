@@ -13,16 +13,21 @@
 \* Models: (a source file, then the symbols in it this spec abstracts; tools/check_tla_sync.sh fails
 \*         when one no longer exists in its file, and when a file changes without this spec or a
 \*         recorded "model unchanged" note; see verification/tla/README.md)
-\*   src/protocols/http/http_connection.c: conn_graceful_half_close conn_enter_linger kl_http_conn_begin_linger kl_http_conn_begin_drain kl_http_conn_drain_on_writable KL_HTTP_TLS_SHUTDOWN_TRIES kl_http_conn_drain_interest kl_http_conn_drain_step kl_http_conn_drain_restart conn_drain_ingest kl_http_conn_release kl_http_conn_pool_free
+\*   src/protocols/http/http_connection.c: conn_graceful_half_close conn_enter_linger kl_http_conn_begin_linger kl_http_conn_begin_drain kl_http_conn_drain_on_writable KL_HTTP_TLS_SHUTDOWN_TRIES kl_http_conn_drain_interest kl_http_conn_drain_step kl_http_conn_drain_restart kl_http_conn_comp_note_progress conn_drain_ingest kl_http_conn_release kl_http_conn_pool_free
 \*   src/protocols/http/http_conn_internal.h: drain_deadline_ms drain_window_ms tls_shutdown_sent tls_shutdown_pending tls_shutdown_tries comp_tlsq_then_shutwr comp_tlsq_then_close comp_closing comp_ops comp_progress_seen comp_gen
-\*   src/protocols/http/http_server_core.c: kl_http_server_conn_release kl_http_server_sweep_conn_timeouts server_h2_finish kl_http_server_free progressed
+\*   src/protocols/http/http_server_core.c: kl_http_server_conn_release kl_http_server_sweep_conn_timeouts server_h2_finish kl_http_server_free kl_http_conn_comp_note_progress
 \*   src/protocols/http/http_server.c: kl_http_server_run event_gen comp_gen kl_http_conn_drain_on_writable kl_http_conn_drain_step
-\*   src/protocols/http/completion_http_server.c: comp_drain_receive kl_http_comp_linger comp_tlsq_settle comp_on_write comp_on_read kl_comp_tls_read_failed kl_comp_close_after_output kl_http_conn_drain_restart
+\*   src/protocols/http/completion_http_server.c: comp_drain_receive kl_http_comp_linger comp_tlsq_settle comp_on_write comp_on_read kl_comp_tls_read_failed kl_comp_close_after_output kl_http_conn_drain_restart kl_http_conn_comp_note_progress
+\*   src/protocols/http2/http2_server.c: h2_session_done h2_finish_done kl_http2_server_feed kl_http2_server_on_readable kl_http2_server_on_writable kl_http2_server_done_hook kl_http2_server_finish_hook
+\*   src/protocols/http2/completion_http2.c: kl_comp_http2_drive kl_http_comp_linger kl_comp_tls_read_failed
 \*   include/keel/stream_detail.h: send_progress
 \* End of models.
 \*
 \* Action map (one line each; the symbols above):
-\*   Enter           conn_graceful_half_close via conn_enter_linger / kl_http_conn_begin_linger;
+\*   Enter           conn_graceful_half_close via conn_enter_linger / kl_http_conn_begin_linger,
+\*                   reached from h2_finish_done (a done session: kl_http2_server_feed,
+\*                   kl_http2_server_on_readable / _on_writable, kl_comp_http2_drive; the sweep's
+\*                   kl_http2_server_finish_hook via server_h2_finish);
 \*                   completion: comp_drain_receive via kl_http_comp_linger (the output queued, the
 \*                   half-close left to the queue: comp_tlsq_then_shutwr)
 \*   RWritable       kl_http_conn_drain_on_writable, capped by KL_HTTP_TLS_SHUTDOWN_TRIES; a WRITE
@@ -39,11 +44,14 @@
 \*   CSendOk         comp_on_write -> comp_tlsq_settle: then_close, or the half-close and
 \*                   kl_http_conn_drain_restart
 \*   CDoneClosing    comp_on_write / comp_on_read of a comp_closing connection; the last releases
-\*   CRecv           comp_on_read (closing, EOF, CLOSED, DRAINING + TLS, kl_comp_tls_read_failed,
-\*                   conn_drain_ingest's deadline, the linger's cap)
-\*   CSweepDeadline  kl_http_server_sweep_conn_timeouts, DRAINING branch, completion: progressed
-\*                   while comp_tlsq_then_shutwr restarts the deadline (kl_http_conn_drain_restart),
-\*                   else the deadline releases (ReqRel)
+\*   CRecv           comp_on_read (closing, EOF, CLOSED, the DRAINING branches, kl_comp_tls_read_failed,
+\*                   conn_drain_ingest's deadline, the linger's cap). Both DRAINING branches (TLS and
+\*                   plaintext) first count send progress (kl_http_conn_comp_note_progress) and close
+\*                   through kl_comp_close_after_output, so one action stands for both
+\*   CSweepDeadline  kl_http_server_sweep_conn_timeouts, DRAINING branch, completion: a send that
+\*                   moved while comp_tlsq_then_shutwr restarts the deadline
+\*                   (kl_http_conn_comp_note_progress -> kl_http_conn_drain_restart), else the deadline
+\*                   releases (ReqRel)
 \*   CSweepIdle      the same sweep, CLOSED + comp_tlsq_then_close past its idle timeout
 \*   Free            kl_http_server_free: the event ctx (no callback after), then kl_http_conn_pool_free
 \*   Tick            kl_monotonic_ms passes the deadline (drain_deadline_ms, or the idle timeout)
@@ -57,8 +65,10 @@ CONSTANTS Model, Tries, InputComplete,
           BugNoGenGuard,             \* dispatch acts on a batch event of a released slot
           BugDeadlineNoOpCheck,      \* completion deadline returns the slot with ops posted
           BugDeadlineWaitsForAlert,  \* drain_step ignores the deadline while the alert pends
-          BugDeadlineIgnoresProgress \* completion deadline counts from the linger's start only
+          BugDeadlineIgnoresProgress,\* completion deadline counts from the linger's start only
                                      \* (no restart on progress or once the output is out)
+          BugRecvClosesOverTail      \* the plaintext drain receive checks the deadline without
+                                     \* counting progress, and closes over the queued output
 
 VARIABLES phase, sent, pending, shutwr, tries, expired, peerEnded, sendPosted, recvPosted,
           closing, thenClose, thenShutwr, gen, ends, cnBad, relWithOps, dropAlert,
@@ -238,35 +248,44 @@ CDoneClosing(isSend) ==
                /\ UNCHANGED <<phase, sent, pending, shutwr, tries, expired, peerEnded, closing,
                               thenClose, thenShutwr, gen, ends, cnBad, relWithOps, dropAlert>>
 
-(* A receive completes on its own (comp_on_read, not closing). *)
+(* A receive completes on its own (comp_on_read, not closing). In a linger it counts the send
+   progress first, as the sweep does (kl_http_conn_comp_note_progress): progress while the output is
+   queued ahead of the half-close restarts the deadline before conn_drain_ingest checks it. *)
 CRecv ==
     /\ Model = "C" /\ recvPosted /\ ~closing /\ phase /= "FREED"
     /\ late' = (late \/ Terminated) /\ UNCHANGED <<evQueued, evGen>>
-    /\ UNCHANGED fx
-    /\ \E res \in {"data", "eof", "close_notify", "error"}:
+    /\ qleft' = qleft
+    /\ LET restart == progress /\ thenShutwr /\ phase = "LINGER" /\ ~BugRecvClosesOverTail
+           exp     == expired /\ ~restart
+       IN
+       /\ progress' = IF restart THEN FALSE ELSE progress
+       /\ \E res \in {"data", "eof", "close_notify", "error"}:
          /\ (res /= "data") => peerEnded
          /\ IF Terminated
-            THEN /\ recvPosted' = FALSE
+            THEN /\ recvPosted' = FALSE /\ cut' = cut
                  /\ UNCHANGED <<phase, sent, pending, shutwr, tries, expired, peerEnded,
                                 sendPosted, closing, thenClose, thenShutwr, gen, ends, cnBad,
                                 relWithOps, dropAlert>>
             ELSE IF phase = "CLOSED_TC"                        \* CLOSED, then_close: no re-post
-            THEN /\ recvPosted' = FALSE
+            THEN /\ recvPosted' = FALSE /\ cut' = cut
                  /\ UNCHANGED <<phase, sent, pending, shutwr, tries, expired, peerEnded,
                                 sendPosted, closing, thenClose, thenShutwr, gen, ends, cnBad,
                                 relWithOps, dropAlert>>
-            ELSE IF res = "error" THEN ReqRel(sendPosted, FALSE)
+            ELSE IF res = "error" THEN cut' = cut /\ ReqRel(sendPosted, FALSE)
             ELSE IF res \in {"eof", "close_notify"}
-                 THEN CloseAfterOutput(sendPosted, FALSE)
-            ELSE IF expired \/ InputComplete      \* deadline-ingest / complete + short read
-                 THEN CloseAfterOutput(sendPosted, FALSE)
-            ELSE \E stop \in BOOLEAN:                    \* past the linger's cap?
-                   IF stop
-                   THEN /\ recvPosted' = FALSE                  \* no re-post; the deadline ends it
-                        /\ UNCHANGED <<phase, sent, pending, shutwr, tries, expired, peerEnded,
-                                       sendPosted, closing, thenClose, thenShutwr, gen, ends,
-                                       cnBad, relWithOps, dropAlert>>
-                   ELSE KeepCore                                \* re-posted
+                 THEN cut' = cut /\ CloseAfterOutput(sendPosted, FALSE)
+            ELSE IF exp \/ InputComplete       \* deadline-ingest / complete + short read
+                 THEN IF BugRecvClosesOverTail        \* the plaintext close before the fix
+                      THEN /\ cut' = (cut \/ (exp /\ progress /\ thenShutwr /\ sendPosted))
+                           /\ ReqRel(sendPosted, FALSE)
+                      ELSE cut' = cut /\ CloseAfterOutput(sendPosted, FALSE)
+            ELSE /\ cut' = cut
+                 /\ expired' = exp                   \* restarted, or as it was
+                 /\ \E stop \in BOOLEAN:            \* past the linger's cap?
+                      /\ recvPosted' = ~stop         \* no re-post past it; else re-posted
+                      /\ UNCHANGED <<phase, sent, pending, shutwr, tries, peerEnded, sendPosted,
+                                     closing, thenClose, thenShutwr, gen, ends, cnBad, relWithOps,
+                                     dropAlert>>
 
 (* The sweep, DRAINING, completion. It consumes the send progress first (comp_progress_seen):
    progress while the output is queued ahead of the half-close restarts the deadline; otherwise a
@@ -322,7 +341,7 @@ NoLateCallback  == ~late
 NoCNAfterShut   == ~cnBad
 AlertNotDropped == ~dropAlert
 PendingReadinessOnly == pending => Model = "R"
-TailNotCut      == ~cut
+TailNotCut      == ~cut                 \* the guard, not a real-time property (see README)
 Termination == <>Terminated
 \* Reachability witnesses: each is expected to be VIOLATED (the state is reachable).
 W_PendingAtDeadline == ~(pending /\ expired /\ phase = "LINGER")

@@ -22,15 +22,25 @@ rules:
 - **S1:** every cited symbol still occurs, as a whole word, in its file. A rename or removal fails the
   gate until the spec is updated.
 - **S2:** the spec and every modeled file match the checksums in `model-sync.txt`. When a modeled file
-  changes, review the model against the change, then re-record the base:
-  - if the spec changed too: `tools/check_tla_sync.sh --record h2_linger`. Each changed file is then
-    noted `spec updated`.
-  - if the change leaves the model valid: `tools/check_tla_sync.sh --record h2_linger
-    'src/protocols/http/http_server_core.c=<why the model still holds>'`. The reason is kept in
-    `model-sync.txt` as `model unchanged: <reason>`, so the decision shows in the diff.
+  changes, review the model against the change, then re-record the base, naming every changed file
+  with its own reason:
 
-  The record step refuses a changed file that has neither. A change in effect ordering or
+  ```sh
+  tools/check_tla_sync.sh --record h2_linger \
+      'src/protocols/http/http_server_core.c=<how the spec covers it, or why the model still holds>'
+  ```
+
+  - If the spec changed too, the note is `spec updated: <reason>`.
+  - Otherwise it is `model unchanged: <reason>`.
+
+  The record step refuses a changed file without a reason, even when the spec changed in the same
+  commit: a spec edit (whitespace included) never vouches for the code that changed with it. Each
+  reason stays in `model-sync.txt`, so the decision shows in the diff. A change in effect ordering or
   synchronization needs this review even when no symbol changed.
+
+  Whole files are checksummed, not just the cited functions. That keeps the gate dependency-free and
+  robust, at the cost of churn: any edit to a modeled file, a comment included, asks for a re-record
+  with a reason.
 
 ## h2_linger: the HTTP/2 (and HTTP/1.1) lingering half-close
 
@@ -50,7 +60,7 @@ spec's `Models:` block and action map tie each action to its source symbol.
 | `NoCNAfterShut` | invariant | close_notify is never written after the send side is shut |
 | `AlertNotDropped` | invariant | a pending close_notify is dropped only by the deadline or the client's end |
 | `PendingReadinessOnly` | invariant | only readiness has a pending (socket-refused) alert |
-| `TailNotCut` | invariant | the completion deadline never cancels queued output that moved since the previous sweep |
+| `TailNotCut` | invariant | no deadline check (the sweep's, or the drain receive's) cancels queued output that moved since the progress was last counted |
 | `Termination` | temporal | every behaviour ends the connection (`<>Terminated`), under the fairness below |
 
 ### Configs
@@ -64,7 +74,20 @@ spec's `Models:` block and action map tie each action to its source symbol.
 | `MC_Buggy_DeadlineNoOpCheck` | `NoReleaseWithOp` | the completion deadline returns the slot with ops posted | |
 | `MC_Buggy_DeadlineWaitsForAlert` | `Termination` | the readiness deadline waits for an alert that never goes | `h2.a_close_notify_refused_until_the_deadline_ends_in_one_bounded_release` |
 | `MC_Buggy_DeadlineIgnoresProgress` | `TailNotCut` | the completion deadline counts from the linger's start only (no `kl_http_conn_drain_restart`) | `h2.a_slow_reader_gets_the_queued_tail_of_a_done_session` |
+| `MC_Buggy_RecvClosesOverTail` | `TailNotCut` | the drain's plaintext receive checks the deadline without counting progress, and closes over the queued output | `h1_tls_drain.a_send_that_moved_restarts_a_drain_whose_output_is_queued` (the rule); no live test (see below) |
 | `MC_Witness_*` | the named `W_*` | reachability witnesses: the disputed states exist (a pending alert at the deadline, a closing slot with a send posted, the writable-tries cap, a stale event, queued output that moved when the deadline passes) | |
+
+**`TailNotCut` mirrors the guard; it is not a real-time property.** `progress` means that a send moved
+since the progress was last counted (`send_progress` past `comp_progress_seen`). It does not mean
+that the client is still reading now. The invariant says that no deadline check cancels queued output
+while uncounted progress is pending. Whether a real client then gets its tail also depends on how
+often the backend reports progress (see `docs/contracts/early_rejection_drain.md`: on IOCP, only when
+a send completes) and on the sweep's cadence. The live regression tests cover that, on a real socket.
+
+`MC_Buggy_RecvClosesOverTail`'s order (a receive that lands after the deadline passed between sweeps,
+over output that moved) did not reproduce on a live pollcomp socket. Partial sends there keep the
+loop sweeping, so the deadline is restarted right after any movement. The rule it guards is tested
+directly instead.
 
 The trace check of `MC_Buggy_DeadlineIgnoresProgress` requires the steps `Enter`, `CSendProgress`,
 `Tick` and `CSweepDeadline`. That is the order the regression test drives on a real socket: the
@@ -75,8 +98,8 @@ sweep cancels the rest.
 
 One connection slot. `Tries = 8` (`KL_HTTP_TLS_SHUTDOWN_TRIES`). `Q = 3` pieces of output queued
 ahead of the half-close, so the client can make progress twice before the last piece. `comp_gen` is a
-single bit, which is enough for one batch's stale event. The fixed configs explore 208 to 233 distinct
-states and complete in about a second each.
+single bit, which is enough for one batch's stale event. The fixed configs explore a few hundred
+distinct states each, and the whole set runs in about 10 s.
 
 ### Fairness and clock
 
@@ -98,8 +121,15 @@ bounded by `Q`, because each needs a send that moved, so `Termination` holds wit
 - Byte counts. The read budget and the linger's cap are a nondeterministic "stopped" choice. Queued
   output is `Q` pieces, not bytes.
 - The HTTP/2 session itself (frames, streams, GOAWAY). The model starts where the session is done or
-  timed out. The sweep's HTTP2 branch, including its skip of a `comp_closing` connection, is covered
-  by `h2.the_sweep_leaves_a_closing_connection_alone`, not by this spec.
+  timed out; the paths that get there (`h2_finish_done` and its callers) are cited in `Models:` so the
+  drift gate covers them.
+- The sweep's HTTP2 branch, including its skip of a `comp_closing` connection. That skip is covered by
+  its unit test, `h2.the_sweep_leaves_a_closing_connection_alone`, **not** by this spec.
+- TLS versus plaintext in the drain's receive. Both branches of `comp_on_read` count progress first
+  and close through `kl_comp_close_after_output`, so `CRecv` is one action for both.
+  `BugRecvClosesOverTail` selects the plaintext branch as it was.
+- How often progress is reported (per partial send on io_uring and pollcomp, per completed send of at
+  most 256 KiB on IOCP).
 - The idle rule that ends an HTTP/2 connection whose session is idle while output is still queued.
 - The readiness kernel send buffer. On readiness a session is done only once the kernel took its
   output, so the queue has no readiness counterpart.
