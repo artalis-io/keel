@@ -56,6 +56,27 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ### Fixed
 
+- **A slow reader now gets the whole tail of a finished HTTP/2 session on a completion loop.** On
+  io_uring, IOCP and pollcomp a session can be done while up to about 1 MiB of its last output
+  (plus the send in flight) is still on the connection's output queue. The lingering half-close's
+  time bound (`read_timeout_ms`) started when the session finished, so a client that read steadily
+  but more slowly than that cut-off allowed lost the queued tail: the deadline cancelled the send,
+  from the sweep or from the drain's own receive, and the client saw a clean FIN after a truncated
+  answer, over TLS without close_notify. As documented, the bound now counts from when the output
+  is out and the half-close done, and while the output is still queued a send that moved restarts
+  it, wherever the deadline is checked. A client whose output stops moving is released the bound
+  after its last movement (on IOCP, the last completed send of at most 256 KiB), plus up to about
+  a second of sweep cadence; one that never reads, that long after the session finished. That
+  holds also when the drain's own receive, not the sweep, finds the deadline passed (a client that
+  sends but does not read). A drain that ends otherwise with output still queued (a rejection's
+  framing complete and a short receive, a rejection's byte budget exhausted, or, as before, the
+  client's end of stream) closes once that output is out, posting no further receive meanwhile:
+  client bytes sent in that time stay unread, and the final close can be a reset. A Linux client
+  normally still returns what it had received; a Windows client may discard the tail (untested).
+  For the rejection ends this replaces an immediate close that cut the tail itself. The sweep also
+  no longer ends an HTTP/2 connection again while it is already being released (its posted ops
+  cancelled). Readiness loops are unchanged: a session is done there only once the kernel took its
+  output.
 - **The OpenSSL TLS adapter builds against OpenSSL 4.** `integrations/tls/openssl` (and the
   LibreSSL/BoringSSL builds of the same source) failed to compile with `-Werror` against OpenSSL 4.x,
   whose certificate-name getters return const and which deprecates `ASN1_STRING_length` (4.1) and

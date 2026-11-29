@@ -109,6 +109,18 @@ typedef struct {
     int sessions;
     size_t out_total, out_sent;
     int done_after_out;
+    int fill_then_done;               /* the output ends where the transport refuses it for good
+                                       * (100 ms): the session is done with the socket (or queue)
+                                       * exactly full */
+    int fill_waits;
+    uint64_t out_done_ms[4];          /* when the last of out_total was taken (the session is done) */
+    /* Recorded at the release, on the server thread (the release destroys the session): when, and
+     * for how long the connection had seen no activity (no send progress, no completion) by then,
+     * on the server's own clock. Read after the server thread is joined. */
+    uint64_t released_ms[4], released_still_ms[4];   /* per session, as live_out */
+    uint64_t released_deadline_ms[4];                /* its drain_deadline_ms then */
+    int pin_sndbuf;                   /* > 0: pin the connection's send buffer to this when the
+                                       * marker arrives, so the queue, not the kernel, holds output */
 
     /* KEEL's callbacks (stored by factory) */
     KlHttp2ServerCallbacks callbacks;
@@ -132,6 +144,11 @@ static kl_ssize_t mock_recv(KlHttp2ServerSession *self, const void *data, size_t
         m->out_total = m->live_out[(m->sessions - 1) & 3];
         m->out_sent = 0;
         m->done_after_out = 1;
+        if (m->pin_sndbuf > 0) {
+            const KlHttp2ServerConn *h2c = m->cb_user_data;
+            (void)setsockopt(h2c->conn->stream.fd, SOL_SOCKET, SO_SNDBUF,
+                             (const char *)&m->pin_sndbuf, sizeof m->pin_sndbuf);
+        }
     }
     if (m->recv_count == 0 && data) {
         m->first_recv_len = len < sizeof(m->first_recv) ? len : sizeof(m->first_recv);
@@ -206,8 +223,21 @@ static int mock_flush(KlHttp2ServerSession *self) {
         if (n > sizeof chunk) n = sizeof chunk;
         for (size_t i = 0; i < n; i++) chunk[i] = live_pattern(m->out_sent + i);
         kl_ssize_t w = m->callbacks.send(m->cb_user_data, chunk, n);
-        if (w <= 0) break;                                 /* would block: kept for the next flush */
+        if (w <= 0 && m->fill_then_done && m->fill_waits < 20) {
+            m->fill_waits++;                               /* the kernel may still move what it took */
+            kl_test_sleep_ms(5);                           /* to the peer: refused for 100 ms is full */
+            continue;
+        }
+        if (w <= 0) {                                      /* would block: kept for the next flush */
+            if (m->fill_then_done) {                       /* ... or the end, here */
+                m->out_total = m->out_sent;
+                m->out_done_ms[(m->sessions - 1) & 3] = kl_monotonic_ms();
+            }
+            break;
+        }
+        m->fill_waits = 0;
         m->out_sent += (size_t)w;
+        if (m->out_sent >= m->out_total) m->out_done_ms[(m->sessions - 1) & 3] = kl_monotonic_ms();
     }
     if (m->on_flush) m->on_flush();
     return m->flush_return;
@@ -266,6 +296,13 @@ static int g_mock_destroys;      /* every destroy, read across threads (kl_atomi
 static void mock_destroy(KlHttp2ServerSession *self) {
     MockH2Session *m = (MockH2Session *)self;
     m->destroy_count++;
+    if (m->cb_user_data) {                 /* the release: the connection is still intact here */
+        const KlHttp2ServerConn *h2c = m->cb_user_data;
+        uint64_t now = kl_monotonic_ms();
+        m->released_ms[(m->sessions - 1) & 3] = now;
+        m->released_still_ms[(m->sessions - 1) & 3] = now - h2c->conn->last_active_ms;
+        m->released_deadline_ms[(m->sessions - 1) & 3] = h2c->conn->drain_deadline_ms;
+    }
     kl_atomic_store_int(&g_mock_destroys, kl_atomic_load_int(&g_mock_destroys) + 1);
 }
 
@@ -2053,6 +2090,74 @@ UTEST(h1_tls_drain, a_close_notify_refused_for_good_is_given_up_after_bounded_tr
     ASSERT_EQ(st, (int)KL_HTTP_CONN_DRAINING);             /* the drain and its deadline go on */
 }
 
+/* The drain's interest, over its whole input domain: (answer_linger_stopped, can_hangup,
+ * tls_shutdown_pending), 8 rows. The rule, stated independently of the implementation:
+ *   - WRITE exactly when a refused close_notify is still to go (it needs writability, and nothing
+ *     else does: a spurious WRITE spins the loop on a writable socket);
+ *   - READ exactly while the linger still reads (not past its cap);
+ *   - HANGUP exactly past the cap on a loop that reports it;
+ *   - nothing else. Past the cap on a loop without hang-up reports, and with no alert pending, the
+ *     interest is empty: only the deadline ends it. */
+UTEST(h1_tls_drain, the_drain_interest_is_total_over_its_inputs) {
+    int rows = 0;
+    for (int stopped = 0; stopped <= 1; stopped++)
+        for (int can_hangup = 0; can_hangup <= 1; can_hangup++)
+            for (int pending = 0; pending <= 1; pending++) {
+                KlHttpConn conn;
+                memset(&conn, 0, sizeof conn);
+                conn.state = KL_HTTP_CONN_DRAINING;
+                conn.answer_linger = 1;
+                conn.answer_linger_stopped = stopped;
+                conn.tls_shutdown_pending = pending;
+                KlEventMask m = kl_http_conn_drain_interest(&conn, can_hangup);
+                KlEventMask want = 0;
+                if (!stopped) want |= KL_EVENT_READ;
+                if (stopped && can_hangup) want |= KL_EVENT_HANGUP;
+                if (pending) want |= KL_EVENT_WRITE;
+                EXPECT_EQ((int)m, (int)want);
+                EXPECT_EQ((m & KL_EVENT_WRITE) != 0, pending != 0);
+                rows++;
+            }
+    ASSERT_EQ(rows, 8);
+}
+
+/* The completion progress rule the sweep and the drain's receive share: a send that moved since the
+ * last look is activity, and restarts the deadline of a drain whose output is still queued ahead of
+ * its half-close, from the drain's own window. Output that did not move, a drain whose output is
+ * out, and a connection that is not draining keep their deadline. The drain's receive checks the
+ * deadline too, so it counts this first: it used to close a drain over its moving tail whenever
+ * its deadline had passed since the sweep last looked. */
+UTEST(h1_tls_drain, a_send_that_moved_restarts_a_drain_whose_output_is_queued) {
+    KlHttpConn c;
+    memset(&c, 0, sizeof c);
+    c.state = KL_HTTP_CONN_DRAINING;
+    c.drain_window_ms = 600;
+    c.drain_deadline_ms = 100;                             /* passed */
+    c.comp_tlsq_then_shutwr = 1;                           /* the output is still queued */
+    c.stream.send_progress = 4096;
+    int moved = kl_http_conn_comp_note_progress(&c, 1000);
+    uint64_t dl = c.drain_deadline_ms, active = c.last_active_ms, seen = c.comp_progress_seen;
+    int again = kl_http_conn_comp_note_progress(&c, 1500);  /* nothing moved since */
+    uint64_t dl_again = c.drain_deadline_ms;
+    c.comp_tlsq_then_shutwr = 0;                           /* the output is out: its own restart */
+    c.stream.send_progress += 10;
+    (void)kl_http_conn_comp_note_progress(&c, 1700);
+    uint64_t dl_out = c.drain_deadline_ms;
+    c.state = KL_HTTP_CONN_SENDING;                        /* not draining: no deadline to move */
+    c.comp_tlsq_then_shutwr = 1;
+    c.stream.send_progress += 10;
+    (void)kl_http_conn_comp_note_progress(&c, 1800);
+    ASSERT_EQ(moved, 1);
+    ASSERT_EQ(dl, (uint64_t)1600);                         /* was left passed: the receive closed */
+    ASSERT_EQ(active, (uint64_t)1000);
+    ASSERT_EQ(seen, (uint64_t)4096);
+    ASSERT_EQ(again, 0);
+    ASSERT_EQ(dl_again, (uint64_t)1600);
+    ASSERT_EQ(dl_out, (uint64_t)1600);
+    ASSERT_EQ(c.drain_deadline_ms, (uint64_t)1600);
+    ASSERT_EQ(c.last_active_ms, (uint64_t)1800);
+}
+
 /* Giving up on the alert never costs output already admitted: the alert is only attempted once
  * the session's output is out (all of it handed to the socket on readiness), so a refusal for good
  * cuts nothing but the alert itself. Here a done HTTP/2 session's last output, then an engine that
@@ -2150,6 +2255,41 @@ UTEST(h2, a_session_done_outside_its_events_is_due) {
     ASSERT_EQ(open_due, 0);
     ASSERT_EQ(done_due, 1);                                /* was 0: left to the next wait */
     ASSERT_EQ(closing_due, 0);
+}
+
+/* A completion connection already being released (comp_closing: its posted ops cancelled, the last
+ * completion releases it) is not ended again by the sweep, as the settle due check above does not
+ * count it: its state stays until that release, and its session is destroyed once, by it (here
+ * kl_http_server_free). The sweep used to run the done session's end on it (the GOAWAY, the linger)
+ * a second time. Run on both models: comp_closing is forced, and on a completion loop the
+ * connection is marked driven by it so the linger would have been taken. */
+UTEST(h2, the_sweep_leaves_a_closing_connection_alone) {
+    test_setup();
+    MockH2Session mock;
+    mock_init(&mock);
+    mock.with_want_read = 1;
+    mock.want_read_return = 1;
+    g_mock_session = &mock;
+    int pfd[2];
+    ASSERT_EQ(kl_test_socketpair(pfd), 0);
+    int comp = 0;
+    KlHttpConn *c = h2_sweep_setup(pfd, &comp);
+    ASSERT_TRUE(c != NULL);
+    linger_session_done(&mock);
+    c->comp_driven = comp;
+    c->comp_closing = 1;                                   /* released with an op still posted */
+    c->comp_ops = 1;
+    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, kl_monotonic_ms(), comp);
+    int st = (int)c->state, destroyed_by_sweep = mock.destroy_count;
+    int shutdowns = mock.shutdown_count;
+    c->comp_ops = 0;                                       /* that op retired */
+    kl_http_server_free(&h2_sweep_srv);
+    kl_test_closesock(pfd[0]);
+    test_teardown();
+    ASSERT_EQ(st, (int)KL_HTTP_CONN_HTTP2);                /* was DRAINING: ended a second time */
+    ASSERT_EQ(destroyed_by_sweep, 0);
+    ASSERT_EQ(shutdowns, 0);
+    ASSERT_EQ(mock.destroy_count, 1);                      /* once, by the release */
 }
 
 /* Completion: response DATA a posted send keeps moving is activity for an HTTP/2 connection too.
@@ -3149,6 +3289,131 @@ UTEST(h2, a_done_session_lingers_on_the_servers_loop) {
     ASSERT_TRUE(idle_fin_close_ms >= 0 && idle_fin_close_ms < 800);
 }
 
+/* A done session's last output can still be on its connection's output queue when it finishes (a
+ * completion loop holds up to the queue's producer bound there). The linger's time bound counts from
+ * when that output is out, as the contract says ("once its output is out ... read_timeout_ms"), and
+ * while it is still going a send that moves holds the connection: a client that reads steadily but
+ * more slowly than the window allows for the whole tail gets all of it, then the FIN. The bound used
+ * to start when the session finished, and its deadline cancelled the queued tail: a clean FIN after
+ * a truncated answer. A client that never reads moves nothing and is still released at the deadline.
+ * The mock pins the connection's send buffer small once the request arrives, so that the queue, not
+ * the kernel, holds the tail on every backend.
+ *
+ * The window (3 s) is what the server can see of a steady reader: its sends move only when the
+ * client's receive window opens, and a receiver with a large buffer opens it in batches (macOS keeps
+ * about 320 KiB here despite the 4 KiB SO_RCVBUF, and reopens the window only once much of it is
+ * free). At a throttled reader's pace that took over a second, longer than the 600 ms this test used,
+ * so the server legitimately saw no movement for a whole window and released. The reader is paced
+ * explicitly (150 KiB/s against the clock, so a sleep that overshoots is caught up, not added up):
+ * slow enough that the 1000 KiB tail takes more than twice the window, so that without the fix the
+ * cut leaves the client well short (about 450 KiB read and 320 KiB in the kernels at the deadline);
+ * fast enough that the receiver's window batches (about 1.1 s at this pace, 1.6 s on a throttled
+ * runner) stay well inside the window. */
+static KlHttpServer g_sr_srv;
+static void sr_server_thread(void *arg) { (void)arg; kl_http_server_run(&g_sr_srv); }
+static int sr_connect(int port, int rcvbuf) {
+    int fd = (int)socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    if (rcvbuf > 0)                                        /* a small window: the client sets the pace */
+        (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, (const char *)&rcvbuf, sizeof rcvbuf);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof addr) != 0) { kl_test_closesock(fd); return -1; }
+    (void)kl_test_sockwrite(fd, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24);
+    kl_test_sleep_ms(50);
+    (void)kl_test_sockwrite(fd, "DONE!", 5);
+    return fd;
+}
+UTEST(h2, a_slow_reader_gets_the_queued_tail_of_a_done_session) {
+    test_setup();
+    mock_init(&g_lg_mock);
+    g_lg_mock.with_want_read = 1;
+    g_lg_mock.want_read_return = 1;
+    g_lg_mock.done_marker = "DONE!";
+    g_lg_mock.live_out[0] = 1000u * 1024u;                 /* within the completion queue's bound */
+    g_lg_mock.live_out[1] = 1000u * 1024u;
+    g_lg_mock.pin_sndbuf = 4096;
+    g_mock_session = &g_lg_mock;
+    kl_atomic_store_int(&g_mock_destroys, 0);
+    KlHttpServerConfig cfg = { .port = 0, .bind_addr = "127.0.0.1", .h2 = &test_h2_cfg,
+                               .read_timeout_ms = 3000, .max_connections = 2 };
+    ASSERT_EQ(kl_http_server_init(&g_sr_srv, &cfg), 0);
+    int comp = (kl_event_caps(&g_sr_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    KlPlatThread t;
+    kl_plat_thread_create(&t, sr_server_thread, NULL);
+    for (int i = 0; i < 200 && g_sr_srv.bound_port == 0; i++) kl_test_sleep_ms(10);
+
+    /* A: a steady reader at 150 KiB/s: the tail takes about 6.7 s, more than twice the window. */
+    int fd = sr_connect(g_sr_srv.bound_port, 4096);
+    size_t got_a = 0;
+    int eof_a = 0, bad_a = 0;
+    char buf[8192];
+    uint64_t t0 = kl_monotonic_ms(), last_read = t0, max_gap = 0;
+    while (fd >= 0 && kl_test_poll1(fd, 0, 3000) > 0) {
+        long r = kl_test_sockread(fd, buf, sizeof buf);
+        if (r == 0) { eof_a = 1; break; }
+        if (r < 0) { eof_a = -1; break; }
+        for (long i = 0; i < r; i++)
+            if ((unsigned char)buf[i] != live_pattern(got_a + (size_t)i)) bad_a = 1;
+        got_a += (size_t)r;
+        uint64_t now = kl_monotonic_ms();
+        if (now - last_read > max_gap) max_gap = now - last_read;
+        last_read = now;
+        uint64_t due = t0 + (uint64_t)got_a * 1000u / (150u * 1024u);   /* the pace */
+        kl_test_sleep_ms(due > now ? (int)(due - now) : 1);
+    }
+    long took_a = (long)(kl_monotonic_ms() - t0);
+    if (fd >= 0) kl_test_closesock(fd);
+    long closed_a = lg_wait_destroys(1, 3000);
+
+    /* B (completion): a client that never reads. Its output stays queued and moves nothing, so its
+     * deadline releases it, cancelling the queued send: read after that, the client finds less than
+     * the whole answer, then the end of stream (the FIN behind the queue cannot come any other way).
+     * Bounded, on the server's clock: the deadline is the window past the output's last movement (a
+     * kernel may take some of the queue after the session ends), and the release comes at its next
+     * sweep, at most one loop wait (1 s) later plus scheduling slack. (A readiness session is not
+     * done before the kernel takes its output, so it does not linger with any queued.) */
+    size_t got_b = 0;
+    int eof_b = 1, bad_b = 0;
+    long released_b = 0;
+    if (comp) {
+        fd = sr_connect(g_sr_srv.bound_port, 4096);
+        released_b = lg_wait_destroys(2, 15000);           /* the release destroys the session */
+        got_b = fd >= 0 ? lg_read_all(fd, &eof_b, &bad_b) : 0;
+        if (fd >= 0) kl_test_closesock(fd);
+    }
+
+    kl_http_server_stop(&g_sr_srv);
+    kl_plat_thread_join(&t);
+    kl_http_server_free(&g_sr_srv);
+    test_teardown();
+    printf("  slow reader (comp %d): %zu/%zu bytes, eof %d, %ld ms, longest read gap %ld ms; "
+           "never-reader: %zu bytes, eof %d\n",
+           comp, got_a, (size_t)(1000u * 1024u), eof_a, took_a, (long)max_gap, got_b, eof_b);
+    uint64_t done_b = g_lg_mock.out_done_ms[1], dl_b = g_lg_mock.released_deadline_ms[1];
+    uint64_t rel_b = g_lg_mock.released_ms[1];
+    long held_b = (done_b && dl_b > done_b) ? (long)(dl_b - done_b) : -1;
+    long late_b = (rel_b && dl_b && rel_b >= dl_b) ? (long)(rel_b - dl_b) : -1;
+    printf("  server: A released %ld ms after its last activity; B's deadline %ld ms after its end, "
+           "its release %ld ms after the deadline\n",
+           (long)g_lg_mock.released_still_ms[0], held_b, late_b);
+    ASSERT_EQ(got_a, (size_t)(1000u * 1024u));              /* was cut at the deadline */
+    ASSERT_EQ(bad_a, 0);
+    ASSERT_EQ(eof_a, 1);                                   /* then the FIN */
+    ASSERT_TRUE(closed_a >= 0);
+    if (comp) {
+        ASSERT_TRUE(released_b >= 0);
+        ASSERT_TRUE(got_b < (size_t)(1000u * 1024u));       /* released with the tail still queued */
+        ASSERT_EQ(bad_b, 0);
+        ASSERT_EQ(eof_b, 1);
+        ASSERT_TRUE(held_b >= 2900);                       /* held at least its window (3 s) ... */
+        ASSERT_TRUE(late_b >= 0 && late_b < 2000);         /* ... and released at its deadline */
+    }
+}
+
 /* The same over TLS. A clear-text stand-in engine: records pass through unchanged, and its
  * close_notify is the 4 bytes "<CN>", which its read reports as a clean end (at_eof) when the client
  * sends them. It does both transports: the socket on a readiness loop, the feed_input/drain_output
@@ -3157,6 +3422,7 @@ UTEST(h2, a_done_session_lingers_on_the_servers_loop) {
 typedef struct {
     KlTls base;
     int comp, eof, cn_sent;
+    size_t cn_off;                    /* close_notify bytes already written (a full socket) */
     char *in;  size_t in_len, in_cap;
     char *out; size_t out_len, out_cap;
 } LiveTls;
@@ -3201,13 +3467,23 @@ static KlTlsResult livetls_shutdown(KlTls *self, KlSocketHandle fd) {
     kl_atomic_store_int(&g_livetls_shutdowns, kl_atomic_load_int(&g_livetls_shutdowns) + 1);
     if (!t->comp && kl_atomic_cas_int(&g_livetls_refuse_cn, 1, 0)) return KL_TLS_WANT_WRITE;
     if (!t->comp && kl_atomic_load_int(&g_livetls_refuse_all)) return KL_TLS_WANT_WRITE;
-    if (!t->cn_sent && livetls_put(t, fd, LTLS_CN, 4) == 4) t->cn_sent = 1;   /* sent once */
+    /* Sent once, and only reported sent once it is: a full socket (or ring) that takes none or only
+     * part of it is a WANT_WRITE, the rest written on the next call, as a real engine does. */
+    while (!t->cn_sent) {
+        kl_ssize_t w = livetls_put(t, fd, &LTLS_CN[t->cn_off], 4 - t->cn_off);
+        if (w <= 0) return KL_TLS_WANT_WRITE;
+        t->cn_off += (size_t)w;
+        if (t->cn_off == 4) t->cn_sent = 1;
+    }
     return KL_TLS_OK;
 }
 static size_t livetls_pending(KlTls *self) { (void)self; return 0; }
+static int g_livetls_resets;      /* every reset: one per connection release (read across threads) */
 static void livetls_reset(KlTls *self) {
     LiveTls *t = (LiveTls *)self;
+    kl_atomic_store_int(&g_livetls_resets, kl_atomic_load_int(&g_livetls_resets) + 1);
     t->comp = t->eof = t->cn_sent = 0;
+    t->cn_off = 0;
     t->in_len = t->out_len = 0;
 }
 static void livetls_destroy(KlTls *self) {
@@ -3344,6 +3620,170 @@ UTEST(h2, a_done_tls_session_lingers_on_the_servers_loop) {
         ASSERT_EQ(eof_b, 1);
         ASSERT_TRUE(closed_b >= 0);
     }
+}
+
+/* Completion: a client that never reads but keeps sending (a PING every 100 ms) while a done
+ * session's output is queued. Its frames complete the linger's receive, which checks the deadline
+ * too. Once the deadline passes with the output not having moved for a whole window, that receive
+ * releases the connection at once, as the sweep would: it used to close only once the stalled output
+ * was out, which left the slot to the closing connection's own idle timeout, one more
+ * read_timeout_ms. Measured on the server's clock at the release (the mock records it on the server
+ * thread): the deadline (the window past the output's last movement, which a kernel may extend by
+ * taking some of the queue after the session's end), and how long after it the release came. That
+ * is the next frame's receive, or failing that the next sweep (at most one loop wait, 1 s, later);
+ * the receive that closed after the output released one window (here 3 s) past the deadline. */
+static KlHttpServer g_sn_srv;
+static void sn_server_thread(void *arg) { (void)arg; kl_http_server_run(&g_sn_srv); }
+UTEST(h2, a_sending_never_reader_is_released_at_the_linger_deadline) {
+    test_setup();
+    mock_init(&g_lg_mock);
+    g_lg_mock.with_want_read = 1;
+    g_lg_mock.want_read_return = 1;
+    g_lg_mock.done_marker = "DONE!";
+    g_lg_mock.live_out[0] = 900u * 1024u;
+    g_lg_mock.pin_sndbuf = 4096;
+    g_mock_session = &g_lg_mock;
+    kl_atomic_store_int(&g_mock_destroys, 0);
+    KlHttpServerConfig cfg = { .port = 0, .bind_addr = "127.0.0.1", .h2 = &test_h2_cfg,
+                               .read_timeout_ms = 3000, .max_connections = 2 };
+    ASSERT_EQ(kl_http_server_init(&g_sn_srv, &cfg), 0);
+    int comp = (kl_event_caps(&g_sn_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    if (!comp) {        /* a readiness session is not done before the kernel takes its output */
+        kl_http_server_free(&g_sn_srv);
+        test_teardown();
+        UTEST_SKIP("a readiness loop: no output is queued behind a done session");
+    }
+    KlPlatThread t;
+    kl_plat_thread_create(&t, sn_server_thread, NULL);
+    for (int i = 0; i < 200 && g_sn_srv.bound_port == 0; i++) kl_test_sleep_ms(10);
+
+    int fd = sr_connect(g_sn_srv.bound_port, 4096);
+    uint64_t t0 = kl_monotonic_ms(), released = 0, last_send = t0;
+    while (fd >= 0 && kl_monotonic_ms() - t0 < 20000) {
+        uint64_t now = kl_monotonic_ms();
+        if (now - last_send >= 100) {
+            if (kl_test_sockwrite(fd, "\0\0\x08\x06\0\0\0\0\0PINGPING", 17) < 0) {
+                released = now;                            /* reset: the slot was released */
+                break;
+            }
+            last_send = now;
+        }
+        kl_test_sleep_ms(5);
+    }
+    if (fd >= 0) kl_test_closesock(fd);
+    kl_http_server_stop(&g_sn_srv);
+    kl_plat_thread_join(&t);
+    kl_http_server_free(&g_sn_srv);
+    test_teardown();
+    uint64_t done = g_lg_mock.out_done_ms[0];                 /* read after the join */
+    uint64_t rel = g_lg_mock.released_ms[0], dl = g_lg_mock.released_deadline_ms[0];
+    long held = (done && dl > done) ? (long)(dl - done) : -1;
+    long late = (rel && dl && rel >= dl) ? (long)(rel - dl) : -1;
+    printf("  sending never-reader: deadline %ld ms after the session's end, release %ld ms after it"
+           " (the client saw it %ld ms after the end)\n", held, late,
+           (done && released > done) ? (long)(released - done) : -1L);
+    ASSERT_TRUE(done > 0);
+    ASSERT_TRUE(released > 0);                             /* released, as its next frame saw */
+    ASSERT_TRUE(held >= 2900);                             /* held at least its window (3000 ms) */
+    ASSERT_TRUE(late >= 0 && late < 2000);                 /* released at the deadline: was a */
+                                                           /* window (3000 ms) after it */
+}
+
+/* A close_notify that a full socket refuses (readiness: WANT_WRITE, pending, the half-close waiting
+ * for it) and that never gets the room, because the client never reads: the linger's deadline still
+ * ends the connection, in one release, bounded by read_timeout_ms plus one loop wait, and the release
+ * does not leave a partial alert record on the wire (the client finds the output, then at most a
+ * whole close_notify, then the end of stream). The session's output ends exactly where the socket
+ * first refuses it, so the alert behind it meets a full socket. On a completion loop the alert goes
+ * into the engine's ring and the queue holds the output: the same bound, one release. */
+static KlHttpServer g_pa_srv;
+static void pa_server_thread(void *arg) { (void)arg; kl_http_server_run(&g_pa_srv); }
+UTEST(h2, a_close_notify_refused_until_the_deadline_ends_in_one_bounded_release) {
+    test_setup();
+    mock_init(&g_lg_mock);
+    g_lg_mock.with_want_read = 1;
+    g_lg_mock.want_read_return = 1;
+    g_lg_mock.done_marker = "DONE!";
+    g_lg_mock.live_out[0] = 64u * 1024u * 1024u;           /* never reached: the socket refuses first */
+    g_lg_mock.fill_then_done = 1;
+    g_lg_mock.pin_sndbuf = 4096;
+    g_mock_session = &g_lg_mock;
+    kl_atomic_store_int(&g_mock_destroys, 0);
+    kl_atomic_store_int(&g_livetls_shutdowns, 0);
+    kl_atomic_store_int(&g_livetls_resets, 0);
+    kl_atomic_store_int(&g_livetls_refuse_cn, 0);
+    kl_atomic_store_int(&g_livetls_refuse_all, 0);
+    static int dummy_ctx;
+    KlTlsConfig tls = { .ctx = (KlTlsCtx *)&dummy_ctx, .factory = livetls_factory };
+    KlHttpServerConfig cfg = { .port = 0, .bind_addr = "127.0.0.1", .h2 = &test_h2_cfg, .tls = &tls,
+                               .read_timeout_ms = 600, .max_connections = 2 };
+    ASSERT_EQ(kl_http_server_init(&g_pa_srv, &cfg), 0);
+    int comp = (kl_event_caps(&g_pa_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    KlPlatThread t;
+    kl_plat_thread_create(&t, pa_server_thread, NULL);
+    for (int i = 0; i < 200 && g_pa_srv.bound_port == 0; i++) kl_test_sleep_ms(10);
+
+    int fd = sr_connect(g_pa_srv.bound_port, 4096);
+    uint64_t t0 = kl_monotonic_ms();                       /* the request: the session finishes */
+    long released = -1;
+    while (kl_monotonic_ms() - t0 < 15000) {               /* the release resets the engine */
+        if (kl_atomic_load_int(&g_livetls_resets) > 0) { released = (long)(kl_monotonic_ms() - t0); break; }
+        kl_test_sleep_ms(5);
+    }
+    kl_test_sleep_ms(300);                                 /* a second release would show by now */
+    int resets = kl_atomic_load_int(&g_livetls_resets);
+    int shutdowns = kl_atomic_load_int(&g_livetls_shutdowns);
+
+    /* Now read it all: pattern bytes, then at most a whole close_notify, then the end. */
+    size_t n = 0;
+    long first_bad = -1;
+    unsigned char last4[4] = {0};
+    int eof = 0;
+    char buf[16384];
+    while (fd >= 0 && kl_test_poll1(fd, 0, 3000) > 0) {
+        long r = kl_test_sockread(fd, buf, sizeof buf);
+        if (r == 0) { eof = 1; break; }
+        if (r < 0) { eof = -1; break; }
+        for (long i = 0; i < r; i++, n++) {
+            unsigned char b = (unsigned char)buf[i];
+            if (first_bad < 0 && b != live_pattern(n)) first_bad = (long)n;
+            memmove(last4, last4 + 1, 3);
+            last4[3] = b;
+        }
+    }
+    if (fd >= 0) kl_test_closesock(fd);
+    kl_http_server_stop(&g_pa_srv);
+    kl_plat_thread_join(&t);
+    kl_http_server_free(&g_pa_srv);
+    test_teardown();
+    /* The bound, on the server's own clock (both stamped on the server thread, so a client thread
+     * the scheduler holds back cannot move it): the drain's deadline is at least its window past the
+     * session's end (the output refused for good), and the release comes at the deadline's next
+     * sweep, at most one loop wait (1 s) later plus scheduling slack. Measuring from the client's
+     * request instead also counted however long the kernel kept taking output before the session
+     * could end, which a loaded runner stretches. */
+    uint64_t done = g_lg_mock.out_done_ms[0], rel = g_lg_mock.released_ms[0];
+    uint64_t dl = g_lg_mock.released_deadline_ms[0];
+    long held = (done && dl > done) ? (long)(dl - done) : -1;
+    long late = (rel && dl && rel >= dl) ? (long)(rel - dl) : -1;
+    int clean_tail = first_bad < 0 ||
+                     (first_bad == (long)n - 4 && memcmp(last4, LTLS_CN, 4) == 0);
+    printf("  refused alert (comp %d): released %ld ms after the request; deadline %ld ms after the "
+           "session's end, release %ld ms after it; %d release(s), %d shutdown call(s), %zu bytes, "
+           "first non-output byte %ld, eof %d\n",
+           comp, released, held, late, resets, shutdowns, n, first_bad, eof);
+    ASSERT_TRUE(released >= 0);                            /* released ... */
+    ASSERT_TRUE(held >= 550);                              /* ... held to its deadline (600 ms) ... */
+    ASSERT_TRUE(late >= 0 && late < 1600);                 /* ... and by it, at its next sweep */
+    ASSERT_EQ(resets, 1);                                  /* one release */
+    if (comp) {
+        ASSERT_EQ(shutdowns, 1);                           /* into the ring, never retried */
+    } else {
+        ASSERT_TRUE(shutdowns >= 2);                       /* refused: pending, then retried by the */
+        ASSERT_TRUE(shutdowns <= 1 + 8 + 5);               /* release, all of it bounded */
+    }
+    ASSERT_TRUE(clean_tail);                               /* no partial alert record */
+    ASSERT_EQ(eof, 1);
 }
 
 /* The same transport end for HTTP/1.1 (the TLS stand-in above; no HTTP/2 involved): a request

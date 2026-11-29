@@ -1684,6 +1684,21 @@ KlHttpConnState kl_http_conn_drain_on_writable(KlHttpConn *c) {
     return c->state;
 }
 
+void kl_http_conn_drain_restart(KlHttpConn *c, uint64_t now_ms) {
+    if (c->state != KL_HTTP_CONN_DRAINING) return;
+    c->drain_deadline_ms = now_ms + (uint64_t)c->drain_window_ms;
+    DRAIN_TRACE(c, "deadline-restart");
+}
+
+int kl_http_conn_comp_note_progress(KlHttpConn *c, uint64_t now_ms) {
+    if (c->stream.send_progress == c->comp_progress_seen) return 0;
+    c->comp_progress_seen = c->stream.send_progress;
+    c->last_active_ms = now_ms;                /* a send that moves is not idle */
+    if (c->comp_tlsq_then_shutwr)              /* a drain's output still queued: not out yet */
+        kl_http_conn_drain_restart(c, now_ms);
+    return 1;
+}
+
 KlEventMask kl_http_conn_drain_interest(const KlHttpConn *c, int can_hangup) {
     /* Past the linger's cap it reads no more: only the hang-up is watched (where the loop can), else
      * nothing until the deadline. A close_notify still to finish needs writability. */
@@ -1704,6 +1719,7 @@ static KlHttpConnState conn_enter_linger(KlHttpConn *c, size_t linger_cap, uint3
     c->answer_linger = 1;
     c->answer_linger_stopped = 0;
     c->drain_budget = linger_cap;
+    c->drain_window_ms = linger_ms;
     c->drain_deadline_ms = kl_monotonic_ms() + (uint64_t)linger_ms;
     conn_graceful_half_close(c);
     c->state = KL_HTTP_CONN_DRAINING;
@@ -1816,6 +1832,7 @@ KlHttpConnState kl_http_conn_begin_drain(KlHttpConn *c) {
      * unused, identically on passing and failing runs. reject_drain_max_bytes stays the real bound,
      * so the normative guarantee in docs/contracts/early_rejection_drain.md is unchanged. */
     c->drain_budget = cap;
+    c->drain_window_ms = ms;
     c->drain_deadline_ms = kl_monotonic_ms() + (uint64_t)ms;
     /* Assume the framing oracle is usable; the first decoder error clears this and the bounds take
      * over. Non-chunked framing needs no oracle: the declared length is the framing. */

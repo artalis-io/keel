@@ -398,6 +398,9 @@ static int comp_tlsq_settle(struct KlHttpServer *s, KlHttpConn *c) {
         c->comp_tlsq_then_shutwr = 0;
         const KlSocketProvider *sp = c->stream.ctx ? c->stream.ctx->sockets : NULL;
         (void)kl_sock_shutdown(sp, c->stream.fd, KL_SHUT_WR);
+        /* The drain's output is out now: its time bound starts here, not when the drain began
+         * with the output still queued. */
+        kl_http_conn_drain_restart(c, kl_monotonic_ms());
     }
     if (c->comp_tlsq_then_recv) {
         c->comp_tlsq_then_recv = 0;
@@ -1229,6 +1232,16 @@ static void comp_drive_proxy(struct KlHttpServer *s, KlHttpConn *c) {
     }
 }
 
+/* The drain's receive ended it (kl_http_conn_drain_ingest returned CLOSED). At its deadline the drain
+ * is over: the progress was counted first (kl_http_conn_comp_note_progress), so a deadline that still
+ * passed means the output did not move for a whole window, and the release (cancelling what is
+ * queued) is due now, as the sweep's would be. Any other end (the budget past a rejection) closes once
+ * the queued output is out. */
+static void comp_drain_ingest_closed(struct KlHttpServer *s, KlHttpConn *c, uint64_t now) {
+    if (now >= c->drain_deadline_ms) kl_comp_close(s, c);
+    else kl_comp_close_after_output(s, c);
+}
+
 static void comp_on_read(struct KlHttpServer *s, const KlCompletionEvent *ev) {
     KlHttpConn *c = conn_of_stream(ev->target);
     c->comp_recv_posted = 0;
@@ -1286,6 +1299,11 @@ static void comp_on_read(struct KlHttpServer *s, const KlCompletionEvent *ev) {
     /* Post-rejection drain (#278): the bytes that just arrived are leftover request body after a
      * final response, so account for them and discard, never parse them as a new request. One
      * bounded recv was posted per completion, so this is the non-blocking drain progression. */
+    /* The drain's deadline is checked below as well as by the sweep: count a send that moved since
+     * the sweep last looked first, as the sweep would (kl_http_conn_comp_note_progress restarts the
+     * deadline while the drain's output is still queued), so a receive that lands between sweeps
+     * does not end a drain whose tail is still going out. */
+    if (c->state == KL_HTTP_CONN_DRAINING) (void)kl_http_conn_comp_note_progress(c, c->last_active_ms);
     if (c->state == KL_HTTP_CONN_DRAINING && c->tls) {
         /* TLS: the bytes are ciphertext in comp_cipher. Decrypt into read_buf and drain the
          * plaintext, so the framing (a terminal chunk) is seen as on any other transport. */
@@ -1294,9 +1312,10 @@ static void comp_on_read(struct KlHttpServer *s, const KlCompletionEvent *ev) {
             kl_ssize_t p = c->tls->read(c->tls, c->stream.fd, c->stream.read_buf, c->stream.read_cap);
             if (p < 0) { kl_comp_tls_read_failed(s, c); return; }   /* its close_notify, or a failure */
             if (p == 0) break;                         /* WANT_READ */
-            KlHttpConnState st = kl_http_conn_drain_ingest(c, (size_t)p, kl_monotonic_ms());
+            uint64_t now = kl_monotonic_ms();
+            KlHttpConnState st = kl_http_conn_drain_ingest(c, (size_t)p, now);
             c->stream.read_len = 0;
-            if (st == KL_HTTP_CONN_CLOSED) { kl_comp_close_after_output(s, c); return; }
+            if (st == KL_HTTP_CONN_CLOSED) { comp_drain_ingest_closed(s, c, now); return; }
             if (c->answer_linger_stopped) break;   /* past the linger's cap */
         }
         if (kl_comp_tls_flush(c) < 0) { kl_comp_close(s, c); return; }
@@ -1317,12 +1336,16 @@ static void comp_on_read(struct KlHttpServer *s, const KlCompletionEvent *ev) {
         /* The bytes are in read_buf; hand them to the SAME framing-aware step the readiness path
          * uses, so completion terminates on the terminal chunk exactly as readiness does rather than
          * counting bytes. Never parsed as a new request. */
-        KlHttpConnState st = kl_http_conn_drain_ingest(c, ev->bytes, kl_monotonic_ms());
+        uint64_t now = kl_monotonic_ms();
+        KlHttpConnState st = kl_http_conn_drain_ingest(c, ev->bytes, now);
         c->stream.read_len = 0;
-        if (st == KL_HTTP_CONN_CLOSED) { kl_comp_close(s, c); return; }
+        if (st == KL_HTTP_CONN_CLOSED) { comp_drain_ingest_closed(s, c, now); return; }
         if (c->answer_linger_stopped) return;   /* past the linger's cap: held to the deadline */
         /* As for TLS above: framing complete and a short receive means nothing more is queued. */
-        if (c->request_body_complete && ev->bytes < c->stream.read_cap) { kl_comp_close(s, c); return; }
+        if (c->request_body_complete && ev->bytes < c->stream.read_cap) {
+            kl_comp_close_after_output(s, c);
+            return;
+        }
         if (kl_comp_post_recv(c) < 0) kl_comp_close(s, c);
         return;
     }

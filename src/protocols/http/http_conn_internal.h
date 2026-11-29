@@ -152,6 +152,8 @@ struct KlHttpConn {
      * (kl_http_conn_resume_body). 0 = none. */
     size_t   body_kept;
     uint64_t drain_deadline_ms;   /* DRAINING: absolute deadline (0 = not draining) */
+    uint32_t drain_window_ms;     /* DRAINING: its time bound, counted from when its output is out
+                                   * (kl_http_conn_drain_restart) */
     size_t   drain_budget;        /* DRAINING: remaining byte budget */
     size_t   reject_drain_max_bytes;   /* per-conn copy of the server config */
     uint32_t reject_drain_timeout_ms;
@@ -371,6 +373,18 @@ KlHttpConnState kl_http_conn_drain_on_writable(KlHttpConn *c);
  * hang-up only (`can_hangup`: the loop has KL_EVENT_CAP_HANGUP) or nothing; WRITE as well while a
  * close_notify is still to go out. */
 KlEventMask kl_http_conn_drain_interest(const KlHttpConn *c, int can_hangup);
+/* The drain's time bound counts from when its output is out. A completion loop's output can still be
+ * queued when the drain starts (a done HTTP/2 session's last frames, a 408 in the queue): the driver
+ * restarts the bound once that output is out and the half-close behind it done (comp_tlsq_settle),
+ * and the sweep restarts it while that output still moves (a send that made progress since the last
+ * sweep). Output that does not move leaves the bound set when the drain started, so a client that
+ * never reads is released at that deadline. No-op unless DRAINING. */
+void kl_http_conn_drain_restart(KlHttpConn *c, uint64_t now_ms);
+/* Completion: a posted send that moved since the last look (stream.send_progress past
+ * comp_progress_seen) is activity: last_active_ms is now, and a drain whose output is still queued
+ * ahead of its half-close (comp_tlsq_then_shutwr) restarts its deadline. The one rule for the sweep
+ * and for the drain's receive, both of which check the deadline. 1 if it moved. */
+int kl_http_conn_comp_note_progress(KlHttpConn *c, uint64_t now_ms);
 
 /* One bounded, non-blocking drain read. Returns DRAINING to stay, or CLOSED on body consumed,
  * peer EOF, budget exhaustion, deadline expiry or socket error. */

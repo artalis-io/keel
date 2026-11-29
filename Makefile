@@ -1644,6 +1644,22 @@ check-no-dgram-life:
 check-cloexec:
 	@sh tools/check_cloexec.sh
 
+# TLA+ models (verification/tla/README.md). check-tla runs TLC (the pinned tla2tools.jar, SHA-256
+# verified, cached under ~/.cache/keel-tla, fetched on first use) over every model config and checks
+# each against the outcome it declares: the fixed configs complete with no error, each *_Buggy* and
+# witness config violates exactly its named property with its triggering steps in the trace. Needs a
+# JDK 11+. check-tla-sync is the dependency-free drift gate: every symbol a spec's Models: block
+# cites still exists, and no modeled file changed since its reviewed base (verification/tla/*/
+# model-sync.txt) without the spec or a recorded "model unchanged" reason. Self-tested.
+check-tla:
+	@sh tools/check_tla.sh
+
+check-tla-sync:
+	@sh tools/check_tla_sync.sh
+
+check-tla-sync-selftest:
+	@sh tools/check_tla_sync.sh --selftest
+
 check-tier1-boundary:
 	@bad=0; \
 	for f in src/*.c src/protocols/*/*.c; do \
@@ -2783,7 +2799,7 @@ uefi-dgram-gate:
 	if [ "$$got" -eq 0 ]; then echo "  SKIP: no PE arch compiled (no false green)"; exit 0; fi; \
 	echo "== uefi-dgram-gate OK ($$got/$$want arch(es): datagram [tcp4+udp4+event_efi] + TCP-only [tcp4+event_efi]) =="
 
-.PHONY: check-backend-isolation check-state-dispatch check-state-dispatch-selftest FORCE version-sync check-version-drift release check-release-artifacts check-release-artifacts-strict check-workflows rc-validate check-install check-installed-consumer check-public-headers check-public-coverage check-allocator-boundaries check-sockaddr-neutral check-tier1-boundary check-pipe-seam check-no-dgram-life check-cloexec check-doc-refs check-test-layout check-no-kludp check-no-httplegacy check-substrate-purity check-protocol-no-integration check-integration-seam check-protocol-home check-old-layout check-no-milestones check-no-em-dash check-no-eventloop-fd check-no-fsnode-in-protocols check-site freestanding-headers freestanding-lib freestanding-lib-dgram freestanding-dgram freestanding-dgram-link freestanding-lib-dns freestanding-dns freestanding-dns-link freestanding-dns-harness uefi-dgram-gate freestanding-lib-selfcontained freestanding-lib-server freestanding-lib-server-selfcontained freestanding-lib-dns-selfcontained freestanding-lib-dgram-selfcontained freestanding-link freestanding-harness
+.PHONY: check-backend-isolation check-state-dispatch check-state-dispatch-selftest check-tla check-tla-sync check-tla-sync-selftest FORCE version-sync check-version-drift release check-release-artifacts check-release-artifacts-strict check-workflows rc-validate check-install check-installed-consumer check-public-headers check-public-coverage check-allocator-boundaries check-sockaddr-neutral check-tier1-boundary check-pipe-seam check-no-dgram-life check-cloexec check-doc-refs check-test-layout check-no-kludp check-no-httplegacy check-substrate-purity check-protocol-no-integration check-integration-seam check-protocol-home check-old-layout check-no-milestones check-no-em-dash check-no-eventloop-fd check-no-fsnode-in-protocols check-site freestanding-headers freestanding-lib freestanding-lib-dgram freestanding-dgram freestanding-dgram-link freestanding-lib-dns freestanding-dns freestanding-dns-link freestanding-dns-harness uefi-dgram-gate freestanding-lib-selfcontained freestanding-lib-server freestanding-lib-server-selfcontained freestanding-lib-dns-selfcontained freestanding-lib-dgram-selfcontained freestanding-link freestanding-harness
 .PHONY: all test clean examples debug debug-test analyze cppcheck fuzz docs smoke \
         smoke-tcp smoke-dns install uninstall coverage bench bench-build \
         smoke-completion-inject smoke-completion-inject-asan
