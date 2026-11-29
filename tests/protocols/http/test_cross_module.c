@@ -311,6 +311,7 @@ UTEST(cross, compress_drain_backpressure) {
 
 typedef struct {
     KlAsyncOp  op;
+    KlAsyncToken tok;      /* this suspension, from kl_async_suspend */
     KlHttpServer  *server;
     int        pipe_fds[2];
 } TlsAsyncCtx;
@@ -331,7 +332,7 @@ static void tls_async_watcher(KlSocketHandle fd, KlEventMask ready, void *user_d
     kl_watcher_del(&ctx->server->ev, fd);
     kl_test_closesock(ctx->pipe_fds[0]);
     kl_test_closesock(ctx->pipe_fds[1]);
-    kl_async_complete(ctx->server, &ctx->op);
+    kl_async_complete(ctx->server, ctx->tok);
 }
 
 static void handle_tls_async(KlHttpRequest *req, KlHttpResponse *res, void *user_data) {
@@ -351,7 +352,7 @@ static void handle_tls_async(KlHttpRequest *req, KlHttpResponse *res, void *user
 
     kl_watcher_add(&srv->ev, tctx.pipe_fds[0], KL_EVENT_READ,
                    tls_async_watcher, &tctx);
-    kl_async_suspend(srv, conn, &tctx.op);
+    kl_async_suspend(srv, conn, &tctx.op, &tctx.tok);
 
     /* Immediate completion signal */
     (void)kl_test_sockwrite(tctx.pipe_fds[1], "!", 1);
@@ -414,6 +415,7 @@ static int auth_middleware(KlHttpRequest *req, KlHttpResponse *res, void *user_d
 
 typedef struct {
     KlAsyncOp  op;
+    KlAsyncToken tok;      /* this suspension, from kl_async_suspend */
     KlHttpServer  *server;
     int        pipe_fds[2];
     KlHttpRequest *saved_req;
@@ -444,7 +446,7 @@ static void mw_async_watcher(KlSocketHandle fd, KlEventMask ready, void *user_da
     kl_watcher_del(&ctx->server->ev, fd);
     kl_test_closesock(ctx->pipe_fds[0]);
     kl_test_closesock(ctx->pipe_fds[1]);
-    kl_async_complete(ctx->server, &ctx->op);
+    kl_async_complete(ctx->server, ctx->tok);
 }
 
 static void handle_mw_async(KlHttpRequest *req, KlHttpResponse *res, void *user_data) {
@@ -465,7 +467,7 @@ static void handle_mw_async(KlHttpRequest *req, KlHttpResponse *res, void *user_
 
     kl_watcher_add(&srv->ev, mctx.pipe_fds[0], KL_EVENT_READ,
                    mw_async_watcher, &mctx);
-    kl_async_suspend(srv, conn, &mctx.op);
+    kl_async_suspend(srv, conn, &mctx.op, &mctx.tok);
     (void)kl_test_sockwrite(mctx.pipe_fds[1], "!", 1);
 }
 
@@ -690,7 +692,7 @@ static void hold_watcher(KlSocketHandle fd, KlEventMask ready, void *user_data) 
     kl_watcher_del(&ctx->server->ev, fd);
     kl_test_closesock(ctx->pipe_fds[0]);
     kl_test_closesock(ctx->pipe_fds[1]);
-    kl_async_complete(ctx->server, &ctx->op);
+    kl_async_complete(ctx->server, ctx->tok);
 }
 
 static void handle_hold(KlHttpRequest *req, KlHttpResponse *res, void *user_data) {
@@ -710,7 +712,7 @@ static void handle_hold(KlHttpRequest *req, KlHttpResponse *res, void *user_data
 
     kl_watcher_add(&srv->ev, hctx.pipe_fds[0], KL_EVENT_READ,
                    hold_watcher, &hctx);
-    kl_async_suspend(srv, conn, &hctx.op);
+    kl_async_suspend(srv, conn, &hctx.op, &hctx.tok);
 
     /* Delay completion so watcher fires on next tick with conn suspended */
     (void)kl_test_sockwrite(hctx.pipe_fds[1], "!", 1);

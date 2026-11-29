@@ -169,9 +169,24 @@ void kl_http_server_conn_release(KlHttpServer *s, KlHttpConn *c);
  * (kl_http_server_plat_peer_cred_readable); otherwise kl_peer_cred_fd on its handle. */
 int  kl_http_conn_peer_cred(const KlHttpConn *c, KlPeerCred *out);
 
-/* Cancel an async op (on_cancel, the op leaves the list) without releasing its connection: for the
- * server's own teardown paths, which release the connection themselves (async.c). */
-void kl_async_cancel_detached(KlHttpServer *s, KlAsyncOp *op);
+/* Cancel the suspension pending on `conn`, if any (on_cancel, the op leaves the list), without
+ * releasing the connection: for the server's own teardown paths, which release it themselves
+ * (async.c). */
+void kl_async_cancel_detached(KlHttpServer *s, KlHttpConn *conn);
+/* kl_http_server_free: cancel every pending suspension that way, until the list is empty. */
+void kl_async_cancel_all(KlHttpServer *s);
+
+/* The suspended-connection hang-up rule (async.c), as pure functions so the whole table is testable.
+ * Observation: how a suspension is watched. Action: what one report or probe does. */
+typedef enum { KL_HUP_OBS_NONE, KL_HUP_OBS_WATCH, KL_HUP_OBS_SWEEP } KlHupObservation;
+typedef enum { KL_HUP_ACT_NONE, KL_HUP_ACT_STREAM, KL_HUP_ACT_KEEP, KL_HUP_ACT_CANCEL } KlHupAction;
+KlHupObservation kl_async_hup_observation(int mode, int cap_hangup, int can_peek);
+/* A report on the suspended connection's watcher (`write_watched`: its stream write watch is armed). */
+KlHupAction kl_async_hup_on_report(int mode, int write_watched, KlEventMask ready);
+/* One sweep probe: 0 = indeterminate, 1 = FIN with nothing queued ahead, 2 = reset. */
+KlHupAction kl_async_hup_on_probe(int mode, int probe);
+/* The hang-up sweep's timer body: probe every swept connection once, cancel the hits, re-arm. */
+void kl_async_hup_sweep_run(KlHttpServer *s);
 
 /* The completion run-loop tick lives in the freestanding-safe
  * server core (http_server_core.c); the idle/drain sweeps stay in http_server.c (they own

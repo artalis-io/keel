@@ -891,6 +891,7 @@ UTEST(completion_output, a_send_from_on_close_after_an_abnormal_closure_is_refus
  * output queue until the connection resumed. Readiness and plaintext send them as written. */
 typedef struct {
     KlAsyncOp op;
+    KlAsyncToken tok;      /* this suspension, from kl_async_suspend */
     KlHttpResponse *res;
     KlHttpResponseWriteFn w;
     void *wc;
@@ -909,7 +910,7 @@ static void ss_push(void *ud) {
 }
 static void ss_finish(void *ud) {
     (void)ud;
-    kl_async_complete(&ss_srv, &g_ss.op);
+    kl_async_complete(&ss_srv, g_ss.tok);
 }
 static void handle_suspended_stream(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
     (void)ctx;
@@ -918,7 +919,7 @@ static void handle_suspended_stream(KlHttpRequest *req, KlHttpResponse *res, voi
     if (kl_http_response_begin_stream(res, 200, &g_ss.w, &g_ss.wc) < 0) return;
     g_ss.w(g_ss.wc, "first;", 6);
     g_ss.op.on_resume = ss_resume;
-    if (kl_async_suspend(&ss_srv, kl_http_request_conn(req), &g_ss.op) < 0) return;
+    if (kl_async_suspend(&ss_srv, kl_http_request_conn(req), &g_ss.op, &g_ss.tok) < 0) return;
     (void)kl_timer_add(kl_http_server_event_ctx(&ss_srv), 50, ss_push, NULL);
     (void)kl_timer_add(kl_http_server_event_ctx(&ss_srv), 2000, ss_finish, NULL);
 }
@@ -963,6 +964,7 @@ UTEST(completion_output, a_tls_stream_written_while_suspended_goes_out) {
 #define BP_CHUNKS 128
 typedef struct {
     KlAsyncOp op;
+    KlAsyncToken tok;      /* this suspension, from kl_async_suspend */
     KlHttpResponse *res;
     KlHttpResponseWriteFn w;
     void *wc;
@@ -986,7 +988,7 @@ static void bp_push(void *ud) {
 }
 static void bp_finish(void *ud) {
     (void)ud;
-    kl_async_complete(&bp_srv, &g_bp.op);
+    kl_async_complete(&bp_srv, g_bp.tok);
 }
 static void handle_bp_stream(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
     (void)ctx;
@@ -994,7 +996,7 @@ static void handle_bp_stream(KlHttpRequest *req, KlHttpResponse *res, void *ctx)
     g_bp.res = res;
     if (kl_http_response_begin_stream(res, 200, &g_bp.w, &g_bp.wc) < 0) return;
     g_bp.op.on_resume = bp_resume;
-    if (kl_async_suspend(&bp_srv, kl_http_request_conn(req), &g_bp.op) < 0) return;
+    if (kl_async_suspend(&bp_srv, kl_http_request_conn(req), &g_bp.op, &g_bp.tok) < 0) return;
     g_bp.suspended = 1;
     (void)kl_timer_add(kl_http_server_event_ctx(&bp_srv), 100, bp_push, NULL);
     (void)kl_timer_add(kl_http_server_event_ctx(&bp_srv), 800, bp_finish, NULL);
@@ -1031,6 +1033,7 @@ UTEST(completion_output, a_suspended_tls_stream_to_a_stalled_client_is_bounded) 
  * (readiness, which finds out at the resume); and the pool must stay consistent. */
 typedef struct {
     KlAsyncOp op;
+    KlAsyncToken tok;      /* this suspension, from kl_async_suspend */
     KlHttpResponse *res;
     KlHttpResponseWriteFn w;
     void *wc;
@@ -1056,7 +1059,7 @@ static void ds_push(void *ud) {
 }
 static void ds_finish(void *ud) {
     (void)ud;
-    kl_async_complete(&ds_srv, &g_ds.op);                  /* a no-op once cancelled */
+    kl_async_complete(&ds_srv, g_ds.tok);                  /* a no-op once cancelled */
 }
 static void handle_dead_stream(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
     (void)ctx;
@@ -1066,7 +1069,7 @@ static void handle_dead_stream(KlHttpRequest *req, KlHttpResponse *res, void *ct
     g_ds.w(g_ds.wc, "first;", 6);
     g_ds.op.on_resume = ds_resume;
     g_ds.op.on_cancel = ds_cancel;
-    if (kl_async_suspend(&ds_srv, kl_http_request_conn(req), &g_ds.op) < 0) return;
+    if (kl_async_suspend(&ds_srv, kl_http_request_conn(req), &g_ds.op, &g_ds.tok) < 0) return;
     g_ds.suspended = 1;
     (void)kl_timer_add(kl_http_server_event_ctx(&ds_srv), 300, ds_push, NULL);
     (void)kl_timer_add(kl_http_server_event_ctx(&ds_srv), 400, ds_push, NULL);
@@ -1458,6 +1461,7 @@ UTEST(completion_output, a_websocket_backlog_sent_from_another_connection_goes_o
 #define SF_CHUNKS 60
 typedef struct {
     KlAsyncOp op;
+    KlAsyncToken tok;      /* this suspension, from kl_async_suspend */
     KlHttpResponse *res;
     KlHttpResponseWriteFn w;
     void *wc;
@@ -1491,7 +1495,7 @@ static void sf_push(void *ud) {
 static void sf_finish(void *ud) {
     (void)ud;
     g_sf.done = 1;
-    kl_async_complete(&sf_srv, &g_sf.op);
+    kl_async_complete(&sf_srv, g_sf.tok);
 }
 static void handle_suspended_feed(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
     (void)ctx;
@@ -1501,7 +1505,7 @@ static void handle_suspended_feed(KlHttpRequest *req, KlHttpResponse *res, void 
     shrink_sndbuf(c);
     if (kl_http_response_begin_stream(res, 200, &g_sf.w, &g_sf.wc) < 0) return;
     g_sf.op.on_resume = sf_resume;
-    if (kl_async_suspend(&sf_srv, c, &g_sf.op) < 0) return;
+    if (kl_async_suspend(&sf_srv, c, &g_sf.op, &g_sf.tok) < 0) return;
     (void)kl_timer_add(kl_http_server_event_ctx(&sf_srv), 20, sf_push, NULL);
     (void)kl_timer_add(kl_http_server_event_ctx(&sf_srv), 6000, sf_finish, NULL);
 }
@@ -1558,6 +1562,7 @@ UTEST(completion_output, a_stream_written_while_suspended_keeps_moving) {
 #define PACE_HIGH  (256 * 1024)
 typedef struct {
     KlAsyncOp op;
+    KlAsyncToken tok;      /* this suspension, from kl_async_suspend */
     KlHttpResponse *res;
     KlHttpResponseWriteFn w;
     void *wc;
@@ -1588,14 +1593,14 @@ static void pace_pump(void *ud) {
         if (kl_drain_buffered(&g_pace.res->drain) >= PACE_HIGH) { g_pace.paused = 1; return; }
         if (g_pace.w(g_pace.wc, chunk, sizeof chunk) < 0) {
             g_pace.failed = 1;                            /* the client is gone: end the op, as an */
-            kl_async_cancel(&pace_srv, &g_pace.op);       /* application would on a failed write */
+            kl_async_cancel(&pace_srv, g_pace.tok);       /* application would on a failed write */
             return;
         }
         g_pace.sent += sizeof chunk;
     }
     g_pace.ended = 1;
     kl_http_response_end_stream(g_pace.res);
-    kl_async_complete(&pace_srv, &g_pace.op);
+    kl_async_complete(&pace_srv, g_pace.tok);
 }
 static void handle_paced(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
     (void)ctx;
@@ -1608,7 +1613,7 @@ static void handle_paced(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
     kl_drain_on_drain(&res->drain, pace_on_drain, NULL);
     g_pace.op.on_resume = pace_resume;
     g_pace.op.on_cancel = pace_cancel;
-    if (kl_async_suspend(&pace_srv, c, &g_pace.op) < 0) return;
+    if (kl_async_suspend(&pace_srv, c, &g_pace.op, &g_pace.tok) < 0) return;
     (void)kl_timer_add(kl_http_server_event_ctx(&pace_srv), 0, pace_pump, NULL);
 }
 
@@ -2067,6 +2072,7 @@ UTEST(completion_output, a_drained_tls_stream_left_unended_ends_the_connection) 
 #define UR_CHUNKS 24                                       /* 1.5 MiB: past the completion queue */
 typedef struct {
     KlAsyncOp op;
+    KlAsyncToken tok;      /* this suspension, from kl_async_suspend */
     KlHttpResponseWriteFn w;
     void *wc;
     int accepted, resumed;
@@ -2083,7 +2089,7 @@ static void ur_push(void *ud) {
     memset(g_big_chunk, 'R', sizeof g_big_chunk);
     for (int i = 0; i < UR_CHUNKS; i++)
         if (g_ur.w(g_ur.wc, g_big_chunk, sizeof g_big_chunk) == 0) g_ur.accepted++;
-    kl_async_complete(&ur_srv, &g_ur.op);
+    kl_async_complete(&ur_srv, g_ur.tok);
 }
 static void handle_unended_resume(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
     (void)ctx;
@@ -2094,7 +2100,7 @@ static void handle_unended_resume(KlHttpRequest *req, KlHttpResponse *res, void 
     if (kl_http_response_enable_drain(res, res->alloc, 4u << 20) < 0) return;
     if (kl_http_response_begin_stream(res, 200, &g_ur.w, &g_ur.wc) < 0) return;
     g_ur.op.on_resume = ur_resume;
-    if (kl_async_suspend(&ur_srv, c, &g_ur.op) < 0) return;
+    if (kl_async_suspend(&ur_srv, c, &g_ur.op, &g_ur.tok) < 0) return;
     (void)kl_timer_add(kl_http_server_event_ctx(&ur_srv), 50, ur_push, NULL);
 }
 
@@ -2133,6 +2139,7 @@ UTEST(completion_output, a_stream_resumed_unended_with_a_backlog_ends_the_connec
  * is neither cut off nor woken, on either model. */
 typedef struct {
     KlAsyncOp op;
+    KlAsyncToken tok;      /* this suspension, from kl_async_suspend */
     KlHttpSse sse;
     int resumed;
 } IdleSse;
@@ -2147,7 +2154,7 @@ static void is_resume(KlAsyncOp *op, void *ud) {
 static void is_push(void *ud) {
     (void)ud;
     (void)kl_http_sse_event(&g_is.sse, NULL, "two", 3, NULL);
-    kl_async_complete(&is_srv, &g_is.op);
+    kl_async_complete(&is_srv, g_is.tok);
 }
 static void handle_idle_sse(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
     (void)ctx;
@@ -2155,7 +2162,7 @@ static void handle_idle_sse(KlHttpRequest *req, KlHttpResponse *res, void *ctx) 
     if (kl_http_sse_begin(res, &g_is.sse) < 0) return;
     (void)kl_http_sse_event(&g_is.sse, NULL, "one", 3, NULL);
     g_is.op.on_resume = is_resume;
-    if (kl_async_suspend(&is_srv, kl_http_request_conn(req), &g_is.op) < 0) return;
+    if (kl_async_suspend(&is_srv, kl_http_request_conn(req), &g_is.op, &g_is.tok) < 0) return;
     (void)kl_timer_add(kl_http_server_event_ctx(&is_srv), 600, is_push, NULL);   /* 3x the timeout */
 }
 
@@ -2292,6 +2299,7 @@ UTEST(completion_output, ending_a_stream_twice_leaves_the_connection_framing_cle
 #define LD_PER_CALL  128       /* what one on_drain offers at most: 8 MiB */
 typedef struct {
     KlAsyncOp op;
+    KlAsyncToken tok;      /* this suspension, from kl_async_suspend */
     KlHttpResponse *res;
     KlHttpResponseWriteFn w;
     void *wc;
@@ -2320,7 +2328,7 @@ static void ld_finish(void *ud) {
     }
     g_ld.completed_pending = g_ld.early && kl_drain_pending(&g_ld.res->drain);
     g_ld.completed = 1;                        /* before: the driver may call on_drain from inside */
-    kl_async_complete(&ld_srv, &g_ld.op);
+    kl_async_complete(&ld_srv, g_ld.tok);
 }
 static void ld_refill(void *ud) {
     (void)ud;
@@ -2368,7 +2376,7 @@ static void handle_legacy_drain(KlHttpRequest *req, KlHttpResponse *res, void *c
     memset(g_big_chunk, 'L', sizeof g_big_chunk);
     if (kl_http_response_begin_stream(res, 200, &g_ld.w, &g_ld.wc) < 0) return;
     g_ld.op.on_resume = ld_resume;
-    if (kl_async_suspend(&ld_srv, kl_http_request_conn(req), &g_ld.op) < 0) return;
+    if (kl_async_suspend(&ld_srv, kl_http_request_conn(req), &g_ld.op, &g_ld.tok) < 0) return;
     (void)kl_timer_add(kl_http_server_event_ctx(&ld_srv), 20, ld_start, NULL);
 }
 
@@ -2445,6 +2453,7 @@ UTEST(completion_output, a_legacy_on_drain_tls_producer_after_completion_is_boun
 static unsigned char sa_byte(size_t k) { return (unsigned char)((k * 131u) ^ (k >> 10)); }
 typedef struct {
     KlAsyncOp op;
+    KlAsyncToken tok;      /* this suspension, from kl_async_suspend */
     KlHttpResponse *res;
     size_t sent, total, max_pending, cap;
     size_t max_held;               /* independent of the API: drain + output queue, read directly */
@@ -2488,7 +2497,7 @@ static void sa_pump(void) {
                 unsigned char one = sa_byte(g_sa.sent);
                 if (g_sa.w(g_sa.wc, (const char *)&one, 1) < 0) {
                     g_sa.failed = KL_HTTP_STREAM_ERROR;
-                    kl_async_cancel(&sa_srv, &g_sa.op);
+                    kl_async_cancel(&sa_srv, g_sa.tok);
                     return;
                 }
                 g_sa.sent += 1;
@@ -2497,7 +2506,7 @@ static void sa_pump(void) {
         }
         if (st != KL_HTTP_STREAM_ACCEPTED) {
             g_sa.failed = st;
-            kl_async_cancel(&sa_srv, &g_sa.op);      /* as an application would on a failed write */
+            kl_async_cancel(&sa_srv, g_sa.tok);      /* as an application would on a failed write */
             return;
         }
         g_sa.sent += n;
@@ -2511,7 +2520,7 @@ static void sa_pump(void) {
     }
     g_sa.ended = 1;
     kl_http_response_end_stream(g_sa.res);
-    kl_async_complete(&sa_srv, &g_sa.op);
+    kl_async_complete(&sa_srv, g_sa.tok);
 }
 static void sa_start(void *ud) { (void)ud; sa_pump(); }
 static void handle_sa(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
@@ -2530,7 +2539,7 @@ static void handle_sa(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
     (void)kl_http_response_stream_on_writable(res, sa_on_writable, NULL);
     g_sa.op.on_resume = sa_resume;
     g_sa.op.on_cancel = sa_cancel;
-    if (kl_async_suspend(&sa_srv, c, &g_sa.op) < 0) return;
+    if (kl_async_suspend(&sa_srv, c, &g_sa.op, &g_sa.tok) < 0) return;
     (void)kl_timer_add(kl_http_server_event_ctx(&sa_srv), 0, sa_start, NULL);
 }
 
@@ -2683,6 +2692,7 @@ UTEST(completion_output, a_bounded_stream_whose_client_leaves_is_cancelled_witho
  * (process CPU stays far below the idle window's wall time). Then the stream ends normally. */
 typedef struct {
     KlAsyncOp op;
+    KlAsyncToken tok;      /* this suspension, from kl_async_suspend */
     KlHttpResponse *res;
     KlHttpConn *conn;
     volatile int writes_after_edge, ended, completed, cancelled;
@@ -2704,7 +2714,7 @@ static void id_finish(void *ud) {
     if (g_id.cancelled) return;
     g_id.ended = 1;
     kl_http_response_end_stream(g_id.res);
-    kl_async_complete(&id_srv, &g_id.op);
+    kl_async_complete(&id_srv, g_id.tok);
 }
 static void id_on_writable(void *ud) {
     (void)ud;
@@ -2718,7 +2728,7 @@ static void id_fill(void *ud) {
     for (int i = 0; i < 64; i++) {
         KlHttpStreamStatus st = kl_http_response_stream_try_write(g_id.res, chunk, sizeof chunk);
         if (st == KL_HTTP_STREAM_WOULD_BLOCK) { T_INC(g_id_wb); return; }
-        if (st != KL_HTTP_STREAM_ACCEPTED) { kl_async_cancel(&id_srv, &g_id.op); return; }
+        if (st != KL_HTTP_STREAM_ACCEPTED) { kl_async_cancel(&id_srv, g_id.tok); return; }
         if (T_LOAD(g_id_edges)) g_id.writes_after_edge++;
     }
 }
@@ -2741,7 +2751,7 @@ static void handle_idle_after_edge(KlHttpRequest *req, KlHttpResponse *res, void
     else (void)kl_timer_add(kl_http_server_event_ctx(&id_srv), 1500, id_finish, NULL);
     g_id.op.on_resume = id_resume;
     g_id.op.on_cancel = id_cancel;
-    if (kl_async_suspend(&id_srv, c, &g_id.op) < 0) return;
+    if (kl_async_suspend(&id_srv, c, &g_id.op, &g_id.tok) < 0) return;
     (void)kl_timer_add(kl_http_server_event_ctx(&id_srv), 0, id_fill, NULL);
 }
 
@@ -2843,6 +2853,7 @@ enum { LA_LATE, LA_REPLACE, LA_CANCEL, LA_COMPLETE, LA_REARM, LA_SPIN };
 #define LA_PROMPT_MS    500      /* half the server loop's 1 s poll timeout */
 typedef struct {
     KlAsyncOp op;
+    KlAsyncToken tok;      /* this suspension, from kl_async_suspend */
     KlHttpResponse *res;
     int mode;
     size_t sent, total;
@@ -2898,7 +2909,7 @@ static void la_cancel(KlAsyncOp *op, void *ud) {
 static void la_finish(void) {
     g_la.ended = 1;
     kl_http_response_end_stream(g_la.res);
-    kl_async_complete(&la_srv, &g_la.op);
+    kl_async_complete(&la_srv, g_la.tok);
 }
 /* T1: install the callback (in REPLACE, the one to be replaced). */
 static void la_install(void *ud) {
@@ -2921,7 +2932,7 @@ static void la_act(void *ud) {
     if (g_la.mode == LA_REPLACE)
         (void)kl_http_response_stream_on_writable(g_la.res, la_fn_b, NULL);
     else if (g_la.mode == LA_CANCEL)
-        kl_async_cancel(&la_srv, &g_la.op);
+        kl_async_cancel(&la_srv, g_la.tok);
     else if (g_la.mode == LA_COMPLETE)
         la_finish();
 }
@@ -2962,7 +2973,7 @@ static void la_pump(void) {
         }
         if (st != KL_HTTP_STREAM_ACCEPTED) {
             g_la.failed = (int)st;
-            kl_async_cancel(&la_srv, &g_la.op);
+            kl_async_cancel(&la_srv, g_la.tok);
             return;
         }
         g_la.sent += n;
@@ -2983,7 +2994,7 @@ static void handle_la(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
     if (kl_http_response_begin_stream(res, 200, &w, &wc) < 0) return;
     g_la.op.on_resume = la_resume;
     g_la.op.on_cancel = la_cancel;
-    if (kl_async_suspend(&la_srv, c, &g_la.op) < 0) return;
+    if (kl_async_suspend(&la_srv, c, &g_la.op, &g_la.tok) < 0) return;
     (void)kl_timer_add(la_ctx(), 0, la_start, NULL);
 }
 

@@ -34,6 +34,7 @@
 
 typedef struct {
     KlAsyncOp op;
+    KlAsyncToken tok;      /* this suspension, from kl_async_suspend */
     KlHttpServer *server;
     KlWakeup wakeup;       /* .rd watched by the loop, .wr signalled by the thread */
     int delay_ms;
@@ -75,7 +76,7 @@ static void delay_watcher(KlSocketHandle fd, KlEventMask ready, void *user_data)
     kl_watcher_del(kl_http_server_event_ctx(ctx->server), ctx->wakeup.rd);
 
     /* Resume connection (must be on event loop thread, we are) */
-    kl_async_complete(ctx->server, &ctx->op);
+    kl_async_complete(ctx->server, ctx->tok);
 }
 
 /* Worker thread: sleep then signal the event loop */
@@ -137,7 +138,7 @@ static void handle_delay(KlHttpRequest *req, KlHttpResponse *res, void *user_dat
     }
 
     /* Suspend connection */
-    kl_async_suspend(srv, conn, &ctx->op);
+    kl_async_suspend(srv, conn, &ctx->op, &ctx->tok);
 
     /* Spawn detached thread to do the "work" */
     pthread_t th;
@@ -150,7 +151,7 @@ static void handle_delay(KlHttpRequest *req, KlHttpResponse *res, void *user_dat
         kl_watcher_del(kl_http_server_event_ctx(srv), ctx->wakeup.rd);
         kl_http_response_json(kl_http_conn_response(conn),500,
                          "{\"error\":\"thread create failed\"}", 32);
-        kl_async_complete(srv, &ctx->op);
+        kl_async_complete(srv, ctx->tok);
         return;
     }
     pthread_attr_destroy(&attr);

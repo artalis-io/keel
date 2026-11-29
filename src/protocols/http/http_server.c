@@ -320,7 +320,26 @@ static int server_start_failed(KlHttpServer *s) {
     return -1;
 }
 
+static int server_run(KlHttpServer *s);
+
+/* KEEL_DEBUG: record the run loop's thread while the run is in progress, for the loop-thread check
+ * in kl_async_complete / kl_async_cancel (async.c). A release build compiles this to the plain run. */
 int kl_http_server_run(KlHttpServer *s) {
+#ifdef KEEL_DEBUG
+    const int bind = s && !s->run_started;   /* a refused second run must not unbind the first */
+    if (bind) {
+        s->loop_thread_tag = kl_plat_thread_tag();
+        kl_atomic_store_int(&s->loop_thread_bound, 1);
+    }
+    const int rc = server_run(s);
+    if (bind) kl_atomic_store_int(&s->loop_thread_bound, 0);
+    return rc;
+#else
+    return server_run(s);
+#endif
+}
+
+static int server_run(KlHttpServer *s) {
     KlAllocator *alloc = &s->alloc_storage;
     (void)alloc;   /* the readiness accept path now configures conns via the listener adapter */
 

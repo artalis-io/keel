@@ -15,6 +15,7 @@
  * has to be revisited, which is why it is written down here.
  */
 #include "platform_thread.h"
+#include "platform.h"   /* kl_plat_thread_tag */
 
 #include <stdlib.h>
 
@@ -68,3 +69,6 @@ void kl_plat_cond_wait(KlPlatCond *c, KlPlatMutex *m) {
      * on every return path, failure included, which is what keeps the caller's loop correct. */
     (void)SleepConditionVariableSRW(&c->c, &m->l, INFINITE, 0);
 }
+
+/* platform.h: the calling thread's identity (unique among live threads). */
+uint64_t kl_plat_thread_tag(void) { return (uint64_t)GetCurrentThreadId(); }

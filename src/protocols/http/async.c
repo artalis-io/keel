@@ -21,6 +21,28 @@
 #include "completion_http.h" /* kl_http_comp_resume: completion resume */
 #include "http_response_internal.h" /* kl_http_response_stream_progress: the writable edge */
 
+/* ── Loop-thread check (KEEL_DEBUG builds only) ────────────────────────
+ * kl_async_complete / kl_async_cancel mutate loop-owned state with no lock. While the server's run
+ * loop is running, a debug build asserts that they are called on its thread. A release build (no
+ * KEEL_DEBUG) compiles this to nothing. Outside a run (before it, after it returns, or a server
+ * driven by hand) there is no loop thread to compare with, and nothing is checked. */
+#ifdef KEEL_DEBUG
+#include <assert.h>
+#include "platform.h"     /* kl_plat_thread_tag */
+#include "kl_atomic.h"
+static void async_assert_loop_thread(const KlHttpServer *s) {
+    if (kl_atomic_load_int(&s->loop_thread_bound))
+        assert(kl_plat_thread_tag() == s->loop_thread_tag &&
+               "kl_async_complete/kl_async_cancel called off the server's loop thread");
+}
+#define ASYNC_ASSERT_LOOP_THREAD(s) async_assert_loop_thread(s)
+#else
+#define ASYNC_ASSERT_LOOP_THREAD(s) ((void)0)
+#endif
+
+static KlHttpConn *async_retire(KlHttpServer *s, KlHttpConn *conn, KlAsyncOp *op);
+static int async_cancel_close(KlHttpServer *s, KlHttpConn *conn);
+
 /* ── Client hang-up while suspended ────────────────────────────────────
  * HTTP decides what abandonment means; the event layer only reports it. While a connection is
  * suspended its fd is out of the loop for data, but on a loop with KL_EVENT_CAP_HANGUP a
@@ -57,17 +79,29 @@ static void async_hup_sweep_arm(KlHttpServer *s) {
     s->hup_sweep_armed = 1;
 }
 
+/* http_internal.h: how a suspension is observed for a hang-up. The rule, in one place: nothing under
+ * OFF; a hang-up watch where the loop reports one; else the peek sweep where the sockets can be
+ * peeked; else nothing. */
+KlHupObservation kl_async_hup_observation(int mode, int cap_hangup, int can_peek) {
+    if (mode == KL_HTTP_SUSPEND_HANGUP_OFF) return KL_HUP_OBS_NONE;
+    if (cap_hangup) return KL_HUP_OBS_WATCH;
+    return can_peek ? KL_HUP_OBS_SWEEP : KL_HUP_OBS_NONE;
+}
+
 static void async_watch_hangup(KlHttpServer *s, KlHttpConn *conn) {
     conn->hup_state = KL_HUP_NONE;
     conn->hup_server = s;
-    if (s->config.suspended_hangup == KL_HTTP_SUSPEND_HANGUP_OFF)
-        return;
-    if ((kl_event_caps(&s->ev.loop) & KL_EVENT_CAP_HANGUP) &&
-        kl_watcher_add(&s->ev, conn->stream.fd, KL_EVENT_HANGUP, async_on_hangup, conn) == 0) {
-        conn->hup_state = KL_HUP_WATCHED;
-        return;
+    const int mode = (int)s->config.suspended_hangup;
+    KlHupObservation obs = kl_async_hup_observation(
+        mode, (kl_event_caps(&s->ev.loop) & KL_EVENT_CAP_HANGUP) != 0, async_hup_can_peek(s));
+    if (obs == KL_HUP_OBS_WATCH) {
+        if (kl_watcher_add(&s->ev, conn->stream.fd, KL_EVENT_HANGUP, async_on_hangup, conn) == 0) {
+            conn->hup_state = KL_HUP_WATCHED;
+            return;
+        }
+        obs = kl_async_hup_observation(mode, 0, async_hup_can_peek(s));   /* no watch: the sweep */
     }
-    if (!async_hup_can_peek(s))
+    if (obs != KL_HUP_OBS_SWEEP)
         return;
     conn->hup_state = KL_HUP_SWEPT;
     s->hup_sweep_conns++;
@@ -101,35 +135,51 @@ static int async_hup_probe(const KlHttpServer *s, const KlHttpConn *conn) {
     return 0;
 }
 
-static void async_hup_sweep(void *user_data) {
-    KlHttpServer *s = user_data;
+/* http_internal.h: what one sweep probe means. A FIN is kept under RESET_ONLY (the op runs on, the
+ * connection leaves the sweep) and cancels otherwise; a reset always cancels; anything else (bytes
+ * queued ahead of a FIN, would-block, an unclassified error) is indeterminate: nothing changes. */
+KlHupAction kl_async_hup_on_probe(int mode, int probe) {
+    if (probe == 1) return mode == KL_HTTP_SUSPEND_HANGUP_RESET_ONLY ? KL_HUP_ACT_KEEP : KL_HUP_ACT_CANCEL;
+    if (probe == 2) return KL_HUP_ACT_CANCEL;
+    return KL_HUP_ACT_NONE;
+}
+
+/* http_internal.h: the sweep timer's body (static before; a test drives it directly). */
+void kl_async_hup_sweep_run(KlHttpServer *s) {
     s->hup_sweep_armed = 0;
     /* First pass, no list changes: probe every swept connection once. */
     for (KlAsyncOp *op = s->async_ops; op; op = op->next) {
         KlHttpConn *c = op->conn;
         if (!c || c->async_op != op || c->hup_state != KL_HUP_SWEPT) continue;
-        int r = async_hup_probe(s, c);
-        if (r == 1 && s->config.suspended_hangup == KL_HTTP_SUSPEND_HANGUP_RESET_ONLY) {
+        switch (kl_async_hup_on_probe((int)s->config.suspended_hangup, async_hup_probe(s, c))) {
+        case KL_HUP_ACT_KEEP:
             async_unwatch_hangup(s, c);     /* leaves the sweep; the op runs on */
             c->hup_state = KL_HUP_FIN_KEPT;
-        } else if (r != 0) {
+            break;
+        case KL_HUP_ACT_CANCEL:
             c->hup_state = KL_HUP_SWEEP_HIT;
+            break;
+        case KL_HUP_ACT_NONE:
+        case KL_HUP_ACT_STREAM:
+            break;
         }
     }
     /* Second pass: cancel the hits. on_cancel is user code and may change the list, so restart from the
      * head after each cancel; each one retires its op, so this terminates. */
     for (;;) {
-        KlAsyncOp *hit = NULL;
+        KlHttpConn *hit = NULL;
         for (KlAsyncOp *op = s->async_ops; op; op = op->next)
             if (op->conn && op->conn->async_op == op && op->conn->hup_state == KL_HUP_SWEEP_HIT) {
-                hit = op;
+                hit = op->conn;
                 break;
             }
         if (!hit) break;
-        kl_async_cancel(s, hit);
+        (void)async_cancel_close(s, hit);
     }
     async_hup_sweep_arm(s);   /* again only if a swept connection remains */
 }
+
+static void async_hup_sweep(void *user_data) { kl_async_hup_sweep_run(user_data); }
 
 static void async_on_hangup(KlSocketHandle fd, KlEventMask ready, void *user_data);
 
@@ -167,21 +217,24 @@ static int async_stream_pending(const KlHttpConn *conn) {
 /* Writable while suspended with stream output waiting: flush it. kl_drain_flush fires on_drain when the
  * drain empties; that is user code, and may write more, end the stream, complete or cancel the op. */
 static void async_stream_progress(KlHttpServer *s, KlHttpConn *conn) {
-    KlAsyncOp *op = conn->async_op;
-    if (!op || conn->state != KL_HTTP_CONN_SUSPENDED) return;
+    if (!conn->async_op || conn->state != KL_HTTP_CONN_SUSPENDED) return;
+    const uint64_t gen = conn->async_gen;   /* this suspension; callbacks below may end it */
+#define ASYNC_SAME_SUSPENSION() (conn->async_op && conn->async_gen == gen && \
+                                 conn->state == KL_HTTP_CONN_SUSPENDED)
     int r = kl_drain_flush(&conn->res.drain);
-    if (conn->async_op != op || conn->state != KL_HTTP_CONN_SUSPENDED)
+    if (!ASYNC_SAME_SUSPENSION())
         return;                                 /* on_drain completed or cancelled the op */
     if (r < 0) {
-        kl_async_cancel(s, op);                 /* the send failed: the client is gone */
+        (void)async_cancel_close(s, conn);      /* the send failed: the client is gone */
         return;
     }
     /* Output moved: a producer refused with WOULD_BLOCK may write again (bounded streaming). */
     if (conn->res.stream_writable_armed) {
         kl_http_response_stream_progress(&conn->res);
-        if (conn->async_op != op || conn->state != KL_HTTP_CONN_SUSPENDED)
+        if (!ASYNC_SAME_SUSPENSION())
             return;                             /* the callback completed or cancelled the op */
     }
+#undef ASYNC_SAME_SUSPENSION
     if (!async_stream_pending(conn) &&
         !(conn->res.stream_writable_armed && conn->res.stream_writable_fn))
         async_stream_watch_write(s, conn, 0);
@@ -204,32 +257,45 @@ void kl_async_sync_stream_interest(KlHttpServer *s) {
     }
 }
 
+/* http_internal.h: what one report on a suspended connection's watcher means. The rule, in one place:
+ *   - WRITE while the stream's write watch is armed: move the stream's output, whatever else the report
+ *     carries and whatever the policy (a dead client then fails the send, which cancels);
+ *   - neither HANGUP nor READ: nothing (the watch stays);
+ *   - otherwise a hang-up. A READ report (a hang-up registration has no READ interest, so only a
+ *     backend's legacy HUP/ERR mapping produces one) or one carrying ERROR is a failure and cancels;
+ *     an orderly FIN is kept under RESET_ONLY and cancels otherwise. Under OFF no hang-up interest is
+ *     registered: a hang-up can arrive only on the stream's write watch, where it means the stream can
+ *     no longer be delivered, and it cancels. */
+KlHupAction kl_async_hup_on_report(int mode, int write_watched, KlEventMask ready) {
+    if (write_watched && (ready & KL_EVENT_WRITE)) return KL_HUP_ACT_STREAM;
+    if (!(ready & (KL_EVENT_HANGUP | KL_EVENT_READ))) return KL_HUP_ACT_NONE;
+    const int failure = !(ready & KL_EVENT_HANGUP) || (ready & KL_EVENT_ERROR);
+    if (!failure && mode == KL_HTTP_SUSPEND_HANGUP_RESET_ONLY) return KL_HUP_ACT_KEEP;
+    return KL_HUP_ACT_CANCEL;
+}
+
 /* The client hung up (or the connection failed) while suspended. Runs from the loop's I/O
  * processing, outside any frame driving the connection. */
 static void async_on_hangup(KlSocketHandle fd, KlEventMask ready, void *user_data) {
     KlHttpConn *conn = user_data;
     KlHttpServer *s = conn->hup_server;
     (void)fd;
-    if (conn->stream_write_watched && (ready & KL_EVENT_WRITE)) {
+    const KlHupAction act = kl_async_hup_on_report((int)s->config.suspended_hangup,
+                                                   conn->stream_write_watched, ready);
+    if (act == KL_HUP_ACT_STREAM) {
         async_stream_progress(s, conn);   /* writable: move the suspended stream's output */
         return;
     }
-    if (!(ready & (KL_EVENT_HANGUP | KL_EVENT_READ)))
+    if (act == KL_HUP_ACT_NONE)
         return;
-    /* A hang-up registration has no READ interest, so a READ report can only be a backend's legacy
-     * mapping of HUP/ERR (an error that did not also shut the receive side): a failure. */
-    if (!(ready & KL_EVENT_HANGUP))
-        ready = (KlEventMask)(KL_EVENT_HANGUP | KL_EVENT_ERROR);
     /* First report: stop watching, whatever follows. The watcher carries the write watch too, and a
      * connection on the sweep (a write watch with no hang-up registration) leaves the sweep here, so
      * its count stays right. The next tick's kl_async_sync_stream_interest re-arms the write watch
      * while output waits. */
     async_unwatch_hangup(s, conn);
-    KlAsyncOp *op = conn->async_op;
-    if (!op || conn->state != KL_HTTP_CONN_SUSPENDED)
+    if (!conn->async_op || conn->state != KL_HTTP_CONN_SUSPENDED)
         return;
-    if (!(ready & KL_EVENT_ERROR) &&
-        s->config.suspended_hangup == KL_HTTP_SUSPEND_HANGUP_RESET_ONLY) {
+    if (act == KL_HUP_ACT_KEEP) {
         /* An orderly FIN, which may be a half-close: the op runs on and its response is delivered.
          * No hang-up is watched after it: a reset after this FIN ends the op only while stream
          * output waits (the write watch, re-armed next tick, sees it); otherwise it is bounded by
@@ -237,35 +303,80 @@ static void async_on_hangup(KlSocketHandle fd, KlEventMask ready, void *user_dat
         conn->hup_state = KL_HUP_FIN_KEPT;
         return;
     }
-    kl_async_cancel(s, op);   /* on_cancel once, the connection closed, nothing written */
+    (void)async_cancel_close(s, conn); /* on_cancel once, the connection closed, nothing written */
+}
+
+/* ── Suspension identity ────────────────────────────────────────────────
+ * A suspension is named by (server, connection slot, generation). The generation lives in the
+ * KEEL-owned connection (conn->async_gen, valid while conn->async_op is set) and in the op
+ * (op->_gen, nonzero exactly while the op is pending), so a token is checked without reading the
+ * caller's op: a stale token is rejected even when its op storage is gone. */
+
+/* The connection a token names, if that suspension is still pending; NULL otherwise. Reads only the
+ * server and its pool (a freed pool has conns NULL and capacity 0). */
+static KlHttpConn *async_lookup(const KlHttpServer *s, KlAsyncToken t) {
+    if (!s || t.server != s || t.gen == 0 || !s->pool.conns || s->pool.capacity <= 0 ||
+        t.slot >= (uint32_t)s->pool.capacity)
+        return NULL;
+    KlHttpConn *c = &s->pool.conns[t.slot];
+    if (!c->async_op || c->async_gen != t.gen) return NULL;
+    return c;
+}
+
+/* The connection is pending in exactly this suspension (both records agree). */
+static int async_pending_on(const KlHttpConn *conn, const KlAsyncOp *op) {
+    return conn && op && conn->async_op == op && op->_gen != 0 && op->_gen == conn->async_gen;
 }
 
 /* ── Deadline sweep ─────────────────────────────────────────────────── */
 
-/* on_deadline is a trigger that usually completes or cancels its own op, and may complete, cancel or
- * free any other (an op's on_cancel commonly frees its context). The scan keeps its place in
- * s->deadline_sweep_next rather than in a local: async_retire advances that cursor past an op it
- * unlinks, before the op's on_cancel can free it, so the scan never follows a freed pointer. As
- * before, ops are visited in list order, each at most once per sweep: an op suspended during the
- * sweep (added at the head) or a deadline set again from a callback waits for the next tick. */
+/* on_deadline is a trigger. It may complete or cancel its own suspension, or set a new deadline to
+ * keep waiting; it may also complete, cancel or free any other op, release op storage once its own
+ * suspension has ended, and start other suspensions. If, when it returns, the same suspension is
+ * still pending (same generation on the same connection) with no new deadline set, it is cancelled:
+ * a deadline always ends its suspension. Nothing reads the op after the callback unless that check
+ * shows its suspension still pending, which by the storage contract keeps it valid.
+ *
+ * The scan keeps its place in s->deadline_sweep_next rather than in a local: async_retire advances
+ * that cursor past an op it unlinks, before the op's on_cancel can free it, so the scan never follows
+ * a freed pointer. Ops are visited in list order, each at most once per sweep: an op suspended during
+ * the sweep (added at the head) or a deadline set again from a callback waits for the next tick. */
 void kl_async_sweep_deadlines(KlHttpServer *s, uint64_t now) {
     s->deadline_sweep_next = s->async_ops;
     while (s->deadline_sweep_next) {
         KlAsyncOp *op = s->deadline_sweep_next;
         s->deadline_sweep_next = op->next;
-        if (op->_terminal || op->deadline_ms == 0 || now < op->deadline_ms)
+        KlHttpConn *conn = op->conn;
+        if (!async_pending_on(conn, op) || op->deadline_ms == 0 || now < op->deadline_ms)
             continue;
-        op->deadline_ms = 0;   /* fire on_deadline at most once */
-        if (op->on_deadline)
-            op->on_deadline(op, op->user_data);   /* may retire or free any op; the cursor follows */
+        const uint64_t gen = op->_gen;
+        KlAsyncFn fn = op->on_deadline;
+        void *ud = op->user_data;
+        op->deadline_ms = 0;   /* fire on_deadline at most once per deadline */
+        if (fn)
+            fn(op, ud);   /* may retire or free any op; the cursor follows */
+        /* From here only the KEEL-owned connection decides. */
+        if (!conn->async_op || conn->async_gen != gen)
+            continue;                              /* resolved (and maybe suspended again) */
+        if (conn->async_op->deadline_ms != 0)
+            continue;                              /* a new deadline: still waiting */
+        (void)async_cancel_close(s, conn);         /* unresolved: cancel that suspension only */
     }
 }
 
 /* ── KlAsyncOp ─────────────────────────────────────────────────────── */
 
-int kl_async_suspend(KlHttpServer *s, KlHttpConn *conn, KlAsyncOp *op) {
+int kl_async_suspend(KlHttpServer *s, KlHttpConn *conn, KlAsyncOp *op, KlAsyncToken *token) {
+    /* Every refusal comes before any state changes. */
     if (!s || !conn || !op) return -1;
-    if (conn->state == KL_HTTP_CONN_SUSPENDED) return -1;
+    if (!s->pool.conns || s->pool.capacity <= 0 || conn->pool_slot >= (uint32_t)s->pool.capacity ||
+        &s->pool.conns[conn->pool_slot] != conn)
+        return -1;                                   /* not one of this server's connections */
+    if (conn->state == KL_HTTP_CONN_SUSPENDED || conn->async_op) return -1;
+    if (op->_gen != 0) return -1;                    /* still pending: on this or another conn */
+
+    uint64_t gen = ++s->async_gen_last;
+    if (gen == 0) gen = ++s->async_gen_last;         /* 0 names no suspension: skipped on wrap */
 
     /* Remove client FD from event loop */
     kl_event_del(&s->ev.loop, conn->stream.fd);
@@ -273,25 +384,31 @@ int kl_async_suspend(KlHttpServer *s, KlHttpConn *conn, KlAsyncOp *op) {
     /* Park the connection */
     conn->state = KL_HTTP_CONN_SUSPENDED;
     conn->async_op = op;
+    conn->async_gen = gen;
     conn->suspend_start_ms = kl_monotonic_ms();
     op->conn = conn;
-    op->_terminal = 0;         /* fresh suspension → pending (allows op reuse) */
+    op->_gen = gen;
 
     /* Add to server's active ops list */
     op->next = s->async_ops;
     s->async_ops = op;
 
     async_watch_hangup(s, conn);
+    if (token) {
+        token->server = s;
+        token->gen = gen;
+        token->slot = conn->pool_slot;
+    }
     return 0;
 }
 
-/* Idempotently retire an op: remove it from the active list, clear the
- * connection's back-pointer, and mark it terminal. Returns the connection it was
- * attached to on the first (pending→terminal) call, or NULL if the op was already
- * retired, the exactly-one-terminal guard shared by complete and cancel. */
-static KlHttpConn *async_retire(KlHttpServer *s, KlAsyncOp *op) {
-    if (op->_terminal) return NULL;
-    op->_terminal = 1;
+/* Retire the suspension pending on `conn` with `op`: remove the op from the active list, clear the
+ * connection's record, and mark the op not pending. Returns conn, or NULL (nothing changed) unless
+ * conn->async_op == op for the same generation: the one exactly-one-terminal guard, shared by
+ * complete and every cancel path. */
+static KlHttpConn *async_retire(KlHttpServer *s, KlHttpConn *conn, KlAsyncOp *op) {
+    if (!async_pending_on(conn, op)) return NULL;
+    op->_gen = 0;
 
     if (s->deadline_sweep_next == op)   /* a deadline sweep's next op: keep its place */
         s->deadline_sweep_next = op->next;
@@ -300,11 +417,8 @@ static KlHttpConn *async_retire(KlHttpServer *s, KlAsyncOp *op) {
         if (*pp == op) { *pp = op->next; break; }
         pp = &(*pp)->next;
     }
-    KlHttpConn *conn = op->conn;
-    if (conn && conn->async_op == op) {
-        conn->async_op = NULL;
-        async_unwatch_hangup(s, conn);   /* before anything re-registers or closes the fd */
-    }
+    conn->async_op = NULL;
+    async_unwatch_hangup(s, conn);   /* before anything re-registers or closes the fd */
     return conn;
 }
 
@@ -331,13 +445,16 @@ static void async_release(KlHttpServer *s, KlHttpConn *conn) {
     kl_http_server_conn_release(s, conn);
 }
 
-void kl_async_complete(KlHttpServer *s, KlAsyncOp *op) {
-    if (!s || !op) return;
+int kl_async_complete(KlHttpServer *s, KlAsyncToken token) {
+    if (!s) return -1;
+    ASYNC_ASSERT_LOOP_THREAD(s);
 
-    /* Exactly-one-terminal: a second complete (or a complete racing a cancel)
-     * is a no-op: no double on_resume, no double release. */
-    KlHttpConn *conn = async_retire(s, op);
-    if (!conn) return;
+    /* Exactly one terminal per suspension: a stale, foreign, duplicate or post-cancel token names
+     * no pending suspension and is rejected here, without reading any op. */
+    KlHttpConn *conn = async_lookup(s, token);
+    if (!conn) return -1;
+    KlAsyncOp *op = conn->async_op;
+    if (!async_retire(s, conn, op)) return -1;
 
     /* The absolute body deadline measures the client's upload, not the server's own work: move its
      * start past the time spent suspended, so a resume that awaits the body is not 408'd for it. */
@@ -351,16 +468,18 @@ void kl_async_complete(KlHttpServer *s, KlAsyncOp *op) {
     conn->state = KL_HTTP_CONN_PROCESSING;
 
     /* Call the resume callback. It is a frame driving this connection: an op it starts and ends
-     * at once (a cancel because the work could not be started) is left to this function. */
-    if (op->on_resume) {
+     * at once (a cancel because the work could not be started) is left to this function. It may
+     * free or reuse the op: nothing below reads it. */
+    KlAsyncFn on_resume = op->on_resume;
+    if (on_resume) {
         conn->dispatch_depth++;
-        op->on_resume(op, op->user_data);
+        on_resume(op, op->user_data);
         conn->dispatch_depth--;
     }
 
     /* If the handler suspended again, a new op is active, nothing to do */
     if (conn->state == KL_HTTP_CONN_SUSPENDED)
-        return;
+        return 0;
 
     /* Default the post-resume state the same way conn_process() defaults it after a
      * synchronous handler returns: a resume that only built the response (the common
@@ -389,7 +508,7 @@ void kl_async_complete(KlHttpServer *s, KlAsyncOp *op) {
         if (conn->state != KL_HTTP_CONN_CLOSED &&
             !(kl_event_caps(&s->ev.loop) & KL_EVENT_CAP_COMPLETION))
             (void)kl_event_add(&s->ev.loop, conn->stream.fd, KL_EVENT_READ, &conn->stream);
-        return;
+        return 0;
     }
 
     /* On a completion loop, drive the completion send path instead of re-arming the fd;
@@ -399,7 +518,7 @@ void kl_async_complete(KlHttpServer *s, KlAsyncOp *op) {
      * async.c stays free of completion internals. */
     if (kl_event_caps(&s->ev.loop) & KL_EVENT_CAP_COMPLETION) {
         kl_http_comp_resume(s, conn);
-        return;
+        return 0;
     }
 
     /* Handler completed: re-register FD and drive state machine */
@@ -471,35 +590,63 @@ void kl_async_complete(KlHttpServer *s, KlAsyncOp *op) {
         async_release(s, conn);
         break;
     }
+    return 0;
 }
 
-/* Retire the op and fire on_cancel. The connection it was attached to (still SUSPENDED unless
- * on_cancel suspended it again), or NULL if the op was already retired. on_cancel may free the op:
- * nothing reads it afterwards. */
-static KlHttpConn *async_cancel_op(KlHttpServer *s, KlAsyncOp *op) {
-    /* Exactly-one-terminal: a cancel racing a completion (or a double cancel) is
-     * a no-op: on_cancel fires at most once, and never after on_resume. */
-    KlHttpConn *conn = async_retire(s, op);
-    if (!conn) return NULL;
-    if (op->on_cancel)
-        op->on_cancel(op, op->user_data);
+/* Retire the suspension pending on `conn` and fire on_cancel. The connection (still SUSPENDED unless
+ * on_cancel suspended it again), or NULL if nothing was pending. on_cancel may free the op: nothing
+ * reads it afterwards. */
+static KlHttpConn *async_cancel_conn(KlHttpServer *s, KlHttpConn *conn) {
+    KlAsyncOp *op = conn ? conn->async_op : NULL;
+    if (!async_retire(s, conn, op)) return NULL;
+    KlAsyncFn on_cancel = op->on_cancel;
+    if (on_cancel)
+        on_cancel(op, op->user_data);
     return conn;
 }
 
-void kl_async_cancel_detached(KlHttpServer *s, KlAsyncOp *op) {
-    if (!s || !op) return;
-    (void)async_cancel_op(s, op);
-}
-
-void kl_async_cancel(KlHttpServer *s, KlAsyncOp *op) {
-    if (!s || !op) return;
-    KlHttpConn *conn = async_cancel_op(s, op);
-    /* The connection was waiting on the op and nothing else will end it: it is out of the
-     * readiness loop, has nothing posted on a completion loop, and the sweep exempts a suspended
-     * connection. Close it. Inside a frame already driving the connection (the handler, on_data,
-     * a resume), that frame closes it when it returns, so it is released once. */
-    if (!conn || conn->state != KL_HTTP_CONN_SUSPENDED) return;
+/* Cancel and close: the connection was waiting on the op and nothing else will end it (it is out of
+ * the readiness loop, has nothing posted on a completion loop, and the sweep exempts a suspended
+ * connection). Inside a frame already driving the connection (the handler, on_data, a resume), that
+ * frame closes it when it returns, so it is released once. */
+static int async_cancel_close(KlHttpServer *s, KlHttpConn *conn) {
+    conn = async_cancel_conn(s, conn);
+    if (!conn) return -1;                      /* nothing was pending */
+    if (conn->state != KL_HTTP_CONN_SUSPENDED) return 0;
     conn->state = KL_HTTP_CONN_CLOSED;
     if (conn->dispatch_depth == 0)
         kl_http_server_conn_release(s, conn);
+    return 0;
+}
+
+void kl_async_cancel_detached(KlHttpServer *s, KlHttpConn *conn) {
+    if (!s || !conn) return;
+    (void)async_cancel_conn(s, conn);
+}
+
+void kl_async_cancel_all(KlHttpServer *s) {
+    while (s->async_ops) {
+        KlAsyncOp *op = s->async_ops;
+        if (async_pending_on(op->conn, op)) {
+            (void)async_cancel_conn(s, op->conn);
+        } else {   /* cannot happen (every listed op is pending); unlink so the loop ends */
+            s->async_ops = op->next;
+            op->_gen = 0;
+        }
+    }
+}
+
+int kl_async_cancel(KlHttpServer *s, KlAsyncToken token) {
+    if (!s) return -1;
+    ASYNC_ASSERT_LOOP_THREAD(s);
+    return async_cancel_close(s, async_lookup(s, token));
+}
+
+KlHttpConn *kl_async_conn(const KlHttpServer *s, KlAsyncToken token) {
+    return async_lookup(s, token);
+}
+
+int kl_async_suspended(const KlHttpServer *s, const KlHttpConn *conn) {
+    return s && conn && conn->async_op && conn->state == KL_HTTP_CONN_SUSPENDED &&
+           async_pending_on(conn, conn->async_op);
 }

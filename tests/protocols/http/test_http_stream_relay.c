@@ -164,6 +164,7 @@ static KlAllocator g_rl_alloc = { ca_malloc, ca_realloc, ca_free, &g_ca };
 /* ── Upstream: a bounded producer ─────────────────────────────────────────────────────────────── */
 typedef struct {
     KlAsyncOp op;
+    KlAsyncToken tok;      /* this suspension, from kl_async_suspend */
     KlHttpResponse *res;
     /* Written by the upstream server's thread, read by the test thread: atomic. */
     _Atomic size_t sent;
@@ -180,14 +181,14 @@ static void up_pump(void) {
         for (size_t i = 0; i < n; i++) chunk[i] = rl_byte(g_up.sent + i);
         KlHttpStreamStatus st = kl_http_response_stream_try_write(g_up.res, chunk, n);
         if (st == KL_HTTP_STREAM_WOULD_BLOCK) { g_up.would_blocks++; return; }
-        if (st != KL_HTTP_STREAM_ACCEPTED) { kl_async_cancel(&up_srv, &g_up.op); return; }
+        if (st != KL_HTTP_STREAM_ACCEPTED) { kl_async_cancel(&up_srv, g_up.tok); return; }
         g_up.sent += n;
         size_t p = kl_http_response_stream_pending(g_up.res);
         if (p > g_up.max_pending) g_up.max_pending = p;
     }
     g_up.ended = 1;
     kl_http_response_end_stream(g_up.res);
-    kl_async_complete(&up_srv, &g_up.op);
+    kl_async_complete(&up_srv, g_up.tok);
 }
 static void up_on_writable(void *ud) { (void)ud; if (!g_up.ended && !g_up.cancelled) up_pump(); }
 static void up_resume(KlAsyncOp *op, void *ud) { (void)op; (void)ud; }
@@ -204,13 +205,14 @@ static void handle_up(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
     (void)kl_http_response_stream_on_writable(res, up_on_writable, NULL);
     g_up.op.on_resume = up_resume;
     g_up.op.on_cancel = up_cancel;
-    if (kl_async_suspend(&up_srv, c, &g_up.op) < 0) return;
+    if (kl_async_suspend(&up_srv, c, &g_up.op, &g_up.tok) < 0) return;
     (void)kl_timer_add(kl_http_server_event_ctx(&up_srv), 0, up_start, NULL);
 }
 
 /* ── The relay: a suspended handler whose Keel client streams the upstream body ───────────────── */
 typedef struct {
     KlAsyncOp op;
+    KlAsyncToken tok;      /* this suspension, from kl_async_suspend */
     KlHttpResponse *res;
     KlHttpClient *_Atomic cli;    /* atomic: the test thread checks it went away */
     unsigned char held[KL_HTTP_CLIENT_RECV_BUF_SIZE];   /* the fragment refused downstream */
@@ -239,7 +241,7 @@ static void rl_finish(void) {
     if (g_rl.finished) return;
     g_rl.finished = 1;
     kl_http_response_end_stream(g_rl.res);
-    kl_async_complete(&rl_srv, &g_rl.op);
+    kl_async_complete(&rl_srv, g_rl.tok);
 }
 static void rl_drop_client(void) {
     if (!g_rl.cli) return;
@@ -275,7 +277,7 @@ static void rl_on_writable(void *ud) {
     if (st != KL_HTTP_STREAM_ACCEPTED) {
         g_rl.failed = st;
         rl_drop_client();
-        kl_async_cancel(&rl_srv, &g_rl.op);
+        kl_async_cancel(&rl_srv, g_rl.tok);
         return;
     }
     g_rl.relayed += g_rl.held_len;
@@ -289,7 +291,7 @@ static void rl_on_done(KlHttpClient *cli, void *ud) {
     if (kl_http_client_error(cli)) g_rl.upstream_err = 1;
     kl_http_client_free(cli);
     g_rl.cli = NULL;
-    if (!g_rl.finished && !g_rl.cancelled) kl_async_cancel(&rl_srv, &g_rl.op);   /* upstream failed */
+    if (!g_rl.finished && !g_rl.cancelled) kl_async_cancel(&rl_srv, g_rl.tok);   /* upstream failed */
 }
 static void rl_resume(KlAsyncOp *op, void *ud) { (void)op; (void)ud; g_rl.completed++; }
 static void rl_cancel(KlAsyncOp *op, void *ud) {
@@ -310,7 +312,7 @@ static void handle_relay(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
     (void)kl_http_response_stream_on_writable(res, rl_on_writable, NULL);
     g_rl.op.on_resume = rl_resume;
     g_rl.op.on_cancel = rl_cancel;
-    if (kl_async_suspend(&rl_srv, c, &g_rl.op) < 0) return;
+    if (kl_async_suspend(&rl_srv, c, &g_rl.op, &g_rl.tok) < 0) return;
     static const KlHttpClientStreamCfg scfg = { .on_body = rl_on_body, .on_complete = rl_on_complete };
     static KlAllocator alloc;
     alloc = kl_allocator_default();
@@ -320,7 +322,7 @@ static void handle_relay(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
 #endif
     g_rl.cli = kl_http_client_start_s(kl_http_server_event_ctx(&rl_srv), &alloc, &ccfg, "GET",
                                       g_up_url, NULL, 0, NULL, 0, &scfg, rl_on_done, NULL);
-    if (!g_rl.cli) kl_async_cancel(&rl_srv, &g_rl.op);
+    if (!g_rl.cli) kl_async_cancel(&rl_srv, g_rl.tok);
 }
 
 /* ── The downstream client: de-chunks and checks every byte as it reads ───────────────────────── */

@@ -26,6 +26,7 @@
 
 typedef struct {
     KlAsyncOp op;
+    KlAsyncToken tok;      /* this suspension, from kl_async_suspend */
     KlHttpServer *server;
     KlThreadPool *pool;
     int work_ms;
@@ -47,10 +48,13 @@ static void done_fn(void *user_data) {
                      ctx->work_ms, ctx->result);
     if (n < 0) n = 0;
 
-    KlHttpConn *conn = ctx->op.conn;
-    kl_http_response_json(kl_http_conn_response(conn), 200, body, (size_t)n);
-
-    kl_async_complete(ctx->server, &ctx->op);
+    /* Only while this suspension is still pending: after a cancel the connection slot may
+     * already serve another client, and the token is then refused. */
+    KlHttpConn *conn = kl_async_conn(ctx->server, ctx->tok);
+    if (conn) {
+        kl_http_response_json(kl_http_conn_response(conn), 200, body, (size_t)n);
+        kl_async_complete(ctx->server, ctx->tok);
+    }
     free(ctx);
 }
 
@@ -94,7 +98,7 @@ static void handle_work(KlHttpRequest *req, KlHttpResponse *res, void *user_data
     ctx->op.on_resume = on_resume;
     ctx->op.on_cancel = on_cancel;
 
-    kl_async_suspend(app->server, conn, &ctx->op);
+    kl_async_suspend(app->server, conn, &ctx->op, &ctx->tok);
 
     KlWorkItem item = {
         .work_fn   = work_fn,
@@ -104,7 +108,7 @@ static void handle_work(KlHttpRequest *req, KlHttpResponse *res, void *user_data
     };
     if (kl_thread_pool_submit(app->pool, &item) < 0) {
         kl_http_response_error(res, 503, "Server busy");
-        kl_async_complete(app->server, &ctx->op);
+        kl_async_complete(app->server, ctx->tok);
         free(ctx);
     }
 }

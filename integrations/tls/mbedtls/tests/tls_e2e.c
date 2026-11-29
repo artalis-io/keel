@@ -1205,6 +1205,7 @@ static void test_client_pause_drains_tls_pending(KlAllocator *alloc, PemPair *se
 
 static KlHttpServer g_hup_srv;
 static KlAsyncOp g_hup_op;
+static KlAsyncToken g_hup_op_tok;
 static volatile int g_hup_parked, g_hup_cancels;
 static int g_hup_fail;
 #define HUP_CHECK(cond) do { if (!(cond)) { \
@@ -1216,7 +1217,7 @@ static void hup_park(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     (void)res; (void)ud;
     memset(&g_hup_op, 0, sizeof g_hup_op);
     g_hup_op.on_cancel = hup_cancel;
-    if (kl_async_suspend(&g_hup_srv, kl_http_request_conn(req), &g_hup_op) == 0) g_hup_parked++;
+    if (kl_async_suspend(&g_hup_srv, kl_http_request_conn(req), &g_hup_op, &g_hup_op_tok) == 0) g_hup_parked++;
 }
 static void *hup_srv_main(void *arg) { (void)arg; kl_http_server_run(&g_hup_srv); return NULL; }
 

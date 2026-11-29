@@ -213,7 +213,11 @@ struct KlHttpConn {
     size_t max_body_size;
     size_t stream_capacity;   /* KlHttpServerConfig.stream_capacity, copied to each response */
 
-    struct KlAsyncOp *async_op;
+    struct KlAsyncOp *async_op;   /* the pending suspension's op, NULL when not suspended */
+    /* The pending suspension's identity (KlAsyncToken.gen), meaningful only while async_op is set.
+     * KEEL-owned, so a token is checked against it without reading the caller's op. */
+    uint64_t async_gen;
+    uint32_t pool_slot;           /* this connection's index in its pool (KlAsyncToken.slot) */
     uint64_t suspend_start_ms;
     /* Hang-up observation while suspended (async.c): set by kl_async_suspend, cleared when the op is
      * retired. KL_HUP_NONE: nothing watched; KL_HUP_WATCHED: a KL_EVENT_HANGUP watcher is registered on

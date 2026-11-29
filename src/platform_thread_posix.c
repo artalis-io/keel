@@ -4,8 +4,10 @@
  * POSIX build is unchanged.
  */
 #include "platform_thread.h"
+#include "platform.h"   /* kl_plat_thread_tag */
 
 #include <stdlib.h>
+#include <string.h>
 
 /* pthread entry points return void*; the seam's do not, because no caller uses the value. This
  * trampoline carries the real function and argument. Heap-allocated because it must outlive
@@ -43,4 +45,14 @@ void kl_plat_cond_destroy(KlPlatCond *c)   { if (c) (void)pthread_cond_destroy(&
 
 void kl_plat_cond_wait(KlPlatCond *c, KlPlatMutex *m) {
     if (c && m) (void)pthread_cond_wait(&c->c, &m->m);
+}
+
+/* platform.h: the calling thread's identity as an integer. pthread_t is opaque; on every supported
+ * host it is an integer or a pointer no wider than 64 bits, copied as such (a wider one would be
+ * truncated, which only weakens a debug check). */
+uint64_t kl_plat_thread_tag(void) {
+    pthread_t t = pthread_self();
+    uint64_t v = 0;
+    memcpy(&v, &t, sizeof t < sizeof v ? sizeof t : sizeof v);
+    return v;
 }

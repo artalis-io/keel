@@ -23,98 +23,178 @@ typedef struct KlAsyncOp KlAsyncOp;
 typedef void (*KlAsyncFn)(KlAsyncOp *op, void *user_data);
 
 /**
- * @brief An in-flight async operation that suspends a connection.
+ * @brief The identity of one suspension: returned by kl_async_suspend(), passed to
+ * kl_async_complete() / kl_async_cancel().
+ *
+ * A small value type: copy it into whatever state the async work carries (a thread-pool job, a
+ * timer's context) when the work is started, and present that copy when the work finishes. The
+ * fields are KEEL's; do not build or change one. A zero-initialised token (KL_ASYNC_TOKEN_NONE)
+ * names no suspension and is always rejected.
+ *
+ * **Identity.** Every successful kl_async_suspend() issues a token that no earlier suspension on
+ * that server had, whatever op storage or connection it used: a per-server 64-bit generation,
+ * starting at 1 after kl_http_server_init(), increased by one per suspension, never 0. At one
+ * suspension per nanosecond it would take centuries to wrap; should it ever wrap, 0 is skipped.
+ * The token also names its server and connection slot, so a token presented to another server is
+ * rejected.
+ *
+ * **Validation never reads the op.** KEEL checks a token against state it owns (the connection
+ * slot), not against the caller's KlAsyncOp, so a stale token is rejected safely even after the op
+ * storage it was issued for has been freed or reused. It needs only the KlHttpServer storage: after
+ * kl_http_server_free() every token that server issued is rejected while that storage is alive and
+ * has not been initialised again.
+ */
+typedef struct KlAsyncToken {
+    const struct KlHttpServer *server;   /**< issuing server (internal) */
+    uint64_t gen;                        /**< suspension generation, 0 = none (internal) */
+    uint32_t slot;                       /**< connection slot (internal) */
+} KlAsyncToken;
+
+/** A token that names no suspension (C; in C++ a value-initialised KlAsyncToken{}). */
+#ifndef __cplusplus
+#define KL_ASYNC_TOKEN_NONE ((KlAsyncToken){ NULL, 0, 0 })
+#endif
+
+/**
+ * @brief The caller-owned description of an async operation that suspends a connection.
  *
  * Three separate callbacks because deadline semantics differ per operation:
  * - Sleep:  on_deadline = success (timer fired)
  * - HTTP:   on_deadline = error (timeout)
  * - Gather: on_deadline = cancel remaining sub-ops, return partial results
  *
- * **Exactly-one-terminal contract.** An op is *pending* from kl_async_suspend()
- * until exactly one terminal transition retires it:
+ * **Exactly-one-terminal contract.** A suspension is *pending* from kl_async_suspend() until
+ * exactly one terminal transition retires it:
  *   - resume:  kl_async_complete() (fires on_resume), or
- *   - cancel:  kl_async_cancel()   (fires on_cancel).
- * on_deadline is a *trigger*, not a terminal: the deadline callback must resolve
- * the op by calling kl_async_complete() (deadline-as-success, e.g. sleep) or
- * kl_async_cancel() (deadline-as-failure, e.g. HTTP timeout). It fires at most
- * once. All three entry points are idempotent (a second call on an
- * already-retired op is a no-op), so a cancel racing a completion (or a double
- * completion) can never double-fire a callback, double-release, or use-after-free.
+ *   - cancel:  kl_async_cancel(), a client hang-up, the connection dying, an unresolved deadline,
+ *              or kl_http_server_free() (fires on_cancel).
+ * A terminal call with a token whose suspension is no longer pending (already resumed or
+ * cancelled, a stale token from an earlier suspension of the same op, another server's token, a
+ * zero token) is rejected: it returns -1 and changes nothing.
+ *
+ * **Deadline.** When deadline_ms (absolute, kl_monotonic_ms(); 0 = none) passes, on_deadline fires
+ * once (NULL is allowed). It may complete or cancel the suspension with its token, or set a new
+ * deadline_ms to keep waiting. If on return the same suspension is still pending and no new deadline
+ * is set, KEEL cancels it (on_cancel, connection closed): a suspension with a deadline always ends.
+ * A suspended connection is exempt from idle timeouts, so a deadline is the only bound on work that
+ * may never finish.
+ *
+ * **Initialisation.** Zero-initialise an op before its first suspension (`= {0}`, a designated
+ * initializer, calloc or memset), then set the public fields. The fields marked internal are KEEL's
+ * from then on: never write them, and never re-initialise an op while a suspension of it is pending.
+ *
+ * **Storage lifetime (separate from identity).** The op must stay valid from kl_async_suspend()
+ * until its terminal callback (on_resume or on_cancel) is entered: KEEL reads its callbacks,
+ * user_data, deadline_ms and list link while it is pending. From the moment that callback is
+ * entered KEEL never touches the op again for that suspension, so the callback may free it, reuse
+ * it for a new suspension (kl_async_suspend() from on_resume, for example), or leave it to the
+ * work's own cleanup. Work still outstanding then holds only its token, which is harmless.
+ *
+ * **Reuse.** The same op storage may back any number of suspensions, one at a time: a new
+ * suspension needs the previous one retired (kl_async_suspend() refuses a pending op). Each one
+ * gets a new token, and only the newest can resume or cancel it.
  */
 struct KlAsyncOp {
-    KlHttpConn *conn;              /**< Suspended connection */
+    KlHttpConn *conn;          /**< Suspended connection (set by kl_async_suspend) */
     uint64_t deadline_ms;      /**< Absolute deadline (0 = no deadline) */
     KlAsyncFn on_resume;       /**< Called by kl_async_complete */
-    KlAsyncFn on_deadline;     /**< Called when deadline_ms reached */
-    KlAsyncFn on_cancel;       /**< Called if connection dies while suspended (see below) */
+    KlAsyncFn on_deadline;     /**< Called when deadline_ms is reached (may be NULL) */
+    KlAsyncFn on_cancel;       /**< Called when the suspension is cancelled (see below) */
     void *user_data;           /**< Opaque (e.g. HlAsyncCtx*) */
-    struct KlAsyncOp *next;    /**< Active ops list (server-owned) */
-    int _terminal;             /**< Internal: 1 once retired (do not set). */
+    struct KlAsyncOp *next;    /**< Internal: active ops list (server-owned) */
+    uint64_t _gen;             /**< Internal: the pending suspension's generation, 0 when none */
 };
 
 /**
  * @brief Suspend a connection for an async operation.
  *
- * Sets conn->state to KL_HTTP_CONN_SUSPENDED, removes the client FD from
- * the event loop, and adds the op to the server's active ops list.
- * The connection is exempt from idle timeouts while suspended.
+ * Sets the connection to KL_HTTP_CONN_SUSPENDED, removes the client FD from the event loop, and
+ * adds the op to the server's active ops list. The connection is exempt from idle timeouts while
+ * suspended.
  *
- * @param s    Server instance.
- * @param conn Connection to suspend.
- * @param op   Caller-owned async op (must remain valid until completion).
+ * Refused (-1, nothing changed, *token untouched) when an argument is NULL, the connection does not
+ * belong to @p s, the connection is already suspended, or @p op is still pending (on this or any
+ * other connection or server).
+ *
+ * @param s     Server instance.
+ * @param conn  Connection to suspend.
+ * @param op    Caller-owned async op (zero-initialised before first use; see KlAsyncOp).
+ * @param token Receives this suspension's identity; may be NULL when nothing will complete or
+ *              cancel it by token (a deadline-only sleep, say). Store it before control can reach
+ *              anything that completes the work.
  * @return 0 on success, -1 on failure.
  */
-int  kl_async_suspend(KlHttpServer *s, KlHttpConn *conn, KlAsyncOp *op);
+int  kl_async_suspend(KlHttpServer *s, KlHttpConn *conn, KlAsyncOp *op, KlAsyncToken *token);
 
 /**
- * @brief Complete an async operation and resume the connection.
+ * @brief Complete a pending suspension and resume the connection.
  *
- * Calls op->on_resume, re-registers the client FD in the event loop,
- * and drives the connection state machine forward (try immediate send,
- * transition to SENDING/READING/CLOSED as appropriate).
+ * Calls op->on_resume, re-registers the client FD in the event loop, and drives the connection
+ * state machine forward (try immediate send, transition to SENDING/READING/CLOSED as appropriate).
  *
- * If on_resume triggers another suspension (e.g. handler yields again),
- * the new suspension takes effect and this function is a no-op after
- * the on_resume call.
+ * If on_resume suspends the connection again (with this op or another), the new suspension takes
+ * effect and this function does nothing more after the on_resume call.
  *
- * May be called from inside the handler that suspended the connection (the work
- * could not be started, say), a body reader's on_data, or another op's on_resume:
- * on_resume runs, and the response is sent once that callback returns.
+ * May be called from inside the handler that suspended the connection (the work could not be
+ * started, say), a body reader's on_data, or another op's on_resume: on_resume runs, and the
+ * response is sent once that callback returns.
  *
- * @param s  Server instance.
- * @param op Async op to complete (removed from active list).
+ * Event-loop thread only (see kl_async_cancel).
+ *
+ * @param s     Server instance.
+ * @param token The suspension's token, from kl_async_suspend().
+ * @return 0 if the suspension was pending and is now resumed; -1 (nothing done) for a token whose
+ *         suspension is not pending: already resumed or cancelled, stale, foreign or zero.
  */
-void kl_async_complete(KlHttpServer *s, KlAsyncOp *op);
+int  kl_async_complete(KlHttpServer *s, KlAsyncToken token);
 
 /*
- * **When on_cancel runs.** From kl_async_cancel (a deadline the caller fails, say), from
- * kl_http_server_free for every op still pending, and when the suspended connection dies: on a
- * completion loop a send posted meanwhile (a stream chunk) can fail because the client went, and
- * the connection is released and its op cancelled from inside the loop's I/O processing. And, by
- * default, when the client hangs up while the connection is suspended (a FIN or a reset; see
- * KlHttpServerConfig.suspended_hangup): from the loop's I/O processing or the hang-up sweep's timer. Work the
- * caller started for the op (a thread-pool job, a timer) may then still be outstanding: on_cancel
- * must not free what that work will still touch. Mark the context dead and free it once the work
- * has finished (its done_fn sees the mark and does not complete the op). on_cancel must not write
- * to the connection's response: the connection is being torn down.
+ * **When on_cancel runs.** From kl_async_cancel, from a deadline left unresolved by on_deadline,
+ * from kl_http_server_free for every suspension still pending, and when the suspended connection
+ * dies: on a completion loop a send posted meanwhile (a stream chunk) can fail because the client
+ * went, and the connection is released and its suspension cancelled from inside the loop's I/O
+ * processing. And, by default, when the client hangs up while the connection is suspended (a FIN or
+ * a reset; see KlHttpServerConfig.suspended_hangup): from the loop's I/O processing or the hang-up
+ * sweep's timer. Work the caller started for the op (a thread-pool job, a timer) may then still be
+ * outstanding: on_cancel must not free what that work will still touch. The work's later
+ * kl_async_complete() with its token is rejected, so it needs no dead mark for KEEL's sake; it needs
+ * one only for its own state. on_cancel must not write to the connection's response: the connection
+ * is being torn down.
  */
 
 /**
- * @brief Cancel an async operation without resuming the connection.
+ * @brief Cancel a pending suspension without resuming the connection.
  *
- * The abnormal-termination terminal: fires op->on_cancel (so the caller can free
- * its async context), removes the op from the active list, clears the
- * connection's async_op, and closes the connection (no response is sent). Called
- * from inside the handler that suspended it, a body reader's on_data, or another
- * op's on_resume, the connection closes when that callback returns. Idempotent: a
- * no-op if the op was already retired by kl_async_complete() or a prior cancel.
+ * The abnormal-termination terminal: fires op->on_cancel (so the caller can free its async
+ * context), removes the op from the active list, and closes the connection (no response is sent).
+ * Called from inside the handler that suspended it, a body reader's on_data, or another op's
+ * on_resume, the connection closes when that callback returns.
  *
- * Use for deadline-as-failure (HTTP timeout) and connection-death paths.
+ * kl_async_complete() and kl_async_cancel() are NOT thread-safe: they mutate the server's active
+ * list and its event registrations. Call them on the event-loop thread only (a watcher, a timer, the
+ * thread pool's done_fn, an op callback). A build with KEEL_DEBUG defined asserts this while the
+ * server's run loop is running; a release build compiles the check out.
  *
- * @param s  Server instance.
- * @param op Async op to cancel.
+ * @param s     Server instance.
+ * @param token The suspension's token.
+ * @return 0 if the suspension was pending and is now cancelled; -1 (nothing done) otherwise.
  */
-void kl_async_cancel(KlHttpServer *s, KlAsyncOp *op);
+int  kl_async_cancel(KlHttpServer *s, KlAsyncToken token);
+
+/**
+ * @brief The connection of a still-pending suspension, or NULL.
+ *
+ * For work that finishes before it completes: a done_fn that builds the response on the
+ * connection (kl_http_conn_response) first checks that its suspension is still the one pending,
+ * because after a cancel the connection slot may already serve another client. Never NULL for a
+ * token kl_async_complete() would accept.
+ */
+KlHttpConn *kl_async_conn(const KlHttpServer *s, KlAsyncToken token);
+
+/**
+ * @brief 1 if @p conn is suspended (by any op) on @p s, else 0. Loop thread.
+ */
+int  kl_async_suspended(const KlHttpServer *s, const KlHttpConn *conn);
 
 #ifdef __cplusplus
 }

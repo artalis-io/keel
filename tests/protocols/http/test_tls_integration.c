@@ -611,6 +611,7 @@ UTEST(tls_integration, a_body_held_in_the_engine_after_the_header_read_is_read_o
  * read on too rather than wait for a socket readiness that never comes. */
 static KlHttpServer tq_hold_async_srv;
 static KlAsyncOp tq_hold_op;
+static KlAsyncToken tq_hold_op_tok;
 static KlHttpRequest *tq_hold_req;
 static size_t tq_hold_got;
 
@@ -653,7 +654,7 @@ static void tq_hold_resume(KlAsyncOp *op, void *ud) {
 }
 static void tq_hold_timer(void *ud) {
     (void)ud;
-    kl_async_complete(&tq_hold_async_srv, &tq_hold_op);
+    kl_async_complete(&tq_hold_async_srv, tq_hold_op_tok);
 }
 static void handle_tq_hold(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
     (void)res; (void)ud;
@@ -661,7 +662,7 @@ static void handle_tq_hold(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
     tq_hold_got = 0;
     memset(&tq_hold_op, 0, sizeof tq_hold_op);
     tq_hold_op.on_resume = tq_hold_resume;
-    if (kl_async_suspend(&tq_hold_async_srv, kl_http_request_conn(req), &tq_hold_op) < 0) return;
+    if (kl_async_suspend(&tq_hold_async_srv, kl_http_request_conn(req), &tq_hold_op, &tq_hold_op_tok) < 0) return;
     (void)kl_timer_add(kl_http_server_event_ctx(&tq_hold_async_srv), 50, tq_hold_timer, NULL);
 }
 

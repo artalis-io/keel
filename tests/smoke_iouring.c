@@ -281,6 +281,7 @@ static KlHttpServer g_srv;
  * async-suspend/resume + streaming path drives correctly over a completion backend. */
 typedef struct {
     KlAsyncOp op;
+    KlAsyncToken tok;      /* this suspension, from kl_async_suspend */
     KlHttpResponse *res;
     KlHttpResponseWriteFn write_fn;
     void *wctx;
@@ -298,7 +299,7 @@ static void astream_resume(KlAsyncOp *op, void *ud) {
 
 static void astream_timer(void *ud) {
     AsyncStreamCtx *a = ud;
-    kl_async_complete(&g_srv, &a->op);
+    kl_async_complete(&g_srv, a->tok);
     free(a);
 }
 
@@ -311,7 +312,7 @@ static void handle_astream(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
     a->write_fn(a->wctx, "chunk-one;", 10);
     a->op.on_resume = astream_resume;
     a->op.user_data = a;
-    kl_async_suspend(&g_srv, kl_http_request_conn(req), &a->op);
+    kl_async_suspend(&g_srv, kl_http_request_conn(req), &a->op, &a->tok);
     kl_timer_add(&g_srv.ev, 20, astream_timer, a);   /* resume after 20 ms */
 }
 

@@ -91,6 +91,7 @@ int kl_http_conn_pool_init(KlHttpConnPool *pool, int capacity, KlAllocator *allo
          * and clears all facet state. The read_buf was allocated just above; kl_stream_init records
          * it as the stable receive buffer. Arguments are known-valid, but check the result and
          * unwind on failure to keep initialization discipline intact against future changes. */
+        pool->conns[i].pool_slot = (uint32_t)i;   /* a suspension token names its slot by this */
         char *rb = pool->conns[i].stream.read_buf;
         if (kl_stream_init(&pool->conns[i].stream, rb, KL_HTTP_CONN_READ_BUF_SIZE) < 0) {
             for (int j = 0; j <= i; j++)   /* free through i (rb for slot i was set above) */

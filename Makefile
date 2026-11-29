@@ -1445,7 +1445,8 @@ clean:
 	find . -name '*.gcno' -delete
 
 # Debug build with sanitizers: make debug
-DEBUG_CFLAGS  = -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Werror -g -O0 \
+# KEEL_DEBUG enables debug-only contract checks (the async loop-thread assertion, async.c).
+DEBUG_CFLAGS  = -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Werror -g -O0 -DKEEL_DEBUG \
                 -fsanitize=address,undefined -fno-omit-frame-pointer \
                 -Iinclude -Ivendor/llhttp
 ifeq ($(UNAME_S),Linux)

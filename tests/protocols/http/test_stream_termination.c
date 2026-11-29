@@ -268,6 +268,7 @@ enum { M_ON_DRAIN, M_WRITABLE, M_ASYNC, M_COMPRESS_LEGACY, M_COMPRESS_BOUNDED };
 typedef struct {
     int mode;
     KlAsyncOp op;
+    KlAsyncToken tok;      /* this suspension, from kl_async_suspend */
     KlHttpResponse *res;
     KlHttpResponseWriteFn w;
     void *wc;
@@ -316,7 +317,7 @@ static KlCompress *id_factory(KlCompressCtx *ctx, KlAllocator *alloc) {
 static void prod_complete(void) {
     g_p.pending_at_complete = g_p.res->drain_enabled && kl_drain_pending(&g_p.res->drain);
     g_p.completed = 1;
-    kl_async_complete(&g_srv, &g_p.op);
+    kl_async_complete(&g_srv, g_p.tok);
 }
 
 /* After the end: one write through each writer, both of which must be refused without a byte. */
@@ -436,7 +437,7 @@ static void handle_stream(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
         g_p.failed = 1;
         return;
     }
-    if (kl_async_suspend(&g_srv, kl_http_request_conn(req), &g_p.op) < 0) { g_p.failed = 1; return; }
+    if (kl_async_suspend(&g_srv, kl_http_request_conn(req), &g_p.op, &g_p.tok) < 0) { g_p.failed = 1; return; }
     (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 20, prod_start, NULL);
 }
 

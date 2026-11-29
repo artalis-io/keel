@@ -3866,6 +3866,7 @@ UTEST(h1_tls_drain, a_rejected_request_gets_its_answer_then_close_notify_then_th
  * rather than at the drain's deadline (here 3 s). The same for the sweep's 408 on a head that
  * stalled: the drain it starts must be watched for writability too. */
 static KlAsyncOp g_ar_op;
+static KlAsyncToken g_ar_op_tok;
 static void ar_resume(KlAsyncOp *op, void *ud) {
     (void)ud;
     KlHttpResponse *res = kl_http_conn_response(op->conn);
@@ -3873,13 +3874,13 @@ static void ar_resume(KlAsyncOp *op, void *ud) {
     kl_http_response_body_copy(res, "late", 4);
 }
 static void ar_cancel(KlAsyncOp *op, void *ud) { (void)op; (void)ud; }
-static void ar_timer(void *ud) { (void)ud; kl_async_complete(&g_h1t_srv, &g_ar_op); }
+static void ar_timer(void *ud) { (void)ud; kl_async_complete(&g_h1t_srv, g_ar_op_tok); }
 static void ar_handler(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
     (void)res; (void)ud;
     memset(&g_ar_op, 0, sizeof g_ar_op);
     g_ar_op.on_resume = ar_resume;
     g_ar_op.on_cancel = ar_cancel;
-    if (kl_async_suspend(&g_h1t_srv, kl_http_request_conn(req), &g_ar_op) == 0)
+    if (kl_async_suspend(&g_h1t_srv, kl_http_request_conn(req), &g_ar_op, &g_ar_op_tok) == 0)
         (void)kl_timer_add(kl_http_server_event_ctx(&g_h1t_srv), 50, ar_timer, NULL);
 }
 

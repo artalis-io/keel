@@ -74,8 +74,8 @@ typedef enum {
  * Linux, Cosmopolitan, lwIP, UEFI, an injected backend without the capability) the server peeks each suspended
  * connection once a second, which is BEST EFFORT: a FIN or reset behind unread bytes (a pipelined
  * request, an unread body) is invisible to the peek. Keel does not require a finite
- * KlAsyncOp.deadline_ms, so on those backends only an op deadline that ends the op guarantees that
- * such a connection is eventually released.
+ * KlAsyncOp.deadline_ms, so on those backends only an op deadline guarantees that such a connection
+ * is eventually released (a deadline its on_deadline leaves unresolved cancels the suspension).
  *
  * Whatever the policy, a suspended streamed response with output waiting is watched for writability
  * on a readiness loop (the hang-up interest rides along but is not reported on its own), so while its
@@ -363,6 +363,12 @@ typedef struct KlHttpServer {
     /* Appended after 3.5.0: run-once enforcement. INTERNAL. */
     int     run_started;           /**< 1 = kl_http_server_run has been entered since init */
     int     stop_requested;        /**< nonzero = kl_http_server_stop was called (atomic; honoured by a later run) */
+    /* Suspension identity (async.c). INTERNAL. */
+    uint64_t async_gen_last;       /**< the last KlAsyncToken generation issued (0 = none yet) */
+    /* The run loop's thread, for the KEEL_DEBUG loop-thread check (async.c). Present in every build
+     * so the layout does not depend on it. INTERNAL. */
+    uint64_t loop_thread_tag;      /**< kl_plat_thread_tag() of the thread running kl_http_server_run */
+    int      loop_thread_bound;    /**< 1 while that run is in progress (atomic) */
 } KlHttpServer;
 
 /**
