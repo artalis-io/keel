@@ -1,0 +1,105 @@
+# async_op: the KlAsyncOp suspension lifecycle
+
+`KlAsyncOp.tla` models one caller-owned `KlAsyncOp` reused across suspensions of pooled connection
+slots. It covers:
+- the two terminals (resume, cancel) and the token each terminal names;
+- the deadline sweep and what `on_deadline` may do;
+- client hang-up (watch or sweep, under each `suspended_hangup` policy);
+- the death of a suspended connection;
+- server teardown;
+- the caller freeing the op storage.
+
+The spec's `Models:` block and action map tie each action to its source symbol.
+
+**Layout dependency.** This directory follows the `verification/tla/<model>/` convention of the TLA+
+gates `make check-tla` (`tools/check_tla.sh`) and `make check-tla-sync` (`tools/check_tla_sync.sh`):
+one spec, `*.cfg` files with a leading `\* expect:` line (and a `\* trace:` line for an expected
+violation), and a reviewed base in `model-sync.txt`. Those gates and `verification/tla/README.md` are
+not on `main` yet. When they land, this directory needs no change, and this file's text becomes that
+README's `async_op` section. Until then, run the gate from that branch against this tree (TLC v1.7.4,
+SHA-256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`):
+
+```sh
+KEEL_TLA_JAR=/path/to/tla2tools.jar sh /path/to/check_tla.sh   # from the repository root
+```
+
+## Switches
+
+The **caller** switches are all FALSE in the fixed configurations, which lets the caller do anything
+the API allows:
+- reuse the op at once (`ReuseOnlyAfterWork`);
+- try to suspend a pending op (`NoDoubleSuspend`);
+- free the op after its terminal while work is still outstanding (`FreeAfterWork`);
+- call a terminal late or twice without a dead mark (`DoneFnChecksDead`);
+- leave a deadline unresolved, re-arm it, or resuspend from the resume (`DeadlineResolves`).
+
+The **implementation** switches select the shipped design (`Guard = "token"`, the rest TRUE), or one
+pre-fix behaviour each:
+
+| Switch | Shipped | Pre-fix behaviour it selects |
+| --- | --- | --- |
+| `Guard` | `"token"`: a terminal is accepted only for the pending suspension it names, checked against the KEEL-owned slot | `"terminal"`: the op's own flag, cleared by every suspend, read from op memory; `"none"`: no guard |
+| `PendingCheck` | `kl_async_suspend` refuses a pending op | accepted: the list cycles, the first connection is orphaned |
+| `SweepCancels` | an unresolved deadline cancels its suspension | the sweep only fires `on_deadline` |
+| `SweepByIdentity` | "unresolved" means the same generation is still pending | "the slot is still suspended" |
+| `ReleaseCancelsOp` | a dying suspended connection cancels its op | released without a cancel |
+
+## Properties
+
+| Property | Kind | Meaning |
+| --- | --- | --- |
+| `ExactlyOneTerminalAtMost` | invariant | each suspension resumes or cancels at most once, never both |
+| `SentAtMostOnce` | invariant | at most one response per suspension, none after a cancel |
+| `DeadlineBounded` | invariant | `on_deadline` fires at most once per (re-)armed deadline |
+| `NoAccessAfterRelease` | invariant | no terminal acts on a slot released or reused since the suspension began |
+| `NoStaleResume` | invariant | no complete or cancel acts on a suspension other than the one it names |
+| `NoUseAfterFree` | invariant | KEEL never reads freed op memory or a freed server |
+| `ListSound` | invariant | the op is linked in the active list at most once |
+| `NoOrphanSuspended` | invariant | a suspended slot is always the pending op's slot |
+| `SweepCancelsOnlyItsOwn` | invariant | the sweep cancels only a suspension whose own deadline fired |
+| `Progress` | temporal | every suspension reaches a terminal (or teardown), under the fairness below |
+
+## Configs
+
+| Config | Expect | What it shows | Implementation regression test |
+| --- | --- | --- | --- |
+| `MC_Safety_CANCEL`, `_RESET_ONLY`, `_OFF` | ok, every invariant | the shipped design under an unrestricted caller | |
+| `MC_Progress` | ok, `Progress` | workers may never answer; every suspension has a deadline; `on_deadline` may do nothing or re-arm | `async_deadline.*` |
+| `MC_Buggy_StaleReuse` | `NoStaleResume` | the earlier op flag: a stale terminal after reuse acts on the new suspension | `async_identity.stale_complete_after_op_reuse_is_rejected`, `_cancel_`, the e2e thread-pool case |
+| `MC_Buggy_DoubleSuspend` | `NoOrphanSuspended` | suspend accepts a pending op | `async_identity.a_pending_op_is_refused_for_a_second_suspension` |
+| `MC_Buggy_NoGuard` | `ExactlyOneTerminalAtMost` | no guard: a duplicate terminal acts twice | `async_identity.duplicate_terminals_are_rejected` |
+| `MC_Buggy_FreeInOnCancel` | `NoUseAfterFree` | the earlier op flag is read from freed op memory by a late terminal | `async_identity.tokens_are_rejected_after_teardown`, `async_deadline.on_deadline_*_and_frees_its_op` (ASan) |
+| `MC_Buggy_ReleaseSkipsCancel` | `NoAccessAfterRelease` | a dying connection is released without cancelling its op | (existing completion-loop tests) |
+| `MC_Buggy_SweepBySlot` | `SweepCancelsOnlyItsOwn` | the sweep cancels the suspension the resume just started | `async_deadline.a_suspension_started_by_the_resume_is_not_cancelled` |
+| `MC_Buggy_Progress` | temporal `Progress` | an unresolved deadline leaves its suspension pending for good | `async_deadline.a_null_on_deadline_cancels`, `_that_resolves_nothing_cancels` |
+| `MC_Witness_*` | the named `W_*` | reachability: a refused terminal, a refusal while a later suspension of the same op is pending, a sweep cancel, a resuspension from the deadline's resume, op storage freed with work outstanding, a hang-up cancel, a FIN kept, a slot reused | |
+
+## Bounds, fairness, abstraction
+
+Bounds:
+- `Slots = {1, 2}`, `MaxSusp = 2` suspensions of the one op (enough for reuse, a stale terminal and a
+  resuspension; `MC_Witness_W_SlotReused` uses 3, since two releases must come first), `MaxGen = 3`
+  releases per slot.
+- `MaxRearm = 1` re-arm per suspension.
+
+Fairness:
+- Weak fairness for each done_fn, the deadline sweep and the hang-up dispatch.
+- None for workers (`WorkMayBeLost`), clients, or server teardown.
+
+Abstraction:
+- The token is modeled by the suspension's index (`from`): a terminal carries the index of the
+  suspension its work was started for.
+- `Guard = "token"` accepts it only when it equals the bound suspension and that suspension is
+  pending, and then reads no op memory. That is the shipped check: the connection slot's generation,
+  compared against the token, never reads the op.
+
+## Not modelled
+
+- More than one op struct, so a pending op cannot be checked across two servers. The code refuses
+  it through the op's own generation, and `async_identity.a_pending_op_is_refused_for_a_second_suspension`
+  tests it.
+- A stale token presented after the server storage is re-initialised. This is documented as outside
+  the guarantee.
+- The hang-up rule's report masks. The model has one FIN/reset abstraction; the full table is the
+  unit test `suspend_hangup_rule.*` over the three pure functions.
+- The `KEEL_DEBUG` loop-thread assertion (the model is single-threaded by construction).
