@@ -123,10 +123,12 @@ struct KlAsyncOp {
  *
  * Refused (-1, nothing changed, *token untouched) when an argument is NULL, the connection does not
  * belong to @p s, @p op is still pending (on this or any other connection or server), or the
- * connection is not handling a request: it must be in the frame of the handler, a body reader's
- * on_data or a resume awaiting the body (already suspended, between requests, released or being
- * closed are all refused). A KlHttpConn pointer kept past its request names a slot that may already
- * serve another client.
+ * connection is not handling a request: it must be in the frame of the handler or, on a streaming
+ * route only, of a body reader's on_data or a resume awaiting the body (already suspended, between
+ * requests, released or being closed are all refused). On a plain (non-streaming) route the body
+ * reader's on_data and on_complete and the post-body middleware must not suspend: the request is
+ * answered after them, so the suspension is refused. A KlHttpConn pointer kept past its request names
+ * a slot that may already serve another client.
  *
  * @param s     Server instance.
  * @param conn  Connection to suspend.

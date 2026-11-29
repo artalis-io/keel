@@ -368,9 +368,13 @@ typedef struct KlHttpServer {
     /* The loop's execution context, for the KEEL_DEBUG ownership check (async.c) and the hand-off
      * annotations (kl_http_server_exec_transfer_in/out). Present in every build so the layout does
      * not depend on it. INTERNAL. */
+    /* exec_owner_tag and exec_depth are read and written with relaxed atomics so that an off-context
+     * caller's diagnostic read is not itself a data race. They are diagnostic metadata only: they do
+     * NOT establish execution ownership or any happens-before; the embedder's synchronization does. */
     uint64_t exec_owner_tag;       /**< kl_plat_thread_tag() of the thread holding the context */
     int      exec_bound;           /**< 1 while kl_http_server_run is in progress (atomic) */
-    uint32_t exec_depth;           /**< hand-offs in effect (0 = the run's own thread holds it) */
+    int      exec_depth;           /**< hand-offs in effect (0 = the run's own thread holds it) */
+    uint64_t exec_chain;           /**< digest of the replaced owners, checks a transfer_out's value */
 } KlHttpServer;
 
 /**
@@ -379,7 +383,8 @@ typedef struct KlHttpServer {
  */
 typedef struct KlHttpServerExecOwner {
     uint64_t tag;     /**< internal */
-    uint32_t depth;   /**< internal */
+    uint64_t check;   /**< internal */
+    int depth;        /**< internal */
 } KlHttpServerExecOwner;
 
 /**
@@ -394,14 +399,24 @@ typedef struct KlHttpServerExecOwner {
  *
  * Call transfer_in on the receiving thread once it holds control, and transfer_out on that same
  * thread, passing the value transfer_in returned, before it hands control back. Hand-offs nest
- * (the receiver may hand on again); they must end in reverse order. Valid only while
- * kl_http_server_run is running.
+ * (the receiver may hand on again); they must end in reverse order. Outside kl_http_server_run (a
+ * callback reached from kl_http_server_free, from kl_thread_pool_free after the run returned, or on
+ * a server driven by hand) there is no loop owner and nothing is checked: both calls are no-ops, as
+ * the kl_async_* checks are then. An embedder that serves several servers from one hand-off thread
+ * annotates the hand-off for each server whose loop handed control to it.
  *
- * A build with KEEL_DEBUG defined records the owner and asserts, in kl_async_suspend /
- * kl_async_complete / kl_async_cancel / kl_async_conn / kl_async_suspended, that the caller holds the
- * context; it also asserts a transfer outside a run, a transfer_out from a thread that does not hold
- * the context, and hand-offs ended out of order. A release build makes both calls no-ops (the
- * functions and the layout are the same in both).
+ * A build with KEEL_DEBUG defined records the owner while the run is in progress and asserts, in
+ * kl_async_suspend / kl_async_complete / kl_async_cancel / kl_async_conn / kl_async_suspended, that the
+ * caller holds the context. It also asserts a transfer_out from a thread that does not hold the
+ * context, one whose value is not the one the matching transfer_in returned (hand-offs ended out of
+ * order, or a stale or made-up value), and, at the top of each loop tick, that no hand-off is still
+ * in effect (the loop thread went on instead of blocking). The owner record is kept with relaxed
+ * atomics: diagnostic metadata that does NOT establish ownership or happens-before.
+ *
+ * Not detectable: two hand-offs that overlap but happen to end in nested order; a previous owner
+ * that keeps running without calling kl_async_* (or reaching the tick check); KEEL's own loop
+ * internals, which are not checked. A release build makes both calls no-ops (the functions and the
+ * layout are the same in both).
  *
  * @param s Server whose loop is handing control to the calling thread.
  * @return The previous owner, to pass to kl_http_server_exec_transfer_out().

@@ -331,8 +331,9 @@ generation that is never 0). Copy it into the work's own state when the work sta
 copy to complete or cancel: only the newest suspension of an op can be ended, a duplicate or stale
 call returns -1, and the check reads the KEEL-owned connection slot, never the op, so it is safe after
 the op storage was freed or reused. `kl_async_suspend` refuses an op that is still pending, and a
-connection that is not handling a request (only the handler's frame, `PROCESSING`, and a body frame,
-`READING_BODY`). The `KlHttpServer` itself must outlive every `kl_async_*` call made with it.
+connection that is not handling a request (only the handler's frame, `PROCESSING`, and, on a
+streaming route only, a body frame, `READING_BODY`; a plain route's body reader, `on_complete` and
+post-body middleware must not suspend). The `KlHttpServer` itself must outlive every `kl_async_*` call made with it.
 
 **Storage.** Zero-initialise the op before its first suspension. It must stay valid until its terminal
 callback (`on_resume` / `on_cancel`) is entered; that callback may free or reuse it.

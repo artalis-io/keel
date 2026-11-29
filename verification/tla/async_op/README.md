@@ -101,10 +101,14 @@ Abstraction:
 - The deadline sweep's cursor across several ops when an `on_cancel` frees other ops. That is
   unit-tested only (`async.deadline_sweep_survives_a_callback_that_releases_the_next_op`).
 - The deadline value. A re-arm is a future deadline (`rearm`), and a re-arm to now or earlier is the
-  "nothing" branch, as `kl_async_sweep_deadlines` treats it.
-- `kl_async_suspend`'s state rule (only a connection handling a request). The model's slots are
-  "active" or "susp"; the refusal of a released slot is unit-tested
-  (`async_identity.only_a_connection_handling_a_request_can_be_suspended`).
+  "nothing" branch, as `kl_async_sweep_deadlines` treats it. "Now" is the clock read after the
+  callback, so a slow callback's re-arm that is already due is the "nothing" branch too.
+- `kl_async_suspend`'s eligibility rule. Only a connection handling a request is accepted:
+  PROCESSING, or READING_BODY on a streaming route. The model's `Suspend` acts on an "active" slot,
+  which abstracts exactly the accepted states, so the refused states (released, idle, closing, and a
+  plain route's body phase) are steps the model never takes. That is sound: refusal changes nothing.
+  The refusals are unit-tested (`async_identity.only_a_connection_handling_a_request_can_be_suspended`,
+  `async_identity.a_plain_routes_body_reader_cannot_suspend_and_no_response_is_doubled`).
 
 - More than one op struct, so a pending op cannot be checked across two servers. The code refuses
   it through the op's own generation, and `async_identity.a_pending_op_is_refused_for_a_second_suspension`

@@ -34,7 +34,7 @@
 #include "kl_atomic.h"
 static void async_assert_exec_owner(const KlHttpServer *s) {
     if (kl_atomic_load_int(&s->exec_bound))
-        assert(kl_plat_thread_tag() == s->exec_owner_tag &&
+        assert(kl_plat_thread_tag() == kl_atomic_load_u64_relaxed(&s->exec_owner_tag) &&
                "kl_async_* called by a thread that does not hold the server loop's execution context");
 }
 #define ASYNC_ASSERT_EXEC_OWNER(s) async_assert_exec_owner(s)
@@ -337,7 +337,8 @@ static int async_pending_on(const KlHttpConn *conn, const KlAsyncOp *op) {
  * suspension has ended, and start other suspensions. If, when it returns, the same suspension is
  * still pending (same generation on the same connection) with no future deadline set, it is
  * cancelled: an expired deadline that is neither resolved nor re-armed cancels its suspension (a
- * re-arm to now or earlier counts as not re-armed). Nothing reads the op after the callback unless that check
+ * re-arm to the clock's now or earlier, read after the callback, counts as not re-armed: a slow
+ * callback's re-arm can already be due). Nothing reads the op after the callback unless that check
  * shows its suspension still pending, which by the storage contract keeps it valid.
  *
  * The scan keeps its place in s->deadline_sweep_next rather than in a local: async_retire advances
@@ -361,8 +362,8 @@ void kl_async_sweep_deadlines(KlHttpServer *s, uint64_t now) {
         /* From here only the KEEL-owned connection decides. */
         if (!conn->async_op || conn->async_gen != gen)
             continue;                              /* resolved (and maybe suspended again) */
-        if (conn->async_op->deadline_ms > now)
-            continue;                              /* a new, future deadline: still waiting */
+        if (conn->async_op->deadline_ms > kl_monotonic_ms())
+            continue;                              /* a new deadline, still in the future: waiting */
         /* Unresolved: no new deadline, or one already expired (re-arming into the past would make
          * the loop wait 0 and fire again every tick, spinning). */
         (void)async_cancel_close(s, conn);         /* unresolved: cancel that suspension only */
@@ -378,11 +379,15 @@ int kl_async_suspend(KlHttpServer *s, KlHttpConn *conn, KlAsyncOp *op, KlAsyncTo
     if (!s->pool.conns || s->pool.capacity <= 0 || conn->pool_slot >= (uint32_t)s->pool.capacity ||
         &s->pool.conns[conn->pool_slot] != conn)
         return -1;                                   /* not one of this server's connections */
-    /* Only from a frame that is handling a request on a live connection: the handler (PROCESSING), a
-     * body reader's on_data or a resume awaiting the body (READING_BODY). A released slot (CLOSED,
-     * on the free list) or one being torn down on a completion loop must not be parked: its next
-     * acquire or release would drop the suspension without a terminal. */
-    if (conn->state != KL_HTTP_CONN_PROCESSING && conn->state != KL_HTTP_CONN_READING_BODY)
+    /* Only from a frame that is handling a request on a live connection: the handler (PROCESSING),
+     * or, on a streaming route, a body reader's on_data or a resume awaiting the body (READING_BODY).
+     * Only the streaming body paths look for a suspension after on_data; on a plain route the dispatch
+     * goes on to the handler and answers the request while the op stays pending, and its later
+     * complete would act on the next request. A released slot (CLOSED, on the free list) or one being
+     * torn down on a completion loop must not be parked either: its next acquire or release would
+     * drop the suspension without a terminal. */
+    if (conn->state != KL_HTTP_CONN_PROCESSING &&
+        !(conn->state == KL_HTTP_CONN_READING_BODY && conn->route && conn->route->streaming_handler))
         return -1;
     if (conn->comp_closing || conn->async_op) return -1;
     if (op->_gen != 0) return -1;                    /* still pending: on this or another conn */

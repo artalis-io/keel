@@ -200,6 +200,9 @@ void kl_http_server_sweep_conn_timeouts(KlHttpServer *s, uint64_t now, int compl
  * most once per sweep. Safe against a callback that completes, cancels or frees any op, including the
  * next one in the list (async_retire advances the sweep's cursor). Both hosted run loops call it. */
 void kl_async_sweep_deadlines(KlHttpServer *s, uint64_t now);
+/* KEEL_DEBUG: assert, at the top of a loop tick, that no execution-context hand-off is in effect
+ * (http_server.c). A no-op in a release build. */
+void kl_http_server_exec_tick_check(const KlHttpServer *s);
 void kl_http_server_drain_progress(KlHttpServer *s, uint64_t now);
 /* Readiness loop, once per tick just before the wait: watch a suspended stream's fd for writability
  * while its output waits (async.c). */

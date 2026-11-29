@@ -45,6 +45,10 @@ typedef struct {
      * close what the thread still uses. Both halves end on the loop thread: no atomics needed. */
     int op_ended;
     int thread_done;
+    /* A known limitation of this example: when the server is freed while a delay thread still
+     * sleeps, the suspension is cancelled but the thread's half never ends, so ctx and its wakeup
+     * are left behind (a leak at shutdown, never a use-after-free). A real application joins or
+     * cancels its threads before kl_http_server_free. */
 } DelayCtx;
 
 static void ctx_free(DelayCtx *ctx) {

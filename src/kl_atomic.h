@@ -14,6 +14,8 @@
 #ifndef KEEL_KL_ATOMIC_H
 #define KEEL_KL_ATOMIC_H
 
+#include <stdint.h>
+
 #include <stdatomic.h>   /* ATOMIC_INT_LOCK_FREE, atomic_is_lock_free (C-only header) */
 
 /* THE LOCK-FREE CONTRACT. Keel needs something semantic: the flag the server-stop path touches must
@@ -122,6 +124,14 @@ static inline int kl_atomic_cas_int(int *p, int expected, int desired) {
            (long)expected;
 }
 
+/** Relaxed 64-bit load / store, for diagnostic metadata only (no ordering, no happens-before). */
+static inline uint64_t kl_atomic_load_u64_relaxed(const uint64_t *p) {
+    return (uint64_t)_InterlockedCompareExchange64((volatile __int64 *)(uint64_t *)p, 0, 0);
+}
+static inline void kl_atomic_store_u64_relaxed(uint64_t *p, uint64_t v) {
+    (void)_InterlockedExchange64((volatile __int64 *)p, (__int64)v);
+}
+
 #else
 
 /* GCC / Clang, including MinGW gcc, Cosmopolitan clang and clang-cl. */
@@ -141,6 +151,14 @@ static inline void kl_atomic_store_int(int *p, int v) {
 static inline int kl_atomic_cas_int(int *p, int expected, int desired) {
     return __atomic_compare_exchange_n(p, &expected, desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)
                ? 1 : 0;
+}
+
+/** Relaxed 64-bit load / store, for diagnostic metadata only (no ordering, no happens-before). */
+static inline uint64_t kl_atomic_load_u64_relaxed(const uint64_t *p) {
+    return __atomic_load_n(p, __ATOMIC_RELAXED);
+}
+static inline void kl_atomic_store_u64_relaxed(uint64_t *p, uint64_t v) {
+    __atomic_store_n(p, v, __ATOMIC_RELAXED);
 }
 
 #endif

@@ -332,13 +332,15 @@ int kl_http_server_run(KlHttpServer *s) {
 #ifdef KEEL_DEBUG
     const int bind = s && !s->run_started;   /* a refused second run must not unbind the first */
     if (bind) {
-        s->exec_owner_tag = kl_plat_thread_tag();
-        s->exec_depth = 0;
+        kl_atomic_store_u64_relaxed(&s->exec_owner_tag, kl_plat_thread_tag());
+        kl_atomic_store_int(&s->exec_depth, 0);
+        s->exec_chain = 0;
         kl_atomic_store_int(&s->exec_bound, 1);
     }
     const int rc = server_run(s);
     if (bind) {
-        assert(s->exec_depth == 0 && "kl_http_server_run returned with a hand-off still in effect");
+        assert(kl_atomic_load_int(&s->exec_depth) == 0 &&
+               "kl_http_server_run returned with a hand-off still in effect");
         kl_atomic_store_int(&s->exec_bound, 0);
     }
     return rc;
@@ -347,17 +349,32 @@ int kl_http_server_run(KlHttpServer *s) {
 #endif
 }
 
-/* http_server.h: annotations of an execution-context hand-off the caller has already synchronized.
- * They change only the debug owner record: no lock, no atomic beyond the run's bound flag. */
-KlHttpServerExecOwner kl_http_server_exec_transfer_in(KlHttpServer *s) {
-    KlHttpServerExecOwner prev = { 0, 0 };
 #ifdef KEEL_DEBUG
-    assert(s && kl_atomic_load_int(&s->exec_bound) &&
-           "kl_http_server_exec_transfer_in outside kl_http_server_run");
-    prev.tag = s->exec_owner_tag;
-    prev.depth = s->exec_depth;
-    s->exec_owner_tag = kl_plat_thread_tag();
-    s->exec_depth = prev.depth + 1;
+/* The digest a transfer_in folds the owner it replaces into (splitmix64). transfer_out recomputes it
+ * from the caller's value: a value from another transfer, a stale one or a made-up one does not
+ * match. */
+static uint64_t exec_fold(uint64_t chain, uint64_t tag, int depth) {
+    uint64_t z = chain ^ (tag * 0x9e3779b97f4a7c15ull) ^ ((uint64_t)(unsigned)depth << 32);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    return z ^ (z >> 31);
+}
+#endif
+
+/* http_server.h: annotations of an execution-context hand-off the caller has already synchronized.
+ * They change only the debug owner record (relaxed atomics: diagnostic metadata, never ordering).
+ * Outside a run there is no owner, and both are no-ops. */
+KlHttpServerExecOwner kl_http_server_exec_transfer_in(KlHttpServer *s) {
+    KlHttpServerExecOwner prev = { 0, 0, 0 };
+#ifdef KEEL_DEBUG
+    if (!s || !kl_atomic_load_int(&s->exec_bound))
+        return prev;
+    prev.tag = kl_atomic_load_u64_relaxed(&s->exec_owner_tag);
+    prev.depth = kl_atomic_load_int(&s->exec_depth);
+    prev.check = s->exec_chain;
+    s->exec_chain = exec_fold(prev.check, prev.tag, prev.depth);
+    kl_atomic_store_u64_relaxed(&s->exec_owner_tag, kl_plat_thread_tag());
+    kl_atomic_store_int(&s->exec_depth, prev.depth + 1);
 #else
     (void)s;
 #endif
@@ -366,16 +383,32 @@ KlHttpServerExecOwner kl_http_server_exec_transfer_in(KlHttpServer *s) {
 
 void kl_http_server_exec_transfer_out(KlHttpServer *s, KlHttpServerExecOwner previous) {
 #ifdef KEEL_DEBUG
-    assert(s && kl_atomic_load_int(&s->exec_bound) &&
-           "kl_http_server_exec_transfer_out outside kl_http_server_run");
-    assert(s->exec_owner_tag == kl_plat_thread_tag() &&
+    if (!s || !kl_atomic_load_int(&s->exec_bound))
+        return;
+    assert(kl_atomic_load_u64_relaxed(&s->exec_owner_tag) == kl_plat_thread_tag() &&
            "kl_http_server_exec_transfer_out from a thread that does not hold the context");
-    assert(s->exec_depth > 0 && previous.depth + 1 == s->exec_depth &&
-           "kl_http_server_exec_transfer_out out of order (hand-offs nest)");
-    s->exec_owner_tag = previous.tag;
-    s->exec_depth = previous.depth;
+    assert(kl_atomic_load_int(&s->exec_depth) > 0 &&
+           previous.depth + 1 == kl_atomic_load_int(&s->exec_depth) &&
+           exec_fold(previous.check, previous.tag, previous.depth) == s->exec_chain &&
+           "kl_http_server_exec_transfer_out with a value its matching transfer_in did not return "
+           "(hand-offs nest and end in reverse order)");
+    s->exec_chain = previous.check;
+    kl_atomic_store_u64_relaxed(&s->exec_owner_tag, previous.tag);
+    kl_atomic_store_int(&s->exec_depth, previous.depth);
 #else
     (void)s; (void)previous;
+#endif
+}
+
+/* KEEL_DEBUG: at the top of each loop tick no hand-off may still be in effect: the loop thread is
+ * running, so it did not block until control came back. */
+void kl_http_server_exec_tick_check(const KlHttpServer *s) {
+#ifdef KEEL_DEBUG
+    assert(kl_atomic_load_int(&s->exec_depth) == 0 &&
+           "the server loop ran a tick while its execution context was handed off "
+           "(the loop thread must block until control returns)");
+#else
+    (void)s;
 #endif
 }
 
@@ -511,6 +544,9 @@ static int server_run(KlHttpServer *s) {
         kl_atomic_store_int(&s->bound_port, port);
 
     while (!run_failed && kl_atomic_load_int(&s->running)) {
+        /* KEEL_DEBUG: no hand-off may be in effect while the loop itself ticks, readiness or
+         * completion (a no-op in a release build). */
+        kl_http_server_exec_tick_check(s);
         if (completion_loop) {
             /* One completion-loop tick: factored into the freestanding-safe server
              * core (http_server_core.c) so a freestanding EFI server shares it verbatim. */

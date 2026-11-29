@@ -62,8 +62,11 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   used to accept it: the active list cycled through the op (so `kl_http_server_stats` and every list
   walk looped), and the first connection stayed SUSPENDED for good.
 - **`kl_async_suspend` refuses a connection that is not handling a request.** Only `PROCESSING`
-  (the handler's frame) and `READING_BODY` (a body reader's `on_data`, or a resume awaiting the body)
-  are accepted. A released connection (a `KlHttpConn *` kept past its request), an idle keep-alive
+  (the handler's frame) is accepted, and `READING_BODY` only on a streaming route (a body reader's
+  `on_data`, or a resume awaiting the body). On a plain route the body reader's `on_data` and
+  `on_complete` and the post-body middleware must not suspend. The request is answered after them,
+  and an accepted suspension's later complete used to answer the connection's next request too, a
+  response desync. Pre-body middleware is refused as well; it never worked. A released connection (a `KlHttpConn *` kept past its request), an idle keep-alive
   connection, and one a completion loop is closing are refused. A released slot used to be accepted.
   The slot's next acquire then dropped the suspension without a terminal: the op could never be
   completed, cancelled or suspended again, and freeing it left the deadline sweep reading freed
@@ -72,7 +75,8 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   `on_deadline` is NULL, or it neither completes, cancels nor sets a new deadline in the future, the
   deadline sweep cancels that suspension when the callback returns (`on_cancel`, connection closed).
   It used to stay pending forever, exempt from the idle timeout. A re-arm to now or earlier counts as
-  no re-arm; it used to fire on every loop tick, with the loop waiting 0, a busy spin. A suspension
+  no re-arm (judged on the clock read after the callback); it used to fire on every loop tick, with
+  the loop waiting 0, a busy spin. A suspension
   with no deadline, or one re-armed indefinitely, is still unbounded, by application choice. The
   sweep decides from the suspension's generation, so a callback that completed and
   started a new suspension on the same connection is left alone, and it never reads an op the
@@ -88,10 +92,19 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
     `kl_http_server_exec_transfer_out(s, previous)` annotate such a hand-off on the receiving thread.
     They do not synchronize anything; the caller's primitive does. Hand-offs nest and end in
     reverse order.
+  - Outside a run (from `kl_http_server_free`, after the run returned, or on a server driven by
+    hand) the annotations are no-ops, as the checks are. An embedder that serves several servers from
+    one hand-off thread annotates each server whose loop handed off.
   - A `KEEL_DEBUG` build (`make debug`) records the owner while the run loop runs. It asserts in
     `kl_async_suspend` / `_complete` / `_cancel` / `_conn` / `_suspended` that the caller holds the
-    context. It also asserts a transfer outside a run, a release by a thread that does not hold the
-    context, and hand-offs ended out of order.
+    context. It also asserts:
+    - a release by a thread that does not hold the context;
+    - a release whose value is not the one its matching `transfer_in` returned (out of order,
+      stale or made up);
+    - at the top of each loop tick, that no hand-off is in effect.
+    The owner record uses relaxed atomics: diagnostic metadata that does not establish ownership or
+    happens-before. Overlapping hand-offs that end in nested order, an old owner that keeps running
+    without calling `kl_async_*`, and KEEL's loop internals are not detected.
   - In a release build the annotations are no-ops and the checks compile out. The functions and the
     struct layout are the same in both builds.
 - `verification/tla/async_op/`: a TLA+ model of the suspension lifecycle. The fixed configurations

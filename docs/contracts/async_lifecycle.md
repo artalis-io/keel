@@ -61,13 +61,18 @@ newer suspension has overwritten names the newer suspension, so the copy must be
 4. **A pending op cannot be suspended twice, nor a connection outside a request.**
    `kl_async_suspend()` refuses (-1, nothing changed) an op that is still pending, on this or any
    connection or server, a connection that is not the server's, and a connection that is not handling
-   a request (only `PROCESSING`, the handler's frame, and `READING_BODY`, a body reader's or a
-   body-awaiting resume's, are accepted). A released slot used to be accepted, and its next acquire
-   dropped the suspension without a terminal.
+   a request. Only `PROCESSING` (the handler's frame) is accepted, and `READING_BODY` only on a
+   streaming route (a body reader's `on_data` or a body-awaiting resume). Only the streaming body paths
+   look for a suspension after `on_data`. On a plain route the body reader's `on_data` and
+   `on_complete` and the post-body middleware must not suspend: the request is answered after them,
+   and the op's later complete used to answer the connection's next request too. Pre-body middleware
+   (`READING`) is refused as well; it never worked. A released slot used to be accepted, and its next
+   acquire dropped the suspension without a terminal.
 5. **`on_deadline` fires at most once per deadline**, and an expired deadline that is neither
    resolved nor re-armed cancels its suspension; a suspension with no deadline, or one re-armed
-   indefinitely, is unbounded by application choice. A re-arm to now or earlier counts as not
-   re-armed (it would otherwise fire on every loop tick). The sweep judges "unresolved" by the suspension's generation
+   indefinitely, is unbounded by application choice. A re-arm to now or earlier, judged on the clock
+   read after the callback returns, counts as not re-armed (it would otherwise fire on every loop
+   tick). The sweep judges "unresolved" by the suspension's generation
    on its slot after the callback. A callback that completed and started a new suspension on the same
    connection (a handler that sleeps and then awaits more work) is left alone, and nothing reads the
    op unless that check shows its own suspension still pending.
@@ -119,11 +124,29 @@ caller's primitive provides the exclusion and the happens-before in both directi
 that has not been handed control never calls them. It signals the loop instead (`KlWakeup`, the
 thread pool's done queue).
 
+Outside `kl_http_server_run` there is no loop owner and nothing is checked. This covers a callback
+reached from `kl_http_server_free`, from `kl_thread_pool_free` after the run returned, or on a
+server driven by hand. Both annotations are then no-ops, as the `kl_async_*` checks are. An embedder
+that serves several servers from one hand-off thread annotates the hand-off for each server whose
+loop handed control to it.
+
 A build with `KEEL_DEBUG` defined (`make debug`) records the owner while the run loop is running.
-It asserts in every `kl_async_*` call that the caller holds the context, and it also asserts a
-transfer outside a run, a `transfer_out` from a thread that does not hold the context, and hand-offs
-ended out of order. In a release build the annotations are no-ops and the checks compile out; the
+It asserts four things:
+- in every `kl_async_*` call, that the caller holds the context;
+- that `transfer_out` comes from the thread that holds the context;
+- that `transfer_out` gets the value its matching `transfer_in` returned (so hand-offs ended out of
+  order, and stale or made-up values, are caught);
+- at the top of each loop tick, readiness and completion, that no hand-off is still in effect (the
+  loop thread did not block).
+
+The owner record uses relaxed atomics. It is diagnostic metadata that does not establish ownership
+or happens-before. In a release build the annotations are no-ops and the checks compile out; the
 functions and the struct layout are the same in both.
+
+Not detectable:
+- two hand-offs that overlap but happen to end in nested order;
+- a previous owner that keeps running without calling `kl_async_*` or reaching a tick check;
+- KEEL's own loop internals, which are not checked.
 
 ## Omitting the token
 
@@ -148,7 +171,10 @@ cover the following:
   connection whose next request reuses the op;
 - (`async_exec`) a synchronized cross-thread hand-off on a real server, nested, with the owner
   restored, plus the `KEEL_DEBUG` death tests: a thread without the context in each call, an owner not
-  restored, a release by a non-owner, hand-offs out of order, a transfer outside a run;
+  restored, a release by a non-owner, hand-offs out of order, a forged saved owner, a loop tick
+  while handed off; a transfer outside a run is a no-op;
+- a plain route's body reader that tries to suspend in `on_data`, on a keep-alive connection: refused,
+  one response per request;
 - (`async_deadline`) a deadline-driven sleep that resumes with its kept token, and a suspension without
   a token that ends by the deadline's cancel.
 
