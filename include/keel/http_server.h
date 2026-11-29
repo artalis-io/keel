@@ -368,8 +368,9 @@ typedef struct KlHttpServer {
     /* The loop's execution context, for the KEEL_DEBUG ownership check (async.c) and the hand-off
      * annotations (kl_http_server_exec_transfer_in/out). Present in every build so the layout does
      * not depend on it. INTERNAL. */
-    /* exec_owner_tag and exec_depth are read and written with relaxed atomics so that an off-context
-     * caller's diagnostic read is not itself a data race. They are diagnostic metadata only: they do
+    /* exec_owner_tag (relaxed), exec_depth and exec_bound (the int helpers, sequentially
+     * consistent) are read and written atomically so that an off-context caller's diagnostic read
+     * is not itself a data race. They are diagnostic metadata only: they do
      * NOT establish execution ownership or any happens-before; the embedder's synchronization does. */
     uint64_t exec_owner_tag;       /**< kl_plat_thread_tag() of the thread holding the context */
     int      exec_bound;           /**< 1 while kl_http_server_run is in progress (atomic) */
@@ -408,8 +409,9 @@ typedef struct KlHttpServerExecOwner {
  * caller holds the context. It also asserts a transfer_out from a thread that does not hold the
  * context, one whose saved depth is not the one below the current hand-off (hand-offs ended out of
  * order, or unmatched), and, at the top of each loop tick, that no hand-off is still in effect (the
- * loop thread went on instead of blocking). The owner record is kept with relaxed
- * atomics: diagnostic metadata that does NOT establish ownership or happens-before.
+ * loop thread went on instead of blocking). The owner record is accessed atomically (the tag
+ * relaxed, the depth and bound sequentially consistent): diagnostic metadata that does NOT
+ * establish ownership or happens-before.
  *
  * Not detectable: two hand-offs that overlap but happen to end in nested order; a saved owner that
  * is wrong but has the correct nesting depth; a previous owner that keeps running without calling

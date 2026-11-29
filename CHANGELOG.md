@@ -103,8 +103,8 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
     - a release whose saved depth is not the one below the current hand-off (out of order, or
       unmatched);
     - at the top of each loop tick, that no hand-off is in effect.
-    The owner record uses relaxed atomics: diagnostic metadata that does not establish ownership or
-    happens-before. Overlapping hand-offs that end in nested order, a wrong saved owner with the
+    The owner record is accessed atomically (the tag relaxed, the depth and bound sequentially
+    consistent): diagnostic metadata that does not establish ownership or happens-before. Overlapping hand-offs that end in nested order, a wrong saved owner with the
     correct depth, an old owner that keeps running without calling `kl_async_*`, and KEEL's loop
     internals are not detected: the hand-off API is a debug diagnostic, not an authentication
     mechanism or a synchronization primitive.

@@ -349,7 +349,7 @@ int kl_http_server_run(KlHttpServer *s) {
 }
 
 /* http_server.h: annotations of an execution-context hand-off the caller has already synchronized.
- * They change only the debug owner record (relaxed atomics: diagnostic metadata, never ordering).
+ * They change only the debug owner record (atomic accesses: diagnostic metadata, never ordering).
  * Outside a run there is no owner, and both are no-ops. */
 KlHttpServerExecOwner kl_http_server_exec_transfer_in(KlHttpServer *s) {
     KlHttpServerExecOwner prev = { 0, 0 };

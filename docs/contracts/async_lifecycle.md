@@ -139,8 +139,9 @@ It asserts four things:
 - at the top of each loop tick, readiness and completion, that no hand-off is still in effect (the
   loop thread did not block).
 
-The owner record uses relaxed atomics. It is diagnostic metadata that does not establish ownership
-or happens-before. In a release build the annotations are no-ops and the checks compile out; the
+The owner record is accessed atomically: the owner tag with relaxed ordering, the depth and the
+bound flag through the existing (sequentially consistent) int helpers. It is diagnostic metadata
+that does not establish ownership or happens-before, whatever the ordering of those accesses. In a release build the annotations are no-ops and the checks compile out; the
 functions and the struct layout are the same in both.
 
 Not detectable:
