@@ -546,6 +546,9 @@ jobs:
       - name: Documentation-reference gate (living-architecture doc links resolve)
         run: make check-doc-refs
 
+      - name: TLA+ model-sync gate (cited symbols exist; modeled files changed only with a recorded reason)
+        run: make check-tla-sync check-tla-sync-selftest
+
       - name: Stale-name gate (deleted KlUdp object API does not reappear)
         run: make check-no-kludp
 

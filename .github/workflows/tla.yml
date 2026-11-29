@@ -1,0 +1,40 @@
+name: TLA+ models
+on:
+  # Run TLC when a model, its tooling, this workflow, or the code the models cite can change. The
+  # dependency-free drift gate (make check-tla-sync) also runs on every change in ci.yml's
+  # static-analysis job, so a modeled file outside these globs is still caught.
+  pull_request:
+    paths:
+      - 'verification/**'
+      - 'tools/check_tla*.sh'
+      - '.github/workflows/tla.yml'
+      - 'src/protocols/http/**'
+      - 'src/protocols/http2/**'
+      - 'include/keel/async.h'
+      - 'include/keel/http_server.h'
+      - 'include/keel/stream_detail.h'
+  push:
+    branches: [main]
+    paths:
+      - 'verification/**'
+      - 'tools/check_tla*.sh'
+      - '.github/workflows/tla.yml'
+      - 'src/protocols/http/**'
+      - 'src/protocols/http2/**'
+      - 'include/keel/async.h'
+      - 'include/keel/http_server.h'
+      - 'include/keel/stream_detail.h'
+permissions:
+  contents: read
+jobs:
+  tla:
+    name: TLA+ models (TLC + model sync)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Model-sync gate (cited symbols exist; modeled files match the reviewed base)
+        run: make check-tla-sync
+      - name: TLC (pinned tla2tools v1.7.4, SHA-256 verified)
+        timeout-minutes: 5
+        run: make check-tla
