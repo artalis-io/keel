@@ -615,7 +615,7 @@ int kl_async_complete(KlHttpServer *s, KlAsyncToken token) {
  * free the op: nothing reads it afterwards. */
 static KlHttpConn *async_cancel_conn(KlHttpServer *s, KlHttpConn *conn) {
     KlAsyncOp *op = conn ? conn->async_op : NULL;
-    if (!async_retire(s, conn, op)) return NULL;
+    if (!op || !async_retire(s, conn, op)) return NULL;
     KlAsyncFn on_cancel = op->on_cancel;
     if (on_cancel)
         on_cancel(op, op->user_data);

@@ -1,5 +1,5 @@
 spec KlAsyncOp.tla 1792252661-18614
-file src/protocols/http/async.c 1536631652-35156 model unchanged: suspend accepts READING_BODY only on a streaming route (an "active" slot in the model, refusals change nothing); a re-arm is judged on the clock read after the callback (the nothing branch); terminals unchanged
+file src/protocols/http/async.c 3582823058-35163 model unchanged: async_cancel_conn tests op for NULL locally before async_retire, which already refused a NULL op; the guard only makes that visible to the static analyzer
 file include/keel/async.h 955126793-12493 model unchanged: documentation of the suspend eligibility rule
 file src/protocols/http/http_server_core.c 1179708073-64938 model unchanged: rebased onto #552 (linger deadline from output-out); kl_http_server_conn_release still cancels the op first, kl_http_server_free still kl_async_cancel_all
 file src/protocols/http/http_connection.c 1420320736-113404 model unchanged: rebased onto #552 (completion linger progress); acquire/release still clear async_op after the cancel, as ReleaseCancelsOp models
