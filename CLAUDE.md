@@ -129,6 +129,7 @@ Below the axes, orthogonal modules, each independently testable:
 | `KlWatcherFn` | `event_ctx.h` | Watcher callback: `void (*)(KlSocketHandle fd, KlEventMask ready, void *user_data)` |
 | `KlAsyncOp` | `async.h` | Caller-owned async operation: conn, deadline, on_resume/deadline/cancel |
 | `KlAsyncToken` | `async.h` | One suspension's identity (server, slot, generation): returned by suspend, passed to complete/cancel |
+| `KlHttpServerExecOwner` | `http_server.h` | Saved execution owner of a loop hand-off (`kl_http_server_exec_transfer_in` / `_out`) |
 | `KlAsyncFn` | `async.h` | Async callback: `void (*)(KlAsyncOp *op, void *user_data)` |
 | `KlThreadPool` | `thread_pool.h` | Opaque thread pool: workers, work/done queues, pipe watcher |
 | `KlWorkItem` | `thread_pool.h` | Work item: work_fn (worker), done_fn (event loop), cancel_fn (shutdown) |
@@ -346,7 +347,9 @@ Three callbacks per op (separate because deadline semantics differ per use case)
   unbounded by application choice
 - `on_cancel`: called if connection dies while suspended, including (by default) when its client hangs up: a FIN or a reset, watched without reading (`KlHttpServerConfig.suspended_hangup`: `CANCEL` default / `RESET_ONLY` / `OFF`; prompt on loops with `KL_EVENT_CAP_HANGUP`, a best-effort 1 s peek sweep elsewhere)
 
-**Important**: `kl_async_complete()` / `kl_async_cancel()` are NOT thread-safe; they manipulate the ops linked list and call `kl_event_add`. Always call them from the event loop thread (e.g. from a watcher callback or the thread pool's `done_fn`). A `KEEL_DEBUG` build (`make debug`) asserts this while the server's run loop is running.
+**Important**: the `kl_async_*` calls (suspend, complete, cancel, and the queries `kl_async_conn` / `kl_async_suspended`) are NOT thread-safe; they manipulate the ops linked list and call `kl_event_add`. They require the server loop's execution context. That means either the thread running `kl_http_server_run` (a watcher callback, a timer, the thread pool's `done_fn`), or a thread that thread has handed control to through a synchronizing primitive while it stays blocked until control returns. Such a hand-off is annotated with `kl_http_server_exec_transfer_in()` / `kl_http_server_exec_transfer_out()`, which annotate but do not synchronize. A `KEEL_DEBUG` build (`make debug`) asserts the invariant while the run loop is running; release builds compile it out.
+
+**Token**: pass NULL to `kl_async_suspend` only for a suspension that ends by a cancel KEEL makes (hang-up, connection death, teardown, an unresolved deadline). Anything that resumes successfully, a deadline-driven sleep included, keeps its token.
 
 ### Typical async flow
 

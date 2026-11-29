@@ -2092,6 +2092,54 @@ UTEST(async_deadline, a_deadline_rearmed_to_now_is_cancelled_not_spun) {
     cleanup_test_server(&s);
 }
 
+/* The two supported shapes of a deadline-driven suspension. (a) A sleep that resumes successfully
+ * keeps its token in its own context, and its on_deadline completes with it. (b) A suspension
+ * suspended without a token cannot be resumed by token; it ends by the deadline's own cancel. */
+typedef struct { KlAsyncOp op; KlAsyncToken tok; KlHttpServer *s; int resumed, cancelled; } SleepKeep;
+static void sk_resume(KlAsyncOp *op, void *ud) { (void)ud; SleepKeep *k = (SleepKeep *)op; k->resumed++; op->conn->state = KL_HTTP_CONN_CLOSED; }
+static void sk_cancel(KlAsyncOp *op, void *ud) { (void)ud; ((SleepKeep *)op)->cancelled++; }
+static void sk_deadline(KlAsyncOp *op, void *ud) {
+    (void)ud;
+    SleepKeep *k = (SleepKeep *)op;
+    (void)kl_async_complete(k->s, k->tok);               /* the token kept in the context */
+}
+UTEST(async_deadline, a_deadline_sleep_resumes_with_its_kept_token) {
+    ID_SETUP(2);
+    int pa;
+    KlHttpConn *a = id_conn(&s, &pa);
+    ASSERT_TRUE(a != NULL);
+    SleepKeep k;
+    memset(&k, 0, sizeof k);
+    k.s = &s;
+    k.op.deadline_ms = 1; k.op.on_resume = sk_resume; k.op.on_cancel = sk_cancel;
+    k.op.on_deadline = sk_deadline;
+    ASSERT_EQ(kl_async_suspend(&s, a, &k.op, &k.tok), 0);
+    kl_async_sweep_deadlines(&s, kl_monotonic_ms());
+    ASSERT_EQ(k.resumed, 1);                              /* success, not the sweep's cancel */
+    ASSERT_EQ(k.cancelled, 0);
+    ASSERT_TRUE(s.async_ops == NULL);
+    kl_test_closesock(pa);
+    cleanup_test_server(&s);
+}
+UTEST(async_deadline, a_suspension_without_a_token_ends_by_the_deadline_cancel) {
+    ID_SETUP(2);
+    int pa;
+    KlHttpConn *a = id_conn(&s, &pa);
+    ASSERT_TRUE(a != NULL);
+    SleepKeep k;
+    memset(&k, 0, sizeof k);
+    k.op.deadline_ms = 1; k.op.on_resume = sk_resume; k.op.on_cancel = sk_cancel;   /* no on_deadline */
+    ASSERT_EQ(kl_async_suspend(&s, a, &k.op, NULL), 0);
+    ASSERT_EQ(k.tok.gen, (uint64_t)0);                    /* nothing to resume it with */
+    kl_async_sweep_deadlines(&s, kl_monotonic_ms());
+    ASSERT_EQ(k.cancelled, 1);
+    ASSERT_EQ(k.resumed, 0);
+    ASSERT_EQ(a->state, KL_HTTP_CONN_CLOSED);
+    ASSERT_TRUE(s.async_ops == NULL);
+    kl_test_closesock(pa);
+    cleanup_test_server(&s);
+}
+
 /* on_deadline releases the op storage through its own terminal (complete, whose on_resume frees the
  * heap op; or cancel, whose on_cancel does), and the sweep reads nothing of it afterwards (ASan). */
 typedef struct { KlAsyncOp op; KlAsyncToken tok; KlHttpServer *s; int cancel; } HeapOp;
@@ -2169,27 +2217,215 @@ UTEST(async_deadline, a_suspension_started_by_the_resume_is_not_cancelled) {
     cleanup_test_server(&s);
 }
 
+/* ── Execution-context hand-off ───────────────────────────────────────────────────────────────────
+ * The loop may hand its execution context to another thread that it then waits for (a baton). The
+ * hand-off is synchronized by the caller (here a PAL mutex and condition variable) and only annotated
+ * with kl_http_server_exec_transfer_in/out; a KEEL_DEBUG build checks the annotations and every
+ * kl_async_* caller against them. */
+static size_t read_until(int fd, char *buf, size_t cap, const char *needle, int ms);
+typedef struct {
+    KlPlatMutex mu;
+    KlPlatCond cv;
+    int phase;                 /* 0 idle, 1 handed to the helper, 2 handed back */
+    void (*job)(void *);
+    void *ud;
+} Baton;
+static void baton_init(Baton *b) { kl_plat_mutex_init(&b->mu); kl_plat_cond_init(&b->cv); b->phase = 0; }
+static void baton_free(Baton *b) { kl_plat_cond_destroy(&b->cv); kl_plat_mutex_destroy(&b->mu); }
+/* The helper thread: wait for the baton, run the job while holding the context, give it back. */
+static void baton_helper(void *arg) {
+    Baton *b = arg;
+    kl_plat_mutex_lock(&b->mu);
+    while (b->phase != 1) kl_plat_cond_wait(&b->cv, &b->mu);
+    kl_plat_mutex_unlock(&b->mu);
+    b->job(b->ud);
+    kl_plat_mutex_lock(&b->mu);
+    b->phase = 2;
+    kl_plat_cond_broadcast(&b->cv);
+    kl_plat_mutex_unlock(&b->mu);
+}
+/* The current owner: hand the baton over and block until it comes back. */
+static void baton_run(Baton *b, void (*job)(void *), void *ud) {
+    KlPlatThread t;
+    b->job = job; b->ud = ud; b->phase = 0;
+    kl_plat_thread_create(&t, baton_helper, b);
+    kl_plat_mutex_lock(&b->mu);
+    b->phase = 1;
+    kl_plat_cond_broadcast(&b->cv);
+    while (b->phase != 2) kl_plat_cond_wait(&b->cv, &b->mu);
+    kl_plat_mutex_unlock(&b->mu);
+    kl_plat_thread_join(&t);
+}
+
+static KlHttpServer ho_srv;
+static KlPlatThread ho_tid;
+static KlAsyncOp ho_op;
+static KlAsyncToken ho_tok;
+static int ho_complete_rc = 99, ho_conn_seen, ho_after_null, ho_nested_ok;
+static void ho_noop_resume(KlAsyncOp *op, void *ud) { (void)op; (void)ud; }
+static void ho_inner(void *ud) {                       /* a nested hand-off: helper to helper */
+    (void)ud;
+    KlHttpServerExecOwner prev = kl_http_server_exec_transfer_in(&ho_srv);
+    ho_nested_ok = kl_async_conn(&ho_srv, ho_tok) != NULL;
+    kl_http_server_exec_transfer_out(&ho_srv, prev);
+}
+static void ho_job(void *ud) {                         /* on the helper, holding the context */
+    (void)ud;
+    KlHttpServerExecOwner prev = kl_http_server_exec_transfer_in(&ho_srv);
+    Baton inner; baton_init(&inner);
+    baton_run(&inner, ho_inner, NULL);                 /* hands on, blocks until it comes back */
+    baton_free(&inner);
+    KlHttpConn *c = kl_async_conn(&ho_srv, ho_tok);    /* the owner was restored to this thread */
+    ho_conn_seen = c != NULL;
+    if (c) kl_http_response_json(kl_http_conn_response(c), 200, "{\"via\":\"helper\"}", 16);
+    ho_complete_rc = kl_async_complete(&ho_srv, ho_tok);
+    kl_http_server_exec_transfer_out(&ho_srv, prev);
+}
+static void ho_timer(void *ud) {                       /* on the loop thread */
+    (void)ud;
+    Baton b; baton_init(&b);
+    baton_run(&b, ho_job, NULL);
+    baton_free(&b);
+    ho_after_null = kl_async_conn(&ho_srv, ho_tok) == NULL;   /* the loop holds it again */
+}
+static void ho_handle(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)res; (void)ud;
+    memset(&ho_op, 0, sizeof ho_op);
+    ho_op.on_resume = ho_noop_resume;
+    if (kl_async_suspend(&ho_srv, kl_http_request_conn(req), &ho_op, &ho_tok) < 0) return;
+    (void)kl_timer_add(kl_http_server_event_ctx(&ho_srv), 0, ho_timer, NULL);
+}
+static void ho_thread(void *a) { (void)a; kl_http_server_run(&ho_srv); }
+
+UTEST(async_exec, a_synchronized_cross_thread_hand_off_completes_and_restores_the_owner) {
+    ho_complete_rc = 99; ho_conn_seen = ho_after_null = ho_nested_ok = 0;
+    KlHttpServerConfig cfg = {.port = 0};
+    ASSERT_EQ(kl_http_server_init(&ho_srv, &cfg), 0);
+    ASSERT_EQ(kl_http_server_route(&ho_srv, "GET", "/h", ho_handle, NULL, NULL), 0);
+    ASSERT_EQ(kl_plat_thread_create(&ho_tid, ho_thread, NULL), 0);
+    for (int i = 0; i < 200 && kl_http_server_bound_port(&ho_srv) == 0; i++) kl_test_sleep_ms(10);
+    int fd = connect_to(kl_http_server_bound_port(&ho_srv));
+    ASSERT_TRUE(fd >= 0);
+    const char *rq = "GET /h HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    (void)kl_test_sockwrite(fd, rq, strlen(rq));
+    char buf[2048];
+    read_until(fd, buf, sizeof buf, "helper\"}", 3000);
+    kl_test_closesock(fd);
+    kl_http_server_stop(&ho_srv);
+    kl_plat_thread_join(&ho_tid);
+    kl_http_server_free(&ho_srv);
+    EXPECT_TRUE(strstr(buf, "200 OK") != NULL);
+    EXPECT_TRUE(strstr(buf, "{\"via\":\"helper\"}") != NULL);
+    EXPECT_EQ(ho_complete_rc, 0);
+    EXPECT_EQ(ho_conn_seen, 1);
+    EXPECT_EQ(ho_nested_ok, 1);
+    EXPECT_EQ(ho_after_null, 1);
+}
+
+/* In a release build the annotations are no-ops and nothing is checked. */
+UTEST(async_exec, the_annotations_are_callable_in_every_build) {
+#ifndef KEEL_DEBUG
+    KlHttpServer s;
+    memset(&s, 0, sizeof s);
+    KlHttpServerExecOwner p = kl_http_server_exec_transfer_in(&s);
+    kl_http_server_exec_transfer_out(&s, p);
+    EXPECT_EQ(p.depth, 0u);
+#endif
+    EXPECT_TRUE(1);
+}
+
 #if defined(KEEL_DEBUG) && !defined(NDEBUG) && !defined(_WIN32)
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
-/* KEEL_DEBUG: kl_async_complete off the run loop's thread asserts. The child pretends a run loop is
- * bound to another thread and calls complete; it must abort. */
-UTEST(async_identity, debug_build_asserts_the_loop_thread) {
+/* KEEL_DEBUG death tests: each scenario runs in a forked child, which binds the server's execution
+ * context to its main thread as kl_http_server_run does, and must abort. */
+static KlHttpServer dt_srv;
+static KlHttpServerExecOwner dt_prev;
+static void dt_bind(void) {
+    memset(&dt_srv, 0, sizeof dt_srv);
+    dt_srv.exec_owner_tag = kl_plat_thread_tag();
+    dt_srv.exec_depth = 0;
+    dt_srv.exec_bound = 1;
+}
+static void dt_on_thread(void (*fn)(void *)) {
+    KlPlatThread t;
+    kl_plat_thread_create(&t, fn, NULL);
+    kl_plat_thread_join(&t);
+}
+static int dt_aborts(void (*scenario)(void)) {
+    fflush(stdout);
     pid_t pid = fork();
-    ASSERT_TRUE(pid >= 0);
-    if (pid == 0) {
-        KlHttpServer s;
-        memset(&s, 0, sizeof s);
-        s.loop_thread_tag = ~kl_plat_thread_tag();
-        s.loop_thread_bound = 1;
-        KlAsyncToken t = KL_ASYNC_TOKEN_NONE;
-        (void)kl_async_complete(&s, t);
-        _exit(0);                                            /* reached only without the check */
-    }
+    if (pid < 0) return 0;
+    if (pid == 0) { dt_bind(); scenario(); _exit(0); }   /* reaching _exit: nothing was detected */
     int st = 0;
-    ASSERT_EQ(waitpid(pid, &st, 0), pid);
-    ASSERT_TRUE(WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT);
+    if (waitpid(pid, &st, 0) != pid) return 0;
+    return WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT;
+}
+static void dt_complete(void *u) { (void)u; (void)kl_async_complete(&dt_srv, KL_ASYNC_TOKEN_NONE); }
+static void dt_suspend(void *u) { (void)u; KlAsyncOp o = {0}; (void)kl_async_suspend(&dt_srv, NULL, &o, NULL); }
+static void dt_suspend_conn(void *u) {
+    (void)u;
+    static KlHttpConn c;
+    KlAsyncOp o = {0};
+    (void)kl_async_suspend(&dt_srv, &c, &o, NULL);
+}
+static void dt_query(void *u) { (void)u; (void)kl_async_suspended(&dt_srv, NULL); }
+static void dt_in_out_then_query(void *u) {
+    (void)u;
+    KlHttpServerExecOwner p = kl_http_server_exec_transfer_in(&dt_srv);
+    kl_http_server_exec_transfer_out(&dt_srv, p);
+    (void)kl_async_conn(&dt_srv, KL_ASYNC_TOKEN_NONE);   /* no longer the owner */
+}
+static void dt_in_only(void *u) { (void)u; dt_prev = kl_http_server_exec_transfer_in(&dt_srv); }
+
+static void sc_foreign_complete(void) { dt_on_thread(dt_complete); }
+static void sc_foreign_suspend(void) { dt_on_thread(dt_suspend_conn); }
+static void sc_foreign_query(void) { dt_on_thread(dt_query); }
+static void sc_owner_restored(void) { (void)kl_async_suspended(&dt_srv, NULL); dt_on_thread(dt_in_out_then_query); }
+static void sc_loop_not_blocked(void) {          /* handed off, then the old owner acts anyway */
+    dt_on_thread(dt_in_only);
+    (void)kl_async_complete(&dt_srv, KL_ASYNC_TOKEN_NONE);
+}
+static void sc_release_by_non_owner(void) { dt_on_thread(dt_in_only); kl_http_server_exec_transfer_out(&dt_srv, dt_prev); }
+static void sc_out_of_order(void) {
+    KlHttpServerExecOwner p1 = kl_http_server_exec_transfer_in(&dt_srv);
+    KlHttpServerExecOwner p2 = kl_http_server_exec_transfer_in(&dt_srv);
+    (void)p2;
+    kl_http_server_exec_transfer_out(&dt_srv, p1);   /* the outer one first */
+}
+static void sc_release_without_transfer(void) {
+    KlHttpServerExecOwner p = { 0, 0 };
+    kl_http_server_exec_transfer_out(&dt_srv, p);
+}
+static void sc_transfer_outside_a_run(void) {
+    dt_srv.exec_bound = 0;
+    (void)kl_http_server_exec_transfer_in(&dt_srv);
+}
+static void sc_valid_nesting(void) {             /* control: must NOT abort */
+    KlHttpServerExecOwner p1 = kl_http_server_exec_transfer_in(&dt_srv);
+    KlHttpServerExecOwner p2 = kl_http_server_exec_transfer_in(&dt_srv);
+    kl_http_server_exec_transfer_out(&dt_srv, p2);
+    kl_http_server_exec_transfer_out(&dt_srv, p1);
+    (void)kl_async_suspended(&dt_srv, NULL);
+    (void)dt_suspend;
+}
+
+UTEST(async_exec, debug_build_refuses_a_thread_without_the_context) {
+    EXPECT_TRUE(dt_aborts(sc_foreign_complete));
+    EXPECT_TRUE(dt_aborts(sc_foreign_suspend));
+    EXPECT_TRUE(dt_aborts(sc_foreign_query));
+}
+UTEST(async_exec, debug_build_restores_the_owner_on_transfer_out) {
+    EXPECT_TRUE(dt_aborts(sc_owner_restored));
+    EXPECT_TRUE(dt_aborts(sc_loop_not_blocked));
+}
+UTEST(async_exec, debug_build_detects_invalid_and_misnested_hand_offs) {
+    EXPECT_TRUE(dt_aborts(sc_release_by_non_owner));
+    EXPECT_TRUE(dt_aborts(sc_out_of_order));
+    EXPECT_TRUE(dt_aborts(sc_release_without_transfer));
+    EXPECT_TRUE(dt_aborts(sc_transfer_outside_a_run));
+    EXPECT_FALSE(dt_aborts(sc_valid_nesting));
 }
 #endif
 

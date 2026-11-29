@@ -21,23 +21,25 @@
 #include "completion_http.h" /* kl_http_comp_resume: completion resume */
 #include "http_response_internal.h" /* kl_http_response_stream_progress: the writable edge */
 
-/* ── Loop-thread check (KEEL_DEBUG builds only) ────────────────────────
- * kl_async_complete / kl_async_cancel mutate loop-owned state with no lock. While the server's run
- * loop is running, a debug build asserts that they are called on its thread. A release build (no
- * KEEL_DEBUG) compiles this to nothing. Outside a run (before it, after it returns, or a server
- * driven by hand) there is no loop thread to compare with, and nothing is checked. */
+/* ── Execution-context check (KEEL_DEBUG builds only) ──────────────────
+ * The kl_async_* calls read and write loop-owned state with no lock. While the server's run loop is
+ * running, a debug build asserts that the caller holds the loop's execution context: the run's own
+ * thread, or the thread it handed control to (kl_http_server_exec_transfer_in, http_server.c). The
+ * queries (kl_async_conn, kl_async_suspended) are checked too: they read the same connection records
+ * the loop changes, so an off-context call is the same data race. A release build (no KEEL_DEBUG)
+ * compiles this to nothing. Outside a run there is no owner to compare with, and nothing is checked. */
 #ifdef KEEL_DEBUG
 #include <assert.h>
 #include "platform.h"     /* kl_plat_thread_tag */
 #include "kl_atomic.h"
-static void async_assert_loop_thread(const KlHttpServer *s) {
-    if (kl_atomic_load_int(&s->loop_thread_bound))
-        assert(kl_plat_thread_tag() == s->loop_thread_tag &&
-               "kl_async_complete/kl_async_cancel called off the server's loop thread");
+static void async_assert_exec_owner(const KlHttpServer *s) {
+    if (kl_atomic_load_int(&s->exec_bound))
+        assert(kl_plat_thread_tag() == s->exec_owner_tag &&
+               "kl_async_* called by a thread that does not hold the server loop's execution context");
 }
-#define ASYNC_ASSERT_LOOP_THREAD(s) async_assert_loop_thread(s)
+#define ASYNC_ASSERT_EXEC_OWNER(s) async_assert_exec_owner(s)
 #else
-#define ASYNC_ASSERT_LOOP_THREAD(s) ((void)0)
+#define ASYNC_ASSERT_EXEC_OWNER(s) ((void)0)
 #endif
 
 static KlHttpConn *async_retire(KlHttpServer *s, KlHttpConn *conn, KlAsyncOp *op);
@@ -372,6 +374,7 @@ void kl_async_sweep_deadlines(KlHttpServer *s, uint64_t now) {
 int kl_async_suspend(KlHttpServer *s, KlHttpConn *conn, KlAsyncOp *op, KlAsyncToken *token) {
     /* Every refusal comes before any state changes. */
     if (!s || !conn || !op) return -1;
+    ASYNC_ASSERT_EXEC_OWNER(s);
     if (!s->pool.conns || s->pool.capacity <= 0 || conn->pool_slot >= (uint32_t)s->pool.capacity ||
         &s->pool.conns[conn->pool_slot] != conn)
         return -1;                                   /* not one of this server's connections */
@@ -456,7 +459,7 @@ static void async_release(KlHttpServer *s, KlHttpConn *conn) {
 
 int kl_async_complete(KlHttpServer *s, KlAsyncToken token) {
     if (!s) return -1;
-    ASYNC_ASSERT_LOOP_THREAD(s);
+    ASYNC_ASSERT_EXEC_OWNER(s);
 
     /* Exactly one terminal per suspension: a stale, foreign, duplicate or post-cancel token names
      * no pending suspension and is rejected here, without reading any op. */
@@ -647,15 +650,17 @@ void kl_async_cancel_all(KlHttpServer *s) {
 
 int kl_async_cancel(KlHttpServer *s, KlAsyncToken token) {
     if (!s) return -1;
-    ASYNC_ASSERT_LOOP_THREAD(s);
+    ASYNC_ASSERT_EXEC_OWNER(s);
     return async_cancel_close(s, async_lookup(s, token));
 }
 
 KlHttpConn *kl_async_conn(const KlHttpServer *s, KlAsyncToken token) {
+    if (s) ASYNC_ASSERT_EXEC_OWNER(s);
     return async_lookup(s, token);
 }
 
 int kl_async_suspended(const KlHttpServer *s, const KlHttpConn *conn) {
+    if (s) ASYNC_ASSERT_EXEC_OWNER(s);
     return s && conn && conn->async_op && conn->state == KL_HTTP_CONN_SUSPENDED &&
            async_pending_on(conn, conn->async_op);
 }

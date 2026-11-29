@@ -113,4 +113,5 @@ Abstraction:
   the guarantee.
 - The hang-up rule's report masks. The model has one FIN/reset abstraction; the full table is the
   unit test `suspend_hangup_rule.*` over the three pure functions.
-- The `KEEL_DEBUG` loop-thread assertion (the model is single-threaded by construction).
+- The execution-context hand-off annotations and their `KEEL_DEBUG` check. The model is
+  single-threaded by construction: each action is one step in the loop's execution context.

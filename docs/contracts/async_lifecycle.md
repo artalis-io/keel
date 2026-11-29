@@ -104,12 +104,34 @@ suspensions may use the same storage, one at a time.
 
 ## Threading
 
-`kl_async_complete()` / `kl_async_cancel()` are **not** thread-safe; they
-mutate the server's active-ops list. Call them only on the event-loop thread:
-from a watcher callback, a timer callback, or the thread pool's `done_fn` (which
-runs on the loop thread), never from a worker thread. See the thread-pool section
-in `CLAUDE.md`. A build with `KEEL_DEBUG` defined (`make debug`) asserts this while the server's run
-loop is running; release builds compile the check out.
+Every `kl_async_*` call (`kl_async_suspend`, `kl_async_complete`, `kl_async_cancel`, and the
+queries `kl_async_conn` and `kl_async_suspended`) requires the **server loop's execution context**.
+They take no lock. The caller is either:
+- the thread running `kl_http_server_run`: a watcher, a timer, the thread pool's `done_fn` (which
+  runs on the loop thread), or an op callback; or
+- a thread that thread has handed control to through a synchronizing primitive (a mutex and
+  condition variable, say), while the loop thread is blocked until control returns.
+
+The hand-off is annotated with `kl_http_server_exec_transfer_in()` on the receiving thread and
+`kl_http_server_exec_transfer_out()` (with the value `transfer_in` returned) before it gives control
+back. Hand-offs nest and end in reverse order. The annotations do not synchronize anything: the
+caller's primitive provides the exclusion and the happens-before in both directions. A worker thread
+that has not been handed control never calls them. It signals the loop instead (`KlWakeup`, the
+thread pool's done queue).
+
+A build with `KEEL_DEBUG` defined (`make debug`) records the owner while the run loop is running.
+It asserts in every `kl_async_*` call that the caller holds the context, and it also asserts a
+transfer outside a run, a `transfer_out` from a thread that does not hold the context, and hand-offs
+ended out of order. In a release build the annotations are no-ops and the checks compile out; the
+functions and the struct layout are the same in both.
+
+## Omitting the token
+
+`kl_async_suspend()` takes a NULL token only for a suspension that needs no token-based resolution:
+one that ends by a cancel KEEL makes itself (a hang-up, the connection dying, server teardown, or a
+deadline left unresolved). A suspension that is to resume successfully must keep its token in the
+caller's context, a deadline-driven sleep included: its `on_deadline` completes with that token. There
+is no way to get a token from the op.
 
 ## Tests
 
@@ -124,7 +146,11 @@ cover the following:
 - resuspension from `on_resume` and `on_cancel`;
 - a real-server case where a thread-pool job outlives a deadline-driven resume on a keep-alive
   connection whose next request reuses the op;
-- the `KEEL_DEBUG` loop-thread assertion.
+- (`async_exec`) a synchronized cross-thread hand-off on a real server, nested, with the owner
+  restored, plus the `KEEL_DEBUG` death tests: a thread without the context in each call, an owner not
+  restored, a release by a non-owner, hand-offs out of order, a transfer outside a run;
+- (`async_deadline`) a deadline-driven sleep that resumes with its kept token, and a suspension without
+  a token that ends by the deadline's cancel.
 
 The `async_deadline` cases cover these:
 - an unresolved and a NULL `on_deadline`;

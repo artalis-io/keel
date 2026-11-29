@@ -17,6 +17,9 @@
 #include "completion_http.h"  /* kl_http_comp_accept_setup: a completion loop's accept path */
 #include "http_server_plat.h"  /* AF_UNIX bind, peer creds, signals: per-platform, no #ifdef here */
 #include "platform.h"     /* KlPlatWakeup: self-pipe so kl_http_server_stop wakes the run loop */
+#ifdef KEEL_DEBUG
+#include <assert.h>       /* the execution-context hand-off checks */
+#endif
 /* No websocket_server.h / http2_server.h / http2_internal.h: the readiness data plane now
  * dispatches ws/h2 (and PROXY) through http_proto_hooks.h (the same seam the completion
  * driver uses) so this TU names no optional-protocol type or symbol. */
@@ -322,20 +325,57 @@ static int server_start_failed(KlHttpServer *s) {
 
 static int server_run(KlHttpServer *s);
 
-/* KEEL_DEBUG: record the run loop's thread while the run is in progress, for the loop-thread check
- * in kl_async_complete / kl_async_cancel (async.c). A release build compiles this to the plain run. */
+/* KEEL_DEBUG: while the run is in progress, its thread holds the loop's execution context, unless
+ * it has handed it on (kl_http_server_exec_transfer_in/out). The kl_async_* checks in async.c compare
+ * the caller with that owner. A release build compiles this to the plain run. */
 int kl_http_server_run(KlHttpServer *s) {
 #ifdef KEEL_DEBUG
     const int bind = s && !s->run_started;   /* a refused second run must not unbind the first */
     if (bind) {
-        s->loop_thread_tag = kl_plat_thread_tag();
-        kl_atomic_store_int(&s->loop_thread_bound, 1);
+        s->exec_owner_tag = kl_plat_thread_tag();
+        s->exec_depth = 0;
+        kl_atomic_store_int(&s->exec_bound, 1);
     }
     const int rc = server_run(s);
-    if (bind) kl_atomic_store_int(&s->loop_thread_bound, 0);
+    if (bind) {
+        assert(s->exec_depth == 0 && "kl_http_server_run returned with a hand-off still in effect");
+        kl_atomic_store_int(&s->exec_bound, 0);
+    }
     return rc;
 #else
     return server_run(s);
+#endif
+}
+
+/* http_server.h: annotations of an execution-context hand-off the caller has already synchronized.
+ * They change only the debug owner record: no lock, no atomic beyond the run's bound flag. */
+KlHttpServerExecOwner kl_http_server_exec_transfer_in(KlHttpServer *s) {
+    KlHttpServerExecOwner prev = { 0, 0 };
+#ifdef KEEL_DEBUG
+    assert(s && kl_atomic_load_int(&s->exec_bound) &&
+           "kl_http_server_exec_transfer_in outside kl_http_server_run");
+    prev.tag = s->exec_owner_tag;
+    prev.depth = s->exec_depth;
+    s->exec_owner_tag = kl_plat_thread_tag();
+    s->exec_depth = prev.depth + 1;
+#else
+    (void)s;
+#endif
+    return prev;
+}
+
+void kl_http_server_exec_transfer_out(KlHttpServer *s, KlHttpServerExecOwner previous) {
+#ifdef KEEL_DEBUG
+    assert(s && kl_atomic_load_int(&s->exec_bound) &&
+           "kl_http_server_exec_transfer_out outside kl_http_server_run");
+    assert(s->exec_owner_tag == kl_plat_thread_tag() &&
+           "kl_http_server_exec_transfer_out from a thread that does not hold the context");
+    assert(s->exec_depth > 0 && previous.depth + 1 == s->exec_depth &&
+           "kl_http_server_exec_transfer_out out of order (hand-offs nest)");
+    s->exec_owner_tag = previous.tag;
+    s->exec_depth = previous.depth;
+#else
+    (void)s; (void)previous;
 #endif
 }
 

@@ -65,7 +65,8 @@ typedef struct KlAsyncToken {
  * @brief The caller-owned description of an async operation that suspends a connection.
  *
  * Three separate callbacks because deadline semantics differ per operation:
- * - Sleep:  on_deadline = success (timer fired)
+ * - Sleep:  on_deadline = success (timer fired): it completes with the suspension's token, which the
+ *           caller keeps in its own context (there is no way to get it from the op)
  * - HTTP:   on_deadline = error (timeout)
  * - Gather: on_deadline = cancel remaining sub-ops, return partial results
  *
@@ -130,8 +131,11 @@ struct KlAsyncOp {
  * @param s     Server instance.
  * @param conn  Connection to suspend.
  * @param op    Caller-owned async op (zero-initialised before first use; see KlAsyncOp).
- * @param token Receives this suspension's identity; may be NULL when nothing will complete or
- *              cancel it by token (a deadline-only sleep, say). Store it before control can reach
+ * @param token Receives this suspension's identity. May be NULL only for a suspension that needs
+ *              no token-based resolution: one that ends by a cancel KEEL makes itself (a hang-up,
+ *              the connection dying, server teardown, or a deadline that cancels it). A suspension
+ *              that is to resume successfully, a deadline-driven sleep included, must keep its token
+ *              in the caller's context for kl_async_complete. Store it before control can reach
  *              anything that completes the work.
  * @return 0 on success, -1 on failure.
  */
@@ -150,7 +154,7 @@ int  kl_async_suspend(KlHttpServer *s, KlHttpConn *conn, KlAsyncOp *op, KlAsyncT
  * started, say), a body reader's on_data, or another op's on_resume: on_resume runs, and the
  * response is sent once that callback returns.
  *
- * Event-loop thread only (see kl_async_cancel).
+ * Requires the server loop's execution context (see kl_async_cancel).
  *
  * @param s     Server instance.
  * @param token The suspension's token, from kl_async_suspend().
@@ -181,10 +185,13 @@ int  kl_async_complete(KlHttpServer *s, KlAsyncToken token);
  * Called from inside the handler that suspended it, a body reader's on_data, or another op's
  * on_resume, the connection closes when that callback returns.
  *
- * kl_async_complete() and kl_async_cancel() are NOT thread-safe: they mutate the server's active
- * list and its event registrations. Call them on the event-loop thread only (a watcher, a timer, the
- * thread pool's done_fn, an op callback). A build with KEEL_DEBUG defined asserts this while the
- * server's run loop is running; a release build compiles the check out.
+ * **Execution context.** Every kl_async_* call (suspend, complete, cancel, and the queries
+ * kl_async_conn and kl_async_suspended) needs the server loop's execution context: the caller is the
+ * thread running kl_http_server_run (a watcher, a timer, the thread pool's done_fn, an op callback),
+ * or a thread that thread has handed control to through a synchronizing primitive, annotated with
+ * kl_http_server_exec_transfer_in/out (http_server.h), while the loop thread is blocked until control
+ * returns. They take no lock. A build with KEEL_DEBUG defined asserts this while the run loop is
+ * running; a release build compiles the check out.
  *
  * @param s     Server instance.
  * @param token The suspension's token.
@@ -200,10 +207,10 @@ int  kl_async_cancel(KlHttpServer *s, KlAsyncToken token);
  * because after a cancel the connection slot may already serve another client. Never NULL for a
  * token kl_async_complete() would accept.
  */
-KlHttpConn *kl_async_conn(const KlHttpServer *s, KlAsyncToken token);
+KlHttpConn *kl_async_conn(const KlHttpServer *s, KlAsyncToken token);   /* execution context: see kl_async_cancel */
 
 /**
- * @brief 1 if @p conn is suspended (by any op) on @p s, else 0. Loop thread.
+ * @brief 1 if @p conn is suspended (by any op) on @p s, else 0. Requires the loop's execution context.
  */
 int  kl_async_suspended(const KlHttpServer *s, const KlHttpConn *conn);
 

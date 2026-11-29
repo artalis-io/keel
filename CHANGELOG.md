@@ -35,7 +35,8 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
       `s->async_ops` / `op->next` / `op->conn`, which remain internal.
   - ABI:
     - `KlAsyncOp._terminal` (int) is replaced by `_gen` (uint64_t).
-    - `KlHttpServer` gains `async_gen_last`, `loop_thread_tag` and `loop_thread_bound` (internal).
+    - `KlHttpServer` gains `async_gen_last`, `exec_owner_tag`, `exec_bound` and `exec_depth`
+      (internal). There is a new public value type, `KlHttpServerExecOwner`.
     - The internal `KlHttpConn` gains `async_gen` and `pool_slot`.
     - Recompile everything that includes `keel/async.h` or `keel/http_server.h`.
   - Migration:
@@ -47,6 +48,15 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
        for cancel. An `on_deadline` that completes uses the token it stored.
     4. A dead mark is no longer needed to stop a late complete; it is still needed to protect the
        work's own state.
+    5. Pass a NULL token only for a suspension that ends by a cancel KEEL makes itself (a hang-up,
+       the connection dying, teardown, an unresolved deadline). A deadline-driven sleep that resumes
+       successfully keeps its token: its `on_deadline` completes with it, and there is no way to get
+       a token from the op.
+    6. An embedder that hands the loop thread's control to another thread (a baton: the loop thread
+       blocks while another thread runs callbacks that call `kl_async_*`) and builds KEEL with
+       `KEEL_DEBUG` brackets each hand-off on the receiving thread with
+       `kl_http_server_exec_transfer_in` / `kl_http_server_exec_transfer_out`. Release builds need
+       no change.
 - **`kl_async_suspend` refuses an op that is still pending**, on this or any other connection or
   server, and a connection that is not the server's. It returns -1 before changing anything. It
   used to accept it: the active list cycled through the op (so `kl_http_server_stats` and every list
@@ -63,16 +73,27 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   deadline sweep cancels that suspension when the callback returns (`on_cancel`, connection closed).
   It used to stay pending forever, exempt from the idle timeout. A re-arm to now or earlier counts as
   no re-arm; it used to fire on every loop tick, with the loop waiting 0, a busy spin. A suspension
-  with no deadline, or one re-armed indefinitely, is still unbounded, by application choice. The sweep decides from the suspension's generation, so a callback that completed and
+  with no deadline, or one re-armed indefinitely, is still unbounded, by application choice. The
+  sweep decides from the suspension's generation, so a callback that completed and
   started a new suspension on the same connection is left alone, and it never reads an op the
   callback may have freed.
 
 ### Added
 
-- **`KEEL_DEBUG` builds (`make debug`) assert that `kl_async_complete` / `kl_async_cancel` run on
-  the server's loop thread** while its run loop is running. Release builds compile the check out.
-  A caller that hands the loop to another thread under its own lock (a baton) is outside the
-  documented contract and trips it.
+- **The server loop's execution context, and an annotation for handing it to another thread.**
+  Every `kl_async_*` call requires the loop's execution context. That is either the thread running
+  `kl_http_server_run`, or a thread that thread has handed control to through a synchronizing
+  primitive while it stays blocked until control returns.
+  - `kl_http_server_exec_transfer_in(s)` (returning a `KlHttpServerExecOwner`) and
+    `kl_http_server_exec_transfer_out(s, previous)` annotate such a hand-off on the receiving thread.
+    They do not synchronize anything; the caller's primitive does. Hand-offs nest and end in
+    reverse order.
+  - A `KEEL_DEBUG` build (`make debug`) records the owner while the run loop runs. It asserts in
+    `kl_async_suspend` / `_complete` / `_cancel` / `_conn` / `_suspended` that the caller holds the
+    context. It also asserts a transfer outside a run, a release by a thread that does not hold the
+    context, and hand-offs ended out of order.
+  - In a release build the annotations are no-ops and the checks compile out. The functions and the
+    struct layout are the same in both builds.
 - `verification/tla/async_op/`: a TLA+ model of the suspension lifecycle. The fixed configurations
   pass. The pre-fix ones fail their named property: a stale resume after reuse, a double suspend,
   no guard, a use-after-free through the op flag, release without cancel, a sweep that judges by
