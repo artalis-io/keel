@@ -333,8 +333,9 @@ static int async_pending_on(const KlHttpConn *conn, const KlAsyncOp *op) {
 /* on_deadline is a trigger. It may complete or cancel its own suspension, or set a new deadline to
  * keep waiting; it may also complete, cancel or free any other op, release op storage once its own
  * suspension has ended, and start other suspensions. If, when it returns, the same suspension is
- * still pending (same generation on the same connection) with no new deadline set, it is cancelled:
- * a deadline always ends its suspension. Nothing reads the op after the callback unless that check
+ * still pending (same generation on the same connection) with no future deadline set, it is
+ * cancelled: an expired deadline that is neither resolved nor re-armed cancels its suspension (a
+ * re-arm to now or earlier counts as not re-armed). Nothing reads the op after the callback unless that check
  * shows its suspension still pending, which by the storage contract keeps it valid.
  *
  * The scan keeps its place in s->deadline_sweep_next rather than in a local: async_retire advances
@@ -358,8 +359,10 @@ void kl_async_sweep_deadlines(KlHttpServer *s, uint64_t now) {
         /* From here only the KEEL-owned connection decides. */
         if (!conn->async_op || conn->async_gen != gen)
             continue;                              /* resolved (and maybe suspended again) */
-        if (conn->async_op->deadline_ms != 0)
-            continue;                              /* a new deadline: still waiting */
+        if (conn->async_op->deadline_ms > now)
+            continue;                              /* a new, future deadline: still waiting */
+        /* Unresolved: no new deadline, or one already expired (re-arming into the past would make
+         * the loop wait 0 and fire again every tick, spinning). */
         (void)async_cancel_close(s, conn);         /* unresolved: cancel that suspension only */
     }
 }
@@ -372,7 +375,13 @@ int kl_async_suspend(KlHttpServer *s, KlHttpConn *conn, KlAsyncOp *op, KlAsyncTo
     if (!s->pool.conns || s->pool.capacity <= 0 || conn->pool_slot >= (uint32_t)s->pool.capacity ||
         &s->pool.conns[conn->pool_slot] != conn)
         return -1;                                   /* not one of this server's connections */
-    if (conn->state == KL_HTTP_CONN_SUSPENDED || conn->async_op) return -1;
+    /* Only from a frame that is handling a request on a live connection: the handler (PROCESSING), a
+     * body reader's on_data or a resume awaiting the body (READING_BODY). A released slot (CLOSED,
+     * on the free list) or one being torn down on a completion loop must not be parked: its next
+     * acquire or release would drop the suspension without a terminal. */
+    if (conn->state != KL_HTTP_CONN_PROCESSING && conn->state != KL_HTTP_CONN_READING_BODY)
+        return -1;
+    if (conn->comp_closing || conn->async_op) return -1;
     if (op->_gen != 0) return -1;                    /* still pending: on this or another conn */
 
     uint64_t gen = ++s->async_gen_last;
@@ -593,9 +602,9 @@ int kl_async_complete(KlHttpServer *s, KlAsyncToken token) {
     return 0;
 }
 
-/* Retire the suspension pending on `conn` and fire on_cancel. The connection (still SUSPENDED unless
- * on_cancel suspended it again), or NULL if nothing was pending. on_cancel may free the op: nothing
- * reads it afterwards. */
+/* Retire the suspension pending on `conn` and fire on_cancel. The connection (still SUSPENDED: the
+ * connection cannot be suspended again from on_cancel), or NULL if nothing was pending. on_cancel may
+ * free the op: nothing reads it afterwards. */
 static KlHttpConn *async_cancel_conn(KlHttpServer *s, KlHttpConn *conn) {
     KlAsyncOp *op = conn ? conn->async_op : NULL;
     if (!async_retire(s, conn, op)) return NULL;

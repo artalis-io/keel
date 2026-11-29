@@ -40,9 +40,15 @@ typedef void (*KlAsyncFn)(KlAsyncOp *op, void *user_data);
  *
  * **Validation never reads the op.** KEEL checks a token against state it owns (the connection
  * slot), not against the caller's KlAsyncOp, so a stale token is rejected safely even after the op
- * storage it was issued for has been freed or reused. It needs only the KlHttpServer storage: after
- * kl_http_server_free() every token that server issued is rejected while that storage is alive and
- * has not been initialised again.
+ * storage it was issued for has been freed or reused.
+ *
+ * **Server lifetime.** Op storage may be freed after its terminal callback, and stale tokens are then
+ * rejected; the KlHttpServer struct itself must outlive every kl_async_* call made with it. A token
+ * presented after kl_http_server_free() is rejected only while the server storage is still allocated
+ * and has not been initialised again.
+ *
+ * **Comparing tokens.** The struct may contain padding: never compare tokens with memcmp. Two tokens
+ * name the same suspension when their server, slot and gen fields are equal.
  */
 typedef struct KlAsyncToken {
     const struct KlHttpServer *server;   /**< issuing server (internal) */
@@ -73,9 +79,11 @@ typedef struct KlAsyncToken {
  * zero token) is rejected: it returns -1 and changes nothing.
  *
  * **Deadline.** When deadline_ms (absolute, kl_monotonic_ms(); 0 = none) passes, on_deadline fires
- * once (NULL is allowed). It may complete or cancel the suspension with its token, or set a new
- * deadline_ms to keep waiting. If on return the same suspension is still pending and no new deadline
- * is set, KEEL cancels it (on_cancel, connection closed): a suspension with a deadline always ends.
+ * once (NULL is allowed). It may complete or cancel the suspension with its token, or set a new,
+ * future deadline_ms to keep waiting. If on return the same suspension is still pending and no
+ * future deadline is set (none, or one already expired), KEEL cancels it (on_cancel, connection
+ * closed): an expired deadline that is neither resolved nor re-armed cancels its suspension; a
+ * suspension with no deadline, or one re-armed indefinitely, is unbounded by application choice.
  * A suspended connection is exempt from idle timeouts, so a deadline is the only bound on work that
  * may never finish.
  *
@@ -113,8 +121,11 @@ struct KlAsyncOp {
  * suspended.
  *
  * Refused (-1, nothing changed, *token untouched) when an argument is NULL, the connection does not
- * belong to @p s, the connection is already suspended, or @p op is still pending (on this or any
- * other connection or server).
+ * belong to @p s, @p op is still pending (on this or any other connection or server), or the
+ * connection is not handling a request: it must be in the frame of the handler, a body reader's
+ * on_data or a resume awaiting the body (already suspended, between requests, released or being
+ * closed are all refused). A KlHttpConn pointer kept past its request names a slot that may already
+ * serve another client.
  *
  * @param s     Server instance.
  * @param conn  Connection to suspend.
