@@ -69,6 +69,8 @@ struct KlHttp2ServerStream {
                                      stream and short-circuited, or a refused body on a begun
                                      stream): later DATA is ignored and no handler runs at its end. */
     int body_done;              /**< The body reader got on_complete: it never gets on_error after. */
+    uint64_t req_start_ms;      /**< When its head completed: the request (END_STREAM) must follow
+                                     within body_timeout_ms, or the sweep answers it 408. */
     char *obuf;                 /**< Body bytes accepted and not yet pulled: [ooff, olen). */
     size_t ooff, olen, ocap;
 };
@@ -100,6 +102,16 @@ struct KlHttp2ServerConn {
                                         again once a send completes. */
     int failed;                    /**< A flush failed: the session is unusable, every later flush
                                         fails, and the sweep closes the connection. */
+    /* Request deadlines and the idle clock (the timeout sweep's). */
+    uint64_t req_oldest_ms;        /**< No later than the oldest request still arriving (0: none);
+                                        the sweep walks the streams only once it is past due. */
+    uint64_t activity_seen;        /**< The session's stream_activity count at the last sweep. */
+    uint64_t quiet_since_ms;       /**< When that count last moved (or the connection opened). */
+    uint64_t out_moved;            /**< Output bytes the session handed to the transport. */
+    uint64_t send_progress_seen;   /**< out_moved + the stream's send_progress at the last sweep. */
+    uint64_t sent_since_ms;        /**< When that last moved (or the connection opened). */
+    uint64_t hblock_seen;          /**< The header block in progress at the last sweep (0: none). */
+    uint64_t hblock_since_ms;      /**< When the sweep first saw that block. */
 };
 
 /* A send completed on a completion-driven HTTP/2 connection: flush what the session holds back

@@ -66,16 +66,23 @@ typedef struct KlHttp2ServerHooks {
     int  (*want_write)(const KlHttpConn *c);              /* readiness: arm WRITE interest? */
     void (*cleanup)(KlHttpConn *c);                       /* per-connection teardown */
     void (*drain_shutdown)(KlHttpConn *c);                /* graceful-drain GOAWAY */
-    int  (*idle)(const KlHttpConn *c);                    /* no stream open, no output pending */
+    /* Idle for longer than timeout: no stream open and no stream activity (see
+     * KlHttp2ServerSession::stream_activity; without it, no output pending and no byte moved). */
+    int  (*idle)(KlHttpConn *c, uint64_t now, uint64_t timeout);
     int  (*done)(const KlHttpConn *c);                    /* session finished, or failed: close */
-    /* End a connection gracefully (a done session; an idle one after its GOAWAY): DRAINING (the
-     * lingering half-close, kl_http_conn_begin_linger), or CLOSED for a failed session (the caller
-     * closes it). */
+    /* End a connection gracefully (a done session; an idle or late-head one after its GOAWAY):
+     * DRAINING (the lingering half-close, kl_http_conn_begin_linger), or CLOSED for a failed
+     * session (the caller closes it). */
     KlHttpConnState (*finish)(KlHttpConn *c, int timed_out);   /* timed_out: a timeout's end */
     /* Once per loop iteration, before the wait: send output written outside the connection's
      * events, settle a failed session. settle_due: something became due since (wait zero). */
     void (*settle)(KlHttpConn *c);
     int  (*settle_due)(const KlHttpConn *c);
+    /* Request deadlines: answer 408 on every stream whose request has not ended within
+     * body_timeout of its head, leaving the connection and its other streams as they are. Returns
+     * non-zero when the connection must be closed now (GOAWAY first): a header block not complete
+     * within header_timeout of its start (0: no header deadline). */
+    int  (*expire)(KlHttpConn *c, uint64_t now, uint64_t body_timeout, uint64_t header_timeout);
 } KlHttp2ServerHooks;
 
 const KlHttp2ServerHooks *kl_http2_server_hooks(void);      /* NULL if http2_server.c absent */

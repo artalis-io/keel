@@ -1,6 +1,6 @@
 spec KlAsyncOp.tla 1792252661-18614
 file src/protocols/http/async.c 3582823058-35163 model unchanged: async_cancel_conn tests op for NULL locally before async_retire, which already refused a NULL op; the guard only makes that visible to the static analyzer
 file include/keel/async.h 955126793-12493 model unchanged: documentation of the suspend eligibility rule
-file src/protocols/http/http_server_core.c 1179708073-64938 model unchanged: rebased onto #552 (linger deadline from output-out); kl_http_server_conn_release still cancels the op first, kl_http_server_free still kl_async_cancel_all
+file src/protocols/http/http_server_core.c 3141834377-65767 model unchanged: rebased #555 onto it: only the sweep's HTTP2 branch changed (request-deadline expire hook, idle rule); an HTTP/2 connection is never suspended, and kl_http_server_conn_release still cancels the op first, kl_http_server_free still kl_async_cancel_all
 file src/protocols/http/http_connection.c 1420320736-113404 model unchanged: rebased onto #552 (completion linger progress); acquire/release still clear async_op after the cancel, as ReleaseCancelsOp models
 file src/protocols/http/http_conn_internal.h 3226788362-27018 model unchanged: rebased onto #552 (completion linger fields); async_op/async_gen/pool_slot as modeled

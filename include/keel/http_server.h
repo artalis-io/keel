@@ -112,9 +112,19 @@ typedef struct KlHttpServerConfig {
     int port;
     const char *bind_addr;      /**< default: "0.0.0.0" */
     int max_connections;        /**< default: KL_HTTP_SERVER_DEFAULT_MAX_CONNS */
-    int read_timeout_ms;        /**< default: KL_HTTP_SERVER_DEFAULT_READ_TIMEOUT */
+    int read_timeout_ms;        /**< default: KL_HTTP_SERVER_DEFAULT_READ_TIMEOUT. HTTP/2: a
+                                 *   connection with no stream open is ended (GOAWAY first, then
+                                 *   the drain's lingering half-close) once it has been idle this
+                                 *   long; with a session that reports stream activity (the
+                                 *   nghttp2 adapter does), control frames such as PING do not
+                                 *   count as activity */
     int body_timeout_ms;        /**< total body deadline (time suspended in a KlAsyncOp is not
-                                 *   counted); 0 = use read_timeout_ms */
+                                 *   counted); 0 = use read_timeout_ms. HTTP/2: per stream, from its
+                                 *   complete request head to its END_STREAM, absolute like the
+                                 *   HTTP/1.1 one: a request still arriving then is answered 408
+                                 *   on its own stream (the connection and its other streams go
+                                 *   on); a stream the application is answering (a streamed
+                                 *   response) is not affected */
     KlAllocator *alloc;         /**< default: stdlib */
     KlHttp1ParserFactory parser;     /**< default: kl_http1_parser_llhttp */
     KlHttpAccessLogFn access_log;   /**< default: NULL (disabled) */
@@ -263,7 +273,13 @@ typedef struct KlHttpServerConfig {
                                *   included; one empty line, CRLF or bare LF, before it is
                                *   ignored, RFC 9112 2.2). It stops once the head is parsed, so
                                *   request bodies (body_timeout_ms) and responses are not
-                               *   affected. 0 = use read_timeout_ms; < 0 =
+                               *   affected. HTTP/2: each header block the session processes (a
+                               *   request's head or its trailers) must be complete within it of
+                               *   its first frame, or the connection is ended (GOAWAY first, then
+                               *   the drain's lingering half-close), with a session that reports
+                               *   it (KlHttp2ServerSession::receiving_headers; the nghttp2 adapter
+                               *   does, except for a block it ignores); without it, only a
+                               *   connection with no stream open bounds one, by read_timeout_ms. 0 = use read_timeout_ms; < 0 =
                                *   no header deadline (the behaviour before this field existed).
                                *   Checked by the timeout sweep, which runs on every loop iteration
                                *   (an idle loop wakes at least once a second): 408 (a bare close

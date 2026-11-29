@@ -584,6 +584,9 @@ static int h2_cb_on_request(void *ud, uint32_t stream_id,
         static const char busy_body[] = "Service Unavailable";
         return h2_refuse_stream(h2c, stream_id, 503, busy_body, sizeof(busy_body) - 1);
     }
+    /* Its head is complete: the request's end must follow within body_timeout_ms (the sweep). */
+    stream->req_start_ms = kl_monotonic_ms();
+    if (h2c->req_oldest_ms == 0) h2c->req_oldest_ms = stream->req_start_ms;
 
     /* Calculate total header storage needed */
     size_t total = method_len + 1 + path_len + 1;
@@ -915,7 +918,15 @@ static kl_ssize_t h2_cb_send(void *ud, const void *data, size_t len) {
     /* Output that moves is activity, as a read is: KEEL forgets a stream once its response is
      * submitted, so a connection whose download is still going out (flushed on write readiness)
      * would otherwise look idle and be timed out under it. */
-    if (w > 0) h2c->conn->last_active_ms = kl_monotonic_ms();
+    if (w > 0) {
+        h2c->conn->last_active_ms = kl_monotonic_ms();
+        /* The idle rule's send progress, on readiness only: there w is what the socket took (with
+         * TLS, what the engine reports written, which the KlTls::write contract requires to be on
+         * the socket, tls.h). On a completion loop w is what KEEL's own queue took, which
+         * says nothing about the client: a client that never reads could keep it moving with the
+         * acknowledgements of its own PINGs. There the engine's send_progress is the measure. */
+        if (!h2c->conn->comp_driven) h2c->out_moved += (uint64_t)w;
+    }
     return w;
 }
 
@@ -984,6 +995,10 @@ static KlHttp2ServerConn *h2_conn_open(KlHttpConn *c, KlHttpRouter *router,
         h2_conn_abandon(h2c);
         return NULL;
     }
+    h2c->quiet_since_ms = h2c->sent_since_ms = kl_monotonic_ms();
+    h2c->send_progress_seen = h2c->out_moved + c->stream.send_progress;
+    if (h2c->session->stream_activity)
+        h2c->activity_seen = h2c->session->stream_activity(h2c->session);
     return h2c;
 }
 
@@ -1262,12 +1277,114 @@ static int kl_http2_server_want_write_hook(const KlHttpConn *c) {
     return c->h2 && c->h2->session && c->h2->session->want_write(c->h2->session);
 }
 
-/* Idle: no stream open and no output pending. The sweep times such a connection out on the
- * connection's own read timeout (an HTTP/2 connection otherwise held its slot forever). */
-static int kl_http2_server_idle_hook(const KlHttpConn *c) {
-    const KlHttp2ServerConn *h2c = c->h2;
-    return h2c && h2c->num_streams == 0 &&
-           !(h2c->session && h2c->session->want_write(h2c->session));
+/* Idle for longer than timeout (the connection's read timeout): no stream open, and nothing a
+ * request or response is made of has moved. With the session's stream_activity count, control
+ * frames do not count: a client that only sends PINGs (or never opens its window for an answer)
+ * would otherwise hold the slot for good, after its requests timed out as before them. Without
+ * it, the older rule: no output pending and no byte read or written.
+ *
+ * Output still owed is not idle while the transport moves it: a buffered response's stream is
+ * forgotten at submit, so its download is owed output and nothing else, and a slow reader takes
+ * longer than timeout between two DATA frames handed over. Owed output is what the session holds
+ * (want_write: sendable now, so not DATA a closed flow-control window holds back) or a completion
+ * loop's queue holds; it moves when the socket takes bytes: on readiness what the session hands
+ * the transport (a partial write counts), on a completion loop what a posted send moves (the
+ * stream's send_progress; bytes merely added to KEEL's queue do not count). Once it
+ * has not moved for timeout the transport refuses it (a client that does not read: a large
+ * response, many small ones, acknowledgements of its own PINGs), and the activity rule decides,
+ * as for any connection: timeout bounds a stalled transport here as it bounds an HTTP/1.1
+ * response, so a reader whose window stays shut longer than that is cut off there too. A
+ * completion engine counts a send when it completes: on IOCP a WSASend completes once Winsock has
+ * taken all of it, so there the window runs from the last completed send of at most
+ * KL_COMP_QUEUE_POST_MAX (256 KiB), and a reader slower than about that per timeout can be cut
+ * off where a readiness loop, counting each partial write, keeps it. */
+static int kl_http2_server_idle_hook(KlHttpConn *c, uint64_t now, uint64_t timeout) {
+    KlHttp2ServerConn *h2c = c->h2;
+    if (!h2c || !h2c->session) return 0;
+    if (!h2c->session->stream_activity)
+        return h2c->num_streams == 0 && !h2c->session->want_write(h2c->session) &&
+               now - c->last_active_ms > timeout;
+    uint64_t a = h2c->session->stream_activity(h2c->session);
+    if (a != h2c->activity_seen) {
+        h2c->activity_seen = a;
+        h2c->quiet_since_ms = now;
+    }
+    uint64_t sent = h2c->out_moved + c->stream.send_progress;
+    if (sent != h2c->send_progress_seen) {
+        h2c->send_progress_seen = sent;
+        h2c->sent_since_ms = now;
+    }
+    int owed = h2c->session->want_write(h2c->session) ||            /* the session holds output */
+               c->comp_tlsq_appended != c->comp_tlsq_sent;          /* or a completion queue does */
+    if (owed && !(now > h2c->sent_since_ms && now - h2c->sent_since_ms > timeout))
+        return 0;                                    /* owed output the transport is still moving */
+    return h2c->num_streams == 0 && now > h2c->quiet_since_ms &&
+           now - h2c->quiet_since_ms > timeout;
+}
+
+/* A request that did not end in time: its reader hears the body was cut short, and the stream is
+ * answered 408 (a session such as the nghttp2 adapter then resets the half-closed stream, RFC 9113
+ * 8.1) and released with what it buffered. If the answer cannot be submitted, the stream is reset. */
+static void h2_request_timeout(KlHttp2ServerConn *h2c, KlHttp2ServerStream *s) {
+    if (s->body_reader && !s->body_done) {
+        s->body_done = 1;
+        s->body_reader->on_error(s->body_reader);
+    }
+    uint32_t id = s->stream_id;
+    int rc = kl_http_response_error(&s->res, 408, "Request Timeout");
+    if (rc == 0) rc = h2_submit_response(h2c, s);
+    h2_stream_destroy(h2c, s);
+    if (rc < 0 && h2c->session->reset_stream)
+        (void)h2c->session->reset_stream(h2c->session, id, 8u /* CANCEL */);
+}
+
+/* The request deadline, at stream granularity: every stream whose request is still arriving (its
+ * head is in, its END_STREAM is not) for longer than body_timeout is timed out, as HTTP/1.1's body
+ * deadline is: absolute from the head, whatever the client sends meanwhile (DATA, PINGs). A stream
+ * the application answered (a streamed response that began before or after the request ended) is
+ * the application's, not timed out here. Other streams are untouched. Streams are walked only once
+ * the oldest request could be due, so a connection with none costs one comparison. */
+static void h2_expire_requests(KlHttp2ServerConn *h2c, uint64_t now, uint64_t body_timeout) {
+    if (h2c->req_oldest_ms == 0) return;
+    if (now <= h2c->req_oldest_ms || now - h2c->req_oldest_ms <= body_timeout) return;
+    uint64_t oldest = 0;
+    int expired = 0;
+    for (int i = 0; i < h2c->slots_hwm; i++) {
+        KlHttp2ServerStream *s = &h2c->streams[i];
+        if (!s->in_use || s->answered || s->streaming || s->req_start_ms == 0) continue;
+        if (now > s->req_start_ms && now - s->req_start_ms > body_timeout) {
+            h2_request_timeout(h2c, s);              /* slots never move: the walk goes on */
+            expired = 1;
+        } else if (oldest == 0 || s->req_start_ms < oldest) {
+            oldest = s->req_start_ms;
+        }
+    }
+    h2c->req_oldest_ms = oldest;
+    /* Outside the connection's events: the 408s go out now, or on write readiness. */
+    if (expired) h2_flush_outside(h2c);
+}
+
+/* The head deadline for a header block the session is still receiving (a request's head, or its
+ * trailers): absolute from when the sweep first saw it, which is the loop iteration that read its
+ * first frame. Nothing else may arrive on the connection until the block is complete (RFC 9113
+ * 6.10) and its stream cannot be reset half way (the header compression state is the
+ * connection's), so a block past header_timeout ends the connection, as HTTP/1.1 does. 1: close. */
+static int h2_header_block_late(KlHttp2ServerConn *h2c, uint64_t now, uint64_t header_timeout) {
+    uint64_t b = h2c->session->receiving_headers ? h2c->session->receiving_headers(h2c->session) : 0;
+    if (b != h2c->hblock_seen) {                 /* a new block (or none): its clock starts now */
+        h2c->hblock_seen = b;
+        h2c->hblock_since_ms = now;
+    }
+    return b != 0 && header_timeout > 0 && now > h2c->hblock_since_ms &&
+           now - h2c->hblock_since_ms > header_timeout;
+}
+
+static int kl_http2_server_expire_hook(KlHttpConn *c, uint64_t now, uint64_t body_timeout,
+                                       uint64_t header_timeout) {
+    KlHttp2ServerConn *h2c = c->h2;
+    if (!h2c || !h2c->session || h2c->failed) return 0;
+    h2_expire_requests(h2c, now, body_timeout);
+    return h2_header_block_late(h2c, now, header_timeout);
 }
 
 /* Done: the session wants neither read nor write (a graceful GOAWAY with no stream left), or a
@@ -1279,8 +1396,8 @@ static int kl_http2_server_done_hook(const KlHttpConn *c) {
 
 /* The sweep ends a connection gracefully: the linger (DRAINING), or CLOSED for a failed session or
  * with the drain disabled. A done session's last output is owed to the client (the answer's
- * bounds); a timed-out one (`timed_out`: idle past its timeout, its GOAWAY just out) only needs its
- * GOAWAY to arrive (the drain's short bounds). */
+ * bounds); a timed-out one (`timed_out`: idle past its timeout, or a header block past its
+ * deadline, its GOAWAY just out) only needs its GOAWAY to arrive (the drain's short bounds). */
 static KlHttpConnState kl_http2_server_finish_hook(KlHttpConn *c, int timed_out) {
     return h2_finish_done(c, timed_out ? KL_HTTP_LINGER_NOTICE : KL_HTTP_LINGER_AFTER_OUTPUT);
 }
@@ -1329,6 +1446,7 @@ static const KlHttp2ServerHooks kl_http2_server_hooks_table = {
     .finish          = kl_http2_server_finish_hook,
     .settle          = kl_http2_server_settle_hook,
     .settle_due      = kl_http2_server_settle_due_hook,
+    .expire          = kl_http2_server_expire_hook,
 };
 
 /* No GCC constructor auto-installing this. kl_http_server_init() calls every installer

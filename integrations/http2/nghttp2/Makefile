@@ -63,6 +63,9 @@ test: $(LIB) e2e
 	$(CC) $(CFLAGS) -o tests/test_h2_limits tests/test_h2_limits.c \
 	  -L. -lkeel_http2_nghttp2 -L$(KEEL_ROOT) -lkeel $(NGHTTP2_LIBS)
 	./tests/test_h2_limits
+	$(CC) $(CFLAGS) -o tests/test_request_timeout tests/test_request_timeout.c \
+	  -L. -lkeel_http2_nghttp2 -L$(KEEL_ROOT) -lkeel $(NGHTTP2_LIBS)
+	./tests/test_request_timeout
 
 # End-to-end over a real loopback socket + KEEL event loop: KEEL nghttp2 client
 # (kl_http2_client_connect, cleartext h2c) <-> KEEL nghttp2 server (KlHttpServerConfig.h2,
@@ -87,6 +90,12 @@ e2e: $(LIB)
 	$(CC) $(CFLAGS) -o tests/e2e_h2_drain_linger tests/e2e_h2_drain_linger.c \
 	  -L. -lkeel_http2_nghttp2 -L$(KEEL_ROOT) -lkeel $(NGHTTP2_LIBS) -lpthread
 	./tests/e2e_h2_drain_linger
+	$(CC) $(CFLAGS) -o tests/e2e_h2_request_deadline tests/e2e_h2_request_deadline.c \
+	  -L. -lkeel_http2_nghttp2 -L$(KEEL_ROOT) -lkeel $(NGHTTP2_LIBS) -lpthread
+	./tests/e2e_h2_request_deadline
+	$(CC) $(CFLAGS) -o tests/e2e_h2_timeout_holes tests/e2e_h2_timeout_holes.c \
+	  -L. -lkeel_http2_nghttp2 -L$(KEEL_ROOT) -lkeel $(NGHTTP2_LIBS) -lpthread
+	./tests/e2e_h2_timeout_holes
 	@echo "integrations/http2/nghttp2: e2e (real socket) OK"
 	$(CC) $(CFLAGS) -o tests/test_client_interim tests/test_client_interim.c \
 	  -L. -lkeel_http2_nghttp2 -L$(KEEL_ROOT) -lkeel $(NGHTTP2_LIBS)
@@ -214,7 +223,8 @@ clean:
 	rm -f $(LIB) $(OBJ) http2_nghttp2_client.d http2_nghttp2_server.d \
 	      tests/test_roundtrip tests/test_destroy_open_streams tests/test_rst_after_response tests/test_h2_limits tests/e2e_socket tests/e2e_idle tests/e2e_h2c_upgrade tests/interop_server tests/client_probe \
 	      tests/alpn_server tests/alpn_client tests/test_client_interim \
-	      tests/e2e_h2_drain_linger tests/e2e_h2_drain_linger_tls
+	      tests/e2e_h2_drain_linger tests/e2e_h2_drain_linger_tls \
+	      tests/e2e_h2_request_deadline tests/e2e_h2_timeout_holes tests/test_request_timeout
 	rm -rf tests/*.dSYM
 
 .PHONY: e2e-tls all test e2e interop-curl h2spec h2load interop-nghttpd alpn-interop clean

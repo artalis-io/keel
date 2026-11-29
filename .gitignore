@@ -32,6 +32,9 @@ integrations/http2/nghttp2/tests/e2e_h2_stream_flow
 integrations/http2/nghttp2/tests/e2e_h2_stream_control
 integrations/http2/nghttp2/tests/e2e_h2_drain_linger
 integrations/http2/nghttp2/tests/e2e_h2_drain_linger_tls
+integrations/http2/nghttp2/tests/e2e_h2_request_deadline
+integrations/http2/nghttp2/tests/e2e_h2_timeout_holes
+integrations/http2/nghttp2/tests/test_request_timeout
 integrations/http2/nghttp2/tests/*.exe
 integrations/tls/openssl/tests/tls_e2e
 integrations/tls/mbedtls/tests/tls_e2e

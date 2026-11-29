@@ -20,7 +20,13 @@
  *     the GOAWAY fit the socket buffers, so the session is done and the connection lingers: it must
  *     still end at the linger deadline (read_timeout_ms), so the run returns then, well before the
  *     drain deadline, with no connection left.
+ *   no-read-ping: the client requests a buffered response (1400 KiB, then 3500 KiB: more than the
+ *     kernel buffers hold, less than they and a completion loop's 1 MiB output queue hold, so the
+ *     queue still admits), then never reads and sends a PING every 500 ms. Its acknowledgements are
+ *     output too: what the server's own queue admits must not count as the client reading, so the
+ *     connection is ended after read_timeout_ms (1000) as it would be without the PINGs.
  * With -DE2E_TLS (and the OpenSSL adapter linked), over real TLS (an OpenSSL client):
+ *   no-read-ping (TLS): the same over ALPN h2;
  *   chatty (TLS): as above over ALPN h2; the bytes, then the server's close_notify, then the FIN;
  *   forced (TLS): the drain deadline and a second stop end a lingering client that never reads;
  *   HTTP/1.1 rejection: a 413, then close_notify, then the FIN;
@@ -80,11 +86,16 @@ static int cli_interrupted(void) { return errno == EINTR; }   /* a signal, not t
 #define STOP_AT        (512u * 1024u)        /* the client asks for the stop once this arrived */
 #define NSTREAMS       3
 #define H1_BIG         (900u * 1024u)        /* the peer-shutdown case's body */
+#define MID1           (1400u * 1024u)       /* no-read-ping's bodies */
+#define MID2           (3500u * 1024u)
+#define BIGBUF_LEN     MID2                  /* the largest buffered body */
 
 static int fail(const char *m) { fprintf(stderr, "FAIL: %s\n", m); return 1; }
+/* Sleep ms in full: a signal can cut nanosleep short (on io_uring, freeing a server interrupts the
+ * thread that created its ring), and a client that resumes early tests nothing. */
 static void nap(int ms) {
-    struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
-    nanosleep(&ts, NULL);
+    struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L }, rem;
+    while (nanosleep(&ts, &rem) != 0 && (rem.tv_sec > 0 || rem.tv_nsec > 0)) ts = rem;
 }
 static uint64_t now_ms(void) { return kl_monotonic_ms(); }
 static unsigned char pattern(int k, size_t i) { return (unsigned char)((i + 7u * (unsigned)k) % 251u); }
@@ -167,6 +178,8 @@ static int srv_start(KlHttpServerConfig *cfg) {
     kl_http_server_route(&g_srv, "GET", "/s1", handle_stream, &g_prod[1], NULL);
     kl_http_server_route(&g_srv, "GET", "/buf", handle_buf, (void *)(uintptr_t)BUFFERED_TOTAL, NULL);
     kl_http_server_route(&g_srv, "GET", "/small", handle_buf, (void *)(uintptr_t)16384, NULL);
+    kl_http_server_route(&g_srv, "GET", "/mid1", handle_buf, (void *)(uintptr_t)MID1, NULL);
+    kl_http_server_route(&g_srv, "GET", "/mid2", handle_buf, (void *)(uintptr_t)MID2, NULL);
     pthread_t tid;
     if (pthread_create(&tid, NULL, srv_thread, NULL) != 0) return -1;
     pthread_detach(tid);
@@ -495,6 +508,58 @@ static int case_chatty(int tls, KlTlsConfig *tlscfg) {
     return rc;
 }
 
+/* no-read-ping: see the header. One server and one client per body size (tls_config: a fresh TLS
+ * context for each server, which frees it). */
+#ifdef E2E_TLS
+static KlTlsConfig *tls_config(void);
+#endif
+static int case_no_read_ping(int tls) {
+    const char *name = tls ? "no-read-ping (TLS)" : "no-read-ping";
+    const char *path[2] = { "/mid1", "/mid2" };
+    const size_t len[2] = { MID1, MID2 };
+    int rc = 0;
+    for (int i = 0; i < 2; i++) {
+        KlHttp2ServerConfig h2cfg = { .factory = kl_http2_nghttp2_server_session };
+        KlHttpServerConfig cfg = { .port = 0, .bind_addr = "127.0.0.1", .h2 = &h2cfg,
+                                   .read_timeout_ms = 1000 };
+        if (tls) {
+#ifdef E2E_TLS
+            cfg.tls = tls_config();
+#endif
+            if (!cfg.tls) return fail("TLS context");
+        }
+        if (srv_start(&cfg) < 0) return fail("server start");
+        Cli c;
+        if (cli_connect(&c, kl_http_server_bound_port(&g_srv), tls) < 0)
+            return fail_srv("client connect", &c);
+        /* Windows the client never has to update: only the transport holds the server back. */
+        nghttp2_settings_entry iv[] = { { NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, 0x7fffffff } };
+        nghttp2_submit_settings(c.ng, NGHTTP2_FLAG_NONE, iv, 1);
+        nghttp2_session_set_local_window_size(c.ng, NGHTTP2_FLAG_NONE, 0, 0x7fffffff);
+        if (cli_get(&c, path[i], 2, len[i]) < 0) return fail_srv("submit", &c);
+        uint64_t t0 = now_ms();
+        while (c.st[0].status == 0 && !c.eof && now_ms() - t0 < 3000) (void)cli_step(&c, 10);
+        for (int k = 0; k < 8 && !c.reset; k++) {   /* 4 s reading nothing, a PING every 500 ms */
+            nap(500);
+            (void)nghttp2_submit_ping(c.ng, NGHTTP2_FLAG_NONE, NULL);
+            if (nghttp2_session_send(c.ng) != 0) c.reset = 1;   /* the server is gone */
+        }
+        uint64_t t1 = now_ms();
+        while (!c.eof && !c.reset && !c.st[0].ended && now_ms() - t1 < 5000) (void)cli_step(&c, 10);
+        int ended = (c.eof || c.reset) && !c.st[0].ended && c.st[0].bytes < len[i];
+        printf("  %s %s: status %d, %zu of %zu bytes, stream ended %d, transport ended %d (eof %d, "
+               "reset %d)\n", name, path[i], c.st[0].status, c.st[0].bytes, len[i], c.st[0].ended,
+               c.eof || c.reset, c.eof, c.reset);
+        cli_free(&c);
+        kl_http_server_stop(&g_srv);
+        if (srv_wait_return(20000) == 0) kl_http_server_free(&g_srv);
+        if (!ended) rc = 1;
+    }
+    if (rc) return fail("a client that never reads, sending PINGs, kept its connection");
+    printf("nghttp2 %s: a client that never reads is ended, PINGs or not, OK\n", name);
+    return 0;
+}
+
 static int case_abandoned(void) {
     KlHttp2ServerConfig h2cfg = { .factory = kl_http2_nghttp2_server_session };
     KlHttpServerConfig cfg = { .port = 0, .bind_addr = "127.0.0.1", .h2 = &h2cfg,
@@ -728,14 +793,17 @@ int main(void) {
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
 #endif
-    g_bigbuf = malloc(BUFFERED_TOTAL);
+    g_bigbuf = malloc(BIGBUF_LEN > BUFFERED_TOTAL ? BIGBUF_LEN : BUFFERED_TOTAL);
     if (!g_bigbuf) return fail("memory");
-    for (size_t i = 0; i < BUFFERED_TOTAL; i++) g_bigbuf[i] = pattern(2, i);
+    for (size_t i = 0; i < (BIGBUF_LEN > BUFFERED_TOTAL ? BIGBUF_LEN : BUFFERED_TOTAL); i++)
+        g_bigbuf[i] = pattern(2, i);
     int failed = 0;                        /* every case runs, so each one's result is seen */
     failed += case_chatty(0, NULL);
     failed += case_abandoned();
+    failed += case_no_read_ping(0);
 #ifdef E2E_TLS
     failed += case_chatty_tls();
+    failed += case_no_read_ping(1);
 #endif
     failed += case_forced(0, NULL, 0);
     failed += case_forced(0, NULL, 1);

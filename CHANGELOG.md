@@ -135,7 +135,10 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 ### Changed
 
 - **Binary:** `KlHttpResponse`, `KlHttp2ServerSession` and `KlHttp2ServerCallbacks` have grown
-  (appended fields). Recompile everything, including custom HTTP/2 sessions.
+  (appended fields, `KlHttp2ServerSession::stream_activity` and `receiving_headers` among them).
+  Recompile everything, including custom HTTP/2 sessions: the vtable has no size or version field,
+  so a session object built against an older header is read past its end. Source stays compatible
+  (the new ops are optional; an initializer that leaves them out sets them NULL).
 - On a completion loop (io_uring, IOCP, pollcomp), an HTTP/2 connection's frames are held to the
   output queue's producer bound, as a WebSocket's are: a large response to a client that does not
   read no longer queues without limit. A single frame larger than the whole bound, which only a
@@ -207,6 +210,57 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   `X509_VERIFY_PARAM_set1_host`, the call OpenSSL 4's replacement `SSL_set1_dnsname` makes.
   Hostname verification, SNI and the exposed peer-certificate fields are unchanged on every
   supported library (OpenSSL 1.1.1 to 4.x, LibreSSL, BoringSSL).
+- **An HTTP/2 request that never ends no longer holds its connection.** A client that sent a
+  request's HEADERS without END_STREAM and then went silent, sent PINGs, or dripped DATA kept its
+  stream, its buffered body and the connection's slot for good: the sweep timed out only a
+  connection with no stream open, and HTTP/2 had no body deadline (256 such sockets fill the default
+  pool; at the defaults one connection could hold about 128 MiB of request bodies). Each stream's
+  request now has the HTTP/1.1 body deadline: `body_timeout_ms` from its complete head to its
+  END_STREAM, absolute. A request still arriving then is answered 408 on its own stream, its reader
+  gets `on_error` and its buffers are released; the connection and its other streams are untouched,
+  and a stream whose streamed response began is the application's. The sweep walks a connection's
+  streams only once its oldest unfinished request is due.
+- **PINGs alone no longer keep an idle HTTP/2 connection open.** The idle timeout counted any byte
+  read or written as activity, so a connection with no stream open stayed open for as long as its
+  client sent PINGs (or SETTINGS, or WINDOW_UPDATE), including after its requests timed out. A new
+  optional session op, `KlHttp2ServerSession::stream_activity` (implemented by the nghttp2 adapter),
+  reports request and response content that moved; with it, a connection with no stream open is
+  idle once that has not moved for `read_timeout_ms` and it owes no output, and is ended as an idle
+  connection is (its GOAWAY, then the lingering half-close with the drain's short bounds), also when
+  output is held back by a window the client never opens. Output still owed (held by the session,
+  or queued on a completion loop) keeps it open while the transport moves it (bytes the socket
+  took, a partial write included; on a completion loop the engine's sends, never bytes merely
+  added to KEEL's own queue), so a slow reader's download is not cut off; output that has not
+  moved for `read_timeout_ms` (a client that stopped reading, with or without PINGs) no longer
+  does, as it bounds an HTTP/1.1 response, so a reader whose TCP window stays shut longer than
+  that is cut off on either protocol (before this change such a client held an HTTP/2 connection
+  for good). A connection-level WINDOW_UPDATE that gives back credit for DATA sent (the client
+  consuming a response) counts as activity once at least half of what is owed, 16 KiB, or the
+  rest has come back, so credit returned a byte at a time buys nothing. A client that pre-opens a
+  large connection window (Chrome's 15 MB, `nghttp -W30`) sends few connection-level updates, so
+  the tail the kernel still holds for it once everything is handed over is bounded by
+  `read_timeout_ms` alone. On IOCP a posted send completes only once Winsock has taken all of it,
+  so there the window runs from the last completed send of at most 256 KiB: a reader slower than
+  about 256 KiB per `read_timeout_ms` can be cut off on IOCP where Winsock `select()` keeps it (a
+  40 KB/s or 120 KB/s reader of a 1.5 MB body at `read_timeout_ms` 1000 was cut on IOCP and served
+  whole on `select()`, epoll and io_uring; 400 KB/s was served whole everywhere). How long a
+  loopback socket stays full for a slow reader also depends on the platform's TCP: on macOS the
+  40 KB/s reader was cut on kqueue too. A session without the op keeps the older rule.
+- **An HTTP/2 header block trickled forever no longer holds its connection.** A client could start
+  a request's header block (HEADERS without END_HEADERS) and send its CONTINUATION a byte at a time;
+  on a connection with another stream held by the application (a streamed answer) nothing timed it
+  out. `header_timeout_ms` now bounds every header block the session processes (a request's head,
+  or its trailers) from its first frame: one not complete in time ends the connection, as a slow
+  HTTP/1.1 head does: a GOAWAY, then the lingering half-close with the drain's short bounds
+  (`reject_drain_max_bytes`, `reject_drain_timeout_ms`), as for an idle timeout. A 408 answered on
+  another stream in the same pass is handed to the transport before it. A new optional session op,
+  `KlHttp2ServerSession::receiving_headers` (implemented by the nghttp2 adapter), reports the block
+  in progress; a session without it keeps the older behaviour. A header block nghttp2 reads but
+  ignores (trailers on a stream it has already closed, a 408's for one, or the rest of a block it
+  refused, when that block spans frames) is reported to no callback, so it is not bounded in time,
+  and in size only by nghttp2 (upstream releases before 1.61.0 do not cap CONTINUATION frames;
+  distributions such as Ubuntu 24.04, 1.59.0-1ubuntu0.4, carry the backport); it can stall only
+  its own connection.
 - **Concurrent `kl_http_server_stop` calls.** Two stops that overlapped (a SIGTERM and a stop from
   another thread, say) could both see the server not yet draining and both enter the drain, each
   writing the 64-bit drain deadline while the run loop might be reading it: a data race, and on a

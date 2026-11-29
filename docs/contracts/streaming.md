@@ -279,6 +279,11 @@ compressed writers, `kl_http_response_end_stream`). The differences follow from 
   `kl_http_response_error`) refuse a response whose stream has begun.
 - **Body reader.** A request body that completed got `on_complete`; it never gets `on_error`
   afterwards, when its streamed response closes, is reset or is aborted.
+- **Timeouts.** A streamed response is the application's: the request deadline
+  (`body_timeout_ms`, which answers 408 on a stream whose request has not ended in time) does not
+  apply to a stream whose response began, before or after its request ended, and its connection
+  is not idle while the stream is open. A producer that stalls ends it with
+  `kl_http_response_stream_abort` (see `docs/architecture/overview.md`, Timeout Mechanism).
 - **Failure.** A write that cannot be buffered (allocation, or the legacy writer past the bound)
   fails the stream: its response answers ERROR and the stream is reset (RST_STREAM
   INTERNAL_ERROR); the close notification follows with `completed` 0. A flush that fails (the

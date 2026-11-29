@@ -122,6 +122,14 @@ typedef struct {
     int pin_sndbuf;                   /* > 0: pin the connection's send buffer to this when the
                                        * marker arrives, so the queue, not the kernel, holds output */
 
+    /* stream_activity: 1 = the factory installs it. activity is the count it reports: a submitted
+     * response moves it, as its HEADERS going out would; tests move it for frames received. */
+    int with_activity;
+    uint64_t activity;
+    /* receiving_headers: 1 = the factory installs it, reporting hblock (0: no block arriving). */
+    int with_hblock;
+    uint64_t hblock;
+
     /* KEEL's callbacks (stored by factory) */
     KlHttp2ServerCallbacks callbacks;
     void *cb_user_data;
@@ -166,6 +174,7 @@ static int mock_submit_response(KlHttp2ServerSession *self, uint32_t stream_id,
                                  const void *body, size_t body_len) {
     MockH2Session *m = (MockH2Session *)self;
     m->submit_count++;
+    m->activity++;
     if (m->close_on_flush && m->n_to_close < 16)
         m->to_close[m->n_to_close++] = stream_id;
     m->last_stream_id = stream_id;
@@ -292,6 +301,14 @@ static int mock_reset_stream(KlHttp2ServerSession *self, uint32_t stream_id, uin
     return 0;
 }
 
+static uint64_t mock_stream_activity(KlHttp2ServerSession *self) {
+    return ((MockH2Session *)self)->activity;
+}
+
+static uint64_t mock_receiving_headers(KlHttp2ServerSession *self) {
+    return ((MockH2Session *)self)->hblock;
+}
+
 static int g_mock_destroys;      /* every destroy, read across threads (kl_atomic) */
 static void mock_destroy(KlHttp2ServerSession *self) {
     MockH2Session *m = (MockH2Session *)self;
@@ -327,6 +344,8 @@ static KlHttp2ServerSession *mock_factory(KlAllocator *alloc,
         m->base.submit_stream_response = m->with_stream ? mock_submit_stream_response : NULL;
         m->base.resume_body = m->with_stream ? mock_resume_body : NULL;
         m->base.reset_stream = m->with_stream ? mock_reset_stream : NULL;
+        m->base.stream_activity = m->with_activity ? mock_stream_activity : NULL;
+        m->base.receiving_headers = m->with_hblock ? mock_receiving_headers : NULL;
     }
 
     m->sessions++;
@@ -1596,9 +1615,11 @@ static KlHttpServer h2_sweep_srv;
 
 /* A server whose pool holds one HTTP/2 connection over pfd[1], driven by the mock session. The
  * sweep releases the connection (closing pfd[1]) or kl_http_server_free does. */
-static KlHttpConn *h2_sweep_setup(int pfd[2], int *completion_loop) {
+static KlHttpConn *h2_sweep_setup_hdr(int pfd[2], int *completion_loop, int read_ms, int body_ms,
+                                      int header_ms) {
     KlHttpServerConfig cfg = { .port = 0, .bind_addr = "127.0.0.1", .h2 = &test_h2_cfg,
-                               .read_timeout_ms = 100, .max_connections = 2 };
+                               .read_timeout_ms = read_ms, .body_timeout_ms = body_ms,
+                               .header_timeout_ms = header_ms, .max_connections = 2 };
     if (kl_http_server_init(&h2_sweep_srv, &cfg) < 0) return NULL;
     *completion_loop = (kl_event_caps(&h2_sweep_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
     KlHttpConn *c = kl_http_conn_acquire(&h2_sweep_srv.pool, (KlSocketHandle)pfd[1]);
@@ -1607,6 +1628,14 @@ static KlHttpConn *h2_sweep_setup(int pfd[2], int *completion_loop) {
         return NULL;
     c->state = KL_HTTP_CONN_HTTP2;
     return c;
+}
+
+static KlHttpConn *h2_sweep_setup_ex(int pfd[2], int *completion_loop, int read_ms, int body_ms) {
+    return h2_sweep_setup_hdr(pfd, completion_loop, read_ms, body_ms, 0);
+}
+
+static KlHttpConn *h2_sweep_setup(int pfd[2], int *completion_loop) {
+    return h2_sweep_setup_ex(pfd, completion_loop, 100, 0);
 }
 
 static size_t linger_read_to_eof(int fd, char *out, size_t cap, int *eof);
@@ -2324,6 +2353,520 @@ UTEST(h2, completion_sweep_counts_send_progress) {
     test_teardown();
     ASSERT_EQ(destroyed, 0);                               /* was 1: timed out mid-download */
     ASSERT_EQ(active, now);
+}
+
+/* ── Request deadlines on HTTP/2 streams ─────────────────────────────────────────────────────────
+ * A stream whose request has not ended (no END_STREAM) within body_timeout_ms of its head is
+ * answered 408 on that stream by the sweep, whatever the client sends meanwhile, and only that
+ * stream: the connection and its other streams go on. A connection left with no stream is then
+ * idle once no stream activity moved for read_timeout_ms, control frames notwithstanding. These ran
+ * forever: the sweep timed out only a connection with no stream open, and refreshed by any input. */
+
+/* Open a request on stream id (POST /up, no content-length: its body or END_STREAM may follow). */
+static KlHttp2ServerStream *h2_open_up(MockH2Session *m, KlHttpConn *c, uint32_t id) {
+    const char *hn[] = { "content-type" };
+    const char *hv[] = { "text/plain" };
+    size_t hnl[] = { 12 }, hvl[] = { 10 };
+    if (m->callbacks.on_request(m->cb_user_data, id, "POST", 4, "/up", 3, "x", 1,
+                                hn, hv, hnl, hvl, 1) != 0)
+        return NULL;
+    m->activity++;                                   /* its HEADERS arrived */
+    for (int i = 0; i < c->h2->slots_hwm; i++)
+        if (c->h2->streams[i].in_use && c->h2->streams[i].stream_id == id)
+            return &c->h2->streams[i];
+    return NULL;
+}
+
+static int h2_stream_live(const KlHttpConn *c, uint32_t id) {
+    if (!c->h2) return 0;                            /* the connection was released */
+    for (int i = 0; i < c->h2->slots_hwm; i++)
+        if (c->h2->streams[i].in_use && c->h2->streams[i].stream_id == id) return 1;
+    return 0;
+}
+
+/* Register the connection as the server's loop would (readiness), so a graceful end can arm the
+ * linger's interest on it. */
+static int h2_deadline_arm(KlHttpConn *c, int fd, int comp) {
+    if (kl_test_set_nonblock((KlSocketHandle)fd) != 0) return -1;
+    return comp ? 0 : kl_event_add(&h2_sweep_srv.ev.loop, (KlSocketHandle)fd, KL_EVENT_READ,
+                                   &c->stream);
+}
+
+/* The connection was ended gracefully by a timeout: on readiness it lingers (DRAINING, the session
+ * not yet destroyed) with the drain's short bound (reject_drain_timeout_ms, 500 ms by default: no
+ * second read_timeout_ms); on a completion loop (the mock connection is not completion-driven) it
+ * is closed, as before the linger. */
+static int h2_timeout_ended(const KlHttpConn *c, const MockH2Session *m, int comp) {
+    if (comp) return m->destroy_count == 1;
+    if (c->state != KL_HTTP_CONN_DRAINING || m->destroy_count != 0) return 0;
+    int64_t linger_ms = (int64_t)c->drain_deadline_ms - (int64_t)kl_monotonic_ms();
+    return linger_ms >= 400 && linger_ms <= 550;
+}
+
+#define H2_DEADLINE_SETUP(read_ms, body_ms, reader)                                               \
+    test_setup();                                                                                 \
+    MockH2Session mock;                                                                           \
+    mock_init(&mock);                                                                             \
+    mock.with_activity = 1;                                                                       \
+    g_mock_session = &mock;                                                                       \
+    kl_http_router_add(&test_router, "POST", "/up", test_handler, NULL, reader);                  \
+    int pfd[2];                                                                                   \
+    ASSERT_EQ(kl_test_socketpair(pfd), 0);                                                        \
+    int comp = 0;                                                                                 \
+    KlHttpConn *c = h2_sweep_setup_ex(pfd, &comp, read_ms, body_ms);                              \
+    ASSERT_TRUE(c != NULL);                                                                       \
+    ASSERT_EQ(h2_deadline_arm(c, pfd[1], comp), 0)
+
+#define H2_DEADLINE_TEARDOWN()                                                                    \
+    kl_http_server_free(&h2_sweep_srv);                                                           \
+    kl_test_closesock(pfd[0]);                                                                    \
+    test_teardown()
+
+/* Silent: HEADERS without END_STREAM, then nothing. Answered 408 at body_timeout_ms (not at the
+ * shorter read_timeout_ms), then closed with a GOAWAY once idle for read_timeout_ms. */
+UTEST(h2, request_deadline_answers_a_silent_request_408) {
+    H2_DEADLINE_SETUP(100, 300, NULL);
+    KlHttp2ServerStream *st = h2_open_up(&mock, c, 1);
+    ASSERT_TRUE(st != NULL);
+    uint64_t t = st->req_start_ms;
+
+    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 250, comp);
+    int early_submits = mock.submit_count, early_live = h2_stream_live(c, 1);
+    int early_destroyed = mock.destroy_count;
+    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 301, comp);
+    int status = mock.last_status, sid = (int)mock.last_stream_id;
+    int live = h2_stream_live(c, 1), destroyed = mock.destroy_count;
+    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 301 + 101, comp);
+    int ended = h2_timeout_ended(c, &mock, comp), goaway = mock.shutdown_count;
+
+    H2_DEADLINE_TEARDOWN();
+    ASSERT_EQ(early_submits, 0);                     /* before its deadline: untouched */
+    ASSERT_EQ(early_live, 1);
+    ASSERT_EQ(early_destroyed, 0);                   /* and not "idle": a request is in progress */
+    ASSERT_EQ(status, 408);                          /* was: no answer, ever */
+    ASSERT_EQ(sid, 1);
+    ASSERT_EQ(live, 0);                              /* released, with what it buffered */
+    ASSERT_EQ(destroyed, 0);                         /* the connection stays */
+    ASSERT_EQ(ended, 1);                             /* ...until it is idle: a timeout's end */
+    ASSERT_EQ(goaway, 1);
+}
+
+/* PING keepalive: the client keeps sending control frames (every byte read refreshes the
+ * connection's last_active_ms). They neither extend the request's deadline nor make the
+ * connection busy once its request is answered. */
+UTEST(h2, request_deadline_is_not_extended_by_pings) {
+    H2_DEADLINE_SETUP(100, 300, NULL);
+    KlHttp2ServerStream *st = h2_open_up(&mock, c, 1);
+    ASSERT_TRUE(st != NULL);
+    uint64_t t = st->req_start_ms;
+
+    int status_at[5] = { 0 }, destroyed_at[5] = { 0 }, ended = 0;
+    const uint64_t at[5] = { 80, 160, 240, 320, 440 };
+    for (int i = 0; i < 5; i++) {
+        c->last_active_ms = t + at[i];               /* a PING was just read */
+        kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + at[i], comp);
+        status_at[i] = mock.last_status;
+        destroyed_at[i] = mock.destroy_count;
+    }
+    ended = h2_timeout_ended(c, &mock, comp);
+    int goaway = mock.shutdown_count;
+
+    H2_DEADLINE_TEARDOWN();
+    ASSERT_EQ(status_at[2], 0);                      /* 240 ms: still within its deadline */
+    ASSERT_EQ(status_at[3], 408);                    /* 320 ms: was never */
+    ASSERT_EQ(destroyed_at[3], 0);
+    ASSERT_EQ(ended, 1);                             /* 120 ms of PINGs only after: was never */
+    ASSERT_EQ(goaway, 1);
+}
+
+/* Slow drip: DATA keeps arriving, never END_STREAM. The deadline is absolute from the head, as
+ * HTTP/1.1's body deadline is; the reader hears the body was cut short, later DATA is ignored. */
+UTEST(h2, request_deadline_cuts_a_dripping_body) {
+    H2_DEADLINE_SETUP(100, 300, test_br_factory);
+    KlHttp2ServerStream *st = h2_open_up(&mock, c, 1);
+    ASSERT_TRUE(st != NULL);
+    uint64_t t = st->req_start_ms;
+
+    int status_at_200 = -1;
+    for (uint64_t ms = 50; ms <= 350; ms += 50) {
+        ASSERT_EQ(mock.callbacks.on_data(mock.cb_user_data, 1, "x", 1), 0);
+        mock.activity++;                             /* a DATA frame arrived */
+        c->last_active_ms = t + ms;
+        kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + ms, comp);
+        if (ms == 200) status_at_200 = mock.last_status;
+    }
+    int status = mock.last_status, live = h2_stream_live(c, 1);
+    int late_rc = mock.callbacks.on_data(mock.cb_user_data, 1, "x", 1);   /* after the 408 */
+    mock.callbacks.on_stream_reset(mock.cb_user_data, 1, 0);   /* the session closes it later */
+    size_t got = g_test_br.data_len;
+    int errors = g_test_br.error_count, completes = g_test_br.complete_count;
+    int reader_destroyed = g_test_br.destroy_count, handled = handler_called;
+    int after_rc = mock.callbacks.on_stream_end(mock.cb_user_data, 1);   /* its end, too late */
+
+    H2_DEADLINE_TEARDOWN();
+    ASSERT_EQ(status_at_200, 0);
+    ASSERT_EQ(status, 408);                          /* was: read for as long as it dripped */
+    ASSERT_EQ(live, 0);
+    ASSERT_EQ(late_rc, 0);                           /* ignored, not a session error */
+    ASSERT_EQ(got, (size_t)7);                       /* 50..350 ms (before that sweep), no more */
+    ASSERT_EQ(errors, 1);                            /* once: the close report adds none */
+    ASSERT_EQ(completes, 0);
+    ASSERT_EQ(reader_destroyed, 1);
+    ASSERT_EQ(handled, 0);
+    ASSERT_EQ(after_rc, 0);                          /* ignored, not a session error */
+}
+
+/* An unfinished request beside a healthy one, opened later and completed within its own deadline
+ * but after the first one's: the first is answered 408, the second is untouched and gets its
+ * handler's answer. */
+UTEST(h2, request_deadline_leaves_a_healthy_stream_alone) {
+    H2_DEADLINE_SETUP(100, 300, NULL);
+    KlHttp2ServerStream *a = h2_open_up(&mock, c, 1);
+    KlHttp2ServerStream *b = h2_open_up(&mock, c, 3);
+    ASSERT_TRUE(a != NULL && b != NULL);
+    uint64_t t = a->req_start_ms;
+    b->req_start_ms = t + 200;                       /* opened 200 ms after the first */
+
+    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 301, comp);
+    int status_a = mock.last_status, sid_a = (int)mock.last_stream_id, submits = mock.submit_count;
+    int a_live = h2_stream_live(c, 1), b_live = h2_stream_live(c, 3);
+    int rc = mock.callbacks.on_stream_end(mock.cb_user_data, 3);     /* 101 ms into its 300 */
+    int status_b = mock.last_status, sid_b = (int)mock.last_stream_id, handled = handler_called;
+    int destroyed = mock.destroy_count;
+
+    H2_DEADLINE_TEARDOWN();
+    ASSERT_EQ(status_a, 408);
+    ASSERT_EQ(sid_a, 1);
+    ASSERT_EQ(submits, 1);                           /* only the expired stream was answered */
+    ASSERT_EQ(a_live, 0);
+    ASSERT_EQ(b_live, 1);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(status_b, 200);
+    ASSERT_EQ(sid_b, 3);
+    ASSERT_EQ(handled, 1);
+    ASSERT_EQ(destroyed, 0);
+}
+
+/* Several unfinished requests with different lifetimes on one connection: each is answered at its
+ * own deadline, not all at the first one's or the last one's. */
+UTEST(h2, request_deadlines_expire_each_stream_on_its_own) {
+    H2_DEADLINE_SETUP(1000, 300, NULL);
+    KlHttp2ServerStream *a = h2_open_up(&mock, c, 1);
+    KlHttp2ServerStream *b = h2_open_up(&mock, c, 3);
+    KlHttp2ServerStream *d = h2_open_up(&mock, c, 5);
+    ASSERT_TRUE(a != NULL && b != NULL && d != NULL);
+    uint64_t t = a->req_start_ms;
+    b->req_start_ms = t + 100;
+    d->req_start_ms = t + 150;
+
+    const uint64_t at[5] = { 299, 301, 399, 401, 451 };
+    int submits[5], live1[5], live3[5], live5[5];
+    uint32_t last[5];
+    uint64_t oldest_after_first = 0;
+    for (int i = 0; i < 5; i++) {
+        kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + at[i], comp);
+        submits[i] = mock.submit_count;
+        last[i] = mock.last_stream_id;
+        live1[i] = h2_stream_live(c, 1);
+        live3[i] = h2_stream_live(c, 3);
+        live5[i] = h2_stream_live(c, 5);
+        if (i == 1) oldest_after_first = c->h2->req_oldest_ms;
+    }
+
+    H2_DEADLINE_TEARDOWN();
+    ASSERT_EQ(submits[0], 0);
+    ASSERT_EQ(submits[1], 1);  ASSERT_EQ(last[1], (uint32_t)1);
+    ASSERT_EQ(live1[1], 0);    ASSERT_EQ(live3[1], 1);   ASSERT_EQ(live5[1], 1);
+    ASSERT_EQ(oldest_after_first, t + 100);          /* the next walk waits for the next one due */
+    ASSERT_EQ(submits[2], 1);
+    ASSERT_EQ(submits[3], 2);  ASSERT_EQ(last[3], (uint32_t)3);
+    ASSERT_EQ(live3[3], 0);    ASSERT_EQ(live5[3], 1);
+    ASSERT_EQ(submits[4], 3);  ASSERT_EQ(last[4], (uint32_t)5);
+    ASSERT_EQ(live5[4], 0);
+}
+
+/* A request that ended and whose handler holds the stream (a streamed answer still going) is the
+ * application's: the request deadline is over for it, however long the answer runs. */
+static int g_held_rc;
+static void held_stream_handler(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)req; (void)ud;
+    KlHttpResponseWriteFn w = NULL;
+    void *wc = NULL;
+    g_held_rc = kl_http_response_begin_stream(res, 200, &w, &wc);    /* never ended here */
+}
+
+UTEST(h2, request_deadline_spares_a_stream_the_application_holds) {
+    test_setup();
+    MockH2Session mock;
+    mock_init(&mock);
+    mock.with_activity = 1;
+    mock.with_stream = 1;
+    g_mock_session = &mock;
+    kl_http_router_add(&test_router, "GET", "/held", held_stream_handler, NULL, NULL);
+    int pfd[2];
+    ASSERT_EQ(kl_test_socketpair(pfd), 0);
+    int comp = 0;
+    KlHttpConn *c = h2_sweep_setup_ex(pfd, &comp, 100, 300);
+    ASSERT_TRUE(c != NULL);
+
+    g_held_rc = -1;
+    ASSERT_EQ(mock.callbacks.on_request(mock.cb_user_data, 1, "GET", 3, "/held", 5, "x", 1,
+                                        NULL, NULL, NULL, NULL, 0), 0);
+    uint64_t t = c->h2->streams[0].req_start_ms;
+    ASSERT_EQ(mock.callbacks.on_stream_end(mock.cb_user_data, 1), 0);
+    int begun = g_held_rc;
+    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 5000, comp);
+    int live = h2_stream_live(c, 1), submits = mock.submit_count, resets = mock.reset_count;
+    int destroyed = mock.destroy_count;
+
+    kl_http_server_free(&h2_sweep_srv);
+    kl_test_closesock(pfd[0]);
+    test_teardown();
+    ASSERT_EQ(begun, 0);
+    ASSERT_EQ(live, 1);                              /* still streaming */
+    ASSERT_EQ(submits, 0);                           /* no 408 */
+    ASSERT_EQ(resets, 0);
+    ASSERT_EQ(destroyed, 0);                         /* and the connection is not idle */
+}
+
+/* With the session's stream_activity, a connection with no stream is idle once that count has not
+ * moved for read_timeout_ms, however recently a byte was read (PINGs, SETTINGS, WINDOW_UPDATE);
+ * a count that moves (a response's DATA going out) keeps it. */
+UTEST(h2, idle_counts_stream_activity_not_control_frames) {
+    H2_DEADLINE_SETUP(100, 300, NULL);
+    uint64_t t = c->h2->quiet_since_ms;
+
+    mock.activity++;                                 /* a response's DATA went out */
+    c->last_active_ms = t + 150;
+    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 150, comp);
+    int moving = mock.destroy_count;
+    c->last_active_ms = t + 240;                     /* then PINGs only */
+    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 240, comp);
+    int quiet_90 = mock.destroy_count;
+    c->last_active_ms = t + 260;
+    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 260, comp);
+    int quiet_110 = h2_timeout_ended(c, &mock, comp), goaway = mock.shutdown_count;
+
+    H2_DEADLINE_TEARDOWN();
+    ASSERT_EQ(moving, 0);                            /* 150 ms since open, but the count moved */
+    ASSERT_EQ(quiet_90, 0);
+    ASSERT_EQ(quiet_110, 1);                         /* was: never, while the PINGs came */
+    ASSERT_EQ(goaway, 1);
+}
+
+/* A session without stream_activity keeps the older idle rule: any byte read is activity. */
+UTEST(h2, idle_without_stream_activity_keeps_the_byte_rule) {
+    H2_DEADLINE_SETUP(100, 300, NULL);
+    (void)c;
+    kl_http_server_free(&h2_sweep_srv);              /* again, with a session without the op */
+    kl_test_closesock(pfd[0]);
+    mock_init(&mock);
+    ASSERT_EQ(kl_test_socketpair(pfd), 0);
+    c = h2_sweep_setup_ex(pfd, &comp, 100, 300);
+    ASSERT_TRUE(c != NULL);
+    ASSERT_EQ(h2_deadline_arm(c, pfd[1], comp), 0);
+    uint64_t t = kl_monotonic_ms();
+
+    c->last_active_ms = t + 500;
+    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 500, comp);
+    int fresh = mock.destroy_count;
+    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 601, comp);
+    int stale = h2_timeout_ended(c, &mock, comp);
+
+    H2_DEADLINE_TEARDOWN();
+    ASSERT_EQ(fresh, 0);
+    ASSERT_EQ(stale, 1);
+}
+
+/* A buffered response's stream is forgotten at submit, so its download is output owed and nothing
+ * else. With stream_activity, output the session still holds (want_write: a full transport) keeps
+ * the connection open while the transport takes some of it (a partial write counts), however long
+ * no DATA frame is handed over whole; once it is all handed over the idle clock runs as before. A
+ * guard against timing out a slow reader (the GOAWAY, the linger, and the held tail lost), which
+ * counting only whole DATA frames did. */
+UTEST(h2, idle_is_not_held_output_while_it_moves) {
+    H2_DEADLINE_SETUP(100, 300, NULL);
+    uint64_t t = c->h2->quiet_since_ms;
+    mock.want_write_return = 1;                      /* the download, held by a full transport */
+    int ended_at[3];
+    const uint64_t at[3] = { 90, 180, 270 };
+    for (int i = 0; i < 3; i++) {
+        (void)mock.callbacks.send(mock.cb_user_data, "d", 1);   /* the transport took a byte */
+        kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + at[i], comp);
+        ended_at[i] = c->state != KL_HTTP_CONN_HTTP2 || mock.destroy_count != 0;
+    }
+    mock.want_write_return = 0;                      /* all of it handed over: quiet since */
+    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 372, comp);
+    int ended = h2_timeout_ended(c, &mock, comp), goaway = mock.shutdown_count;
+
+    H2_DEADLINE_TEARDOWN();
+    ASSERT_EQ(ended_at[0], 0);                       /* not ended for want of a whole frame */
+    ASSERT_EQ(ended_at[1], 0);
+    ASSERT_EQ(ended_at[2], 0);
+    ASSERT_EQ(ended, 1);                             /* a timeout's end once nothing is owed */
+    ASSERT_EQ(goaway, 1);
+}
+
+/* A client that never reads: the output owed (held by the session, or by a completion loop's
+ * queue, or both: a full queue makes the session hold the rest) does not move, and once it has not
+ * for timeout the connection is idle and ended as a timeout ends it. Holding output was exempt
+ * without a bound, so a client that stopped reading held the connection for good. */
+UTEST(h2, held_output_that_does_not_move_is_ended) {
+    for (int queued = 0; queued < 2; queued++) {
+        H2_DEADLINE_SETUP(100, 300, NULL);
+        uint64_t t = c->h2->quiet_since_ms;
+        mock.want_write_return = 1;
+        if (queued) { c->comp_tlsq_appended = 1u << 20; c->comp_tlsq_sent = 0; }
+        kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 100, comp);
+        int at_100 = c->state != KL_HTTP_CONN_HTTP2 || mock.destroy_count != 0;
+        kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 101, comp);
+        c->comp_tlsq_appended = c->comp_tlsq_sent = 0;   /* the mock connection owns no real queue */
+        int ended = h2_timeout_ended(c, &mock, comp), goaway = mock.shutdown_count;
+
+        H2_DEADLINE_TEARDOWN();
+        ASSERT_EQ(at_100, 0);
+        ASSERT_EQ(ended, 1);                         /* was: held for as long as it did not read */
+        ASSERT_EQ(goaway, 1);
+    }
+}
+
+/* On a completion loop the session hands its frames to the connection's queue: output owed there
+ * keeps the connection open while its sends move (send_progress), and no longer than timeout once
+ * they stop (a client that never reads). */
+UTEST(h2, idle_is_not_a_completion_queue_still_sending) {
+    H2_DEADLINE_SETUP(100, 300, NULL);
+    uint64_t t = c->h2->quiet_since_ms;
+    c->comp_tlsq_appended = 1u << 20;                /* the download, queued and not yet sent */
+    c->comp_tlsq_sent = 0;
+    int ended_at[4];
+    const uint64_t at[4] = { 80, 160, 240, 320 };
+    for (int i = 0; i < 4; i++) {
+        c->stream.send_progress += 4096;             /* a send moved since the last sweep */
+        kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + at[i], comp);
+        ended_at[i] = c->state != KL_HTTP_CONN_HTTP2 || mock.destroy_count != 0;
+    }
+    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 420, comp);    /* stalled 100 ms */
+    int stalled_100 = c->state != KL_HTTP_CONN_HTTP2 || mock.destroy_count != 0;
+    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 421, comp);    /* stalled 101 ms */
+    c->comp_tlsq_appended = c->comp_tlsq_sent = 0;   /* the mock connection owns no real queue */
+    int ended = h2_timeout_ended(c, &mock, comp);
+
+    H2_DEADLINE_TEARDOWN();
+    ASSERT_EQ(ended_at[1], 0);                       /* was: ended at 160 ms, the count quiet */
+    ASSERT_EQ(ended_at[2], 0);
+    ASSERT_EQ(ended_at[3], 0);
+    ASSERT_EQ(stalled_100, 0);
+    ASSERT_EQ(ended, 1);
+}
+
+/* A header block the session is still receiving (receiving_headers) has the head deadline: not
+ * complete within header_timeout_ms of its start, it ends the connection as a timeout does (a
+ * GOAWAY, then the linger with the drain's short bounds), even while another stream is held by the
+ * application (the case where the idle timeout cannot apply). Each new block starts its own clock;
+ * a session reporting none is not affected; a negative header_timeout_ms disables it. It used to
+ * run for as long as the other stream did. */
+static void h2_hblock_run(int *utest_result, int header_ms, const uint64_t *hblock, const uint64_t *at,
+                         int n, int *ended_at, int *goaways) {
+    test_setup();
+    MockH2Session mock;
+    mock_init(&mock);
+    mock.with_activity = 1;
+    mock.with_stream = 1;
+    mock.with_hblock = 1;
+    g_mock_session = &mock;
+    kl_http_router_add(&test_router, "GET", "/held", held_stream_handler, NULL, NULL);
+    int pfd[2];
+    ASSERT_EQ_MSG(kl_test_socketpair(pfd), 0, "socketpair");
+    int comp = 0;
+    KlHttpConn *c = h2_sweep_setup_hdr(pfd, &comp, 150, 100000, header_ms);   /* (read: the held stream is never idle) */
+    ASSERT_TRUE(c != NULL);
+    ASSERT_EQ(h2_deadline_arm(c, pfd[1], comp), 0);
+    ASSERT_EQ(mock.callbacks.on_request(mock.cb_user_data, 1, "GET", 3, "/held", 5, "x", 1,
+                                        NULL, NULL, NULL, NULL, 0), 0);
+    ASSERT_EQ(mock.callbacks.on_stream_end(mock.cb_user_data, 1), 0);   /* held: streaming */
+    uint64_t t = kl_monotonic_ms();
+    for (int i = 0; i < n; i++) {
+        mock.hblock = hblock[i];
+        mock.activity++;                             /* the held stream keeps sending */
+        kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + at[i], comp);
+        ended_at[i] = h2_timeout_ended(c, &mock, comp);   /* not the 150 ms of read_timeout_ms */
+    }
+    *goaways = mock.shutdown_count;
+    kl_http_server_free(&h2_sweep_srv);
+    kl_test_closesock(pfd[0]);
+    test_teardown();
+}
+
+UTEST(h2, header_block_past_header_timeout_closes_the_connection) {
+    const uint64_t hb[4] = { 1, 1, 1, 1 }, at[4] = { 0, 150, 200, 201 };
+    int d[4], g = 0;
+    h2_hblock_run(utest_result, 200, hb, at, 4, d, &g);
+    ASSERT_EQ(d[1], 0);
+    ASSERT_EQ(d[2], 0);                              /* exactly header_timeout_ms: not yet */
+    ASSERT_EQ(d[3], 1);                              /* was: held as long as the other stream */
+    ASSERT_EQ(g, 1);                                 /* a GOAWAY first */
+}
+
+UTEST(h2, header_block_clock_restarts_with_each_block) {
+    const uint64_t hb[4] = { 1, 2, 2, 2 }, at[4] = { 0, 150, 300, 351 };
+    int d[4], g = 0;
+    h2_hblock_run(utest_result, 200, hb, at, 4, d, &g);
+    ASSERT_EQ(d[2], 0);                              /* block 2 began at 150: 150 ms old */
+    ASSERT_EQ(d[3], 1);                              /* 201 ms old */
+}
+
+UTEST(h2, header_block_deadline_spares_complete_blocks_and_can_be_disabled) {
+    const uint64_t hb[3] = { 1, 0, 0 }, at[3] = { 0, 150, 5000 };
+    int d[3], g = 0;
+    h2_hblock_run(utest_result, 200, hb, at, 3, d, &g);
+    ASSERT_EQ(d[2], 0);                              /* the block completed at 150 */
+    const uint64_t hb2[2] = { 1, 1 }, at2[2] = { 0, 5000 };
+    int d2[2], g2 = 0;
+    h2_hblock_run(utest_result, -1, hb2, at2, 2, d2, &g2);
+    ASSERT_EQ(d2[1], 0);                             /* header_timeout_ms < 0: no head deadline */
+}
+
+/* A 408 that retires a draining session's last stream makes the session done: the connection ends
+ * through the linger with the answer's bounds (read_timeout_ms here, not the drain's 500 ms), and
+ * the 408 reaches the client whole before the FIN. */
+UTEST(h2, a_408_ending_a_done_session_is_delivered_before_the_fin) {
+    H2_DEADLINE_SETUP(100, 300, NULL);
+    kl_http_server_free(&h2_sweep_srv);              /* again, with the want_read op installed */
+    kl_test_closesock(pfd[0]);
+    mock_init(&mock);
+    mock.with_activity = 1;
+    mock.with_want_read = 1;
+    mock.want_read_return = 1;
+    ASSERT_EQ(kl_test_socketpair(pfd), 0);
+    c = h2_sweep_setup_ex(pfd, &comp, 100, 300);
+    ASSERT_TRUE(c != NULL);
+    ASSERT_EQ(h2_deadline_arm(c, pfd[1], comp), 0);
+    KlHttp2ServerStream *st = h2_open_up(&mock, c, 1);
+    ASSERT_TRUE(st != NULL);
+    uint64_t t = st->req_start_ms;
+    mock.out_total = 40;                             /* the 408's frames, sent by the next flush */
+    mock.done_after_out = 1;                         /* a GOAWAY was out: done once they are */
+
+    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 301, comp);
+    int status = mock.last_status, st_after = (int)c->state, destroyed = mock.destroy_count;
+    int64_t linger_ms = (int64_t)c->drain_deadline_ms - (int64_t)kl_monotonic_ms();
+    char got[64];
+    int eof = 0;
+    size_t n = 0;
+    if (!comp && st_after == (int)KL_HTTP_CONN_DRAINING)
+        n = linger_read_to_eof(pfd[0], got, sizeof got, &eof);
+
+    H2_DEADLINE_TEARDOWN();
+    ASSERT_EQ(status, 408);
+    if (comp) {                                      /* not completion-driven here: closed */
+        ASSERT_EQ(destroyed, 1);
+        return;
+    }
+    ASSERT_EQ(st_after, (int)KL_HTTP_CONN_DRAINING);
+    ASSERT_EQ(destroyed, 0);
+    ASSERT_TRUE(linger_ms >= 40 && linger_ms <= 150);   /* the answer's bound, not the notice's */
+    ASSERT_EQ(n, (size_t)40);                        /* the 408, whole */
+    ASSERT_EQ(eof, 1);                               /* then the FIN */
 }
 
 UTEST(h2, cleanup_frees_all) {

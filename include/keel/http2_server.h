@@ -88,10 +88,15 @@ struct KlHttp2ServerCallbacks {
 
 /*
  * Append-only vtable (see docs/contracts/compatibility.md): the adapter
- * zero-initializes and recompiles per major version. Required (the adapter fills
- * them; core calls them): recv, submit_response, want_write, flush, shutdown,
- * destroy. Optional (NULL = legacy behavior): want_read, upgrade. New ops are
- * appended after upgrade.
+ * zero-initializes and recompiles against the header of the KEEL it links. A minor
+ * release may append ops, and the struct carries no size or version field: KEEL reads
+ * every op of its own header, so a session object built against an older header is not
+ * supported (source + static-relink only, no binary compatibility). Source compatibility
+ * holds for designated, positional (leading members only) and memset-zero initializers
+ * alike, since C zero-fills the members an initializer leaves out. Required (the adapter
+ * fills them; core calls them): recv, submit_response, want_write, flush, shutdown,
+ * destroy. Optional (NULL = legacy behavior): want_read, upgrade and every op appended after
+ * it. New ops are appended after receiving_headers.
  */
 struct KlHttp2ServerSession {
     kl_ssize_t (*recv)(KlHttp2ServerSession *self, const void *data,
@@ -159,6 +164,42 @@ struct KlHttp2ServerSession {
     /** Reset a stream (RST_STREAM with @p error_code), a streamed response KEEL cannot finish. The
      *  close is reported from a later flush (on_stream_reset). 0, or -1. */
     int (*reset_stream)(KlHttp2ServerSession *self, uint32_t stream_id, uint32_t error_code);
+    /**
+     * Appended after 3.6.0. Optional (may be NULL): a count that advances whenever request or
+     * response content moves on any stream (the start of a request's header block, a HEADERS or
+     * DATA frame received, a HEADERS or DATA frame sent, and credit connection-level
+     * WINDOW_UPDATEs give back for DATA sent: the client consuming a response, counted once a
+     * meaningful share of what is owed has come back, as the nghttp2 adapter does with half,
+     * 16 KiB or the rest) and never for
+     * control frames alone (PING, SETTINGS, PRIORITY, RST_STREAM, GOAWAY, credit beyond the DATA
+     * sent, credit a byte at a time). Only its changes matter. With it, a connection with no
+     * request in progress is idle once the count has not moved for read_timeout_ms and no output
+     * it owes (what the session can send now, want_write, or a completion loop's queue) has moved
+     * for read_timeout_ms. Moved means taken by the socket: on a readiness loop what the
+     * session's writes report taken (with TLS, what KlTls::write reports, see tls.h), on a
+     * completion loop what the engine's sends move, never what KEEL's own queue admits. So a
+     * client that only sends PINGs, never opens its window for a response, or stops reading one
+     * (with or without PINGs whose acknowledgements are queued) does not keep the connection open. NULL keeps the older rule: any byte
+     * read or written is activity, and a connection with output pending is never idle.
+     * KEEL compares the count only for inequality with the value it saw at its previous sweep
+     * (at most about once a loop iteration), so it may wrap and need not be monotonic; a session
+     * keeps it as a plain counter bumped from its frame callbacks (no allocation, no scan).
+     */
+    uint64_t (*stream_activity)(KlHttp2ServerSession *self);
+    /**
+     * Appended after 3.6.0. Optional (may be NULL): 0 while no header block is arriving; while one
+     * is (a HEADERS frame and its CONTINUATION frames, a request's head or its trailers, begun and
+     * not complete), a non-zero number naming that block, different from the previous block's (a
+     * count of the blocks begun will do). Nothing else may arrive on the connection meanwhile (RFC 9113 6.10), and the
+     * session reports no request before its head is complete, so this is how KEEL applies
+     * header_timeout_ms to it: a header block not complete within header_timeout_ms of its start
+     * ends the connection (GOAWAY first, then the lingering half-close), as a slow HTTP/1.1 head
+     * does. A block the session refuses (the nghttp2 adapter: reset for too many fields) is no
+     * longer reported from its refusal on, and one it ignores (trailers on a stream it already
+     * closed) need not be reported. NULL: a header block on a connection with an open
+     * stream has no time bound of its own.
+     */
+    uint64_t (*receiving_headers)(KlHttp2ServerSession *self);
 };
 
 /* ── Factory ─────────────────────────────────────────────────────── */
