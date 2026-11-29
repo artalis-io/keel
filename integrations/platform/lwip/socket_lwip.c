@@ -126,7 +126,17 @@ static int lw_get_so_error(void *c, KlSocketHandle fd, int *out_err) {
 
 static kl_ssize_t lw_send(void *c, KlSocketHandle fd, const void *b, size_t n)      { (void)c; return lwip_send((int)fd, b, n, 0); }
 static kl_ssize_t lw_recv(void *c, KlSocketHandle fd, void *b, size_t n)            { (void)c; return lwip_recv((int)fd, b, n, 0); }
-static kl_ssize_t lw_recv_peek(void *c, KlSocketHandle fd, void *b, size_t n)       { (void)c; return lwip_recv((int)fd, b, n, MSG_PEEK); }
+/* Never blocks, whatever the socket's mode, as the default providers' peek (socket_posix.c): lwIP
+ * maps MSG_DONTWAIT to NETCONN_DONTBLOCK. Its callers (the PROXY-header peek, the suspended
+ * hang-up sweep) run on sockets the server already made non-blocking; this keeps it so if one is not. */
+static kl_ssize_t lw_recv_peek(void *c, KlSocketHandle fd, void *b, size_t n) {
+    (void)c;
+#ifdef MSG_DONTWAIT
+    return lwip_recv((int)fd, b, n, MSG_PEEK | MSG_DONTWAIT);
+#else
+    return lwip_recv((int)fd, b, n, MSG_PEEK);
+#endif
+}
 
 static kl_ssize_t lw_writev(void *c, KlSocketHandle fd, const KlIoVec *iov, int iovcnt) {
     (void)c;
