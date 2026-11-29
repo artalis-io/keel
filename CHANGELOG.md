@@ -14,9 +14,13 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   whatever later suspension the op had been reused for, possibly on another client's connection.
   `kl_async_suspend` now issues a `KlAsyncToken`: the server, the connection slot and a per-server
   64-bit generation (starts at 1, never 0, skips 0 on wrap). A terminal is accepted only for the
-  pending suspension it names. A stale, duplicate, zero or foreign token, or any token after
-  `kl_http_server_free`, returns -1 and changes nothing. The check reads the KEEL-owned connection
+  pending suspension it names. A stale, duplicate, zero or foreign token returns -1 and changes
+  nothing. So does a token after `kl_http_server_free`, but only while the `KlHttpServer` storage is
+  still allocated and has not been initialised again. The check reads the KEEL-owned connection
   slot, never the op, so it is safe after the op storage was freed or reused.
+  - Lifetimes: op storage may be freed after its terminal callback, and stale tokens are then
+    rejected. The `KlHttpServer` struct itself must outlive every `kl_async_*` call made with it.
+  - Tokens may contain padding: compare their `server`, `slot` and `gen` fields, never their bytes.
   - API:
     - `int kl_async_suspend(KlHttpServer *, KlHttpConn *, KlAsyncOp *, KlAsyncToken *token)`. The
       new last argument may be NULL.
@@ -47,10 +51,19 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   server, and a connection that is not the server's. It returns -1 before changing anything. It
   used to accept it: the active list cycled through the op (so `kl_http_server_stats` and every list
   walk looped), and the first connection stayed SUSPENDED for good.
-- **A deadline always ends its suspension.** If `on_deadline` is NULL, or it neither completes,
-  cancels nor sets a new `deadline_ms`, the deadline sweep cancels that suspension when the callback
-  returns (`on_cancel`, connection closed). It used to stay pending forever, exempt from the idle
-  timeout. The sweep decides from the suspension's generation, so a callback that completed and
+- **`kl_async_suspend` refuses a connection that is not handling a request.** Only `PROCESSING`
+  (the handler's frame) and `READING_BODY` (a body reader's `on_data`, or a resume awaiting the body)
+  are accepted. A released connection (a `KlHttpConn *` kept past its request), an idle keep-alive
+  connection, and one a completion loop is closing are refused. A released slot used to be accepted.
+  The slot's next acquire then dropped the suspension without a terminal: the op could never be
+  completed, cancelled or suspended again, and freeing it left the deadline sweep reading freed
+  memory.
+- **An expired deadline that is neither resolved nor re-armed cancels its suspension.** If
+  `on_deadline` is NULL, or it neither completes, cancels nor sets a new deadline in the future, the
+  deadline sweep cancels that suspension when the callback returns (`on_cancel`, connection closed).
+  It used to stay pending forever, exempt from the idle timeout. A re-arm to now or earlier counts as
+  no re-arm; it used to fire on every loop tick, with the loop waiting 0, a busy spin. A suspension
+  with no deadline, or one re-armed indefinitely, is still unbounded, by application choice. The sweep decides from the suspension's generation, so a callback that completed and
   started a new suspension on the same connection is left alone, and it never reads an op the
   callback may have freed.
 
@@ -134,6 +147,21 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   no longer ends an HTTP/2 connection again while it is already being released (its posted ops
   cancelled). Readiness loops are unchanged: a session is done there only once the kernel took its
   output.
+- **The async examples free their context only once both its owners are done.**
+  `examples/thread_pool.c`, `examples/async_thread_pool.c` and `examples/async.c` freed the context in
+  `on_cancel`. Under the default `suspended_hangup = CANCEL`, a client that disconnected early
+  triggered that `on_cancel` while the worker or the detached thread still used the context: a
+  use-after-free in `work_fn` or `kl_wakeup_signal`, then a double free in `done_fn`. At shutdown,
+  `kl_thread_pool_free`'s `cancel_fn` also freed a queued item whose suspension was still pending,
+  which `kl_http_server_free` then cancelled and freed again. Each context now has two halves:
+  - the suspension, ended by `on_resume` or `on_cancel`;
+  - the work, ended by `done_fn` or `cancel_fn`, or by the loop seeing the detached thread's signal.
+  The context is freed when both have ended. `done_fn` writes only through `kl_async_conn`, and
+  `cancel_fn` cancels a still-pending suspension first. A new sanitized smoke,
+  `make smoke-examples-async`, disconnects early and shuts down with work queued. The examples take
+  an optional port argument.
+- **The lwIP socket provider's peek never blocks**: `MSG_PEEK | MSG_DONTWAIT`, as the default
+  providers do. Its callers already ran on non-blocking sockets, so behaviour is unchanged there.
 - **The OpenSSL TLS adapter builds against OpenSSL 4.** `integrations/tls/openssl` (and the
   LibreSSL/BoringSSL builds of the same source) failed to compile with `-Werror` against OpenSSL 4.x,
   whose certificate-name getters return const and which deprecates `ASN1_STRING_length` (4.1) and

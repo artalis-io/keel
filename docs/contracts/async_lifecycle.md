@@ -26,9 +26,9 @@ cancel closes the connection then, so it is driven and released once.
 
 `on_deadline` is **not** a terminal; it is a *trigger*. When `deadline_ms` is
 reached the loop fires `on_deadline` once. It may complete the suspension (deadline-as-success, e.g.
-a sleep), cancel it (deadline-as-failure, e.g. an HTTP timeout), or set a new `deadline_ms` to keep
-waiting. If it does none of these, or is NULL, the sweep cancels that suspension when the callback
-returns. This split lets one mechanism serve opposite semantics (see the `KlAsyncOp` doc in
+a sleep), cancel it (deadline-as-failure, e.g. an HTTP timeout), or set a new, future `deadline_ms`
+to keep waiting. If it does none of these (a re-arm to now or earlier counts as none), or is NULL,
+the sweep cancels that suspension when the callback returns. This split lets one mechanism serve opposite semantics (see the `KlAsyncOp` doc in
 `async.h`).
 
 ## Identity
@@ -53,13 +53,21 @@ newer suspension has overwritten names the newer suspension, so the copy must be
 2. **A stale terminal cannot affect a later suspension.** A reused op and a reused connection slot
    both get new generations, so an earlier suspension's late complete or cancel is rejected.
 3. **Validation never reads op storage.** A rejected call does not touch the op, so it is harmless
-   after the caller freed or reused it. After `kl_http_server_free()` every token is rejected while
-   the `KlHttpServer` storage is alive and has not been initialised again.
-4. **A pending op cannot be suspended twice.** `kl_async_suspend()` refuses (-1, nothing changed) an
-   op that is still pending, on this or any connection or server, and a connection that is not the
-   server's.
-5. **`on_deadline` fires at most once per deadline**, and a deadline always ends its suspension: a
-   deadline left unresolved cancels it. The sweep judges "unresolved" by the suspension's generation
+   after the caller freed or reused it. Op storage may be freed after its terminal callback, and
+   stale tokens are then rejected; the `KlHttpServer` struct itself must outlive every `kl_async_*`
+   call made with it. A token presented after `kl_http_server_free()` is rejected only while the
+   server storage is still allocated and has not been initialised again. Tokens may contain padding:
+   compare their `server`, `slot` and `gen` fields, never their bytes.
+4. **A pending op cannot be suspended twice, nor a connection outside a request.**
+   `kl_async_suspend()` refuses (-1, nothing changed) an op that is still pending, on this or any
+   connection or server, a connection that is not the server's, and a connection that is not handling
+   a request (only `PROCESSING`, the handler's frame, and `READING_BODY`, a body reader's or a
+   body-awaiting resume's, are accepted). A released slot used to be accepted, and its next acquire
+   dropped the suspension without a terminal.
+5. **`on_deadline` fires at most once per deadline**, and an expired deadline that is neither
+   resolved nor re-armed cancels its suspension; a suspension with no deadline, or one re-armed
+   indefinitely, is unbounded by application choice. A re-arm to now or earlier counts as not
+   re-armed (it would otherwise fire on every loop tick). The sweep judges "unresolved" by the suspension's generation
    on its slot after the callback. A callback that completed and started a new suspension on the same
    connection (a handler that sleeps and then awaits more work) is left alone, and nothing reads the
    op unless that check shows its own suspension still pending.

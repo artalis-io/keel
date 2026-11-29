@@ -57,7 +57,7 @@ pre-fix behaviour each:
 | `ListSound` | invariant | the op is linked in the active list at most once |
 | `NoOrphanSuspended` | invariant | a suspended slot is always the pending op's slot |
 | `SweepCancelsOnlyItsOwn` | invariant | the sweep cancels only a suspension whose own deadline fired |
-| `Progress` | temporal | every suspension reaches a terminal (or teardown), under the fairness below |
+| `Progress` | temporal | every suspension reaches a terminal (or teardown), under the stated fairness, given every suspension has a deadline (`DeadlineAlways`) and finitely many re-arms (`MaxRearm`) |
 
 ## Configs
 
@@ -94,6 +94,17 @@ Abstraction:
   compared against the token, never reads the op.
 
 ## Not modelled
+
+- Deferred release on a completion loop. `ConnDeath` frees the slot at once, whereas a completion
+  loop defers the release until `comp_ops` reaches 0. This only removes behaviours (the slot cannot be
+  reused while ops are posted), so the model stays sound.
+- The deadline sweep's cursor across several ops when an `on_cancel` frees other ops. That is
+  unit-tested only (`async.deadline_sweep_survives_a_callback_that_releases_the_next_op`).
+- The deadline value. A re-arm is a future deadline (`rearm`), and a re-arm to now or earlier is the
+  "nothing" branch, as `kl_async_sweep_deadlines` treats it.
+- `kl_async_suspend`'s state rule (only a connection handling a request). The model's slots are
+  "active" or "susp"; the refusal of a released slot is unit-tested
+  (`async_identity.only_a_connection_handling_a_request_can_be_suspended`).
 
 - More than one op struct, so a pending op cannot be checked across two servers. The code refuses
   it through the op's own generation, and `async_identity.a_pending_op_is_refused_for_a_second_suspension`

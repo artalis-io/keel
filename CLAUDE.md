@@ -329,7 +329,9 @@ int  kl_async_suspended(const KlHttpServer *s, const KlHttpConn *conn);
 generation that is never 0). Copy it into the work's own state when the work starts and present that
 copy to complete or cancel: only the newest suspension of an op can be ended, a duplicate or stale
 call returns -1, and the check reads the KEEL-owned connection slot, never the op, so it is safe after
-the op storage was freed or reused. `kl_async_suspend` refuses an op that is still pending.
+the op storage was freed or reused. `kl_async_suspend` refuses an op that is still pending, and a
+connection that is not handling a request (only the handler's frame, `PROCESSING`, and a body frame,
+`READING_BODY`). The `KlHttpServer` itself must outlive every `kl_async_*` call made with it.
 
 **Storage.** Zero-initialise the op before its first suspension. It must stay valid until its terminal
 callback (`on_resume` / `on_cancel`) is entered; that callback may free or reuse it.
@@ -339,8 +341,9 @@ Three callbacks per op (separate because deadline semantics differ per use case)
   from here or from the `done_fn` that ran first) is enough: `kl_async_complete` transitions the connection
   to sending on its own. `KlHttpConn` is opaque, so a caller could not set the state anyway
 - `on_deadline`: called when `deadline_ms` reached (sleep = success, HTTP = timeout). It completes or
-  cancels with the token, or sets a new `deadline_ms`; if it does none of these (or is NULL), the sweep
-  cancels that suspension
+  cancels with the token, or sets a new, future `deadline_ms`; if it does none of these (or is NULL),
+  the sweep cancels that suspension. A suspension with no deadline, or one re-armed indefinitely, is
+  unbounded by application choice
 - `on_cancel`: called if connection dies while suspended, including (by default) when its client hangs up: a FIN or a reset, watched without reading (`KlHttpServerConfig.suspended_hangup`: `CANCEL` default / `RESET_ONLY` / `OFF`; prompt on loops with `KL_EVENT_CAP_HANGUP`, a best-effort 1 s peek sweep elsewhere)
 
 **Important**: `kl_async_complete()` / `kl_async_cancel()` are NOT thread-safe; they manipulate the ops linked list and call `kl_event_add`. Always call them from the event loop thread (e.g. from a watcher callback or the thread pool's `done_fn`). A `KEEL_DEBUG` build (`make debug`) asserts this while the server's run loop is running.

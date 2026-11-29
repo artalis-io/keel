@@ -1,6 +1,6 @@
 spec KlAsyncOp.tla 1792252661-18614
-file src/protocols/http/async.c 3842612929-33591 initial
-file include/keel/async.h 1372353396-10635 initial
+file src/protocols/http/async.c 3354083591-34356 model unchanged: suspend refuses a connection not in PROCESSING/READING_BODY or closing (refusal before any change, as PendingCheck); a re-arm to now or earlier is the nothing branch; comments
+file include/keel/async.h 175091894-11454 model unchanged: documentation of lifetime, token comparison and the suspend state rule
 file src/protocols/http/http_server_core.c 1340268592-64263 initial
-file src/protocols/http/http_connection.c 2245847353-112102 initial
+file src/protocols/http/http_connection.c 2346295771-112679 model unchanged: KEEL_DEBUG asserts that acquire and release never meet a pending suspension (ConnDeath and ReleaseCancelsOp unchanged)
 file src/protocols/http/http_conn_internal.h 3097478975-25769 initial
