@@ -1,4 +1,4 @@
-# Keel async operation lifecycle (Phase 4)
+# Keel async operation lifecycle
 
 Authoritative contract for `KlAsyncOp`, the primitive that suspends a connection
 while a handler waits on out-of-band work (a thread-pool job, a timer, an async
@@ -8,7 +8,7 @@ axes (only the resume mechanism differs).
 
 ## States
 
-An op is **pending** from `kl_async_suspend()` until exactly one **terminal**
+A **suspension** is pending from `kl_async_suspend()` until exactly one **terminal**
 transition retires it. There are exactly two terminals:
 
 - **resume**: `kl_async_complete()` fires `on_resume`, re-arms the fd (readiness)
@@ -16,8 +16,8 @@ transition retires it. There are exactly two terminals:
   machine. The success path.
 - **cancel**: `kl_async_cancel()` fires `on_cancel` and closes the connection
   without a response. The abnormal-termination path. A connection the server itself tears down (it died,
-  or the server is freed) has its op cancelled the same way, minus the close the
-  server does anyway.
+  or the server is freed) has its suspension cancelled the same way, minus the close the
+  server does anyway. A client hang-up and an unresolved deadline cancel it as well.
 
 Either terminal may be reached from inside a callback that is already driving the
 connection (the handler that suspended it, a body reader's `on_data`, another op's
@@ -25,50 +25,74 @@ connection (the handler that suspended it, a body reader's `on_data`, another op
 cancel closes the connection then, so it is driven and released once.
 
 `on_deadline` is **not** a terminal; it is a *trigger*. When `deadline_ms` is
-reached the loop fires `on_deadline` exactly once; that callback must resolve the
-op by calling either `kl_async_complete()` (deadline-as-success, e.g. a sleep) or
-`kl_async_cancel()` (deadline-as-failure, e.g. an HTTP timeout). This split lets
-one mechanism serve opposite semantics (see the `KlAsyncOp` doc in `async.h`).
+reached the loop fires `on_deadline` once. It may complete the suspension (deadline-as-success, e.g.
+a sleep), cancel it (deadline-as-failure, e.g. an HTTP timeout), or set a new `deadline_ms` to keep
+waiting. If it does none of these, or is NULL, the sweep cancels that suspension when the callback
+returns. This split lets one mechanism serve opposite semantics (see the `KlAsyncOp` doc in
+`async.h`).
+
+## Identity
+
+Each successful `kl_async_suspend()` issues a `KlAsyncToken`: the server, the connection's pool slot,
+and a per-server 64-bit generation. The generation is 0 for no suspension. It starts at 1 after
+`kl_http_server_init()`, increases by one per suspension, and skips 0 should it ever wrap. The
+connection slot records the generation of its pending suspension. A terminal call names a
+suspension by its token, and KEEL accepts it only if that slot's pending suspension has that
+generation. The check reads only KEEL-owned state (the server and its pool), never the caller's op.
+
+The caller copies the token into the state of the work it starts (a thread-pool job, a timer's
+context) and presents that copy when the work finishes. A token re-read later from storage that a
+newer suspension has overwritten names the newer suspension, so the copy must be per work item.
 
 ## Guarantees (exactly one terminal result)
 
-1. **At most one terminal callback.** `on_resume` XOR `on_cancel` fires, never
-   both, never twice. Enforced by an internal `_terminal` flag flipped by the
-   shared `async_retire()` helper; `kl_async_complete()` and `kl_async_cancel()`
-   both no-op on an already-retired op.
-2. **`on_deadline` fires at most once.** The deadline sweeps clear `deadline_ms`
-   before invoking it, so a callback that fails to retire the op cannot cause a
-   re-fire on the next tick.
-3. **A cancel racing a completion is safe.** Whichever runs first retires the op;
-   the other is a no-op. No double release, no use-after-free, no callback after
-   the owner has torn down.
-4. **No silent loss.** `kl_http_server_free()` cancels every still-pending op
-   (`kl_async_cancel` on each), so `on_cancel` runs and the caller's async
-   context is always cleaned up. This guarantee is specific to `KlAsyncOp`, which the server
-   cancels explicitly **before** it frees its own loop. Freeing an event loop by itself delivers no
-   callbacks to anything still attached (see `kl_event_ctx_free` in `event_ctx.h`).
-5. **A connection that dies cancels its op.** When a suspended connection is released because it
-   died (on a completion loop, a send posted while it was suspended, such as a stream chunk, failed
-   because the client went), its op is cancelled then: `on_cancel` runs from inside the loop's I/O
-   processing, and a later `kl_async_complete()` is a no-op. Work the caller started for the op (a
-   thread-pool job, a timer) may still be outstanding at that point, so `on_cancel` marks the
-   caller's context dead and frees it only once that work has finished; it does not write to the
-   response.
-6. **A client hang-up cancels its op** (`KlHttpServerConfig.suspended_hangup`, 3.5.0). While
+1. **At most one terminal callback per suspension.** `on_resume` XOR `on_cancel` fires, never
+   both, never twice. `kl_async_complete()` and `kl_async_cancel()` return -1 and change nothing
+   for a token whose suspension is not pending: already resumed or cancelled, a stale token from
+   an earlier suspension of the same op, another server's token, or a zero token.
+2. **A stale terminal cannot affect a later suspension.** A reused op and a reused connection slot
+   both get new generations, so an earlier suspension's late complete or cancel is rejected.
+3. **Validation never reads op storage.** A rejected call does not touch the op, so it is harmless
+   after the caller freed or reused it. After `kl_http_server_free()` every token is rejected while
+   the `KlHttpServer` storage is alive and has not been initialised again.
+4. **A pending op cannot be suspended twice.** `kl_async_suspend()` refuses (-1, nothing changed) an
+   op that is still pending, on this or any connection or server, and a connection that is not the
+   server's.
+5. **`on_deadline` fires at most once per deadline**, and a deadline always ends its suspension: a
+   deadline left unresolved cancels it. The sweep judges "unresolved" by the suspension's generation
+   on its slot after the callback. A callback that completed and started a new suspension on the same
+   connection (a handler that sleeps and then awaits more work) is left alone, and nothing reads the
+   op unless that check shows its own suspension still pending.
+6. **No silent loss.** `kl_http_server_free()` cancels every still-pending suspension, so `on_cancel`
+   runs and the caller's async context is always cleaned up. This guarantee is specific to `KlAsyncOp`,
+   which the server cancels explicitly **before** it frees its own loop. Freeing an event loop by
+   itself delivers no callbacks to anything still attached (see `kl_event_ctx_free` in `event_ctx.h`).
+7. **A connection that dies cancels its suspension.** When a suspended connection is released because
+   it died (on a completion loop, a send posted while it was suspended, such as a stream chunk, failed
+   because the client went), its suspension is cancelled then: `on_cancel` runs from inside the loop's
+   I/O processing, and a later `kl_async_complete()` returns -1. Work the caller started may still be
+   outstanding at that point: `on_cancel` must not free what that work will still touch (the work's
+   own token copy is safe to present).
+8. **A client hang-up cancels its suspension** (`KlHttpServerConfig.suspended_hangup`, 3.5.0). While
    suspended, the connection is watched for its client's FIN or a reset without reading it (a
    pipelined request or unread body stays put). Under the default `KL_HTTP_SUSPEND_HANGUP_CANCEL` a FIN
-   or a reset cancels the op exactly as `kl_async_cancel` does: `on_cancel` once, from the loop's I/O
-   processing (or the hang-up sweep's timer), the connection closed, nothing written.
-   `KL_HTTP_SUSPEND_HANGUP_RESET_ONLY` keeps a half-closed client's op (only a reset cancels; after
-   the FIN nothing more is watched), and `KL_HTTP_SUSPEND_HANGUP_OFF` watches nothing. Detection is
-   prompt on a loop with `KL_EVENT_CAP_HANGUP`, even behind unread bytes. Elsewhere it is **best
-   effort**: a once-a-second peek cannot see a FIN or reset behind unread bytes, and since
-   `deadline_ms` is optional, only a deadline whose `on_deadline` actually ends the op guarantees
-   that such a connection is eventually released. See
-   `docs/architecture/suspended_hangup_detection.md`.
-7. **Op reuse.** `kl_async_suspend()` re-arms the op (clears `_terminal`), so the
-   same `KlAsyncOp` struct may back a fresh suspension after a prior terminal
-   (e.g. a handler that yields repeatedly).
+   or a reset cancels the suspension exactly as `kl_async_cancel` does: `on_cancel` once, from the
+   loop's I/O processing (or the hang-up sweep's timer), the connection closed, nothing written.
+   `KL_HTTP_SUSPEND_HANGUP_RESET_ONLY` keeps a half-closed client's suspension (only a reset cancels;
+   after the FIN nothing more is watched), and `KL_HTTP_SUSPEND_HANGUP_OFF` watches nothing. Detection
+   is prompt on a loop with `KL_EVENT_CAP_HANGUP`, even behind unread bytes. Elsewhere it is **best
+   effort**: a once-a-second peek cannot see a FIN or reset behind unread bytes. Only a deadline
+   guarantees that such a connection is eventually released. See
+   `docs/architecture/suspended_hangup_detection.md`; the whole rule is three pure functions in
+   `async.c` (`kl_async_hup_observation`, `kl_async_hup_on_report`, `kl_async_hup_on_probe`).
+
+## Op storage (separate from identity)
+
+The op is zero-initialised before its first suspension; its internal fields (`next`, `_gen`) are
+KEEL's from then on. It must stay valid from `kl_async_suspend()` until its terminal callback is
+entered. From then on KEEL does not touch it again for that suspension, so `on_resume` / `on_cancel`
+may free it or reuse it (`kl_async_suspend()` from `on_resume` is supported). Any number of
+suspensions may use the same storage, one at a time.
 
 ## Threading
 
@@ -76,14 +100,33 @@ one mechanism serve opposite semantics (see the `KlAsyncOp` doc in `async.h`).
 mutate the server's active-ops list. Call them only on the event-loop thread:
 from a watcher callback, a timer callback, or the thread pool's `done_fn` (which
 runs on the loop thread), never from a worker thread. See the thread-pool section
-in `CLAUDE.md`.
+in `CLAUDE.md`. A build with `KEEL_DEBUG` defined (`make debug`) asserts this while the server's run
+loop is running; release builds compile the check out.
 
 ## Tests
 
-`tests/protocols/http/test_http_async.c` covers the guarantees directly: double `kl_async_complete`
-fires `on_resume` once; `kl_async_cancel` is idempotent; cancel-after-complete
-and complete-after-cancel are both no-ops; and a re-suspend after a terminal makes
-the op pending again. `tests/protocols/http/test_http_suspend_hangup.c` covers guarantee 6 per policy
-and per backend (including the sweep), and `tests/test_event_hangup.c` the event-layer guarantee
-it rests on. The completion-axis resume path is exercised by
+`tests/protocols/http/test_http_async.c` covers the guarantees directly. The `async_identity` cases
+cover the following:
+- a stale complete and a stale cancel after op and slot reuse;
+- duplicate terminals;
+- zero, foreign and out-of-range tokens;
+- tokens after teardown;
+- the generation's start and its wrap;
+- the refusal of a pending op;
+- resuspension from `on_resume` and `on_cancel`;
+- a real-server case where a thread-pool job outlives a deadline-driven resume on a keep-alive
+  connection whose next request reuses the op;
+- the `KEEL_DEBUG` loop-thread assertion.
+
+The `async_deadline` cases cover these:
+- an unresolved and a NULL `on_deadline`;
+- a re-armed deadline;
+- callbacks that free the op;
+- a resume that starts a new suspension.
+
+`tests/protocols/http/test_http_suspend_hangup.c` covers guarantee 8 per policy and per backend
+(including the sweep). Its `suspend_hangup_rule` cases drive every policy x observation x report
+combination through a fake event provider and a fake socket provider, against the rule stated in the
+test. `tests/test_event_hangup.c` covers the event-layer guarantee the rule rests on. The model is
+`verification/tla/async_op/` (TLC). The completion-axis resume path is exercised by
 `smoke-pollcomp-async` and the io_uring `/astream` case.

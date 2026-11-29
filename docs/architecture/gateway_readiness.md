@@ -194,7 +194,8 @@ re-register or close (`async.c:76-89,198`); a completion slot returns to the poo
 last completion (`http_server_core.c:619-633`); cancel-in-push is deferred (probe P3, ran on both
 axes). Unverified hazard: the deadline sweep's `next_aop` read after a callback that may free it.
 Guaranteed cleanup is not claimed where the FIN can hide behind unread data on a loop without
-`KL_EVENT_CAP_HANGUP`; there only a finite `deadline_ms` whose `on_deadline` ends the op bounds it.
+`KL_EVENT_CAP_HANGUP`; there only a finite `deadline_ms` bounds it (an unresolved deadline cancels its
+suspension).
 
 ## E. Backend matrix
 

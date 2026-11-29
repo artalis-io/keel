@@ -578,8 +578,8 @@ void handle_async(KlHttpRequest *req, KlHttpResponse *res, void *user_data) {
     KlHttpServer *srv = user_data;
     KlHttpConn *conn = kl_http_request_conn(req);
 
-    /* Allocate context for the async operation */
-    MyCtx *ctx = ...;
+    /* Allocate a zero-initialised context for the async operation */
+    MyCtx *ctx = calloc(1, sizeof *ctx);
     ctx->op.on_resume = my_resume_cb;
     ctx->op.on_cancel = my_cancel_cb;
 
@@ -587,11 +587,12 @@ void handle_async(KlHttpRequest *req, KlHttpResponse *res, void *user_data) {
     kl_wakeup_open(&ctx->wakeup);
     kl_watcher_add(kl_http_server_event_ctx(srv), ctx->wakeup.rd, KL_EVENT_READ, my_watcher, ctx);
 
-    /* Suspend the connection (removes it from event loop, exempt from timeouts) */
-    kl_async_suspend(srv, conn, &ctx->op);
+    /* Suspend the connection (removes it from event loop, exempt from timeouts); the token names
+       this suspension, and only it can complete or cancel it */
+    kl_async_suspend(srv, conn, &ctx->op, &ctx->tok);
 
     /* Later: kl_wakeup_signal(&ctx->wakeup) from any thread → watcher fires
-       → kl_async_complete → connection resumes */
+       → kl_async_complete(srv, ctx->tok) → connection resumes */
 }
 ```
 
@@ -616,11 +617,11 @@ static void do_query(void *ud) {
 }
 static void query_done(void *ud) {
     MyWork *w = ud;
-    kl_async_complete(w->server, &w->op);           /* runs on event loop thread */
+    kl_async_complete(w->server, w->tok);           /* runs on event loop thread; -1 if cancelled */
 }
 
 /* In handler: suspend connection, submit blocking work */
-kl_async_suspend(srv, conn, &work->op);
+kl_async_suspend(srv, conn, &work->op, &work->tok);
 KlWorkItem item = { .work_fn = do_query, .done_fn = query_done, .user_data = work };
 kl_thread_pool_submit(pool, &item);
 ```

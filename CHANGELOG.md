@@ -5,8 +5,65 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ## [Unreleased]
 
+### Breaking
+
+- **Every async suspension has its own identity: `kl_async_complete` and `kl_async_cancel` take a
+  token, not the op.** Before, the only exactly-once guard was a flag in the caller's `KlAsyncOp`,
+  and `kl_async_suspend` cleared it. A complete or cancel from an earlier suspension of a reused op
+  (a thread-pool job that outlived a deadline or a hang-up, say) therefore resumed or cancelled
+  whatever later suspension the op had been reused for, possibly on another client's connection.
+  `kl_async_suspend` now issues a `KlAsyncToken`: the server, the connection slot and a per-server
+  64-bit generation (starts at 1, never 0, skips 0 on wrap). A terminal is accepted only for the
+  pending suspension it names. A stale, duplicate, zero or foreign token, or any token after
+  `kl_http_server_free`, returns -1 and changes nothing. The check reads the KEEL-owned connection
+  slot, never the op, so it is safe after the op storage was freed or reused.
+  - API:
+    - `int kl_async_suspend(KlHttpServer *, KlHttpConn *, KlAsyncOp *, KlAsyncToken *token)`. The
+      new last argument may be NULL.
+    - `int kl_async_complete(KlHttpServer *, KlAsyncToken)` and
+      `int kl_async_cancel(KlHttpServer *, KlAsyncToken)`. Both used to be `void` and take
+      `KlAsyncOp *`. They return 0 when the suspension was pending, else -1.
+    - New `KlAsyncToken`, `KL_ASYNC_TOKEN_NONE`, and `KlHttpConn *kl_async_conn(const KlHttpServer *,
+      KlAsyncToken)`, which returns the connection of a still-pending suspension or NULL. A
+      `done_fn` that writes the response checks this first, because after a cancel the slot may
+      already serve another client.
+    - New `int kl_async_suspended(const KlHttpServer *, const KlHttpConn *)`. It replaces walking
+      `s->async_ops` / `op->next` / `op->conn`, which remain internal.
+  - ABI:
+    - `KlAsyncOp._terminal` (int) is replaced by `_gen` (uint64_t).
+    - `KlHttpServer` gains `async_gen_last`, `loop_thread_tag` and `loop_thread_bound` (internal).
+    - The internal `KlHttpConn` gains `async_gen` and `pool_slot`.
+    - Recompile everything that includes `keel/async.h` or `keel/http_server.h`.
+  - Migration:
+    1. Zero-initialise each op before its first suspension.
+    2. Copy the token into the state of the work you start (a job record, a timer context) before
+       control can return to the loop. Present that copy, not one re-read from storage a later
+       suspension may have overwritten.
+    3. Replace `kl_async_complete(s, &ctx->op)` with `kl_async_complete(s, ctx->tok)`, and the same
+       for cancel. An `on_deadline` that completes uses the token it stored.
+    4. A dead mark is no longer needed to stop a late complete; it is still needed to protect the
+       work's own state.
+- **`kl_async_suspend` refuses an op that is still pending**, on this or any other connection or
+  server, and a connection that is not the server's. It returns -1 before changing anything. It
+  used to accept it: the active list cycled through the op (so `kl_http_server_stats` and every list
+  walk looped), and the first connection stayed SUSPENDED for good.
+- **A deadline always ends its suspension.** If `on_deadline` is NULL, or it neither completes,
+  cancels nor sets a new `deadline_ms`, the deadline sweep cancels that suspension when the callback
+  returns (`on_cancel`, connection closed). It used to stay pending forever, exempt from the idle
+  timeout. The sweep decides from the suspension's generation, so a callback that completed and
+  started a new suspension on the same connection is left alone, and it never reads an op the
+  callback may have freed.
+
 ### Added
 
+- **`KEEL_DEBUG` builds (`make debug`) assert that `kl_async_complete` / `kl_async_cancel` run on
+  the server's loop thread** while its run loop is running. Release builds compile the check out.
+  A caller that hands the loop to another thread under its own lock (a baton) is outside the
+  documented contract and trips it.
+- `verification/tla/async_op/`: a TLA+ model of the suspension lifecycle. The fixed configurations
+  pass. The pre-fix ones fail their named property: a stale resume after reuse, a double suspend,
+  no guard, a use-after-free through the op flag, release without cancel, a sweep that judges by
+  the slot, and the unresolved deadline's lost progress.
 - **HTTP/2 streamed responses, server-sent events included.** `kl_http_response_begin_stream()` on
   an HTTP/2 stream's response used to be refused, and the stream was answered 500. It now submits
   the stream's HEADERS and the body follows as DATA, through the same calls as on HTTP/1.1: the

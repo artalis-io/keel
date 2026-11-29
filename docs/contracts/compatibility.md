@@ -49,7 +49,9 @@ consumer that relinks a newer Keel can verify it at runtime.
 - **Appending a trailing field** to a caller-allocated struct. Callers that
   zero-initialize (designated initializers or `memset`) are unaffected in source;
   they recompile for the new `sizeof`. Worked precedent: `KlAsyncOp._terminal`
-  (Phase 4): internal, zero-initialized, set only by Keel.
+  (Phase 4): internal, zero-initialized, set only by Keel. (Since replaced by `_gen` in the
+  breaking suspension-identity change, which also changed the `kl_async_*` signatures; see the
+  CHANGELOG.)
 - **New functions** (e.g. `kl_async_cancel` in Phase 4, `kl_version` in Phase 6).
 - **New enum values appended** at the end.
 - **New optional config knobs** as trailing fields (0 = prior default; the exception is
