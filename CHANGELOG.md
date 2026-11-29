@@ -36,7 +36,8 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   - ABI:
     - `KlAsyncOp._terminal` (int) is replaced by `_gen` (uint64_t).
     - `KlHttpServer` gains `async_gen_last`, `exec_owner_tag`, `exec_bound` and `exec_depth`
-      (internal). There is a new public value type, `KlHttpServerExecOwner`.
+      (internal). There is a new public value type, `KlHttpServerExecOwner` (`{ uint64_t tag; int
+      depth; }`, contents internal).
     - The internal `KlHttpConn` gains `async_gen` and `pool_slot`.
     - Recompile everything that includes `keel/async.h` or `keel/http_server.h`.
   - Migration:
@@ -99,12 +100,14 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
     `kl_async_suspend` / `_complete` / `_cancel` / `_conn` / `_suspended` that the caller holds the
     context. It also asserts:
     - a release by a thread that does not hold the context;
-    - a release whose value is not the one its matching `transfer_in` returned (out of order,
-      stale or made up);
+    - a release whose saved depth is not the one below the current hand-off (out of order, or
+      unmatched);
     - at the top of each loop tick, that no hand-off is in effect.
     The owner record uses relaxed atomics: diagnostic metadata that does not establish ownership or
-    happens-before. Overlapping hand-offs that end in nested order, an old owner that keeps running
-    without calling `kl_async_*`, and KEEL's loop internals are not detected.
+    happens-before. Overlapping hand-offs that end in nested order, a wrong saved owner with the
+    correct depth, an old owner that keeps running without calling `kl_async_*`, and KEEL's loop
+    internals are not detected: the hand-off API is a debug diagnostic, not an authentication
+    mechanism or a synchronization primitive.
   - In a release build the annotations are no-ops and the checks compile out. The functions and the
     struct layout are the same in both builds.
 - `verification/tla/async_op/`: a TLA+ model of the suspension lifecycle. The fixed configurations

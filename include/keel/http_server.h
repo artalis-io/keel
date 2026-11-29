@@ -374,7 +374,6 @@ typedef struct KlHttpServer {
     uint64_t exec_owner_tag;       /**< kl_plat_thread_tag() of the thread holding the context */
     int      exec_bound;           /**< 1 while kl_http_server_run is in progress (atomic) */
     int      exec_depth;           /**< hand-offs in effect (0 = the run's own thread holds it) */
-    uint64_t exec_chain;           /**< digest of the replaced owners, checks a transfer_out's value */
 } KlHttpServer;
 
 /**
@@ -383,7 +382,6 @@ typedef struct KlHttpServer {
  */
 typedef struct KlHttpServerExecOwner {
     uint64_t tag;     /**< internal */
-    uint64_t check;   /**< internal */
     int depth;        /**< internal */
 } KlHttpServerExecOwner;
 
@@ -408,14 +406,16 @@ typedef struct KlHttpServerExecOwner {
  * A build with KEEL_DEBUG defined records the owner while the run is in progress and asserts, in
  * kl_async_suspend / kl_async_complete / kl_async_cancel / kl_async_conn / kl_async_suspended, that the
  * caller holds the context. It also asserts a transfer_out from a thread that does not hold the
- * context, one whose value is not the one the matching transfer_in returned (hand-offs ended out of
- * order, or a stale or made-up value), and, at the top of each loop tick, that no hand-off is still
- * in effect (the loop thread went on instead of blocking). The owner record is kept with relaxed
+ * context, one whose saved depth is not the one below the current hand-off (hand-offs ended out of
+ * order, or unmatched), and, at the top of each loop tick, that no hand-off is still in effect (the
+ * loop thread went on instead of blocking). The owner record is kept with relaxed
  * atomics: diagnostic metadata that does NOT establish ownership or happens-before.
  *
- * Not detectable: two hand-offs that overlap but happen to end in nested order; a previous owner
- * that keeps running without calling kl_async_* (or reaching the tick check); KEEL's own loop
- * internals, which are not checked. A release build makes both calls no-ops (the functions and the
+ * Not detectable: two hand-offs that overlap but happen to end in nested order; a saved owner that
+ * is wrong but has the correct nesting depth; a previous owner that keeps running without calling
+ * kl_async_* (or reaching the tick check); KEEL's own loop internals, which are not checked. The
+ * hand-off API is a debug diagnostic: not an authentication mechanism, not a synchronization
+ * primitive. A release build makes both calls no-ops (the functions and the
  * layout are the same in both).
  *
  * @param s Server whose loop is handing control to the calling thread.

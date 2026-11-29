@@ -134,8 +134,8 @@ A build with `KEEL_DEBUG` defined (`make debug`) records the owner while the run
 It asserts four things:
 - in every `kl_async_*` call, that the caller holds the context;
 - that `transfer_out` comes from the thread that holds the context;
-- that `transfer_out` gets the value its matching `transfer_in` returned (so hand-offs ended out of
-  order, and stale or made-up values, are caught);
+- that `transfer_out`'s saved owner has the depth just below the current hand-off (so hand-offs
+  ended out of order, and unmatched releases, are caught);
 - at the top of each loop tick, readiness and completion, that no hand-off is still in effect (the
   loop thread did not block).
 
@@ -145,8 +145,12 @@ functions and the struct layout are the same in both.
 
 Not detectable:
 - two hand-offs that overlap but happen to end in nested order;
+- a saved owner that is wrong but carries the correct nesting depth;
 - a previous owner that keeps running without calling `kl_async_*` or reaching a tick check;
 - KEEL's own loop internals, which are not checked.
+
+The hand-off API is a debug diagnostic. It is not an authentication mechanism and not a
+synchronization primitive.
 
 ## Omitting the token
 
@@ -171,7 +175,7 @@ cover the following:
   connection whose next request reuses the op;
 - (`async_exec`) a synchronized cross-thread hand-off on a real server, nested, with the owner
   restored, plus the `KEEL_DEBUG` death tests: a thread without the context in each call, an owner not
-  restored, a release by a non-owner, hand-offs out of order, a forged saved owner, a loop tick
+  restored, a release by a non-owner, hand-offs out of order, a made-up saved owner with the wrong depth, a loop tick
   while handed off; a transfer outside a run is a no-op;
 - a plain route's body reader that tries to suspend in `on_data`, on a keep-alive connection: refused,
   one response per request;

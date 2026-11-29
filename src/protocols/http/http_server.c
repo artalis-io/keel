@@ -334,7 +334,6 @@ int kl_http_server_run(KlHttpServer *s) {
     if (bind) {
         kl_atomic_store_u64_relaxed(&s->exec_owner_tag, kl_plat_thread_tag());
         kl_atomic_store_int(&s->exec_depth, 0);
-        s->exec_chain = 0;
         kl_atomic_store_int(&s->exec_bound, 1);
     }
     const int rc = server_run(s);
@@ -349,30 +348,16 @@ int kl_http_server_run(KlHttpServer *s) {
 #endif
 }
 
-#ifdef KEEL_DEBUG
-/* The digest a transfer_in folds the owner it replaces into (splitmix64). transfer_out recomputes it
- * from the caller's value: a value from another transfer, a stale one or a made-up one does not
- * match. */
-static uint64_t exec_fold(uint64_t chain, uint64_t tag, int depth) {
-    uint64_t z = chain ^ (tag * 0x9e3779b97f4a7c15ull) ^ ((uint64_t)(unsigned)depth << 32);
-    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
-    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
-    return z ^ (z >> 31);
-}
-#endif
-
 /* http_server.h: annotations of an execution-context hand-off the caller has already synchronized.
  * They change only the debug owner record (relaxed atomics: diagnostic metadata, never ordering).
  * Outside a run there is no owner, and both are no-ops. */
 KlHttpServerExecOwner kl_http_server_exec_transfer_in(KlHttpServer *s) {
-    KlHttpServerExecOwner prev = { 0, 0, 0 };
+    KlHttpServerExecOwner prev = { 0, 0 };
 #ifdef KEEL_DEBUG
     if (!s || !kl_atomic_load_int(&s->exec_bound))
         return prev;
     prev.tag = kl_atomic_load_u64_relaxed(&s->exec_owner_tag);
     prev.depth = kl_atomic_load_int(&s->exec_depth);
-    prev.check = s->exec_chain;
-    s->exec_chain = exec_fold(prev.check, prev.tag, prev.depth);
     kl_atomic_store_u64_relaxed(&s->exec_owner_tag, kl_plat_thread_tag());
     kl_atomic_store_int(&s->exec_depth, prev.depth + 1);
 #else
@@ -389,10 +374,7 @@ void kl_http_server_exec_transfer_out(KlHttpServer *s, KlHttpServerExecOwner pre
            "kl_http_server_exec_transfer_out from a thread that does not hold the context");
     assert(kl_atomic_load_int(&s->exec_depth) > 0 &&
            previous.depth + 1 == kl_atomic_load_int(&s->exec_depth) &&
-           exec_fold(previous.check, previous.tag, previous.depth) == s->exec_chain &&
-           "kl_http_server_exec_transfer_out with a value its matching transfer_in did not return "
-           "(hand-offs nest and end in reverse order)");
-    s->exec_chain = previous.check;
+           "kl_http_server_exec_transfer_out out of order or unmatched (hand-offs nest)");
     kl_atomic_store_u64_relaxed(&s->exec_owner_tag, previous.tag);
     kl_atomic_store_int(&s->exec_depth, previous.depth);
 #else

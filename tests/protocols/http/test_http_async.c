@@ -2511,19 +2511,19 @@ static void sc_out_of_order(void) {
     kl_http_server_exec_transfer_out(&dt_srv, p1);   /* the outer one first */
 }
 static void sc_release_without_transfer(void) {
-    KlHttpServerExecOwner p = { 0, 0, 0 };
+    KlHttpServerExecOwner p = { 0, 0 };
     kl_http_server_exec_transfer_out(&dt_srv, p);
 }
-static void sc_forged_previous(void) {          /* the right depth, the wrong owner */
-    KlHttpServerExecOwner p = kl_http_server_exec_transfer_in(&dt_srv);
-    p.tag ^= 1;
+static void sc_forged_depth(void) {             /* a made-up value with the wrong depth */
+    (void)kl_http_server_exec_transfer_in(&dt_srv);
+    KlHttpServerExecOwner p = { 0, 5 };
     kl_http_server_exec_transfer_out(&dt_srv, p);
 }
 static void sc_transfer_outside_a_run(void) {   /* control: a no-op, must NOT abort */
     dt_srv.exec_bound = 0;
     KlHttpServerExecOwner p = kl_http_server_exec_transfer_in(&dt_srv);
     kl_http_server_exec_transfer_out(&dt_srv, p);
-    KlHttpServerExecOwner none = { 0, 0, 0 };
+    KlHttpServerExecOwner none = { 0, 0 };
     kl_http_server_exec_transfer_out(&dt_srv, none);
 }
 /* A real run whose loop thread goes on instead of blocking: a timer hands the context to a helper,
@@ -2578,7 +2578,7 @@ UTEST(async_exec, debug_build_detects_invalid_and_misnested_hand_offs) {
     EXPECT_TRUE(dt_aborts(sc_release_by_non_owner));
     EXPECT_TRUE(dt_aborts(sc_out_of_order));
     EXPECT_TRUE(dt_aborts(sc_release_without_transfer));
-    EXPECT_TRUE(dt_aborts(sc_forged_previous));
+    EXPECT_TRUE(dt_aborts(sc_forged_depth));
     EXPECT_FALSE(dt_aborts(sc_transfer_outside_a_run));
     EXPECT_FALSE(dt_aborts(sc_valid_nesting));
 }
