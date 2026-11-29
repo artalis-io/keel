@@ -6,7 +6,9 @@ kl_anon_pipe_end_handle	anon_pipe_native.h
 kl_ascii_strncasecmp	http_request.h
 kl_async_cancel	async.h
 kl_async_complete	async.h
+kl_async_conn	async.h
 kl_async_suspend	async.h
+kl_async_suspended	async.h
 kl_cidr_match	proxy_protocol.h
 kl_cidr_parse_list	proxy_protocol.h
 kl_connect_op_cancel	connect_op.h
@@ -209,6 +211,8 @@ kl_http_server_bound_port	http_server.h
 kl_http_server_draining	http_server.h
 kl_http_server_event_ctx	http_server.h
 kl_http_server_event_ctx_const	http_server.h
+kl_http_server_exec_transfer_in	http_server.h
+kl_http_server_exec_transfer_out	http_server.h
 kl_http_server_free	http_server.h
 kl_http_server_init	http_server.h
 kl_http_server_route	http_server.h
