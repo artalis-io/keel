@@ -149,14 +149,21 @@ coupling that leaks upward.
    Completion backends avoid unlimited submitted reads? Writes bounded-queued? High/low-water
    marks consistent? Parsers retain partial input safely? Close/cancel releases queued buffers?
    Different mechanisms are fine; Keel-level semantics must be equivalent.
-   **Resource-retention policies must depend on equivalent observable transport behavior,
-   regardless of the event model.** Every idle, deadline, linger or drain rule that keeps or
-   reclaims a slot must define "progress" as transport progress, meaning bytes a readiness write
-   handed to the kernel or bytes a completion reported as transferred. Admission into Keel's own
-   output queue, frame generation, or submitting a completion op is not progress. For each such
-   rule, trace what refreshes its clock on a readiness loop and on a completion loop, and flag any
-   rule whose clock a non-reading peer can refresh on one model but not the other. For example, it
-   could refresh by provoking control-frame replies that are only queued.
+   **All event models must enforce the same resource-retention policy using genuine observable
+   transport progress, subject to documented platform-specific observation granularity.** Every
+   idle, deadline, linger or drain rule that keeps or reclaims a slot must define "progress" as
+   transport progress, meaning bytes a readiness write handed to the kernel or bytes a completion
+   reported as transferred. Admission into Keel's own output queue, frame generation, or
+   submitting a completion op is not progress. For each such rule, trace what refreshes its clock
+   on a readiness loop and on a completion loop, and flag any rule whose clock a non-reading peer
+   can refresh on one model but not the other. For example, it could refresh by provoking
+   control-frame replies that are only queued.
+   Require equivalent semantics: bounded retention, no false progress from internal queueing,
+   healthy multiplexed streams preserved, the same timeout policy. Do not require identical
+   timing. A backend that observes progress more coarsely is a finding only if the granularity is
+   undocumented. For example, IOCP reports a send when Winsock has taken all of it, so a slow
+   reader can be cut off earlier there. Separate architectural correctness from platform
+   uniformity, and don't chase artificial uniformity.
 9. **Error handling normalized.** Platform errors → stable Keel categories (would-block, pending,
    interrupted, reset, refused, timed-out, addr-in-use, unreachable, cancelled, peer-closed,
    invalid-state, resource-exhausted) while retaining native detail. Readiness + completion report
