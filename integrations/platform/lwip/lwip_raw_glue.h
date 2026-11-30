@@ -95,11 +95,13 @@ void kl_lwr_lwip_tick(void *loopif);
  * posted.
  *
  * ── connection handles ──
- * An accepted connection is named by an opaque slot handle (index + generation), never by its
- * pcb: that is the KlSocketHandle the backend hands the driver (ACCEPT's `accepted`), and every
- * server-connection entry point below takes it as `conn`. A handle that outlived its connection
- * matches nothing, even after lwIP reused the pcb's address for a new accept. The listen pcb and
- * client (outbound) pcbs are still passed as pcb pointers. */
+ * Every connection is named by an opaque slot handle (index + generation), never by its pcb:
+ * an accepted one's is the KlSocketHandle the backend hands the driver (ACCEPT's `accepted`); a
+ * socket's (an outbound client, or a listener until kl_lwr_tcp_listen) is what kl_lwr_tcp_new
+ * returns. Every connection entry point below takes it as `conn`, and an outbound client's lwIP
+ * err callback is keyed by it. A handle that outlived its connection matches nothing, even after
+ * lwIP reused the pcb's address for a new accept or tcp_new. Only the listen pcb is passed as a
+ * pcb pointer. */
 typedef enum {
     KL_LWR_ACCEPT,   /* a new connection was accepted */
     KL_LWR_WRITE,    /* a posted send completed (ok=1) or failed (ok=0, nbytes=0) */
@@ -110,12 +112,11 @@ typedef enum {
 } KlLwrKind;
 
 /* One finished ACCEPT/WRITE/CONNECT op, emitted by kl_lwr_drain and translated into a
- * KlCompletionEvent. `pcb`/`accepted` are connection handles for a server connection (a pcb for
- * CONNECT); `owner` is the KlStream* the backend stored via kl_lwr_set_owner. Addresses are raw
- * IPv4 bytes + host-order port (peer). */
+ * KlCompletionEvent. `pcb`/`accepted` are connection handles; `owner` is the KlStream* the backend
+ * stored via kl_lwr_set_owner. Addresses are raw IPv4 bytes + host-order port (peer). */
 typedef struct {
     KlLwrKind kind;
-    void     *pcb;         /* WRITE: the connection handle; CONNECT: the client pcb */
+    void     *pcb;         /* WRITE / CONNECT: the connection handle */
     void     *accepted;    /* ACCEPT: the new connection's handle */
     void     *owner;       /* KlStream* set via kl_lwr_set_owner (WRITE) */
     size_t    nbytes;      /* WRITE: bytes acked */
@@ -190,24 +191,25 @@ int   kl_lwr_udp_recv_pending(void *lwrctx, void *life);
 
 /* ── socket-provider primitives on tcp_pcb (all handles opaque) ────────────── */
 
-/* tcp_new() → opaque listen/conn pcb, or NULL on failure. */
+/* tcp_new() on the active ctx, reserving a slot for it: returns its connection handle, or NULL
+ * on failure (no ctx, no pcb, or the slot table full). */
 void *kl_lwr_tcp_new(void);
 
 /* ── outbound connect ──────────────────────────────────────────────────
- * Begin an outbound connect for a CLIENT pcb (the one the client created via kl_lwr_tcp_new /
- * lwr_sock_socket). Reserves a per-conn slot for `pcb` (reusing the accepted-pcb slot machinery
- * so the response rides the SAME retained-recv path and the request the SAME bounded-TX pump),
- * tags tcp_arg with `owner_watcher` (the tagged KlWatcher udata the client registered, carried
- * through the connect callback + err teardown), sets tcp_err, and issues tcp_connect(pcb, &ip4,
- * port, connected_cb). On the later mainloop tick the connected_cb fires:
+ * Begin an outbound connect for a CLIENT socket `conn` (the handle kl_lwr_tcp_new returned via
+ * lwr_sock_socket; its slot, reserved there, carries the response on the SAME retained-recv path
+ * as an accepted connection). Records `owner_watcher` (the tagged KlWatcher udata the client
+ * registered) as the slot's watcher, tags tcp_arg with the slot handle (so lwIP's err callback
+ * resolves this connection whatever watcher the client records later), sets tcp_err, and issues
+ * tcp_connect(pcb, &ip4, port, connected_cb). On the later mainloop tick the connected_cb fires:
  *   - err==ERR_OK: mark the slot connected, wire tcp_recv/tcp_sent, enqueue a per-slot
  *     pend_connect (ok=1), surfaced by kl_lwr_drain as a KL_LWR_CONNECT record.
  *   - err!=ERR_OK (or tcp_err before connect): the pcb is freed by lwIP; enqueue a FAILED
- *     connect completion (ok=0) keyed by owner.
+ *     connect completion (ok=0) to the slot's current watcher.
  * `owner_watcher` is an opaque void* (the tagged KlWatcher udata); no lwIP/KEEL type crosses.
- * Returns 0 if the connect was issued, -1 on a hard failure (no slot / tcp_connect refused); in
- * which case the caller owns closing the pcb. */
-int kl_lwr_connect(void *lwrctx, void *pcb, const uint8_t ip4[4], uint16_t port,
+ * Returns 0 if the connect was issued, -1 on a hard failure (not a live client socket / tcp_connect
+ * refused, which aborts the pcb); the caller still closes `conn` then. */
+int kl_lwr_connect(void *lwrctx, void *conn, const uint8_t ip4[4], uint16_t port,
                    void *owner_watcher);
 
 /* Neutral readiness-mask bits crossing the seam for the client data-plane watcher relay.
@@ -218,13 +220,14 @@ int kl_lwr_connect(void *lwrctx, void *pcb, const uint8_t ip4[4], uint16_t port,
 #define KL_LWR_EV_READ   1u
 #define KL_LWR_EV_WRITE  2u
 
-/* Record the armed readiness watcher for a CLIENT pcb (captured by the backend at kl_event add/mod).
- * `mask` is KL_LWR_EV_READ|WRITE; `watcher_udata` is the tagged KlWatcher udata the drain relays as
- * KL_COMP_WATCHER. A no-op (returns without effect) if `pcb` has no slot or is not a client slot:
- * server conns drive I/O via the completion post path, not readiness watchers. */
-void kl_lwr_client_watch(void *lwrctx, void *pcb, unsigned mask, void *watcher_udata);
-/* Drop the recorded watcher for `pcb` (kl_event del). Idempotent. */
-void kl_lwr_client_unwatch(void *lwrctx, void *pcb);
+/* Record the armed readiness watcher for a CLIENT connection (captured by the backend at kl_event
+ * add/mod), live or already dead (a watcher re-added after a reset still sees the EOF). `mask` is
+ * KL_LWR_EV_READ|WRITE; `watcher_udata` is the tagged KlWatcher udata the drain relays as
+ * KL_COMP_WATCHER. A no-op (returns without effect) if `conn` names no client slot: server conns
+ * drive I/O via the completion post path, not readiness watchers. */
+void kl_lwr_client_watch(void *lwrctx, void *conn, unsigned mask, void *watcher_udata);
+/* Drop the recorded watcher for `conn` (kl_event del). Idempotent. */
+void kl_lwr_client_unwatch(void *lwrctx, void *conn);
 
 /* Scan client slots for one whose armed readiness watcher condition is met (writable = connected +
  * sndbuf headroom; readable = rx queued or peer-closed). Starts at *cursor (advanced past the hit).
@@ -232,42 +235,44 @@ void kl_lwr_client_unwatch(void *lwrctx, void *pcb);
  * or 0 when none remain this pass. The backend relays each as KL_COMP_WATCHER to that watcher. */
 int kl_lwr_next_client_ready(void *lwrctx, int *cursor, void **watcher_udata, unsigned *mask);
 
-/* Client data-plane I/O on a connected client pcb (real send/recv, unlike the server's completion
- * post path). Both are non-blocking:
+/* Client data-plane I/O on a connected client connection (real send/recv, unlike the server's
+ * completion post path). Both are non-blocking:
  *   kl_lwr_client_send: tcp_write(COPY) up to `len` bytes bounded by tcp_sndbuf + tcp_output; returns
  *     bytes queued (> 0), 0 if no sndbuf headroom (caller re-arms WRITE = EAGAIN), or -1 on a hard
  *     error / not-connected. Sets *would_block=1 for the 0 (no-headroom) case.
  *   kl_lwr_client_recv: copy up to `cap` bytes from the retained rx queue (tcp_recved acks them);
  *     returns bytes copied (> 0), 0 on peer close/EOF, or -1 with *would_block=1 when connected but
- *     no data yet (caller re-arms READ = EAGAIN). */
-long kl_lwr_client_send(void *lwrctx, void *pcb, const void *buf, size_t len, int *would_block);
-long kl_lwr_client_recv(void *lwrctx, void *pcb, void *dst, size_t cap, int *would_block);
+ *     no data yet (caller re-arms READ = EAGAIN). A connection the peer reset is at EOF.
+ * `conn` is the client's handle; a stale one (its connection closed) fails (-1). */
+long kl_lwr_client_send(void *lwrctx, void *conn, const void *buf, size_t len, int *would_block);
+long kl_lwr_client_recv(void *lwrctx, void *conn, void *dst, size_t cap, int *would_block);
 /* kl_lwr_client_peek: kl_lwr_client_recv without consuming: copies up to `cap` bytes from the front of
  * the retained rx queue and leaves them queued (no tcp_recved). Same returns: bytes (> 0), 0 on peer
  * close/EOF with nothing queued, -1 with *would_block=1 when connected but nothing has arrived, -1
- * otherwise (not a client pcb). The pooled client's test-on-borrow is the caller. */
-long kl_lwr_client_peek(void *lwrctx, void *pcb, void *dst, size_t cap, int *would_block);
+ * otherwise (not a client connection). The pooled client's test-on-borrow is the caller. */
+long kl_lwr_client_peek(void *lwrctx, void *conn, void *dst, size_t cap, int *would_block);
 /* Synchronous send on a SERVER-accepted live connection (`conn` is its handle): a socket send op on
  * an accepted connection. The raw backend has no blocking send, so this mirrors kl_lwr_client_send:
  * tcp_write(COPY) bounded by tcp_sndbuf + tcp_output. Returns bytes queued (> 0), 0 with
  * *would_block=1 if no sndbuf headroom, or -1 on a hard error / dead or unknown connection / a send
  * already posted (the HTTP response rides the async completion send-pump). */
 long kl_lwr_srv_sync_send(void *lwrctx, void *conn, const void *buf, size_t len, int *would_block);
-/* tcp_bind(pcb, ip4, port). ip4 NULL / all-zero = IP_ADDR_ANY. Returns 0 / -1. */
-int   kl_lwr_tcp_bind(void *pcb, const uint8_t ip4[4], uint16_t port);
-/* tcp_listen(pcb) on `lwrctx`: returns the (possibly relocated) listen pcb, or NULL. Also
+/* tcp_bind of the socket `conn` (a kl_lwr_tcp_new handle, active ctx). ip4 NULL / all-zero =
+ * IP_ADDR_ANY. Returns 0 / -1. */
+int   kl_lwr_tcp_bind(void *conn, const uint8_t ip4[4], uint16_t port);
+/* tcp_listen of the socket `conn` on `lwrctx`: returns the (relocated) listen pcb, or NULL. Also
  * arms the tcp_accept callback so accepts surface KL_LWR_ACCEPT. NOTE: lwIP's tcp_listen
- * frees `pcb` and returns a smaller LISTEN pcb; the caller must adopt the returned handle
- * (the passed-in one is dangling afterwards). The ctx tracks the relocated listen pcb. */
-void *kl_lwr_tcp_listen(void *lwrctx, void *pcb);
-/* local_port (host order) of a bound pcb (listener / client) or of an accepted connection's
- * handle (0 if that connection is gone): bound-port readback. */
+ * frees the socket's pcb and returns a smaller LISTEN pcb; the socket's slot is released, so
+ * `conn` is stale afterwards and the caller must adopt the returned pcb. The ctx tracks it. */
+void *kl_lwr_tcp_listen(void *lwrctx, void *conn);
+/* local_port (host order) of a live connection or socket handle, or of the listen pcb (0 if the
+ * connection is gone, or for any other pointer): bound-port readback. */
 uint16_t kl_lwr_tcp_local_port(void *pcb);
 
 /* The ctx's current LISTEN pcb (the relocated handle from kl_lwr_tcp_listen), or NULL.
  * Lets the backend adopt the relocated listen handle after tcp_listen freed the original. */
 void *kl_lwr_listen_pcb(void *lwrctx);
-/* Close an accepted connection's handle, the listen pcb, or a client pcb on `lwrctx`:
+/* Close a connection's handle (accepted or client) or the listen pcb on `lwrctx`:
  * tcp_close, with the tcp_abort fallback lwIP requires when it fails (data still queued). Frees
  * the slot's rx queue and detaches the callbacks first. A dead connection (its pcb already freed
  * by lwIP) only has its slot cleared, the freed pcb is never touched. A stale handle (its
@@ -275,7 +280,7 @@ void *kl_lwr_listen_pcb(void *lwrctx);
 void  kl_lwr_tcp_close(void *lwrctx, void *pcb);
 
 /* Forcibly abort a live connection (idle timeout / kl_comp_cancel) on `lwrctx`: an accepted
- * connection's handle, or a client pcb. Marks the slot dead and detaches the callbacks first (so
+ * or client connection's handle. Marks the slot dead and detaches the callbacks first (so
  * lwIP's err callback is not re-entered), then tcp_abort. The connection's posted ops complete as
  * failures (the send's WRITE ok=0, an armed recv's READ ok=0). Idempotent: on a dead connection
  * (whose ops already have their failed completions owed), a stale handle or NULL it does nothing. */
@@ -301,7 +306,7 @@ void  kl_lwr_conn_disarm(void *lwrctx, void *conn);
 int kl_lwr_next_readable(void *lwrctx, int *cursor, void **owner, void **conn,
                          void **recv_buf, size_t *recv_cap, int *closed);
 
-/* Copy up to `cap` received bytes for an accepted connection's handle (or a client pcb) into
+/* Copy up to `cap` received bytes for a live connection's handle (accepted or client) into
  * `dst` from the retained pbuf queue; returns the count copied. tcp_recved() is issued HERE (as
  * whole head pbufs are consumed, never before delivery) and consumed pbufs are pbuf_free'd. The
  * backend calls this while building a READ event (rx queue → c->read_buf). */
