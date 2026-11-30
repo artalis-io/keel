@@ -676,8 +676,11 @@ int  kl_http_server_draining(const KlHttpServer *s);
  * overflow it could not allocate for (reported as -EBADR).
  *
  * A child created with fork() (no exec) that frees a server it inherited does none of this: the ring
- * and its operations belong to the parent, which keeps them running. The child closes its copy of
- * the ring and frees its own memory, and returns at once.
+ * and its operations belong to the parent, which keeps them running. In the child, the free neither
+ * queues, submits, cancels nor reaps anything on that ring. The accept shutdown reports that it
+ * cannot force the accepts, so the accept reap is skipped. The free then unmaps and closes the
+ * child's copy of the ring and frees the child's own memory, without waiting for any operation.
+ * Posting new operations into an inherited loop from a child is unsupported.
  */
 void kl_http_server_free(KlHttpServer *s);
 

@@ -130,7 +130,10 @@ int  kl_event_ctx_init_ex(KlEventCtx *ctx, KlAllocator *alloc,
  * it. Each close that keeps memory this way keeps one ring descriptor plus that memory, with no limit
  * across repeated closes. It keeps waiting, however long, for a posted receive into an attached
  * stream's buffer. A fork()ed child that frees a loop it inherited retires nothing (the operations
- * are the parent's): it closes its copy of the ring and frees its own memory. What the free cannot do
+ * are the parent's): its teardown does not queue, submit, cancel or reap on the shared ring, and it
+ * closes its copy of the ring and frees its own memory. Running an inherited loop from a child is
+ * unsupported: the child cannot post into it, and driving it does nothing, so a confirmed-detachment
+ * close begun there (a KlDatagram's, say) never reaches its close callback. What the free cannot do
  * is finish those objects' lifecycles, which is why the order below is the caller's job.
  *
  * ORDER, the caller's side of the contract:

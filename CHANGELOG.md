@@ -202,8 +202,12 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
     drops after an overflow (-EBADR) leaves its op unretired, so it is kept or, for a stream
     receive, waited for.
   - A fork()ed child that frees a loop it inherited retires nothing: the ring's operations and
-    completions are the parent's. It closes its copy of the ring and frees its own memory. A
-    child also no longer queues SQEs into the ring it shares with the parent.
+    completions are the parent's. The paths its teardown reaches check the owner pid and leave the
+    shared ring alone: watch add, mod and del, cancels, the accept shutdown (which reports that it
+    cannot force, so `kl_http_server_free` skips its accept reap), the drain and the close. The
+    child closes its copy of the ring and frees its own memory. This was already broken on main:
+    a child's `kl_http_server_free` cancelled the parent's accept and reaped its completion, so
+    the parent's listener stalled. Posting into an inherited loop from a child is unsupported.
   - Kept memory stays allocated from the context's `KlAllocator`, so an allocator torn down after
     the free defeats it. Each close that keeps memory keeps one ring descriptor plus that memory,
     with no limit across repeated closes.

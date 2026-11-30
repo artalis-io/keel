@@ -47,6 +47,8 @@ void kl_iou_test_retire_perturb(int drop_rounds, int eintr, int refuse_submits);
 void kl_iou_test_retire_stats(int *retired_ops, int *retired_watches, int *normal_completions,
                               int *cancel_rounds, int *eintr_seen, int *retained,
                               uint64_t *elapsed_ms);
+void kl_iou_test_retire_no_skip(void);
+int kl_iou_test_retire_cancel_res(void);
 
 #define POISON 0xA5
 #define RETIRE_BOUND_MS 1000u          /* KL_IOU_RETIRE_BOUND_MS */
@@ -263,6 +265,7 @@ UTEST(iouring_retire, fork_holder_recv_and_blocked_send) {
     if (rc == 1) { kl_event_ctx_free(&r.ctx); return; }
     ASSERT_EQ(rc, 0);
     kl_iou_test_retire_perturb(0, 0, 0);
+    kl_iou_test_retire_no_skip();      /* every cancel posts its CQE, so retiring on one would show */
     pid_t holder = hold_ring();
     ASSERT_TRUE(holder > 0);
     uint64_t ms = timed_ctx_free(&r.ctx);
@@ -276,6 +279,7 @@ UTEST(iouring_retire, fork_holder_recv_and_blocked_send) {
     EXPECT_EQ(retained, 0);
     EXPECT_EQ(ops, 2);
     EXPECT_EQ(normal, 0);              /* each retired on its own -ECANCELED CQE, not on the cancel's */
+    EXPECT_EQ(kl_iou_test_retire_cancel_res(), 0);
     EXPECT_TRUE(ms < RETIRE_BOUND_MS);
 }
 
@@ -324,6 +328,7 @@ UTEST(iouring_retire, lost_cancels_eintr_and_refused_submits) {
     EXPECT_EQ(bad, 0);
     EXPECT_EQ(ops, 2);
     EXPECT_TRUE(rounds >= 3);
+    EXPECT_EQ(kl_iou_test_retire_cancel_res(), 0);
     EXPECT_TRUE(eintr >= 4);
     EXPECT_EQ(retained, 0);
     EXPECT_TRUE(ms < RETIRE_BOUND_MS);
@@ -466,6 +471,7 @@ UTEST(iouring_retire, more_ops_than_the_submission_queue) {
     EXPECT_EQ(bad, 0);
     EXPECT_EQ(g_dispatched, 0);
     EXPECT_EQ(ops, N);
+    EXPECT_EQ(kl_iou_test_retire_cancel_res(), 0);
     EXPECT_EQ(retained, 0);
     EXPECT_TRUE(ms < RETIRE_BOUND_MS);
 }
@@ -521,6 +527,60 @@ UTEST(iouring_retire, forked_child_free_leaves_parent_ops_live) {
     kl_free(&g_grave, r.rx_buf, r.rx_cap);
     r.rx_buf = NULL;
     rig_close_fds(&r);
+}
+
+/* A fork()ed child that runs the server's accept teardown (the accept shutdown, then drains) on the
+ * loop it inherited, then frees it, must leave the parent's posted accept alone: the parent still
+ * accepts the next connection. */
+UTEST(iouring_retire, forked_child_accept_teardown_leaves_parent_accept) {
+    KlEventCtx ctx;
+    ASSERT_EQ(kl_event_ctx_init(&ctx, &g_grave), 0);
+    if (!(kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
+    KlSocketHandle lis = kl_sockdef_socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_TRUE(kl_handle_valid(lis));
+    uint8_t lo[4] = { 127, 0, 0, 1 };
+    KlSockAddr addr; kl_sockaddr_from_ipv4(&addr, lo, 0);
+    KlSockAddr bound;
+    ASSERT_EQ(kl_sockdef_bind(lis, &addr), 0);
+    ASSERT_EQ(kl_sockdef_listen(lis, 8), 0);
+    ASSERT_EQ(kl_sockdef_get_local_addr(lis, &bound), 0);
+    ASSERT_TRUE(kl_comp_prime_accepts_raw(&ctx, lis) >= 0);
+    ASSERT_EQ(kl_comp_post_accept_raw(&ctx), 0);
+    KlCompletionEvent evs[16];
+    ASSERT_TRUE(kl_comp_drain(&ctx, evs, 16, 0) >= 0);       /* the accept is in the kernel */
+    pid_t child = fork();
+    ASSERT_TRUE(child >= 0);
+    if (child == 0) {
+        KlCompletionEvent cev[16];
+        (void)kl_comp_shutdown_accepts_raw(&ctx);
+        for (int i = 0; i < 5; i++) (void)kl_comp_drain(&ctx, cev, 16, 10);
+        uint64_t a = kl_monotonic_ms();
+        kl_event_ctx_free(&ctx);
+        _exit(kl_monotonic_ms() - a < 500u ? 0 : 3);
+    }
+    int status = 0, reaped = 0;
+    for (int i = 0; i < 300 && !reaped; i++) {
+        if (waitpid(child, &status, WNOHANG) == child) reaped = 1;
+        else usleep(10 * 1000);
+    }
+    if (!reaped) { kill(child, SIGKILL); waitpid(child, &status, 0); }
+    EXPECT_TRUE(reaped && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    KlSocketHandle cli = kl_sockdef_socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_TRUE(kl_handle_valid(cli));
+    ASSERT_EQ(kl_sockdef_connect(cli, &bound), 0);
+    int accepted = 0, accepted_fd = -1;
+    for (int i = 0; i < 50 && !accepted; i++) {
+        int n = kl_comp_drain(&ctx, evs, 16, 20);
+        if (n < 0) break;
+        for (int k = 0; k < n; k++)
+            if (evs[k].kind == KL_COMP_ACCEPT && evs[k].ok) { accepted = 1; accepted_fd = (int)evs[k].accepted_fd; }
+    }
+    EXPECT_EQ(accepted, 1);                          /* the parent's accept survived the child */
+    if (accepted_fd >= 0) close(accepted_fd);
+    kl_sockdef_close(cli);
+    kl_sockdef_close(lis);
+    if (accepted) kl_event_ctx_free(&ctx);           /* else the child took its completions */
+    graves_release();
 }
 
 /* Ops posted but never submitted, whose descriptors were then closed and their numbers taken by

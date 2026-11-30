@@ -175,7 +175,6 @@ typedef struct KlIouState {
     int             has_splice;            /* IORING_OP_SPLICE supported; else pread+SEND */
     struct KlIouState *retained_next;      /* retained after an unestablished retirement (close) */
     pid_t              owner_pid;          /* the process that created the ring (and submits to it) */
-    unsigned           fork_gen;           /* iou_fork_gen at creation: changed in a fork()ed child */
     int                skip_cancel_cqe;    /* IORING_FEAT_CQE_SKIP: successful cancels post no CQE */
 #ifdef KEEL_IOURING_TEST_HOOKS
     int             test_fail_next_sqe;    /* test-only: N forced iou_sqe()==NULL (SQ-exhaustion sim) */
@@ -189,18 +188,16 @@ typedef struct KlIouState {
 } KlIouState;
 
 /* A fork()ed child shares the parent's ring: the SQ and CQ memory, and the kernel's requests, which
- * read and write the PARENT's memory. A child must not queue SQEs into that shared array (they would
- * overwrite slots the parent is filling) nor submit or reap. Counted by an atfork child handler, so
- * the hot path compares two integers instead of calling getpid. */
-static atomic_uint iou_fork_gen;
-static pthread_once_t iou_atfork_once = PTHREAD_ONCE_INIT;
-static void iou_atfork_child(void) { atomic_fetch_add(&iou_fork_gen, 1u); }
-static void iou_atfork_register(void) { (void)pthread_atfork(NULL, NULL, iou_atfork_child); }
-static int iou_forked_copy(const KlIouState *st) { return st->fork_gen != atomic_load(&iou_fork_gen); }
+ * read and write the PARENT's memory and which the parent reaps. A child that tears down the loop it
+ * inherited must not queue SQEs into that shared array (they would overwrite slots the parent is
+ * filling), submit, cancel or reap. The teardown entry points (watch add/mod/del, cancel, the accept
+ * shutdown, the drain, the close) check the owner pid: getpid is a syscall, negligible next to the
+ * io_uring_enter those paths make, so it stays off the per-op post paths. A child POSTING into the
+ * loop it inherited is unsupported. */
+static int iou_forked_copy(const KlIouState *st) { return getpid() != st->owner_pid; }
 
 /* ── SQE helper: flush the SQ if it is full, then retry once. ─────────── */
 static struct io_uring_sqe *iou_sqe(KlIouState *st) {
-    if (iou_forked_copy(st)) return NULL;  /* a fork()ed child: the ring is the parent's */
 #ifdef KEEL_IOURING_TEST_HOOKS
     /* Deterministically simulate submission-queue exhaustion for the L2 regression test:
      * return NULL as if no SQE were available, without touching the real ring. */
@@ -312,9 +309,7 @@ int kl_event_init_builtin(KlEventLoop *loop) {
     memset(st, 0, sizeof(*st));
     st->alloc = loop->alloc;
     st->listen_fd = KL_INVALID_SOCKET;
-    (void)pthread_once(&iou_atfork_once, iou_atfork_register);
     st->owner_pid = getpid();
-    st->fork_gen = atomic_load(&iou_fork_gen);
     if (io_uring_queue_init(KL_IOU_RING_SIZE, &st->ring, 0) < 0) {
         kl_free(loop->alloc, st, sizeof(*st));
         return -1;
@@ -349,6 +344,7 @@ static int iou_arm_watch(KlIouState *st, KlIouWatch *w) {
 int kl_event_add_builtin(KlEventLoop *loop, KlSocketHandle fd, KlEventMask mask, void *udata) {
     if (!((uintptr_t)udata & 1)) return 0;   /* connection: posted ops, no readiness watch */
     KlIouState *st = loop->_backend;
+    if (iou_forked_copy(st)) return -1;       /* a fork()ed child: the ring is the parent's */
     for (KlIouWatch *w = st->watches; w; w = w->next)
         if (w->fd == fd && !w->removed) { w->mask = mask; w->udata = udata; return 0; }  /* idempotent */
     KlIouWatch *w = kl_malloc(st->alloc, sizeof(*w));
@@ -367,6 +363,7 @@ int kl_event_add_builtin(KlEventLoop *loop, KlSocketHandle fd, KlEventMask mask,
 int kl_event_mod_builtin(KlEventLoop *loop, KlSocketHandle fd, KlEventMask mask, void *udata) {
     if (!((uintptr_t)udata & 1)) return 0;
     KlIouState *st = loop->_backend;
+    if (iou_forked_copy(st)) return 0;        /* a fork()ed child: the parent's poll stays as it is */
     for (KlIouWatch *w = st->watches; w; w = w->next)
         if (w->fd == fd && !w->removed) {
             KlEventMask old = w->mask;
@@ -396,6 +393,18 @@ int kl_event_mod_builtin(KlEventLoop *loop, KlSocketHandle fd, KlEventMask mask,
 
 int kl_event_del_builtin(KlEventLoop *loop, KlSocketHandle fd) {
     KlIouState *st = loop->_backend;
+    if (iou_forked_copy(st)) {
+        /* A fork()ed child: the poll is the parent's and never touches the child's memory, so the
+         * child's copy of the watch is simply dropped. */
+        for (KlIouWatch **link = &st->watches; *link; link = &(*link)->next)
+            if ((*link)->fd == fd && !(*link)->removed) {
+                KlIouWatch *w = *link;
+                *link = w->next;
+                kl_free(st->alloc, w, sizeof(*w));
+                break;
+            }
+        return 0;
+    }
     for (KlIouWatch *w = st->watches; w; w = w->next)
         if (w->fd == fd && !w->removed) {
             w->removed = 1;   /* add/mod skip it; a re-add of this fd allocates a fresh watch */
@@ -539,8 +548,13 @@ static struct {
     int drop_rounds, eintr, refuse_submits;
     int retired_ops, retired_watches, normal_completions, cancel_rounds, eintr_seen, retained;
     int fds_closed;
+    int no_skip;              /* successful cancels post their CQE even where the kernel can skip it */
+    int cancel_res_retired;   /* ops retired on a -EALREADY / -ENOENT result: a cancel's, never an op's */
     uint64_t elapsed_ms;
 } g_iou_retire_test;
+/* Call after kl_iou_test_retire_perturb (which resets it). */
+void kl_iou_test_retire_no_skip(void) { g_iou_retire_test.no_skip = 1; }
+int kl_iou_test_retire_cancel_res(void) { return g_iou_retire_test.cancel_res_retired; }
 void kl_iou_test_retire_perturb(int drop_rounds, int eintr, int refuse_submits) {
     memset(&g_iou_retire_test, 0, sizeof(g_iou_retire_test));
     g_iou_retire_test.drop_rounds = drop_rounds;
@@ -582,6 +596,9 @@ static uint64_t iou_now_ms(void) {
  * CQ load of a mass retirement. A failed one (-ENOENT, -EALREADY) still posts, with user_data 0. */
 static void iou_retire_cancel_flags(const KlIouState *st, struct io_uring_sqe *sqe) {
     if (!st->skip_cancel_cqe) return;
+#ifdef KEEL_IOURING_TEST_HOOKS
+    if (g_iou_retire_test.no_skip) return;
+#endif
 #if defined(IOSQE_CQE_SKIP_SUCCESS)
     sqe->flags |= IOSQE_CQE_SKIP_SUCCESS;
 #else
@@ -602,6 +619,8 @@ static void iou_retire_neuter_unsubmitted(KlIouState *st) {
         struct io_uring_sqe *sqe = &sq->sqes[i & *sq->kring_mask];
         __u64 ud = sqe->user_data;
         io_uring_prep_nop(sqe);
+        sqe->flags = 0;                             /* no link, drain, fixed-file or skip flag left */
+        sqe->rw_flags = 0;
         sqe->user_data = ud;
     }
 }
@@ -649,6 +668,7 @@ static void iou_retire_record(KlIouState *st, uint64_t ud, int res, unsigned fla
             IOU_RETIRE_TEST(g_iou_retire_test.fds_closed++);
         }
         IOU_RETIRE_TEST(g_iou_retire_test.retired_ops++);
+        IOU_RETIRE_TEST(if (res == -EALREADY || res == -ENOENT) g_iou_retire_test.cancel_res_retired++);
         IOU_RETIRE_TEST(if (res >= 0) g_iou_retire_test.normal_completions++);
         iou_op_free(op);       /* send copy (a registered buffer stays in the block), pipes, token ref */
         return;
@@ -658,6 +678,7 @@ static void iou_retire_record(KlIouState *st, uint64_t ud, int res, unsigned fla
         if ((uint64_t)(uintptr_t)w != ud) continue;
         *link = w->next;
         IOU_RETIRE_TEST(g_iou_retire_test.retired_watches++);
+        IOU_RETIRE_TEST(if (res == -EALREADY || res == -ENOENT) g_iou_retire_test.cancel_res_retired++);
         kl_free(st->alloc, w, sizeof(*w));
         return;
     }
@@ -776,7 +797,7 @@ void kl_event_close_builtin(KlEventLoop *loop) {
     KlIouState *st = loop->_backend;
     if (!st) return;
     loop->_backend = NULL;
-    if (getpid() != st->owner_pid || iou_forked_copy(st)) {
+    if (iou_forked_copy(st)) {
         /* A fork()ed child freeing the loop it inherited. Its requests are the parent's: they use the
          * parent's memory and the parent reaps them from the shared CQ, so cancelling or reaping here
          * would end the parent's live operations and steal its completions. The child only drops its
@@ -1154,6 +1175,7 @@ static int iou_comp_post_dgram_send(struct KlEventCtx *ctx, const KlDgramSendOp 
  * CQE drains and releases the token ref, so this is idempotent and does NOT release the ref here. */
 static int iou_comp_cancel_dgram(struct KlEventCtx *ctx, KlCompLife *life, KlDgramOpKind kind) {
     KlIouState *st = ctx->loop._backend;
+    if (iou_forked_copy(st)) return 0;        /* a fork()ed child: the requests are the parent's */
     IouOpType want = (kind == KL_DGRAM_OP_SEND) ? IOU_DGRAM_SEND : IOU_DGRAM_RECV;
     for (KlIouOp *o = st->ops; o; o = o->next)
         if (o->life == life && o->type == want && !o->aborted) {
@@ -1224,6 +1246,7 @@ static int iou_comp_prime_accepts(struct KlEventCtx *ctx, KlSocketHandle listen_
  * and the kernel is done with its buffer before we free it. */
 static void iou_comp_cancel(struct KlEventCtx *ctx, KlSocketHandle fd) {
     KlIouState *st = ctx->loop._backend;
+    if (iou_forked_copy(st)) return;          /* a fork()ed child: the requests are the parent's */
     for (KlIouOp *o = st->ops; o; o = o->next)
         if (o->fd == fd && !o->aborted) {
             o->aborted = 1;
@@ -1471,6 +1494,9 @@ static void iou_post_unsent_cancels(KlIouState *st) {
 
 static int iou_comp_drain(struct KlEventCtx *ctx, KlCompletionEvent *out, int max, int timeout_ms) {
     KlIouState *st = ctx->loop._backend;
+    /* A fork()ed child: submitting or reaping here would take the parent's completions. A loop error
+     * ends whatever teardown loop or run is draining. */
+    if (iou_forked_copy(st)) return -1;
     iou_post_unsent_cancels(st);
 
     struct __kernel_timespec ts, *tsp = NULL;
@@ -1595,6 +1621,9 @@ reap:;
  * skips the reap loop rather than block forever). */
 static int iou_shutdown_accepts(struct KlEventCtx *ctx) {
     KlIouState *st = ctx->loop._backend;
+    /* A fork()ed child: the accepts are the parent's. -1 ("cannot force") makes the server skip its
+     * accept reap; the close then drops only the child's copies. */
+    if (iou_forked_copy(st)) return -1;
     for (KlIouOp *o = st->ops; o; o = o->next) {
         if (o->type != IOU_ACCEPT) continue;
         o->aborted = 1;
