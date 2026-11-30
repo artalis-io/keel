@@ -305,8 +305,9 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   - `listen()` re-initialised the single Accept-token pool even when firmware could still own it:
     a token a failed listener teardown had quarantined (its retirement never confirmed) was
     overwritten and re-submitted, and so was a live listener's posted pool when a second socket
-    listened. `listen()` now fails (`EFI_ACCESS_DENIED`) while a listener is live and, after a
-    quarantine, for the rest of the boot.
+    listened. `listen()` on another socket now fails (`EFI_ACCESS_DENIED`) while a listener is live,
+    and every `listen()` fails after a quarantine, for the rest of the boot. `listen()` again on
+    the live listener still returns 0.
 - **A slow reader now gets the whole tail of a finished HTTP/2 session on a completion loop.** On
   io_uring, IOCP and pollcomp a session can be done while up to about 1 MiB of its last output
   (plus the send in flight) is still on the connection's output queue. The lingering half-close's

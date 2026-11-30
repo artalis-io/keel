@@ -15,7 +15,8 @@
  * Release the whole EFI network stack: the EFI_TCP4 socket provider (its
  * ServiceBinding handle buffer), the completion event provider, and the platform
  * (periodic monotonic timer + EBS event). Precondition: all connections already
- * closed (the async client closes its fd on completion). Call BEFORE
+ * closed (the async client closes its fd on completion), and every event ctx freed
+ * (this clears the event provider's live-loop ownership). Call BEFORE
  * ExitBootServices(). Idempotent: safe to call more than once.
  */
 void kl_uefi_shutdown(void);

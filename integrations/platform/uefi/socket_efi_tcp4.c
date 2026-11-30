@@ -1201,6 +1201,7 @@ static int efi_sock_listen(void *cx, KlSocketHandle fd, int backlog) {
      * may still be firmware-owned: a live listener's pool (its posted Accepts), or a token a
      * failed teardown quarantined (its retirement never established, so its storage is never
      * reused or re-submitted). Checked before Configure, so a refused socket stays unconfigured. */
+    if (g_listener.fd == fd) { c->last_status = EFI_SUCCESS; return 0; }   /* already listening */
     int pool_busy = (g_listener.fd != 0);
     for (int i = 0; i < KL_EFI_ACCEPT_BACKLOG; i++)
         if (g_listener.quarantined[i]) pool_busy = 1;
@@ -1240,7 +1241,7 @@ static int efi_sock_listen(void *cx, KlSocketHandle fd, int backlog) {
         if (EFI_ERROR(st)) { c->last_status = st; break; }
         g_listener.n = i + 1;   /* event created; posted[i] stays 0 until accept_arm */
     }
-    if (g_listener.n == 0) { c->last_status = st; return -1; }
+    if (g_listener.n == 0) { g_listener.fd = 0; c->last_status = st; return -1; }
     return 0;
 }
 
@@ -1290,6 +1291,7 @@ static KlSocketHandle efi_sock_accept(void *cx, KlSocketHandle fd, KlSockAddr *p
                                      * event layer with the free-slot count: backpressure). */
         EFI_STATUS st = g_listener.tok[i].CompletionToken.Status;
         EFI_HANDLE child = g_listener.tok[i].NewChildHandle;
+        g_listener.tok[i].NewChildHandle = NULL;   /* harvested: adopt_child owns it from here */
         if (EFI_ERROR(st) || !child) {
             lc->last_status = st;
             continue;   /* failed accept: slot is now unposted; accept_arm re-arms it */

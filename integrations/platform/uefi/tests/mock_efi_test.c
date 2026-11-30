@@ -43,6 +43,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <unistd.h>                /* fork: the listener-quarantine case runs in a child */
+#include <sys/wait.h>
 
 /* connect_now is exported by socket_efi_tcp4.c but not in the public header. */
 int kl_uefi_socket_connect_now(KlSocketHandle fd);
@@ -1337,6 +1339,43 @@ static void t_accept_cancel_fail_quarantine(void) {
     KlSocketHandle s2 = p->ops->socket(p->context, 2, 1, 0);
     CHECK(kl_handle_valid(s2), "a fresh socket still available after quarantine");
     p->ops->close(p->context, s2);   /* the quarantined listener stays leaked (intentional) */
+
+    /* Storage whose retirement was never established is never reused or re-submitted: every
+     * later listen(), on any port, is refused, and no quarantined token is re-initialised. */
+    int n = g_accept_tok_count;
+    EFI_EVENT evs[MAX_ACCEPT_TOKS];
+    for (int i = 0; i < n; i++) evs[i] = g_accept_toks[i]->CompletionToken.Event;
+    CHECK(n == 4, "4 Accept tokens quarantined");
+    g_cancel_signals = 1;
+    p = fresh_provider();                    /* a provider reset keeps the quarantine */
+    KlSockAddr other; uint8_t ip[4] = { 10, 0, 2, 2 }; kl_sockaddr_from_ipv4(&other, ip, 8080);
+    KlSocketHandle l2 = p->ops->socket(p->context, 2, 1, 0);
+    CHECK(p->ops->bind(p->context, l2, &other) == 0, "bind (another port) ok");
+    CHECK(p->ops->listen(p->context, l2, 4) == -1, "listen on another port refused after quarantine");
+    CHECK(kl_uefi_socket_accept_arm(l2, 4) == 0, "nothing armed on the refused listener");
+    KlSocketHandle l3 = p->ops->socket(p->context, 2, 1, 0);
+    CHECK(p->ops->bind(p->context, l3, &ba) == 0, "bind (the same port) ok");
+    CHECK(p->ops->listen(p->context, l3, 4) == -1, "listen on the same port refused after quarantine");
+    CHECK(kl_uefi_socket_accept_arm(l3, 4) == 0, "nothing armed on the refused listener");
+    int overwritten = 0;
+    for (int i = 0; i < n; i++)
+        if (g_accept_toks[i]->CompletionToken.Event != evs[i]) overwritten++;
+    CHECK(overwritten == 0, "no quarantined Accept token was re-initialised");
+    p->ops->close(p->context, l3);
+    p->ops->close(p->context, l2);
+}
+
+/* The quarantine above survives every provider reset (by design: the firmware may still write
+ * those tokens until ExitBootServices), so every later listen() in this process would be refused.
+ * Run it in a forked child so the quarantine dies with it; the parent records the child's result. */
+static void run_isolated(void (*fn)(void), const char *name) {
+    fflush(stdout); fflush(stderr);
+    pid_t pid = fork();
+    if (pid == 0) { g_fail = 0; fn(); fflush(stdout); exit(g_fail ? 1 : 0); }   /* its own verdict only */
+    int status = 0;
+    int ok = pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    g_case = name;
+    CHECK(ok, "isolated case passed in its child process");
 }
 
 /* An accepted child with a receive outstanding closes cleanly (cancel+drain): the
@@ -3275,6 +3314,29 @@ static void t_accept_listener_close_destroys_unharvested_child(void) {
     CHECK(outstanding_count() == 0, "no Accept token outstanding after the close");
 }
 
+/* A child accept() adopted belongs to its own connection: the listener's close never destroys it,
+ * and the child's own close destroys it exactly once. */
+static void t_accept_listener_close_keeps_adopted_child(void) {
+    T_CASE("accept: listener close leaves an adopted child to its own close (destroyed once)");
+    reset_counters();
+    g_cancel_signals = 1; g_tcp_close_mode = TOK_COMPLETE_OK; g_tcp_receive_mode = TOK_COMPLETE_OK;
+    const KlSocketProvider *p = fresh_provider();
+    KlSockAddr ba; mk_addr(&ba);
+    KlSocketHandle lfd = p->ops->socket(p->context, 2, 1, 0);
+    CHECK(p->ops->bind(p->context, lfd, &ba) == 0, "bind ok");
+    CHECK(p->ops->listen(p->context, lfd, 2) == 0, "listen ok");
+    CHECK(kl_uefi_socket_accept_arm(lfd, 2) == 2, "2 Accept tokens armed");
+    CHECK(mock_deliver_connection() == 1, "one connection completed an Accept token");
+    EFI_HANDLE child_a = (EFI_HANDLE)&g_accept_child_objs[0];
+    KlSockAddr peer;
+    KlSocketHandle a = p->ops->accept(p->context, lfd, &peer);
+    CHECK(kl_handle_valid(a), "accept adopted the child");
+    p->ops->close(p->context, lfd);
+    CHECK(tcp_destroyed_count(child_a) == 0, "the listener's close leaves the adopted child alone");
+    if (kl_handle_valid(a)) p->ops->close(p->context, a);
+    CHECK(tcp_destroyed_count(child_a) == 1, "the child's own close destroys it exactly once");
+}
+
 /* The Accept-token pool is one per process. A second listen() while a listener owns it would
  * re-initialise tokens the firmware still holds (posted Accepts), so it is refused, and the live
  * listener keeps its pool. */
@@ -3289,6 +3351,8 @@ static void t_listen_refused_while_listener_live(void) {
     CHECK(p->ops->listen(p->context, l1, 2) == 0, "listen 1 ok");
     CHECK(kl_uefi_socket_accept_arm(l1, 2) == 2, "listener 1 armed 2 Accept tokens");
     EFI_EVENT ev0 = g_accept_toks[0]->CompletionToken.Event;
+    CHECK(p->ops->listen(p->context, l1, 2) == 0, "listen again on the live listener is idempotent");
+    CHECK(g_accept_toks[0]->CompletionToken.Event == ev0, "and leaves its posted Accept token untouched");
 
     KlSockAddr other; uint8_t ip[4] = { 10, 0, 2, 2 }; kl_sockaddr_from_ipv4(&other, ip, 8080);
     KlSocketHandle l2 = p->ops->socket(p->context, 2, 1, 0);
@@ -3304,39 +3368,6 @@ static void t_listen_refused_while_listener_live(void) {
     p->ops->close(p->context, l2);
     p->ops->close(p->context, l1);
     CHECK(outstanding_count() == 0, "no token outstanding after both closes");
-}
-
-/* Storage whose retirement was never established is never reused or re-submitted. This runs right
- * after t_accept_cancel_fail_quarantine and inherits its quarantined Accept pool (no
- * reset_counters, so the mock still records those tokens and their events): a later listen() on
- * any port is refused, and no quarantined token is re-initialised or re-armed. */
-static void t_listen_refused_while_accept_quarantined(void) {
-    T_CASE("accept: listen() is refused while an Accept token is quarantined");
-    int n = g_accept_tok_count;
-    EFI_EVENT evs[MAX_ACCEPT_TOKS];
-    for (int i = 0; i < n; i++) evs[i] = g_accept_toks[i]->CompletionToken.Event;
-    CHECK(n == 4 && outstanding_count() >= 4,
-          "precondition: the previous case left 4 Accept tokens quarantined (firmware-owned)");
-    g_cancel_signals = 1;
-    const KlSocketProvider *p = fresh_provider();
-
-    KlSockAddr same; mk_addr(&same);
-    KlSockAddr other; uint8_t ip[4] = { 10, 0, 2, 2 }; kl_sockaddr_from_ipv4(&other, ip, 8080);
-    KlSocketHandle l2 = p->ops->socket(p->context, 2, 1, 0);
-    CHECK(p->ops->bind(p->context, l2, &other) == 0, "bind (another port) ok");
-    CHECK(p->ops->listen(p->context, l2, 4) == -1, "listen on another port refused");
-    CHECK(kl_uefi_socket_accept_arm(l2, 4) == 0, "nothing armed on the refused listener");
-    KlSocketHandle l3 = p->ops->socket(p->context, 2, 1, 0);
-    CHECK(p->ops->bind(p->context, l3, &same) == 0, "bind (the same port) ok");
-    CHECK(p->ops->listen(p->context, l3, 4) == -1, "listen on the same port refused");
-    CHECK(kl_uefi_socket_accept_arm(l3, 4) == 0, "nothing armed on the refused listener");
-
-    int overwritten = 0;
-    for (int i = 0; i < n; i++)
-        if (g_accept_toks[i]->CompletionToken.Event != evs[i]) overwritten++;
-    CHECK(overwritten == 0, "no quarantined Accept token was re-initialised");
-    p->ops->close(p->context, l3);
-    p->ops->close(p->context, l2);
 }
 
 /* Only the owning event loop initialises or tears down the process-global op state. A second
@@ -3485,11 +3516,12 @@ int main(void) {
     t_io_close_completed_send_is_graceful();
     t_io_send_progress_advances();
     t_accept_listener_close_destroys_unharvested_child();
+    t_accept_listener_close_keeps_adopted_child();
     t_listen_refused_while_listener_live();
     t_event_second_loop_init_refused();
     t_event_non_owner_close_keeps_ops();
-    t_accept_cancel_fail_quarantine();   /* intentional permanent slot leak */
-    t_listen_refused_while_accept_quarantined();   /* inherits the quarantined Accept pool above */
+    run_isolated(t_accept_cancel_fail_quarantine,   /* quarantines the Accept pool: own process */
+                 "accept: Accept-token cancel FAILS -> quarantine listener (F1)");
     t_io_dead_conn_ops_complete();       /* intentional permanent slot leak */
 
     printf(g_fail ? "\nmock-EFI harness: FAIL\n" : "\nmock-EFI harness: PASS\n");
