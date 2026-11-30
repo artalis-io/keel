@@ -1,0 +1,609 @@
+/*
+ * test_iouring_retire.c: closing an io_uring loop retires every posted operation before any storage
+ * it can reach is released.
+ *
+ * The probe for "the kernel used released memory" is a graveyard allocator: a freed block is filled
+ * with 0xA5 and kept, never reused. A changed graveyard byte means something wrote into memory after
+ * Keel released it; a 0xA5 byte arriving at a peer means the kernel sent from released memory.
+ *
+ * The kernel cancels poll-armed requests when the last reference to the ring goes away, so a plain
+ * close hides the defect. Each case therefore forks a child that only holds the ring descriptor (no
+ * exec) and sleeps: the ring outlives the parent's close, and only the backend's own cancel-and-reap
+ * retires anything.
+ *
+ * Links a -DKEEL_IOURING_TEST_HOOKS copy of event_iouring.c (as test_iouring_sqe_fail does) for the
+ * retirement perturbations (lost cancels, injected EINTR, refused submissions) and its record of what
+ * the retirement did. io_uring-only: enrolled solely in IOURING_TEST_SUITES.
+ */
+#include "utest.h"
+#include <keel/keel.h>
+#include <keel/event_ctx.h>
+#include <keel/event.h>
+#include <keel/stream.h>
+#include <keel/stream_detail.h>
+#include <keel/socket.h>
+#include <keel/sockaddr.h>
+#include <keel/handle.h>
+#include <keel/clock.h>
+#include "../src/socket.h"
+#include "../src/completion.h"
+#include "../src/event_caps.h"
+#include "net_compat.h"
+#include <pthread.h>
+#include <signal.h>
+#include <string.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+
+/* Defined in the -DKEEL_IOURING_TEST_HOOKS copy of event_iouring.c linked with this test. */
+void kl_iou_test_retire_perturb(int drop_rounds, int eintr, int refuse_submits);
+void kl_iou_test_retire_stats(int *retired_ops, int *retired_watches, int *normal_completions,
+                              int *cancel_rounds, int *eintr_seen, int *retained,
+                              uint64_t *elapsed_ms);
+
+#define POISON 0xA5
+#define RETIRE_BOUND_MS 1000u          /* KL_IOU_RETIRE_BOUND_MS */
+
+/* ── graveyard allocator ─────────────────────────────────────────────── */
+typedef struct Grave { struct Grave *next; size_t size; unsigned char *p; } Grave;
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static Grave *g_graves;
+static void bury(void *p, size_t size) {
+    if (!p) return;
+    memset(p, POISON, size);
+    Grave *g = malloc(sizeof *g);
+    if (!g) abort();
+    g->p = p; g->size = size;
+    pthread_mutex_lock(&g_mu);
+    g->next = g_graves; g_graves = g;
+    pthread_mutex_unlock(&g_mu);
+}
+static void *ga_malloc(void *c, size_t n) { (void)c; return malloc(n ? n : 1); }
+static void *ga_realloc(void *c, void *p, size_t o, size_t n) {
+    (void)c;
+    void *q = malloc(n ? n : 1);
+    if (!q) return NULL;
+    if (p) { memcpy(q, p, o < n ? o : n); bury(p, o); }
+    return q;
+}
+static void ga_free(void *c, void *p, size_t n) { (void)c; bury(p, n); }
+static KlAllocator g_grave = { ga_malloc, ga_realloc, ga_free, NULL };
+
+/* Number of graveyard blocks with a byte that is no longer the poison. */
+static int graves_written(void) {
+    int bad = 0;
+    pthread_mutex_lock(&g_mu);
+    for (Grave *g = g_graves; g; g = g->next)
+        for (size_t i = 0; i < g->size; i++)
+            if (g->p[i] != POISON) {
+                fprintf(stderr, "graveyard block %p (%zu bytes) written at offset %zu\n",
+                        (void *)g->p, g->size, i);
+                bad++;
+                break;
+            }
+    pthread_mutex_unlock(&g_mu);
+    return bad;
+}
+static void graves_release(void) {
+    pthread_mutex_lock(&g_mu);
+    while (g_graves) { Grave *n = g_graves->next; free(g_graves->p); free(g_graves); g_graves = n; }
+    pthread_mutex_unlock(&g_mu);
+}
+
+/* ── helpers ─────────────────────────────────────────────────────────── */
+static int g_dispatched;
+static void count_dispatch(struct KlEventCtx *ctx, const void *ev) { (void)ctx; (void)ev; g_dispatched++; }
+
+static int make_pair(KlSocketHandle *end, KlSocketHandle *peer, int small_bufs) {
+    KlSocketHandle lis = kl_sockdef_socket(AF_INET, SOCK_STREAM, 0);
+    if (!kl_handle_valid(lis)) return -1;
+    uint8_t lo[4] = { 127, 0, 0, 1 };
+    KlSockAddr addr; kl_sockaddr_from_ipv4(&addr, lo, 0);
+    KlSockAddr bound;
+    KlSocketHandle cli = KL_INVALID_SOCKET, srv = KL_INVALID_SOCKET;
+    if (kl_sockdef_bind(lis, &addr) < 0 || kl_sockdef_listen(lis, 1) < 0) goto fail;
+    if (kl_sockdef_get_local_addr(lis, &bound) < 0) goto fail;
+    cli = kl_sockdef_socket(AF_INET, SOCK_STREAM, 0);
+    if (!kl_handle_valid(cli)) goto fail;
+    if (small_bufs) {
+        int sz = 4096;
+        setsockopt((int)cli, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz);
+    }
+    if (kl_sockdef_connect(cli, &bound) < 0) goto fail;
+    srv = kl_sockdef_accept(lis, NULL);
+    if (!kl_handle_valid(srv)) goto fail;
+    if (small_bufs) {
+        int sz = 4096;
+        setsockopt((int)srv, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
+    }
+    kl_sockdef_close(lis);
+    *end = cli; *peer = srv;
+    return 0;
+fail:
+    if (kl_handle_valid(lis)) kl_sockdef_close(lis);
+    if (kl_handle_valid(cli)) kl_sockdef_close(cli);
+    return -1;
+}
+
+/* A child that holds every inherited descriptor, the ring's among them, and does nothing. */
+static pid_t hold_ring(void) {
+    pid_t p = fork();
+    if (p == 0) { sleep(10); _exit(0); }
+    return p;
+}
+static void drop_holder(pid_t p) {
+    if (p > 0) { kill(p, SIGKILL); waitpid(p, NULL, 0); }
+}
+
+static void stream_init(KlStream *st, KlEventCtx *ctx, KlSocketHandle fd) {
+    memset(st, 0, sizeof(*st));
+    st->fd = fd; st->ctx = ctx; st->alloc = &g_grave;
+}
+
+/* Read what `fd` delivers for `ms` milliseconds; count bytes and poison bytes among them. */
+static void drain_peer(KlSocketHandle fd, int ms, size_t *total, size_t *poisoned) {
+    static unsigned char buf[65536];
+    uint64_t end = kl_monotonic_ms() + (uint64_t)ms;
+    fcntl((int)fd, F_SETFL, fcntl((int)fd, F_GETFL) | O_NONBLOCK);
+    while (kl_monotonic_ms() < end) {
+        ssize_t r = recv((int)fd, buf, sizeof buf, 0);
+        if (r > 0) {
+            *total += (size_t)r;
+            for (ssize_t i = 0; i < r; i++) if (buf[i] == POISON) (*poisoned)++;
+        } else if (r == 0) {
+            break;
+        } else {
+            usleep(1000);
+        }
+    }
+}
+
+/* A loop with a posted receive and a send blocked on a full peer. */
+typedef struct {
+    KlEventCtx ctx;
+    KlSocketHandle rx_end, rx_peer, tx_end, tx_peer;
+    KlStream rx, tx;
+    char *rx_buf;
+    size_t rx_cap;
+    char *payload;
+    size_t payload_len;
+} Rig;
+
+static int rig_open(Rig *r, int with_send) {
+    memset(r, 0, sizeof(*r));
+    r->rx_end = r->rx_peer = r->tx_end = r->tx_peer = KL_INVALID_SOCKET;
+    if (kl_event_ctx_init(&r->ctx, &g_grave) < 0) return -1;
+    if (!(kl_event_caps(&r->ctx.loop) & KL_EVENT_CAP_COMPLETION)) return 1;
+    r->ctx.comp_conn_dispatch = count_dispatch;
+    if (make_pair(&r->rx_end, &r->rx_peer, 0) < 0) return -1;
+    stream_init(&r->rx, &r->ctx, r->rx_end);
+    r->rx_cap = 4096;
+    r->rx_buf = kl_malloc(&g_grave, r->rx_cap);
+    memset(r->rx_buf, 0, r->rx_cap);
+    if (kl_comp_post_recv_raw(&r->rx, r->rx_buf, r->rx_cap) < 0) return -1;
+    if (with_send) {
+        if (make_pair(&r->tx_end, &r->tx_peer, 1) < 0) return -1;
+        stream_init(&r->tx, &r->ctx, r->tx_end);
+        r->payload_len = 4u * 1024u * 1024u;
+        r->payload = malloc(r->payload_len);
+        memset(r->payload, 'S', r->payload_len);
+        KlIoVec iov = { .base = r->payload, .len = r->payload_len };
+        if (kl_comp_post_send_raw(&r->tx, &iov, 1, r->payload_len) < 0) return -1;
+    }
+    /* Submit and let the send fill the socket buffers, so its remainder is in the kernel, blocked
+     * (not a re-prepared tail still queued in the SQ). */
+    for (int i = 0; i < 20; i++) (void)kl_event_ctx_run(&r->ctx, 16, 10);
+    g_dispatched = 0;
+    return 0;
+}
+
+/* After the close: release the receive buffer the way its owner would, then make both peers
+ * active. Returns the number of violations (graveyard writes plus poison bytes sent). */
+static int rig_after_close(Rig *r, size_t *sent_after) {
+    kl_free(&g_grave, r->rx_buf, r->rx_cap);
+    r->rx_buf = NULL;
+    char junk[4096];
+    memset(junk, 'R', sizeof junk);
+    for (int i = 0; i < 8; i++) (void)send((int)r->rx_peer, junk, sizeof junk, MSG_NOSIGNAL);
+    size_t total = 0, poisoned = 0;
+    if (kl_handle_valid(r->tx_peer)) drain_peer(r->tx_peer, 300, &total, &poisoned);
+    else usleep(300 * 1000);
+    if (sent_after) *sent_after = total;
+    if (poisoned) fprintf(stderr, "peer received %zu bytes from released memory\n", poisoned);
+    return graves_written() + (poisoned ? 1 : 0);
+}
+
+static void rig_close_fds(Rig *r) {
+    if (kl_handle_valid(r->rx_end)) kl_sockdef_close(r->rx_end);
+    if (kl_handle_valid(r->rx_peer)) kl_sockdef_close(r->rx_peer);
+    if (kl_handle_valid(r->tx_end)) kl_sockdef_close(r->tx_end);
+    if (kl_handle_valid(r->tx_peer)) kl_sockdef_close(r->tx_peer);
+    free(r->payload);
+    graves_release();
+}
+
+static uint64_t timed_ctx_free(KlEventCtx *ctx) {
+    uint64_t a = kl_monotonic_ms();
+    kl_event_ctx_free(ctx);
+    return kl_monotonic_ms() - a;
+}
+
+/* ── backend-level cases ─────────────────────────────────────────────── */
+
+/* A posted receive and a blocked send, the ring held by a forked child: the close must cancel and
+ * reap both, so the kernel neither writes the released receive buffer nor sends the released copy. */
+UTEST(iouring_retire, fork_holder_recv_and_blocked_send) {
+    Rig r;
+    int rc = rig_open(&r, 1);
+    if (rc == 1) { kl_event_ctx_free(&r.ctx); return; }
+    ASSERT_EQ(rc, 0);
+    kl_iou_test_retire_perturb(0, 0, 0);
+    pid_t holder = hold_ring();
+    ASSERT_TRUE(holder > 0);
+    uint64_t ms = timed_ctx_free(&r.ctx);
+    int bad = rig_after_close(&r, NULL);
+    drop_holder(holder);
+    int ops, watches, normal, rounds, eintr, retained; uint64_t el;
+    kl_iou_test_retire_stats(&ops, &watches, &normal, &rounds, &eintr, &retained, &el);
+    rig_close_fds(&r);
+    EXPECT_EQ(bad, 0);
+    EXPECT_EQ(g_dispatched, 0);
+    EXPECT_EQ(retained, 0);
+    EXPECT_EQ(ops, 2);
+    EXPECT_TRUE(ms < RETIRE_BOUND_MS);
+}
+
+/* The receive completes normally before the close reaps it (its CQE already sits in the CQ, and the
+ * cancel then finds nothing: -ENOENT). That CQE is the op's retirement: recorded, not dispatched. */
+UTEST(iouring_retire, cancel_races_normal_completion) {
+    Rig r;
+    int rc = rig_open(&r, 0);
+    if (rc == 1) { kl_event_ctx_free(&r.ctx); return; }
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(send((int)r.rx_peer, "hello", 5, MSG_NOSIGNAL), 5);
+    usleep(50 * 1000);                               /* the recv completes into the CQ, unreaped */
+    kl_iou_test_retire_perturb(0, 0, 0);
+    pid_t holder = hold_ring();
+    ASSERT_TRUE(holder > 0);
+    uint64_t ms = timed_ctx_free(&r.ctx);
+    EXPECT_EQ(memcmp(r.rx_buf, "hello", 5), 0);      /* written before the release: legitimate */
+    int bad = rig_after_close(&r, NULL);
+    drop_holder(holder);
+    int ops, watches, normal, rounds, eintr, retained; uint64_t el;
+    kl_iou_test_retire_stats(&ops, &watches, &normal, &rounds, &eintr, &retained, &el);
+    rig_close_fds(&r);
+    EXPECT_EQ(bad, 0);
+    EXPECT_EQ(g_dispatched, 0);
+    EXPECT_EQ(ops, 1);
+    EXPECT_EQ(normal, 1);
+    EXPECT_EQ(retained, 0);
+    EXPECT_TRUE(ms < RETIRE_BOUND_MS);
+}
+
+/* Lost or failed cancels are posted again; an injected EINTR and refused submissions are retried. */
+UTEST(iouring_retire, lost_cancels_eintr_and_refused_submits) {
+    Rig r;
+    int rc = rig_open(&r, 1);
+    if (rc == 1) { kl_event_ctx_free(&r.ctx); return; }
+    ASSERT_EQ(rc, 0);
+    kl_iou_test_retire_perturb(2, 4, 3);
+    pid_t holder = hold_ring();
+    ASSERT_TRUE(holder > 0);
+    uint64_t ms = timed_ctx_free(&r.ctx);
+    int bad = rig_after_close(&r, NULL);
+    drop_holder(holder);
+    int ops, watches, normal, rounds, eintr, retained; uint64_t el;
+    kl_iou_test_retire_stats(&ops, &watches, &normal, &rounds, &eintr, &retained, &el);
+    rig_close_fds(&r);
+    EXPECT_EQ(bad, 0);
+    EXPECT_EQ(ops, 2);
+    EXPECT_TRUE(rounds >= 3);
+    EXPECT_TRUE(eintr >= 4);
+    EXPECT_EQ(retained, 0);
+    EXPECT_TRUE(ms < RETIRE_BOUND_MS);
+}
+
+/* Real signals (no SA_RESTART) hit the close while it waits: every EINTR is absorbed. */
+static volatile sig_atomic_t g_sigs;
+static void on_usr1(int sig) { (void)sig; g_sigs++; }
+typedef struct { pthread_t target; volatile int stop; } Pelter;
+static void *pelt(void *arg) {
+    Pelter *p = arg;
+    while (!p->stop) { pthread_kill(p->target, SIGUSR1); usleep(500); }
+    return NULL;
+}
+UTEST(iouring_retire, real_signals_during_retirement) {
+    Rig r;
+    int rc = rig_open(&r, 1);
+    if (rc == 1) { kl_event_ctx_free(&r.ctx); return; }
+    ASSERT_EQ(rc, 0);
+    struct sigaction sa, old;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_usr1;                         /* sa_flags 0: interrupted calls fail EINTR */
+    sigemptyset(&sa.sa_mask);
+    ASSERT_EQ(sigaction(SIGUSR1, &sa, &old), 0);
+    kl_iou_test_retire_perturb(3, 0, 0);             /* ~300 ms of waiting for the signals to hit */
+    pid_t holder = hold_ring();
+    ASSERT_TRUE(holder > 0);
+    Pelter p = { .target = pthread_self(), .stop = 0 };
+    pthread_t th;
+    ASSERT_EQ(pthread_create(&th, NULL, pelt, &p), 0);
+    uint64_t ms = timed_ctx_free(&r.ctx);
+    p.stop = 1;
+    pthread_join(th, NULL);
+    sigaction(SIGUSR1, &old, NULL);
+    int bad = rig_after_close(&r, NULL);
+    drop_holder(holder);
+    int ops, watches, normal, rounds, eintr, retained; uint64_t el;
+    kl_iou_test_retire_stats(&ops, &watches, &normal, &rounds, &eintr, &retained, &el);
+    rig_close_fds(&r);
+    EXPECT_EQ(bad, 0);
+    EXPECT_EQ(ops, 2);
+    EXPECT_TRUE(eintr > 0);
+    EXPECT_EQ(retained, 0);
+    EXPECT_TRUE(ms < RETIRE_BOUND_MS);
+}
+
+/* No cancel ever reaches the kernel: retirement of the blocked send cannot be established. After the
+ * bound the close returns and releases nothing the send can reach; the kernel keeps sending from the
+ * retained copy, so the peer receives only payload, never poison. */
+UTEST(iouring_retire, unestablished_retirement_retains_backend_storage) {
+    Rig r;
+    memset(&r, 0, sizeof(r));
+    ASSERT_EQ(kl_event_ctx_init(&r.ctx, &g_grave), 0);
+    if (!(kl_event_caps(&r.ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&r.ctx); return; }
+    r.rx_end = r.rx_peer = r.tx_end = r.tx_peer = KL_INVALID_SOCKET;
+    ASSERT_EQ(make_pair(&r.tx_end, &r.tx_peer, 1), 0);
+    stream_init(&r.tx, &r.ctx, r.tx_end);
+    r.payload_len = 4u * 1024u * 1024u;
+    r.payload = malloc(r.payload_len);
+    memset(r.payload, 'S', r.payload_len);
+    KlIoVec iov = { .base = r.payload, .len = r.payload_len };
+    ASSERT_EQ(kl_comp_post_send_raw(&r.tx, &iov, 1, r.payload_len), 0);
+    for (int i = 0; i < 20; i++) (void)kl_event_ctx_run(&r.ctx, 16, 10);
+    kl_iou_test_retire_perturb(-1, 0, 0);
+    uint64_t ms = timed_ctx_free(&r.ctx);
+    size_t total = 0, poisoned = 0;
+    drain_peer(r.tx_peer, 300, &total, &poisoned);
+    int bad = graves_written();
+    int ops, watches, normal, rounds, eintr, retained; uint64_t el;
+    kl_iou_test_retire_stats(&ops, &watches, &normal, &rounds, &eintr, &retained, &el);
+    rig_close_fds(&r);
+    EXPECT_EQ(retained, 1);
+    EXPECT_EQ(poisoned, (size_t)0);
+    EXPECT_TRUE(total > 0);                          /* the retained send kept going */
+    EXPECT_EQ(bad, 0);
+    EXPECT_TRUE(ms >= RETIRE_BOUND_MS);
+    EXPECT_TRUE(ms < RETIRE_BOUND_MS + 500u);
+}
+
+/* A posted receive targets its owner's storage, which the backend cannot retain: its retirement is
+ * waited for past the bound (here the first cancels are lost for longer than the bound). */
+UTEST(iouring_retire, caller_storage_receive_is_retired_past_the_bound) {
+    Rig r;
+    int rc = rig_open(&r, 0);
+    if (rc == 1) { kl_event_ctx_free(&r.ctx); return; }
+    ASSERT_EQ(rc, 0);
+    kl_iou_test_retire_perturb(13, 0, 0);            /* ~1.3 s without a cancel */
+    pid_t holder = hold_ring();
+    ASSERT_TRUE(holder > 0);
+    uint64_t ms = timed_ctx_free(&r.ctx);
+    int bad = rig_after_close(&r, NULL);
+    drop_holder(holder);
+    int ops, watches, normal, rounds, eintr, retained; uint64_t el;
+    kl_iou_test_retire_stats(&ops, &watches, &normal, &rounds, &eintr, &retained, &el);
+    rig_close_fds(&r);
+    EXPECT_EQ(bad, 0);
+    EXPECT_EQ(retained, 0);
+    EXPECT_EQ(ops, 1);
+    EXPECT_TRUE(ms >= RETIRE_BOUND_MS);
+}
+
+/* More outstanding requests than the SQ holds (1024): the cancels fill the SQ, are submitted in
+ * parts, and their CQEs with the ops' own overflow the CQ; every op still retires. */
+UTEST(iouring_retire, more_ops_than_the_submission_queue) {
+    KlEventCtx ctx;
+    ASSERT_EQ(kl_event_ctx_init(&ctx, &g_grave), 0);
+    if (!(kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
+    ctx.comp_conn_dispatch = count_dispatch;
+    KlSocketHandle end, peer;
+    ASSERT_EQ(make_pair(&end, &peer, 0), 0);
+    KlStream st; stream_init(&st, &ctx, end);
+    enum { N = 1500, CAP = 64 };
+    static char *bufs[N];
+    for (int i = 0; i < N; i++) {
+        bufs[i] = kl_malloc(&g_grave, CAP);
+        ASSERT_TRUE(bufs[i] != NULL);
+        ASSERT_EQ(kl_comp_post_recv_raw(&st, bufs[i], CAP), 0);
+    }
+    for (int i = 0; i < 3; i++) (void)kl_event_ctx_run(&ctx, 16, 10);
+    g_dispatched = 0;
+    kl_iou_test_retire_perturb(0, 0, 2);
+    pid_t holder = hold_ring();
+    ASSERT_TRUE(holder > 0);
+    uint64_t ms = timed_ctx_free(&ctx);
+    for (int i = 0; i < N; i++) kl_free(&g_grave, bufs[i], CAP);
+    char junk[4096];
+    memset(junk, 'R', sizeof junk);
+    for (int i = 0; i < 32; i++) (void)send((int)peer, junk, sizeof junk, MSG_NOSIGNAL);
+    usleep(200 * 1000);
+    int bad = graves_written();
+    drop_holder(holder);
+    int ops, watches, normal, rounds, eintr, retained; uint64_t el;
+    kl_iou_test_retire_stats(&ops, &watches, &normal, &rounds, &eintr, &retained, &el);
+    kl_sockdef_close(end); kl_sockdef_close(peer);
+    graves_release();
+    EXPECT_EQ(bad, 0);
+    EXPECT_EQ(g_dispatched, 0);
+    EXPECT_EQ(ops, N);
+    EXPECT_EQ(retained, 0);
+    EXPECT_TRUE(ms < RETIRE_BOUND_MS);
+}
+
+/* ── server-level case ───────────────────────────────────────────────── */
+
+#define N_IDLE 4
+#define N_BIG  2
+#define N_FILE 2
+#define BIG_LEN  (4u * 1024u * 1024u)
+#define FILE_LEN (8u * 1024u * 1024u)
+
+static KlHttpServer g_srv;
+static char *g_big;
+static char g_file_path[64];
+
+static void h_ok(KlHttpRequest *q, KlHttpResponse *r, void *u) {
+    (void)q; (void)u;
+    kl_http_response_json(r, 200, "{\"ok\":1}", 8);
+}
+static void h_big(KlHttpRequest *q, KlHttpResponse *r, void *u) {
+    (void)q; (void)u;
+    kl_http_response_status(r, 200);
+    kl_http_response_body_borrow(r, g_big, BIG_LEN);
+}
+static void h_file(KlHttpRequest *q, KlHttpResponse *r, void *u) {
+    (void)q; (void)u;
+    int fd = open(g_file_path, O_RDONLY | O_CLOEXEC);
+    kl_http_response_status(r, 200);
+    kl_http_response_file(r, fd, FILE_LEN);
+}
+static int dial(int port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int rcv = 4096;
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof rcv);
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_port = htons((uint16_t)port);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(fd, (struct sockaddr *)&a, sizeof a) < 0) { close(fd); return -1; }
+    return fd;
+}
+
+typedef struct { int fds[N_IDLE + N_BIG + N_FILE]; int ok; } ClientRig;
+
+/* Opens the connections, leaves each in its state (idle with a posted receive, a large send blocked
+ * on a full peer, a file splice in flight), then stops the server. */
+static void *client_setup(void *arg) {
+    ClientRig *cr = arg;
+    for (int i = 0; i < N_IDLE + N_BIG + N_FILE; i++) cr->fds[i] = -1;
+    int port = 0;
+    for (int i = 0; i < 500 && port <= 0; i++) { port = kl_http_server_bound_port(&g_srv); usleep(2000); }
+    if (port <= 0) goto out;
+    for (int i = 0; i < N_IDLE + N_BIG + N_FILE; i++) {
+        cr->fds[i] = dial(port);
+        if (cr->fds[i] < 0) goto out;
+        const char *path = i < N_IDLE ? "/" : i < N_IDLE + N_BIG ? "/big" : "/file";
+        char req[96];
+        int n = snprintf(req, sizeof req, "GET %s HTTP/1.1\r\nHost: x\r\n\r\n", path);
+        if (send(cr->fds[i], req, (size_t)n, MSG_NOSIGNAL) != (ssize_t)n) goto out;
+        if (i < N_IDLE) {                            /* read the small response, then stay idle */
+            char buf[1024]; size_t got = 0; buf[0] = 0;
+            for (int k = 0; k < 500 && !strstr(buf, "{\"ok\":1}"); k++) {
+                ssize_t r = recv(cr->fds[i], buf + got, sizeof buf - 1 - got, MSG_DONTWAIT);
+                if (r > 0) { got += (size_t)r; buf[got] = 0; } else usleep(2000);
+            }
+            if (!strstr(buf, "{\"ok\":1}")) goto out;
+        }
+    }
+    usleep(100 * 1000);                              /* the large sends fill the socket buffers */
+    cr->ok = 1;
+out:
+    kl_http_server_stop(&g_srv);
+    return NULL;
+}
+
+/* kl_http_server_free with keep-alive connections (posted receives into their read buffers), large
+ * responses blocked on a peer that does not read (posted sends from a released-on-free copy) and file
+ * responses mid-splice, the ring held by a forked child. After the free the peers write and read:
+ * nothing may land in released memory and nothing released may be sent. */
+UTEST(iouring_retire, server_free_with_fork_holder) {
+    signal(SIGPIPE, SIG_IGN);
+    g_big = malloc(BIG_LEN);
+    ASSERT_TRUE(g_big != NULL);
+    memset(g_big, 'B', BIG_LEN);
+    snprintf(g_file_path, sizeof g_file_path, "/tmp/keel_iouretire_%d.dat", (int)getpid());
+    int wfd = open(g_file_path, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600);
+    ASSERT_TRUE(wfd >= 0);
+    char *chunk = malloc(1u << 20);
+    memset(chunk, 'F', 1u << 20);
+    for (unsigned i = 0; i < FILE_LEN / (1u << 20); i++) ASSERT_EQ(write(wfd, chunk, 1u << 20), (ssize_t)(1u << 20));
+    free(chunk);
+    close(wfd);
+
+    KlHttpServerConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.port = 0;
+    cfg.bind_addr = "127.0.0.1";
+    cfg.max_connections = 32;
+    cfg.drain_timeout_ms = 0;
+    cfg.read_timeout_ms = 30000;
+    cfg.alloc = &g_grave;
+    ASSERT_EQ(kl_http_server_init(&g_srv, &cfg), 0);
+    if (!(kl_event_caps(&kl_http_server_event_ctx(&g_srv)->loop) & KL_EVENT_CAP_COMPLETION)) {
+        kl_http_server_free(&g_srv); free(g_big); unlink(g_file_path); graves_release(); return;
+    }
+    kl_http_server_route(&g_srv, "GET", "/", h_ok, NULL, NULL);
+    kl_http_server_route(&g_srv, "GET", "/big", h_big, NULL, NULL);
+    kl_http_server_route(&g_srv, "GET", "/file", h_file, NULL, NULL);
+    /* The run stays on this thread, which then frees the server: a thread that exits has its own
+     * io_uring requests cancelled by the kernel, which would hide the defect. */
+    ClientRig cr;
+    memset(&cr, 0, sizeof cr);
+    pthread_t th;
+    ASSERT_EQ(pthread_create(&th, NULL, client_setup, &cr), 0);
+    kl_http_server_run(&g_srv);
+    pthread_join(th, NULL);
+    ASSERT_EQ(cr.ok, 1);
+    int *fds = cr.fds;
+
+    kl_iou_test_retire_perturb(0, 0, 0);
+    pid_t holder = hold_ring();
+    ASSERT_TRUE(holder > 0);
+    uint64_t a = kl_monotonic_ms();
+    kl_http_server_free(&g_srv);
+    uint64_t ms = kl_monotonic_ms() - a;
+
+    /* Peers active after the free: requests on the idle connections, reads on the stuck ones. */
+    static unsigned char buf[65536];
+    size_t poisoned = 0;
+    uint64_t end = kl_monotonic_ms() + 300;
+    for (int i = 0; i < N_IDLE + N_BIG + N_FILE; i++)
+        fcntl(fds[i], F_SETFL, fcntl(fds[i], F_GETFL) | O_NONBLOCK);
+    while (kl_monotonic_ms() < end) {
+        for (int i = 0; i < N_IDLE + N_BIG + N_FILE; i++) {
+            if (i < N_IDLE) {
+                (void)send(fds[i], "GET / HTTP/1.1\r\nHost: x\r\n\r\n", 27, MSG_NOSIGNAL);
+                (void)recv(fds[i], buf, sizeof buf, 0);
+                continue;
+            }
+            ssize_t r = recv(fds[i], buf, sizeof buf, 0);
+            for (ssize_t k = 0; k < r; k++)
+                if (buf[k] == POISON) poisoned++;
+        }
+        usleep(500);
+    }
+    int bad = graves_written();
+    drop_holder(holder);
+    int ops, watches, normal, rounds, eintr, retained; uint64_t el;
+    kl_iou_test_retire_stats(&ops, &watches, &normal, &rounds, &eintr, &retained, &el);
+    for (int i = 0; i < N_IDLE + N_BIG + N_FILE; i++) close(fds[i]);
+    free(g_big);
+    unlink(g_file_path);
+    graves_release();
+    if (poisoned) fprintf(stderr, "peers received %zu bytes from released memory\n", poisoned);
+    EXPECT_EQ(bad, 0);
+    EXPECT_EQ(poisoned, (size_t)0);
+    EXPECT_EQ(retained, 0);
+    EXPECT_TRUE(ops > 0);
+    EXPECT_TRUE(ms < RETIRE_BOUND_MS);
+}
+
+UTEST_MAIN();

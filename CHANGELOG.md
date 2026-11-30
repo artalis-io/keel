@@ -173,6 +173,33 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ### Fixed
 
+- **Closing an io_uring loop no longer lets the kernel use memory Keel has released.**
+  `kl_event_ctx_free`, and so `kl_http_server_free`, closed the ring without cancelling its posted
+  operations and then freed every operation's storage: send copies, sockaddr and msghdr storage, the
+  registered send buffers. The server then freed the connection read buffers that posted receives
+  write into. The kernel cancels poll-armed requests when the ring closes, but two gaps remained. A
+  request already running on an io-wq worker (a splice always; a receive or send after an async-poll
+  failure or many poll retries) is cancelled only later, asynchronously. And while anything else
+  holds the ring (a child forked without exec, a dup, a passed descriptor), nothing is cancelled at
+  all. With a forked holder, a client received megabytes of freed memory sent from a released send
+  copy, and a posted receive wrote into a released buffer.
+  - The close now cancels every outstanding request by its user_data and reaps until each has
+    posted its final completion (one without `IORING_CQE_F_MORE`). The completions are recorded,
+    never dispatched. Only then are the storage, the registered buffers (unregistered first) and the
+    ring released.
+  - It handles a cancel that loses the race to a normal completion, lost or failed cancels (posted
+    again every 100 ms), a full or partially accepted submission queue, refused submissions and
+    EINTR. Waits are 20 ms slices.
+  - Retirement normally takes microseconds. If it is not complete after one second, the close keeps
+    the memory the backend owns, and the ring, for the life of the process instead of freeing them.
+    A posted stream receive targets the owner's buffer, which the backend cannot keep, so the close
+    waits for it however long that takes.
+  - An accept that beats its cancel has its descriptor closed.
+  - A send that the kernel retries during that wait, after its peer has gone, raises SIGPIPE on the
+    closing thread. That can happen after a server has restored the disposition it ran under. So
+    SIGPIPE is blocked in that thread for the wait and the one raised is consumed. The disposition
+    is never changed.
+  - The `kl_http_server_free` and `kl_event_ctx_free` docs now state the guarantee.
 - **A slow reader now gets the whole tail of a finished HTTP/2 session on a completion loop.** On
   io_uring, IOCP and pollcomp a session can be done while up to about 1 MiB of its last output
   (plus the send in flight) is still on the connection's output queue. The lingering half-close's

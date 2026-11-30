@@ -657,10 +657,21 @@ int  kl_http_server_draining(const KlHttpServer *s);
  * socket call with a timeout (SO_RCVTIMEO / SO_SNDTIMEO) on that thread can therefore fail with
  * EINTR, as for any signal (socket(7): such calls are not restarted); calls without a timeout are
  * restarted transparently. No io_uring setup flag changes this. It is only that interruption: the
- * kernel runs no application code for it, no Keel callback fires after the free, and the ring's
- * posted operations are cancelled without writing to their buffers once the ring is closed. Keel's
- * own blocking API (the sync HTTP client) is not affected: it uses non-blocking sockets and a
+ * kernel runs no application code for it and no Keel callback fires after the free. Keel's own
+ * blocking API (the sync HTTP client) is not affected: it uses non-blocking sockets and a
  * deadline-bounded poll that treats an interruption as "not ready yet".
+ *
+ * io_uring, posted operations: before the loop releases anything, it cancels every operation it
+ * posted (receives into connection read buffers, sends, file splices, accepts) and waits until the
+ * kernel has posted each one's final completion. The completions are discarded, never dispatched.
+ * So when this call returns, no posted operation can read or write memory the server or the
+ * backend has released, even when another process still holds the ring (a child forked without
+ * exec). Closing the ring alone does not give that. Cancellation normally takes microseconds. If it
+ * has not finished within one second, the loop stops waiting for operations on memory it owns: it
+ * keeps that memory and the ring open for the life of the process, so they can still complete
+ * safely. A posted receive is different, because it targets the connection's read buffer, which is
+ * freed after this point. The call waits for every posted receive, however long that takes. A socket
+ * receive always honours its cancel, so this wait ends unless the kernel fails to cancel it.
  */
 void kl_http_server_free(KlHttpServer *s);
 

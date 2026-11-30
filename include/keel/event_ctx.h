@@ -121,8 +121,12 @@ int  kl_event_ctx_init_ex(KlEventCtx *ctx, KlAllocator *alloc,
  *     terminal, on_close, done callback or detachment.
  * Everything the loop itself allocated is freed. On the readiness engines, IOCP and pollcomp the free
  * also leaves no registration or operation referencing an attached object's storage (each is removed,
- * or cancelled and dequeued, before the call returns). What it cannot do is finish those objects'
- * lifecycles, which is why the order below is the caller's job.
+ * or cancelled and dequeued, before the call returns). io_uring gives the same guarantee: it cancels
+ * every posted operation and reaps each one's final completion before releasing anything, even
+ * when another process still holds the ring. If that takes longer than one second, the loop keeps
+ * the memory it owns, and the ring, for the life of the process instead of freeing them. It keeps
+ * waiting, however long, for a posted receive into an attached stream's buffer. What the free cannot
+ * do is finish those objects' lifecycles, which is why the order below is the caller's job.
  *
  * ORDER, the caller's side of the contract:
  *   1. Release every object built on this context first, each through its own close/free. For an
