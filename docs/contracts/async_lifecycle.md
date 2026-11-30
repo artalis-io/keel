@@ -81,7 +81,8 @@ newer suspension has overwritten names the newer suspension, so the copy must be
    which the server cancels explicitly **before** it frees its own loop, as it does the WebSocket
    `on_close` and the HTTP/2 stream close notifications (what those callbacks may do there is listed
    on `kl_http_server_free` in `http_server.h`; a suspension started from one of them is refused).
-   Freeing an event loop by itself delivers no callbacks to anything still attached (see
+   A suspension an `on_cancel` starts there, on another connection still handling a request, is
+   cancelled by the same pass, so it too ends before the loop is freed. Freeing an event loop by itself delivers no callbacks to anything still attached (see
    `kl_event_ctx_free` in `event_ctx.h`).
 7. **A connection that dies cancels its suspension.** When a suspended connection is released because
    it died (on a completion loop, a send posted while it was suspended, such as a stream chunk, failed

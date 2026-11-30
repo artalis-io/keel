@@ -1,7 +1,7 @@
 spec ServerTeardown.tla 2552059280-28132
-file src/protocols/http/http_server_core.c 1409251765-67662 initial
+file src/protocols/http/http_server_core.c 2466625477-67671 model unchanged: comment only: the free's comment separates the on_cancel window (FCancel's callbacks, before FMark) from the session-end callbacks (after FMark), as the model orders them; rebased onto #559, which changed only a _Static_assert on KlHttpServer.unix_node's alignment (no runtime code)
 file src/protocols/http/http_server.c 2908878670-49126 initial
-file src/protocols/http/http_connection.c 2957701840-115124 initial
+file src/protocols/http/http_connection.c 2814751896-115116 model unchanged: comment only: end_sessions says an HTTP/2 stream write is queued on either loop (SiblingWriteRefused / h2_sink_write), a posted send refused on completion
 file src/protocols/http/async.c 3582823058-35163 initial
 file src/protocols/websocket/http_server_ws.c 1248868430-37231 initial
 file src/protocols/http2/http2_server.c 4294691141-70280 initial

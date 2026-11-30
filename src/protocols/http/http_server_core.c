@@ -546,11 +546,13 @@ void kl_http_server_free(KlHttpServer *s) {
      *
      * Inside those terminal callbacks the loop is live but no longer runs: kl_timer_add /
      * kl_timer_cancel and kl_watcher_add / _mod / _del work, and what they arm is released by the
-     * event context free below without ever being delivered. A write to another connection or
-     * stream is refused on a completion loop (every slot is closing) and best effort on readiness;
-     * kl_http_server_stop sets flags and signals the stop wakeup, whose pipe is closed only after
-     * this pass. kl_async_suspend is refused: every slot is closing before the first callback
-     * runs. Calling kl_http_server_run or kl_http_server_free from them is not allowed.
+     * event context free below without ever being delivered. Every slot is closing before the
+     * first of them runs, so a posted send is refused on a completion loop and kl_async_suspend is
+     * refused; an HTTP/2 stream write is only queued, and a WebSocket write on readiness is best
+     * effort. kl_http_server_stop sets flags and signals the stop wakeup, whose pipe is closed only
+     * after this pass. Calling kl_http_server_run or kl_http_server_free from them is not allowed.
+     * (The on_cancel callbacks above ran before any slot was marked: see kl_http_server_free in
+     * http_server.h for what they may do.)
      *
      * Completion ownership: the connections' posted receives and sends stay posted through this
      * pass and are reclaimed, never dispatched, by kl_event_ctx_free; none of them references
