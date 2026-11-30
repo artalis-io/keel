@@ -274,6 +274,11 @@ loopback-raw: $(LWIPRAW_OBJS) liblwip_raw.a
 	  -o tests/raw_teardown_test tests/raw_teardown_test.c \
 	  $(LWIPRAW_OBJS) \
 	  "$(LWIPRAW_KEEL_LIB)" liblwip_raw.a -lpthread
+	$(CC) -std=c11 -O2 -Wall -Wextra -D_DEFAULT_SOURCE $(LFS_DEFS) \
+	  -I. -I$(KEEL_ROOT)/include -I$(KEEL_ROOT)/src $(RAW_INC) \
+	  -o tests/raw_ident_test tests/raw_ident_test.c \
+	  $(LWIPRAW_OBJS) \
+	  "$(LWIPRAW_KEEL_LIB)" liblwip_raw.a -lpthread
 	./tests/raw_tick_test
 	./tests/raw_recv_test
 	./tests/raw_send_test
@@ -286,6 +291,7 @@ loopback-raw: $(LWIPRAW_OBJS) liblwip_raw.a
 	./tests/raw_datagram_test
 	./tests/raw_drain_test
 	./tests/raw_teardown_test
+	./tests/raw_ident_test
 	@echo "integrations/platform/lwip: P9/LC-1/LC-2/LC-3a/LC-3/7B-8 lwIP raw completion tests OK (runtime injection on stock libkeel)"
 
 # ASan+UBSan+LSan variant: the lifetime/close/cancel + Stage-A receive/context cases need it.
@@ -364,6 +370,11 @@ loopback-raw-asan: $(RAW_BUILD)/lwipopts.h $(RAW_ARCH) liblwip_raw.a
 	  -o tests/raw_teardown_test tests/raw_teardown_test.c \
 	  $(LWIPRAW_OBJS) \
 	  "$(LWIPRAW_KEEL_LIB)" liblwip_raw.a -lpthread
+	$(CC) $(LWIPRAW_ASAN) -Wall -Wextra \
+	  -I. -I$(KEEL_ROOT)/include -I$(KEEL_ROOT)/src $(RAW_INC) \
+	  -o tests/raw_ident_test tests/raw_ident_test.c \
+	  $(LWIPRAW_OBJS) \
+	  "$(LWIPRAW_KEEL_LIB)" liblwip_raw.a -lpthread
 	ASAN_OPTIONS=detect_leaks=1 ./tests/raw_tick_test
 	ASAN_OPTIONS=detect_leaks=1 ./tests/raw_recv_test
 	ASAN_OPTIONS=detect_leaks=1 ./tests/raw_send_test
@@ -376,6 +387,7 @@ loopback-raw-asan: $(RAW_BUILD)/lwipopts.h $(RAW_ARCH) liblwip_raw.a
 	ASAN_OPTIONS=detect_leaks=1 ./tests/raw_datagram_test
 	ASAN_OPTIONS=detect_leaks=1 ./tests/raw_drain_test
 	ASAN_OPTIONS=detect_leaks=1 ./tests/raw_teardown_test
+	ASAN_OPTIONS=detect_leaks=1 ./tests/raw_ident_test
 	@echo "integrations/platform/lwip: P9/LC-1/LC-2/LC-3a/LC-3/7B-8 lwIP raw completion tests OK under ASan+UBSan+LSan"
 
 # ── LC-4: HTTPS (TLS) over the lwIP-raw COMPLETION backend (BYO mbedTLS, out of CI) ──

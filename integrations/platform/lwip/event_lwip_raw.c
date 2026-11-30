@@ -148,12 +148,13 @@ static int lwr_ev_init(KlEventLoop *loop) {
  * CLIENT data plane, however, rides a readiness watcher: the async KlHttpClient arms a
  * KL_EVENT_WRITE/READ watcher on its connect pcb for the send/recv phase (it has no KlHttpConn, so it
  * cannot use the server-side completion post path). Since a NO_SYS=1 raw loop has no pollable fd,
- * add/mod RECORD the armed watcher (fd == the client pcb; udata == the tagged KlWatcher) into the
- * glue's client slot, and lwr_comp_drain relays it as KL_COMP_WATCHER when the pcb is writable/
- * readable. The recording is a no-op for a non-client (server) pcb. This keeps the client's
- * readiness-shaped I/O working over the raw loop without any lwIP type reaching the HTTP client, the
- * design doc's "reach the backend only through the completion contract + the tagged watcher". The
- * mask is passed through as KlEventMask (numerically == the KL_LWR_EV_* seam bits, asserted below). */
+ * add/mod RECORD the armed watcher (fd == the client's handle; udata == the tagged KlWatcher) into
+ * the glue's client slot, and lwr_comp_drain relays it as KL_COMP_WATCHER when the connection is
+ * writable/readable. The recording is a no-op for a non-client (server) connection. This keeps the
+ * client's readiness-shaped I/O working over the raw loop without any lwIP type reaching the HTTP
+ * client, the design doc's "reach the backend only through the completion contract + the tagged
+ * watcher". The mask is passed through as KlEventMask (numerically == the KL_LWR_EV_* seam bits,
+ * asserted below). */
 _Static_assert((unsigned)KL_EVENT_READ  == KL_LWR_EV_READ,  "KlEventMask READ must match seam bit");
 _Static_assert((unsigned)KL_EVENT_WRITE == KL_LWR_EV_WRITE, "KlEventMask WRITE must match seam bit");
 
@@ -229,12 +230,12 @@ static const KlEventProvider lwip_raw_event_provider = { &lwip_raw_event_ops, "l
 const KlEventProvider *kl_event_provider_lwip_raw(void) { return &lwip_raw_event_provider; }
 
 /* ── Overlapped socket provider ─────────────────────────────────────────────────
- * Handles: the listen socket and client sockets are their tcp_pcb * (udp_pcb * for datagram
- * sockets) cast to KlSocketHandle. An ACCEPTED connection is a glue slot handle (index +
- * generation, see lwip_raw_glue.h), never its pcb: lwIP reuses a freed pcb's address for the next
- * accept, and a close or cancel by a dead connection's pcb pointer would reach the new one. Every
- * op below routes a handle to the glue, which tells the kinds apart (a handle is odd, a pcb is
- * not).
+ * Handles: a TCP socket (an outbound client, or a listener until listen) and an ACCEPTED
+ * connection are glue slot handles (index + generation, see lwip_raw_glue.h), never their pcb:
+ * lwIP reuses a freed pcb's address for the next tcp_new or accept, and a close, cancel, send or
+ * peek by a dead connection's pcb pointer would reach the new one. The relocated listen pcb and
+ * datagram sockets are their tcp_pcb * / udp_pcb * cast to KlSocketHandle. Every op below routes
+ * a handle to the glue, which tells the kinds apart (a handle is odd, a pcb is not).
  *
  * IPv4-only. The socket lifecycle (tcp_new/bind/listen/close as
  * socket/bind/listen/close; get_local_addr for the bound-port readback) rides real tcp_pcb
@@ -263,8 +264,8 @@ static KlSocketHandle lwr_sock_socket(void *c, int d, int t, int p) {
     (void)c; (void)d; (void)p;
     /* SOCK_DGRAM → a udp_pcb; anything else → a tcp_pcb. The glue tracks each in its own
      * slot table, so bind/close can later route to the right lwIP call via kl_lwr_is_udp. */
-    void *pcb = (t == SOCK_DGRAM) ? kl_lwr_udp_new() : kl_lwr_tcp_new();
-    return pcb ? (KlSocketHandle)pcb : KL_INVALID_SOCKET;
+    void *h = (t == SOCK_DGRAM) ? kl_lwr_udp_new() : kl_lwr_tcp_new();
+    return h ? (KlSocketHandle)h : KL_INVALID_SOCKET;
 }
 
 /* bind: marshal the neutral KlSockAddr's IPv4 bytes + port to the glue (which builds an
@@ -811,11 +812,12 @@ static int lwr_comp_drain(struct KlEventCtx *ctx, KlCompletionEvent *out, int ma
  * pure runtime provider never binds the compiled-in default path, so it links cleanly
  * next to a stock libkeel (whose readiness kl_comp_ops_builtin stub owns that symbol). */
 /* Outbound connect (completion CONNECT contract; raw impl): drive tcp_connect via the
- * glue. `fd` is the client pcb the client created (lwr_sock_socket == tcp_new); marshal the
- * KlSockAddr's IPv4 bytes + port and hand the tagged watcher udata to the glue, which reserves a
- * per-conn slot, tags tcp_arg + tcp_err, and issues tcp_connect(pcb, ip, port, connected_cb). On
- * the later tick the connected_cb enqueues a per-slot pend_connect that lwr_comp_drain surfaces as
- * KL_COMP_CONNECT to `watcher_udata` (mask-encoded win/fail). IPv4-only (the loopif is IPv4). */
+ * glue. `fd` is the client socket's handle (lwr_sock_socket == kl_lwr_tcp_new); marshal the
+ * KlSockAddr's IPv4 bytes + port and hand the tagged watcher udata to the glue, which records it
+ * on the socket's slot, tags tcp_arg (the handle) + tcp_err, and issues tcp_connect(pcb, ip, port,
+ * connected_cb). On the later tick the connected_cb enqueues a per-slot pend_connect that
+ * lwr_comp_drain surfaces as KL_COMP_CONNECT to `watcher_udata` (mask-encoded win/fail). IPv4-only
+ * (the loopif is IPv4). */
 static int lwr_comp_post_connect(struct KlEventCtx *ctx, KlSocketHandle fd,
                                  const KlSockAddr *addr, void *watcher_udata) {
     KlLwrState *st = ctx ? ctx->loop._backend : NULL;
