@@ -42,6 +42,7 @@
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 
@@ -1246,6 +1247,294 @@ UTEST(iouring_retire, teardown_begin_keeps_queued_cancels) {
     kl_free(&g_grave, r.rx_buf, r.rx_cap);
     r.rx_buf = NULL;
     rig_close_fds(&r);
+}
+
+/* ── a cancelled op's unsubmitted request never runs ─────────────────── */
+
+/* A caller may close a descriptor as soon as kl_comp_cancel returns (the async client drops a
+ * connect attempt so): a request of the op still queued in the SQ, with its cancel queued behind it,
+ * is submitted only afterwards, by the next drain or by a teardown flush, when the number may name
+ * another socket. The cancel turns it into a NOP, so the op completes as cancelled without running. */
+#define CANCEL_ITERS 200
+
+static void unix_test_path(char *path, size_t cap, char *url, size_t ucap, const char *name) {
+    snprintf(path, cap, "./keel-%ld-%s.sock", (long)getpid(), name);
+    char enc[160]; size_t o = 0;
+    for (const char *c = path; *c && o + 4 < sizeof enc; c++) {
+        unsigned char ch = (unsigned char)*c;
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+            ch == '-' || ch == '_' || ch == '.')
+            enc[o++] = (char)ch;
+        else
+            o += (size_t)snprintf(enc + o, sizeof enc - o, "%%%02X", ch);
+    }
+    enc[o] = 0;
+    snprintf(url, ucap, "http+unix://%s/x", enc);
+}
+static int unix_listen(const char *path) {
+    unlink(path);
+    int l = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (l < 0) return -1;
+    struct sockaddr_un a;
+    memset(&a, 0, sizeof a);
+    a.sun_family = AF_UNIX;
+    snprintf(a.sun_path, sizeof a.sun_path, "%s", path);
+    if (bind(l, (struct sockaddr *)&a, sizeof a) < 0 || listen(l, 64) < 0) { close(l); return -1; }
+    fcntl(l, F_SETFL, fcntl(l, F_GETFL) | O_NONBLOCK);
+    return l;
+}
+/* The number the next descriptor will get (the lowest free one). */
+static int next_fd(void) {
+    int n = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (n >= 0) close(n);
+    return n;
+}
+static int is_unix_stream(int fd) {
+    int dom = 0, ty = 0;
+    socklen_t l1 = sizeof dom, l2 = sizeof ty;
+    return getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &dom, &l1) == 0 && dom == AF_UNIX &&
+           getsockopt(fd, SOL_SOCKET, SO_TYPE, &ty, &l2) == 0 && ty == SOCK_STREAM;
+}
+/* An unrelated, unconnected AF_UNIX stream socket on number `n` (closed beforehand). */
+static int unrelated_at(int n) {
+    if (fcntl(n, F_GETFD) != -1) return -1;            /* still open: not reused, a test error */
+    int u = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (u < 0) return -1;
+    if (u != n) {
+        if (dup2(u, n) != n) { close(u); return -1; }
+        close(u);
+    }
+    return n;
+}
+static int is_connected(int fd) {
+    struct sockaddr_un a;
+    socklen_t l = sizeof a;
+    return getpeername(fd, (struct sockaddr *)&a, &l) == 0;
+}
+static int drain_accepts(int lis) {
+    int n = 0, a;
+    while ((a = accept(lis, NULL, NULL)) >= 0) { close(a); n++; }
+    return n;
+}
+static void noop_done(KlHttpClient *c, void *ud) { (void)c; (void)ud; }
+
+/* The async client posts its connect and is freed in the same tick (cancel, then close); the number
+ * then names an unrelated socket, and the loop runs on. */
+UTEST(iouring_retire, cancelled_connect_never_runs_on_a_reused_descriptor) {
+    signal(SIGPIPE, SIG_IGN);
+    KlAllocator a = kl_allocator_default();
+    KlEventCtx ctx;
+    ASSERT_EQ(kl_event_ctx_init(&ctx, &a), 0);
+    if (!(kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
+    char path[96], url[256];
+    unix_test_path(path, sizeof path, url, sizeof url, "iouc");
+    int lis = unix_listen(path);
+    ASSERT_TRUE(lis >= 0);
+    int stale_connects = 0, stale_accepts = 0, setup_bad = 0;
+    for (int it = 0; it < CANCEL_ITERS; it++) {
+        (void)kl_event_ctx_run(&ctx, 16, 0);           /* the SQ starts empty */
+        int n = next_fd();
+        KlHttpClient *c = kl_http_client_start(&ctx, &a, NULL, "GET", url, NULL, 0, NULL, 0,
+                                               noop_done, NULL);
+        if (!c || !is_unix_stream(n)) { setup_bad++; if (c) kl_http_client_free(c); continue; }
+        kl_http_client_free(c);                         /* kl_comp_cancel, then the close */
+        int u = unrelated_at(n);
+        if (u < 0) { setup_bad++; continue; }
+        for (int k = 0; k < 4; k++) (void)kl_event_ctx_run(&ctx, 16, 2);
+        if (is_connected(u)) stale_connects++;
+        stale_accepts += drain_accepts(lis);
+        close(u);
+    }
+    if (stale_connects || stale_accepts)
+        fprintf(stderr, "stale connects %d, stale accepts %d of %d\n",
+                stale_connects, stale_accepts, CANCEL_ITERS);
+    EXPECT_EQ(setup_bad, 0);
+    EXPECT_EQ(stale_connects, 0);                       /* the unrelated socket was never connected */
+    EXPECT_EQ(stale_accepts, 0);                        /* and nothing reached the listener */
+    kl_event_ctx_free(&ctx);
+    close(lis);
+    unlink(path);
+}
+
+/* The datagram cancel: a send and a receive posted on a UDP socket, both cancelled in the same tick,
+ * the socket closed and its number taken by an unrelated bound socket with a datagram waiting. */
+static int udp_bound(KlSockAddr *bound, struct sockaddr_in *native) {
+    int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (s < 0) return -1;
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t l = sizeof a;
+    if (bind(s, (struct sockaddr *)&a, sizeof a) < 0 || getsockname(s, (struct sockaddr *)&a, &l) < 0) {
+        close(s); return -1;
+    }
+    fcntl(s, F_SETFL, fcntl(s, F_GETFL) | O_NONBLOCK);
+    if (native) *native = a;
+    if (bound) {
+        uint8_t lo[4] = { 127, 0, 0, 1 };
+        kl_sockaddr_from_ipv4(bound, lo, ntohs(a.sin_port));
+    }
+    return s;
+}
+UTEST(iouring_retire, cancelled_datagram_ops_never_run_on_a_reused_descriptor) {
+    KlAllocator a = kl_allocator_default();
+    KlEventCtx ctx;
+    ASSERT_EQ(kl_event_ctx_init(&ctx, &a), 0);
+    if (!(kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
+    if (!kl_comp_dgram_available(&ctx)) { kl_event_ctx_free(&ctx); return; }
+    KlSockAddr raddr;
+    struct sockaddr_in unat;
+    int recvr = udp_bound(&raddr, NULL);                     /* the stale send's destination */
+    ASSERT_TRUE(recvr >= 0);
+    int sent_stale = 0, stolen = 0, buf_written = 0, unfinished = 0, setup_bad = 0;
+    static char rbuf[256];
+    for (int it = 0; it < CANCEL_ITERS; it++) {
+        KlCompletionEvent evs[16];
+        (void)kl_comp_drain(&ctx, evs, 16, 0);
+        int s = udp_bound(NULL, NULL);
+        int u = udp_bound(NULL, &unat);
+        if (s < 0 || u < 0) { setup_bad++; if (s >= 0) close(s); if (u >= 0) close(u); continue; }
+        KlCompLife *life = kl_comp_life_create(&a, &ctx, NULL, NULL, NULL);
+        if (!life) { setup_bad++; close(s); close(u); continue; }
+        memset(rbuf, 0, sizeof rbuf);
+        kl_comp_life_retain(life);
+        KlDgramRecvOp rop = { .fd = (KlSocketHandle)s, .buf = rbuf, .cap = sizeof rbuf,
+                              .capture = 0, .life = life };
+        if (kl_comp_post_dgram_recv(&ctx, &rop) != 0) { kl_comp_life_release(life); setup_bad++; }
+        kl_comp_life_retain(life);
+        KlDgramSendOp sop = { .fd = (KlSocketHandle)s, .data = "STALE", .len = 5, .dest = &raddr,
+                              .src = NULL, .tos = -1, .life = life };
+        if (kl_comp_post_dgram_send(&ctx, &sop) != 0) { kl_comp_life_release(life); setup_bad++; }
+        (void)kl_comp_cancel_dgram(&ctx, life, KL_DGRAM_OP_SEND);
+        (void)kl_comp_cancel_dgram(&ctx, life, KL_DGRAM_OP_RECV);
+        close(s);
+        if (dup2(u, s) != s) setup_bad++;              /* the number now names the unrelated socket */
+        close(u);
+        int snd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        if (sendto(snd, "UNRELATED", 9, 0, (struct sockaddr *)&unat, sizeof unat) != 9) setup_bad++;
+        close(snd);
+        usleep(1000);
+        int seen = 0;
+        for (int k = 0; k < 50 && seen < 2; k++) {
+            int n = kl_comp_drain(&ctx, evs, 16, 5);
+            if (n < 0) break;
+            for (int e = 0; e < n; e++)
+                if (evs[e].kind == KL_COMP_DGRAM_SEND || evs[e].kind == KL_COMP_DGRAM_RECV) {
+                    seen++;
+                    if (evs[e].life && !evs[e].retain_life) kl_comp_life_release(evs[e].life);
+                }
+        }
+        if (seen < 2) unfinished++;
+        if (rbuf[0] != 0) buf_written++;
+        char got[32];
+        if (recv(recvr, got, sizeof got, MSG_DONTWAIT) > 0) sent_stale++;
+        while (recv(recvr, got, sizeof got, MSG_DONTWAIT) > 0) { }
+        if (recv(s, got, sizeof got, MSG_DONTWAIT) != 9) stolen++;   /* its datagram still waits */
+        close(s);
+        kl_comp_life_release(life);                     /* the owner reference */
+    }
+    if (sent_stale || stolen || buf_written)
+        fprintf(stderr, "stale sends %d, stolen %d, buffer written %d of %d\n",
+                sent_stale, stolen, buf_written, CANCEL_ITERS);
+    EXPECT_EQ(setup_bad, 0);
+    EXPECT_EQ(unfinished, 0);                           /* both ops completed (as cancelled) */
+    EXPECT_EQ(sent_stale, 0);
+    EXPECT_EQ(stolen, 0);
+    EXPECT_EQ(buf_written, 0);
+    close(recvr);
+    kl_event_ctx_free(&ctx);
+}
+
+/* The teardown variant: the client is started and freed inside an on_cancel that kl_http_server_free
+ * runs; the accept shutdown that follows submits the queue. */
+static KlHttpServer g_srv4;
+static KlAsyncOp g_op4;
+static volatile int g_susp4;
+static char g_url4[256];
+static int g_n4 = -1, g_u4 = -1, g_bad4;
+static void on_cancel4(KlAsyncOp *op, void *ud) {
+    (void)op; (void)ud;
+    KlAllocator a = kl_allocator_default();
+    g_n4 = next_fd();
+    KlHttpClient *c = kl_http_client_start(kl_http_server_event_ctx(&g_srv4), &a, NULL, "GET",
+                                           g_url4, NULL, 0, NULL, 0, noop_done, NULL);
+    if (!c || !is_unix_stream(g_n4)) { g_bad4++; if (c) kl_http_client_free(c); return; }
+    kl_http_client_free(c);                             /* kl_comp_cancel, then the close */
+    g_u4 = unrelated_at(g_n4);
+    if (g_u4 < 0) g_bad4++;
+}
+static void h_suspend4(KlHttpRequest *q, KlHttpResponse *r, void *u) {
+    (void)r; (void)u;
+    memset(&g_op4, 0, sizeof g_op4);
+    g_op4.on_cancel = on_cancel4;
+    if (kl_async_suspend(&g_srv4, kl_http_request_conn(q), &g_op4, NULL) == 0) g_susp4 = 1;
+}
+static void *client_suspend4(void *arg) {
+    int *fdp = arg;
+    int port = 0;
+    for (int i = 0; i < 500 && port <= 0; i++) { port = kl_http_server_bound_port(&g_srv4); usleep(1000); }
+    int fd = port > 0 ? dial(port) : -1;
+    if (fd >= 0) {
+        const char *rq = "GET /s HTTP/1.1\r\nHost: x\r\n\r\n";
+        if (send(fd, rq, strlen(rq), MSG_NOSIGNAL) == (ssize_t)strlen(rq))
+            for (int i = 0; i < 2000 && !g_susp4; i++) usleep(1000);
+    }
+    *fdp = fd;
+    kl_http_server_stop(&g_srv4);
+    return NULL;
+}
+UTEST(iouring_retire, cancelled_connect_in_server_free_on_cancel_never_runs) {
+    signal(SIGPIPE, SIG_IGN);
+    char path[96];
+    unix_test_path(path, sizeof path, g_url4, sizeof g_url4, "iouf");
+    int lis = unix_listen(path);
+    ASSERT_TRUE(lis >= 0);
+    int stale_connects = 0, stale_accepts = 0, setup_bad = 0, ran = 0;
+    for (int it = 0; it < CANCEL_ITERS; it++) {
+        KlHttpServerConfig cfg;
+        memset(&cfg, 0, sizeof cfg);
+        cfg.port = 0;
+        cfg.bind_addr = "127.0.0.1";
+        cfg.max_connections = 8;
+        cfg.drain_timeout_ms = 0;
+        cfg.read_timeout_ms = 30000;
+        cfg.suspended_hangup = KL_HTTP_SUSPEND_HANGUP_OFF;
+        if (kl_http_server_init(&g_srv4, &cfg) != 0) { setup_bad++; break; }
+        if (!(kl_event_caps(&kl_http_server_event_ctx(&g_srv4)->loop) & KL_EVENT_CAP_COMPLETION)) {
+            kl_http_server_free(&g_srv4);
+            break;
+        }
+        kl_http_server_route(&g_srv4, "GET", "/s", h_suspend4, NULL, NULL);
+        g_susp4 = 0; g_n4 = g_u4 = -1; g_bad4 = 0;
+        int cfd = -1;
+        pthread_t th;
+        if (pthread_create(&th, NULL, client_suspend4, &cfd) != 0) {
+            kl_http_server_free(&g_srv4); setup_bad++; break;
+        }
+        kl_http_server_run(&g_srv4);
+        pthread_join(th, NULL);
+        if (!g_susp4) setup_bad++;
+        kl_http_server_free(&g_srv4);                   /* on_cancel4, then the accept shutdown */
+        ran++;
+        setup_bad += g_bad4;
+        if (g_u4 >= 0) {
+            usleep(1000);
+            if (is_connected(g_u4)) stale_connects++;
+            close(g_u4);
+        } else if (g_susp4) {
+            setup_bad++;
+        }
+        stale_accepts += drain_accepts(lis);
+        if (cfd >= 0) close(cfd);
+    }
+    if (stale_connects || stale_accepts)
+        fprintf(stderr, "stale connects %d, stale accepts %d of %d\n", stale_connects, stale_accepts, ran);
+    EXPECT_EQ(setup_bad, 0);
+    EXPECT_EQ(stale_connects, 0);
+    EXPECT_EQ(stale_accepts, 0);
+    close(lis);
+    unlink(path);
 }
 
 UTEST_MAIN();

@@ -602,6 +602,20 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   The cancel now also marks each send op posted on the socket, and the drain ends a marked send that
   is not complete as a failed write instead of re-posting it.
 
+- **On io_uring, a cancelled operation that was never submitted no longer runs on a reused
+  descriptor.** `kl_comp_cancel` and the datagram cancel queued an `ASYNC_CANCEL` behind the op's
+  own request, and both were submitted only at the next drain. A caller that closed the descriptor
+  as soon as the cancel returned (the async HTTP client does, when it drops a connect attempt or is
+  freed while connecting) left that request queued, so the drain, or during `kl_http_server_free`
+  the accept shutdown's flush, ran it against whatever socket had taken the number since: a client
+  freed in the same tick it started connected an unrelated socket to its target, and a cancelled
+  datagram send or receive sent from, or read the waiting datagram of, an unrelated socket (200 of
+  200 runs each). A cancel now first turns the op's still-unconsumed request into a NOP that keeps
+  its user_data, the way the loop close does; the op completes as cancelled, exactly as after a
+  successful cancel, and the cancel queued behind it finds nothing. A request the kernel has already
+  taken is cancelled as before. Server connections, the accept listener and datagrams close their
+  descriptor only after the cancelled op completes, so they were not exposed; for them a cancelled
+  request that was still queued now never runs instead of running once before its cancel.
 - **A slow reader now gets the whole tail of a finished HTTP/2 session on a completion loop.** On
   io_uring, IOCP and pollcomp a session can be done while up to about 1 MiB of its last output
   (plus the send in flight) is still on the connection's output queue. The lingering half-close's
