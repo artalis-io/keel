@@ -33,6 +33,16 @@ is required.
 | 1.59.x | Supported | Validated in CI-parity container (Ubuntu 24.04) under ASan+UBSan+LSan. |
 | 1.x (≥ ~1.0) | Expected to work | Classic API only; no `*2` calls. |
 
+Recommended: **1.61.0 or later**, or a distribution build carrying the backport.
+From 1.61.0 nghttp2 caps the CONTINUATION frames of one header block
+(CVE-2024-28182); upstream releases before 1.61.0 do not cap CONTINUATION
+frames; distributions such as Ubuntu 24.04 (1.59.0-1ubuntu0.4) carry the
+backport (`nghttp2_option_set_max_continuations` is exported). A header block
+nghttp2 reads but ignores (trailers on a stream it already closed, the rest of a
+refused block) reaches none of the adapter's callbacks, so neither the adapter's
+header-list budget nor `header_timeout_ms` applies to it: without the cap its
+size is bounded by nothing.
+
 > On Homebrew the headers ship in the **`libnghttp2`** formula, not `nghttp2`
 > (which is the CLI tools). Use `NGHTTP2_DIR=$(brew --prefix libnghttp2)`.
 
@@ -173,6 +183,25 @@ container run --rm -v "$PWD:/src" ubuntu:24.04 bash -c '
   body from Keel (`read_body`), which holds it in the stream's own bounded
   buffer; nghttp2 calls it only while the stream's flow-control windows have
   room, and `NGHTTP2_ERR_DEFERRED` parks the stream until `resume_body`.
+- **Stream activity:** `stream_activity` counts the start of every header block
+  and every HEADERS and DATA frame received or sent, and credit connection-level
+  WINDOW_UPDATEs give back for DATA sent (the client consuming a response), once half of what is
+  owed, 16 KiB or the rest has come back since the last count; never a control
+  frame alone, so Keel's idle timeout closes a connection with no open
+  stream that only sends PINGs (or never opens its window for an answer). Each request is also bounded
+  by `body_timeout_ms` from its head (Keel answers 408 on the stream; the adapter
+  then resets the half-closed stream with NO_ERROR, after which nghttp2 closes it,
+  reports the close once, and still credits the connection window for DATA the
+  client had in flight).
+- **Header blocks:** `receiving_headers` names the header block in progress
+  (from `on_begin_headers` until its HEADERS is received, or until any frame
+  other than CONTINUATION begins), so Keel bounds a trickled block by
+  `header_timeout_ms`. A block it refuses (too many fields: the stream is reset)
+  stops being reported at the refusal, or when its stream closes. A block nghttp2
+  ignores (trailers on a stream it already closed, or the rest of a refused block
+  that spans frames) gets no `on_begin_headers` and is not reported: it has no
+  time bound, and its size is bounded only by nghttp2 itself (see the version
+  note above).
 - **Short writes:** nghttp2's send callback re-queues whatever the Keel `send`
   callback leaves unsent (`return < len` → nghttp2 buffers the tail), so frames
   are never truncated under backpressure.

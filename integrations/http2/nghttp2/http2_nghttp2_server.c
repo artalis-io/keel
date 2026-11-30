@@ -36,6 +36,13 @@ typedef struct {
     void                *ud;         /* KEEL user_data for cbs */
     int                  in_recv;    /* 1 while inside nghttp2_session_mem_recv */
     NgServerStream      *live;       /* every stream record not yet freed (see ng_server_destroy) */
+    uint64_t             activity;   /* stream content moved (stream_activity): never control frames */
+    int                  in_hblock;  /* a header block began and is not complete (receiving_headers) */
+    uint64_t             hblocks;    /* header blocks begun: names the one in progress */
+    int32_t              hblock_sid; /* the stream that block belongs to */
+    uint64_t             data_sent;  /* DATA payload sent, and the part the client credited back */
+    uint64_t             data_credited;
+    uint64_t             credit_run; /* credit given back since the last time it counted */
 } NgServerSession;
 
 struct NgServerStream {
@@ -153,6 +160,10 @@ static int ng_on_begin_headers_cb(nghttp2_session *ng, const nghttp2_frame *fram
                                   void *user_data) {
     NgServerSession *s = user_data;
     if (frame->hd.type != NGHTTP2_HEADERS) return 0;
+    s->activity++;                       /* a header block begins: a request or its trailers */
+    s->in_hblock = 1;
+    s->hblock_sid = frame->hd.stream_id;
+    if (++s->hblocks == 0) s->hblocks = 1;          /* never 0: that means "none" */
     if (frame->headers.cat != NGHTTP2_HCAT_REQUEST) {
         /* A trailer block is a header list of its own (RFC 9113 6.5.2): its budget starts afresh
          * rather than where the request's left off. */
@@ -164,6 +175,14 @@ static int ng_on_begin_headers_cb(nghttp2_session *ng, const nghttp2_frame *fram
     if (!st) return NGHTTP2_ERR_CALLBACK_FAILURE;
     nghttp2_session_set_stream_user_data(ng, frame->hd.stream_id, st);
     return 0;
+}
+
+/* A header block refused (its stream reset): nghttp2 reports it to no further callback, not even
+ * its end, so it is no longer reported as arriving. What is left of it, if it spans frames, is read
+ * and ignored like any block nghttp2 ignores. */
+static int ng_refuse_hblock(NgServerSession *s) {
+    if (s) s->in_hblock = 0;
+    return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
 }
 
 static int ng_on_header_cb(nghttp2_session *ng, const nghttp2_frame *frame,
@@ -183,13 +202,13 @@ static int ng_on_header_cb(nghttp2_session *ng, const nghttp2_frame *frame,
                                                      : KL_HTTP2_MAX_HEADER_LIST_SIZE;
     st->hlist += namelen + valuelen + 32;
     if (st->hlist > cap)
-        return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+        return ng_refuse_hblock(s);
     /* After the request was delivered, a field belongs to a trailer block: counted against that
      * block's own budget above, and not kept (KEEL takes no trailers), so the field cap below stays
      * the request block's. */
     if (st->delivered) return 0;
     if (!(namelen > 0 && name[0] == ':') && st->n >= KL_MAX_HEADERS)
-        return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+        return ng_refuse_hblock(s);
 
     if (namelen > 0 && name[0] == ':') {           /* pseudo-header */
         char **slot = NULL; size_t *slen = NULL;
@@ -238,6 +257,34 @@ static int ng_on_frame_recv_cb(nghttp2_session *ng, const nghttp2_frame *frame,
     int32_t sid = frame->hd.stream_id;
     NgServerStream *st;
 
+    if (frame->hd.type == NGHTTP2_HEADERS || frame->hd.type == NGHTTP2_DATA) s->activity++;
+    if (frame->hd.type == NGHTTP2_HEADERS) s->in_hblock = 0;          /* its block is complete */
+    /* A WINDOW_UPDATE that gives back credit for DATA sent is the client's proof that it consumed
+     * a response (the tail a transport still held when the last DATA was handed over, say): it
+     * counts as that response's activity. Credit beyond what was sent proves nothing, so a client
+     * with nothing in flight cannot keep the connection busy with updates. Only the connection's
+     * window counts: it covers every DATA byte exactly once (RFC 9113 6.9), while a client returns
+     * the same bytes on the stream's window too, which one pool would under-count. */
+    if (frame->hd.type == NGHTTP2_WINDOW_UPDATE && frame->hd.stream_id == 0 &&
+        s->data_credited < s->data_sent) {
+        uint64_t inc = (uint64_t)frame->window_update.window_size_increment;
+        uint64_t owed = s->data_sent - s->data_credited;
+        uint64_t got = inc < owed ? inc : owed;
+        /* Counted once a meaningful share of what was owed has come back since the last count:
+         * at least half of it, or 16 KiB, or all of it if less. A client returning credit a byte
+         * at a time therefore buys no more than a real one does (about log2 of the DATA sent in
+         * counts, each worth one idle timeout), not one count per update. */
+        uint64_t run_owed = owed + s->credit_run;    /* owed when this run of credit began */
+        uint64_t need = run_owed / 2 > 16384 ? run_owed / 2 : 16384;
+        if (need > run_owed) need = run_owed;
+        s->data_credited += got;
+        s->credit_run += got;
+        if (s->credit_run >= need) {
+            s->activity++;
+            s->credit_run = 0;
+        }
+    }
+
     if (frame->hd.type == NGHTTP2_HEADERS &&
         frame->headers.cat == NGHTTP2_HCAT_REQUEST) {
         st = nghttp2_session_get_stream_user_data(ng, sid);
@@ -251,11 +298,21 @@ static int ng_on_frame_recv_cb(nghttp2_session *ng, const nghttp2_frame *frame,
     return 0;
 }
 
+/* Any frame but a CONTINUATION ends a header block (one nghttp2 refused, which then reports no
+ * HEADERS, included): only CONTINUATION frames may follow a block's start (RFC 9113 6.10). */
+static int ng_on_begin_frame_cb(nghttp2_session *ng, const nghttp2_frame_hd *hd, void *user_data) {
+    (void)ng;
+    NgServerSession *s = user_data;
+    if (hd->type != NGHTTP2_CONTINUATION) s->in_hblock = 0;
+    return 0;
+}
+
 static int ng_on_data_chunk_cb(nghttp2_session *ng, uint8_t flags,
                                int32_t stream_id, const uint8_t *data,
                                size_t len, void *user_data) {
     (void)ng; (void)flags;
     NgServerSession *s = user_data;
+    s->activity++;
     return s->cbs->on_data(s->ud, (uint32_t)stream_id, (const char *)data, len) < 0
                ? NGHTTP2_ERR_CALLBACK_FAILURE : 0;
 }
@@ -268,6 +325,9 @@ static int ng_on_stream_close_cb(nghttp2_session *ng, int32_t stream_id,
      * then), and one it still tracks was cut short, by a reset with any code, NO_ERROR included,
      * so its slot must be released. */
     s->cbs->on_stream_reset(s->ud, (uint32_t)stream_id, error_code);
+    /* A stream closed while its header block was arriving (reset by a refusal nghttp2 made): the
+     * block is ignored from here on, and no longer reported. */
+    if (s->in_hblock && s->hblock_sid == stream_id) s->in_hblock = 0;
     ng_sstream_free(st);
     return 0;
 }
@@ -277,7 +337,9 @@ static int ng_on_stream_close_cb(nghttp2_session *ng, int32_t stream_id,
  * Reset it with NO_ERROR (RFC 9113 8.1) so the client stops; nghttp2 would otherwise keep opening
  * the flow-control windows, and the client's upload would be received and discarded unbounded. */
 static int ng_on_frame_send_cb(nghttp2_session *ng, const nghttp2_frame *frame, void *user_data) {
-    (void)user_data;
+    NgServerSession *s = user_data;
+    if (frame->hd.type == NGHTTP2_HEADERS || frame->hd.type == NGHTTP2_DATA) s->activity++;
+    if (frame->hd.type == NGHTTP2_DATA) s->data_sent += (uint64_t)frame->hd.length;
     if ((frame->hd.type == NGHTTP2_HEADERS || frame->hd.type == NGHTTP2_DATA) &&
         (frame->hd.flags & NGHTTP2_FLAG_END_STREAM) &&
         nghttp2_session_get_stream_remote_close(ng, frame->hd.stream_id) == 0)
@@ -440,6 +502,17 @@ static int ng_server_reset_stream(KlHttp2ServerSession *self, uint32_t stream_id
                ? 0 : -1;
 }
 
+/* Request and response content that moved (HEADERS, DATA), so KEEL's idle timeout ignores a
+ * connection kept busy by control frames alone. */
+static uint64_t ng_server_stream_activity(KlHttp2ServerSession *self) {
+    return ((NgServerSession *)self)->activity;
+}
+
+static uint64_t ng_server_receiving_headers(KlHttp2ServerSession *self) {
+    NgServerSession *s = (NgServerSession *)self;
+    return s->in_hblock ? s->hblocks : 0;
+}
+
 static int ng_server_want_write(KlHttp2ServerSession *self) {
     NgServerSession *s = (NgServerSession *)self;
     return nghttp2_session_want_write(s->ng);
@@ -558,6 +631,8 @@ KlHttp2ServerSession *kl_http2_nghttp2_server_session(KlAllocator *alloc,
     s->base.submit_stream_response = ng_server_submit_stream_response;
     s->base.resume_body = ng_server_resume_body;
     s->base.reset_stream = ng_server_reset_stream;
+    s->base.stream_activity = ng_server_stream_activity;
+    s->base.receiving_headers = ng_server_receiving_headers;
 
     nghttp2_session_callbacks *cbs = NULL;
     if (nghttp2_session_callbacks_new(&cbs) != 0) {
@@ -565,6 +640,7 @@ KlHttp2ServerSession *kl_http2_nghttp2_server_session(KlAllocator *alloc,
         return NULL;
     }
     nghttp2_session_callbacks_set_send_callback(cbs, ng_send_cb);
+    nghttp2_session_callbacks_set_on_begin_frame_callback(cbs, ng_on_begin_frame_cb);
     nghttp2_session_callbacks_set_on_begin_headers_callback(cbs, ng_on_begin_headers_cb);
     nghttp2_session_callbacks_set_on_header_callback(cbs, ng_on_header_cb);
     nghttp2_session_callbacks_set_on_frame_recv_callback(cbs, ng_on_frame_recv_cb);

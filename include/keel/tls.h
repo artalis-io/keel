@@ -86,6 +86,19 @@ struct KlTls {
     /**
      * @brief Encrypt: write up to len bytes of plaintext from buf.
      * @return Bytes written (>0), 0 for WANT_WRITE, -1 for error.
+     *
+     * On a readiness loop (the engine on the socket fd), a positive return means the records
+     * carrying those bytes were handed to the socket. The engine may keep back only the records
+     * of a write it answered with 0 (WANT_WRITE), which the caller retries with the same bytes;
+     * it must not report bytes written that it holds in a buffer of its own (reporting fewer,
+     * as an engine holding several records of one blocked write does, is safe). KEEL relies on
+     * this on a readiness loop: WRITE interest, backpressure and the HTTP/2 idle timeout's send
+     * progress (owed output that moves is not idle) all read a positive return as the socket
+     * having taken the bytes, so an engine that buffered would make a client that never reads
+     * look like a slow one. The shipped adapters (OpenSSL, BoringSSL, LibreSSL, mbedTLS) return
+     * only after the records are flushed. On a completion loop (feed_input and drain_output set) the records go to the
+     * engine's output, which drain_output hands to KEEL's queue; there KEEL counts its own posted
+     * sends as progress, never this return.
      */
     kl_ssize_t (*write)(KlTls *self, KlSocketHandle fd, const void *buf, size_t len);
 

@@ -807,10 +807,10 @@ void kl_http_server_sweep_conn_timeouts(KlHttpServer *s, uint64_t now, int compl
             }
             continue;
         }
-        /* HTTP/2: streams in progress are the session's business, but a connection with none open
-         * and nothing to send is idle, and is timed out like any other idle connection; one whose
-         * session is done (a graceful GOAWAY out, no stream left) or failed is ended now. Two kinds
-         * of end:
+        /* HTTP/2: a request still arriving is bounded by its own deadline (the expire hook); a
+         * connection with no stream open and no stream activity is idle, and is timed out like any
+         * other idle connection; one whose session is done (a graceful GOAWAY out, no stream left)
+         * or failed is ended now. Two kinds of end:
          *   - graceful (a done session, an idle timeout): the GOAWAY, then the lingering half-close
          *     (h2h->finish): the client's frames that cross it are discarded, so the output already
          *     admitted (the GOAWAY, the end of a response) is not reset away;
@@ -824,14 +824,23 @@ void kl_http_server_sweep_conn_timeouts(KlHttpServer *s, uint64_t now, int compl
             if (tc->comp_closing) continue;
             const KlHttp2ServerHooks *h2h = kl_http2_server_hooks();
             if (!h2h) continue;
+            /* Each stream's request has the HTTP/1.1 body deadline (absolute, from its head): one
+             * that has not ended in time is answered 408 on its own stream (flushed now, so it is
+             * ahead of any FIN; the connection goes on). A header block has the head deadline: one
+             * not complete in time ends the connection, as an idle one is ended. */
+            int late_head = h2h->expire &&
+                            h2h->expire(tc, now, body_timeout, header_deadline ? header_timeout : 0);
             int done = h2h->done && h2h->done(tc);
-            if (!done && !(h2h->idle && h2h->idle(tc) && now - tc->last_active_ms > timeout))
+            if (!done && !late_head && !(h2h->idle && h2h->idle(tc, now, timeout)))
                 continue;
-            /* An idle close says so first: a graceful GOAWAY (RFC 9113 6.8), flushed. A done
-             * session sent its GOAWAY already (a no-op here). */
+            /* An idle or late-head close says so first: a graceful GOAWAY (RFC 9113 6.8), flushed.
+             * A done session sent its GOAWAY already (a no-op here). */
             if (!done && h2h->drain_shutdown) h2h->drain_shutdown(tc);
-            /* Graceful: the linger; a timeout's end (not done: idle, its GOAWAY just out) with
-             * the drain's short bounds, so a client that timed out gets no second read_timeout. */
+            /* Graceful: the linger. A done session (its last stream answered, a 408 included) owes
+             * the client that output: the answer's bounds. A timeout's end (not done: idle, or a
+             * header block past its deadline, its GOAWAY just out) has the drain's short bounds, so
+             * a client that timed out gets no second read_timeout. Either way the half-close follows
+             * the output already handed to the transport. */
             if (server_h2_finish(s, tc, completion_loop, !done)) continue;
             /* A failed session, the drain disabled, a connection the completion driver does not
              * own: closed, as before the linger. */
