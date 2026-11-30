@@ -671,7 +671,13 @@ int  kl_http_server_draining(const KlHttpServer *s);
  * keeps that memory and the ring open for the life of the process, so they can still complete
  * safely. A posted receive is different, because it targets the connection's read buffer, which is
  * freed after this point. The call waits for every posted receive, however long that takes. A socket
- * receive always honours its cancel, so this wait ends unless the kernel fails to cancel it.
+ * receive always honours its cancel, so this wait ends unless the kernel fails to cancel it, the ring
+ * can no longer be entered, or the kernel drops the receive's completion after a completion-queue
+ * overflow it could not allocate for (reported as -EBADR).
+ *
+ * A child created with fork() (no exec) that frees a server it inherited does none of this: the ring
+ * and its operations belong to the parent, which keeps them running. The child closes its copy of
+ * the ring and frees its own memory, and returns at once.
  */
 void kl_http_server_free(KlHttpServer *s);
 

@@ -124,9 +124,14 @@ int  kl_event_ctx_init_ex(KlEventCtx *ctx, KlAllocator *alloc,
  * or cancelled and dequeued, before the call returns). io_uring gives the same guarantee: it cancels
  * every posted operation and reaps each one's final completion before releasing anything, even
  * when another process still holds the ring. If that takes longer than one second, the loop keeps
- * the memory it owns, and the ring, for the life of the process instead of freeing them. It keeps
- * waiting, however long, for a posted receive into an attached stream's buffer. What the free cannot
- * do is finish those objects' lifecycles, which is why the order below is the caller's job.
+ * the memory it owns, and the ring, for the life of the process instead of freeing them; that
+ * includes a datagram receive buffer, which the operation's token reference keeps alive. Kept memory
+ * stays allocated from the context's KlAllocator, so an allocator torn down after the free defeats
+ * it. Each close that keeps memory this way keeps one ring descriptor plus that memory, with no limit
+ * across repeated closes. It keeps waiting, however long, for a posted receive into an attached
+ * stream's buffer. A fork()ed child that frees a loop it inherited retires nothing (the operations
+ * are the parent's): it closes its copy of the ring and frees its own memory. What the free cannot do
+ * is finish those objects' lifecycles, which is why the order below is the caller's job.
  *
  * ORDER, the caller's side of the contract:
  *   1. Release every object built on this context first, each through its own close/free. For an

@@ -195,10 +195,23 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
     A posted stream receive targets the owner's buffer, which the backend cannot keep, so the close
     waits for it however long that takes.
   - An accept that beats its cancel has its descriptor closed.
+  - Before cancelling, SQEs the kernel has not consumed yet become NOPs that keep their user_data.
+    Their descriptors may have been closed and reused by unrelated connections since the op was
+    posted, so submitting them would send or receive on the wrong connection.
+  - Successful cancels skip their CQE where the kernel supports it (5.17+). A CQE the kernel
+    drops after an overflow (-EBADR) leaves its op unretired, so it is kept or, for a stream
+    receive, waited for.
+  - A fork()ed child that frees a loop it inherited retires nothing: the ring's operations and
+    completions are the parent's. It closes its copy of the ring and frees its own memory. A
+    child also no longer queues SQEs into the ring it shares with the parent.
+  - Kept memory stays allocated from the context's `KlAllocator`, so an allocator torn down after
+    the free defeats it. Each close that keeps memory keeps one ring descriptor plus that memory,
+    with no limit across repeated closes.
   - A send that the kernel retries during that wait, after its peer has gone, raises SIGPIPE on the
-    closing thread. That can happen after a server has restored the disposition it ran under. So
-    SIGPIPE is blocked in that thread for the wait and the one raised is consumed. The disposition
-    is never changed.
+    thread that submitted it. That can happen after a server has restored the disposition it ran
+    under. When that thread is the closing thread (Keel's model), SIGPIPE is blocked there for the
+    wait and the one raised is consumed. The disposition is never changed. A close on another
+    thread is not covered.
   - The `kl_http_server_free` and `kl_event_ctx_free` docs now state the guarantee.
 - **A slow reader now gets the whole tail of a finished HTTP/2 session on a completion loop.** On
   io_uring, IOCP and pollcomp a session can be done while up to about 1 MiB of its last output

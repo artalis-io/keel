@@ -165,6 +165,24 @@ static void drain_peer(KlSocketHandle fd, int ms, size_t *total, size_t *poisone
     }
 }
 
+/* Read until `target` bytes arrived, a poison byte arrived, or `ms` passed. */
+static void drain_peer_until(KlSocketHandle fd, int ms, size_t target, size_t *total, size_t *poisoned) {
+    static unsigned char buf[65536];
+    uint64_t end = kl_monotonic_ms() + (uint64_t)ms;
+    fcntl((int)fd, F_SETFL, fcntl((int)fd, F_GETFL) | O_NONBLOCK);
+    while (kl_monotonic_ms() < end && *total < target && *poisoned == 0) {
+        ssize_t r = recv((int)fd, buf, sizeof buf, 0);
+        if (r > 0) {
+            *total += (size_t)r;
+            for (ssize_t i = 0; i < r; i++) if (buf[i] == POISON) (*poisoned)++;
+        } else if (r == 0) {
+            break;
+        } else {
+            usleep(1000);
+        }
+    }
+}
+
 /* A loop with a posted receive and a send blocked on a full peer. */
 typedef struct {
     KlEventCtx ctx;
@@ -257,6 +275,7 @@ UTEST(iouring_retire, fork_holder_recv_and_blocked_send) {
     EXPECT_EQ(g_dispatched, 0);
     EXPECT_EQ(retained, 0);
     EXPECT_EQ(ops, 2);
+    EXPECT_EQ(normal, 0);              /* each retired on its own -ECANCELED CQE, not on the cancel's */
     EXPECT_TRUE(ms < RETIRE_BOUND_MS);
 }
 
@@ -369,10 +388,14 @@ UTEST(iouring_retire, unestablished_retirement_retains_backend_storage) {
     ASSERT_EQ(kl_comp_post_send_raw(&r.tx, &iov, 1, r.payload_len), 0);
     for (int i = 0; i < 20; i++) (void)kl_event_ctx_run(&r.ctx, 16, 10);
     kl_iou_test_retire_perturb(-1, 0, 0);
+    pid_t holder = hold_ring();        /* a ring closed by mistake would otherwise cancel the send */
+    ASSERT_TRUE(holder > 0);
     uint64_t ms = timed_ctx_free(&r.ctx);
+    /* Long enough for the kept send to move well past what the socket buffers held at the close. */
     size_t total = 0, poisoned = 0;
-    drain_peer(r.tx_peer, 300, &total, &poisoned);
+    drain_peer_until(r.tx_peer, 2000, 96u * 1024u, &total, &poisoned);
     int bad = graves_written();
+    drop_holder(holder);
     int ops, watches, normal, rounds, eintr, retained; uint64_t el;
     kl_iou_test_retire_stats(&ops, &watches, &normal, &rounds, &eintr, &retained, &el);
     rig_close_fds(&r);
@@ -445,6 +468,109 @@ UTEST(iouring_retire, more_ops_than_the_submission_queue) {
     EXPECT_EQ(ops, N);
     EXPECT_EQ(retained, 0);
     EXPECT_TRUE(ms < RETIRE_BOUND_MS);
+}
+
+/* A fork()ed child that frees the loop it inherited must leave the parent's operations alone: the
+ * ring, its requests and its completions are the parent's. The child's free returns at once; the
+ * parent's posted receive then completes with the data. */
+static int g_read_ok, g_read_bytes, g_reads;
+static void read_dispatch(struct KlEventCtx *ctx, const void *evp) {
+    (void)ctx;
+    const KlCompletionEvent *ev = evp;
+    if (ev->kind != KL_COMP_READ) return;
+    g_reads++;
+    g_read_ok = ev->ok;
+    g_read_bytes = (int)ev->bytes;
+}
+UTEST(iouring_retire, forked_child_free_leaves_parent_ops_live) {
+    Rig r;
+    int rc = rig_open(&r, 0);
+    if (rc == 1) { kl_event_ctx_free(&r.ctx); return; }
+    ASSERT_EQ(rc, 0);
+    r.ctx.comp_conn_dispatch = read_dispatch;
+    g_reads = g_read_ok = g_read_bytes = 0;
+    kl_iou_test_retire_perturb(0, 0, 0);
+    pid_t child = fork();
+    ASSERT_TRUE(child >= 0);
+    if (child == 0) {
+        uint64_t a = kl_monotonic_ms();
+        kl_event_ctx_free(&r.ctx);
+        _exit(kl_monotonic_ms() - a < 500u ? 0 : 3);
+    }
+    int status = 0, reaped = 0;
+    for (int i = 0; i < 300 && !reaped; i++) {       /* a child stuck in its free is a failure */
+        if (waitpid(child, &status, WNOHANG) == child) reaped = 1;
+        else usleep(10 * 1000);
+    }
+    if (!reaped) { kill(child, SIGKILL); waitpid(child, &status, 0); }
+    EXPECT_TRUE(reaped);
+    EXPECT_TRUE(reaped && WIFEXITED(status) && WEXITSTATUS(status) == 0);   /* the child's free was prompt */
+    ASSERT_EQ(send((int)r.rx_peer, "ping", 4, MSG_NOSIGNAL), 4);
+    for (int i = 0; i < 50 && g_reads == 0; i++) (void)kl_event_ctx_run(&r.ctx, 16, 20);
+    EXPECT_EQ(g_reads, 1);
+    EXPECT_EQ(g_read_ok, 1);
+    EXPECT_EQ(g_read_bytes, 4);
+    EXPECT_EQ(memcmp(r.rx_buf, "ping", 4), 0);
+    if (g_reads != 1 || g_read_ok != 1) {
+        /* The child consumed the parent's completions: a free here could wait forever for one of
+         * them. The failure is already recorded; leave the loop behind. */
+        rig_close_fds(&r);
+        return;
+    }
+    kl_event_ctx_free(&r.ctx);
+    kl_free(&g_grave, r.rx_buf, r.rx_cap);
+    r.rx_buf = NULL;
+    rig_close_fds(&r);
+}
+
+/* Ops posted but never submitted, whose descriptors were then closed and their numbers taken by
+ * unrelated connections: the close must not submit them. The unrelated peer receives nothing, and
+ * data waiting on the unrelated socket is not stolen into the receive buffer. */
+UTEST(iouring_retire, unsubmitted_sqes_never_reach_reused_descriptors) {
+    KlEventCtx ctx;
+    ASSERT_EQ(kl_event_ctx_init(&ctx, &g_grave), 0);
+    if (!(kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
+    ctx.comp_conn_dispatch = count_dispatch;
+    (void)kl_event_ctx_run(&ctx, 16, 0);              /* anything init queued is submitted */
+    KlSocketHandle tx_end, tx_peer, rx_end, rx_peer, u1_end, u1_peer, u2_end, u2_peer;
+    ASSERT_EQ(make_pair(&tx_end, &tx_peer, 0), 0);
+    ASSERT_EQ(make_pair(&rx_end, &rx_peer, 0), 0);
+    ASSERT_EQ(make_pair(&u1_end, &u1_peer, 0), 0);
+    ASSERT_EQ(make_pair(&u2_end, &u2_peer, 0), 0);
+    KlStream tx, rx;
+    stream_init(&tx, &ctx, tx_end);
+    stream_init(&rx, &ctx, rx_end);
+    char *rbuf = kl_malloc(&g_grave, 256);
+    ASSERT_TRUE(rbuf != NULL);
+    memset(rbuf, 0, 256);
+    char msg[] = "hello world!";
+    KlIoVec iov = { .base = msg, .len = 12 };
+    ASSERT_EQ(kl_comp_post_send_raw(&tx, &iov, 1, 12), 0);    /* queued, not submitted */
+    ASSERT_EQ(kl_comp_post_recv_raw(&rx, rbuf, 256), 0);      /* queued, not submitted */
+    /* The descriptors go away and their numbers now name unrelated connections. */
+    ASSERT_EQ(dup2((int)u1_end, (int)tx_end), (int)tx_end);
+    ASSERT_EQ(dup2((int)u2_end, (int)rx_end), (int)rx_end);
+    ASSERT_EQ(send((int)u2_peer, "unrelated", 9, MSG_NOSIGNAL), 9);
+    usleep(20 * 1000);
+    kl_iou_test_retire_perturb(0, 0, 0);
+    uint64_t ms = timed_ctx_free(&ctx);
+    size_t total = 0, poisoned = 0;
+    drain_peer(u1_peer, 200, &total, &poisoned);
+    char got[32];
+    fcntl((int)rx_end, F_SETFL, fcntl((int)rx_end, F_GETFL) | O_NONBLOCK);
+    ssize_t n = recv((int)rx_end, got, sizeof got, 0);
+    int ops, watches, normal, rounds, eintr, retained; uint64_t el;
+    kl_iou_test_retire_stats(&ops, &watches, &normal, &rounds, &eintr, &retained, &el);
+    EXPECT_EQ(total, (size_t)0);                     /* nothing sent to the unrelated peer */
+    EXPECT_EQ(n, (ssize_t)9);                        /* its data still waits on its socket */
+    EXPECT_EQ(rbuf[0], 0);                           /* and never landed in the receive buffer */
+    EXPECT_EQ(ops, 2);
+    EXPECT_EQ(retained, 0);
+    EXPECT_TRUE(ms < RETIRE_BOUND_MS);
+    kl_free(&g_grave, rbuf, 256);
+    KlSocketHandle all[] = { tx_end, tx_peer, rx_end, rx_peer, u1_end, u1_peer, u2_end, u2_peer };
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) kl_sockdef_close(all[i]);
+    graves_release();
 }
 
 /* ── server-level case ───────────────────────────────────────────────── */

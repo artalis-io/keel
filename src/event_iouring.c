@@ -174,6 +174,9 @@ typedef struct KlIouState {
     int             reg_ok;                /* buffers registered; else always malloc+SEND */
     int             has_splice;            /* IORING_OP_SPLICE supported; else pread+SEND */
     struct KlIouState *retained_next;      /* retained after an unestablished retirement (close) */
+    pid_t              owner_pid;          /* the process that created the ring (and submits to it) */
+    unsigned           fork_gen;           /* iou_fork_gen at creation: changed in a fork()ed child */
+    int                skip_cancel_cqe;    /* IORING_FEAT_CQE_SKIP: successful cancels post no CQE */
 #ifdef KEEL_IOURING_TEST_HOOKS
     int             test_fail_next_sqe;    /* test-only: N forced iou_sqe()==NULL (SQ-exhaustion sim) */
     size_t          test_send_cap;         /* test-only: per-SQE send length cap override (0 = none) */
@@ -185,8 +188,19 @@ typedef struct KlIouState {
 #endif
 } KlIouState;
 
+/* A fork()ed child shares the parent's ring: the SQ and CQ memory, and the kernel's requests, which
+ * read and write the PARENT's memory. A child must not queue SQEs into that shared array (they would
+ * overwrite slots the parent is filling) nor submit or reap. Counted by an atfork child handler, so
+ * the hot path compares two integers instead of calling getpid. */
+static atomic_uint iou_fork_gen;
+static pthread_once_t iou_atfork_once = PTHREAD_ONCE_INIT;
+static void iou_atfork_child(void) { atomic_fetch_add(&iou_fork_gen, 1u); }
+static void iou_atfork_register(void) { (void)pthread_atfork(NULL, NULL, iou_atfork_child); }
+static int iou_forked_copy(const KlIouState *st) { return st->fork_gen != atomic_load(&iou_fork_gen); }
+
 /* ── SQE helper: flush the SQ if it is full, then retry once. ─────────── */
 static struct io_uring_sqe *iou_sqe(KlIouState *st) {
+    if (iou_forked_copy(st)) return NULL;  /* a fork()ed child: the ring is the parent's */
 #ifdef KEEL_IOURING_TEST_HOOKS
     /* Deterministically simulate submission-queue exhaustion for the L2 regression test:
      * return NULL as if no SQE were available, without touching the real ring. */
@@ -298,11 +312,17 @@ int kl_event_init_builtin(KlEventLoop *loop) {
     memset(st, 0, sizeof(*st));
     st->alloc = loop->alloc;
     st->listen_fd = KL_INVALID_SOCKET;
+    (void)pthread_once(&iou_atfork_once, iou_atfork_register);
+    st->owner_pid = getpid();
+    st->fork_gen = atomic_load(&iou_fork_gen);
     if (io_uring_queue_init(KL_IOU_RING_SIZE, &st->ring, 0) < 0) {
         kl_free(loop->alloc, st, sizeof(*st));
         return -1;
     }
     iou_init_optim(st);
+#if defined(IORING_FEAT_CQE_SKIP) && defined(IOSQE_CQE_SKIP_SUCCESS)
+    st->skip_cancel_cqe = (st->ring.features & IORING_FEAT_CQE_SKIP) != 0;
+#endif
     loop->_backend = st;
     return 0;
 }
@@ -558,6 +578,34 @@ static uint64_t iou_now_ms(void) {
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 }
 
+/* A successful retirement cancel posts no CQE where the kernel can skip it (5.17+): that halves the
+ * CQ load of a mass retirement. A failed one (-ENOENT, -EALREADY) still posts, with user_data 0. */
+static void iou_retire_cancel_flags(const KlIouState *st, struct io_uring_sqe *sqe) {
+    if (!st->skip_cancel_cqe) return;
+#if defined(IOSQE_CQE_SKIP_SUCCESS)
+    sqe->flags |= IOSQE_CQE_SKIP_SUCCESS;
+#else
+    (void)sqe;
+#endif
+}
+
+/* SQEs the kernel has not consumed yet: queued after the last submit, or flushed to the ring by a
+ * submit that took only part of it (there is no SQ polling thread, so nothing consumes them until the
+ * next io_uring_enter). Their descriptors may have been closed, and the numbers reused by unrelated
+ * sockets, since the op was posted: submitting them now would send or receive on the wrong
+ * connection. Each becomes a NOP that keeps its user_data, so the op retires on the NOP's CQE without
+ * touching any descriptor. */
+static void iou_retire_neuter_unsubmitted(KlIouState *st) {
+    struct io_uring_sq *sq = &st->ring.sq;
+    unsigned head = io_uring_smp_load_acquire(sq->khead);
+    for (unsigned i = head; i != sq->sqe_tail; i++) {
+        struct io_uring_sqe *sqe = &sq->sqes[i & *sq->kring_mask];
+        __u64 ud = sqe->user_data;
+        io_uring_prep_nop(sqe);
+        sqe->user_data = ud;
+    }
+}
+
 /* Queue the cancels still owed. Stops at a full SQ: the submit in the caller frees slots, and the
  * rest are queued on the next pass. */
 static void iou_retire_queue_cancels(KlIouState *st) {
@@ -567,6 +615,7 @@ static void iou_retire_queue_cancels(KlIouState *st) {
         if (!sqe) return;
         io_uring_prep_cancel(sqe, o, 0);
         io_uring_sqe_set_data(sqe, NULL);           /* sentinel: the cancel's own CQE is discarded */
+        iou_retire_cancel_flags(st, sqe);
         o->retire_cancel = 0;
     }
     for (KlIouWatch *w = st->watches; w; w = w->next) {
@@ -575,6 +624,7 @@ static void iou_retire_queue_cancels(KlIouState *st) {
         if (!sqe) return;
         io_uring_prep_cancel(sqe, w, 0);
         io_uring_sqe_set_data(sqe, NULL);
+        iou_retire_cancel_flags(st, sqe);
         w->retire_cancel = 0;
     }
 }
@@ -640,6 +690,7 @@ static int iou_retire_all(KlIouState *st) {
         *link = w->next;
         kl_free(st->alloc, w, sizeof(*w));
     }
+    iou_retire_neuter_unsubmitted(st);
     uint64_t start = iou_now_ms(), next_round = start;
     for (;;) {
         iou_retire_reap(st);                               /* includes CQEs already in the CQ */
@@ -678,18 +729,26 @@ static int iou_retire_all(KlIouState *st) {
         w = io_uring_wait_cqe_timeout(&st->ring, &cqe, &ts);
         if (w == -EINTR) IOU_RETIRE_TEST(g_iou_retire_test.eintr_seen++);
         else if (w < 0 && w != -ETIME) {
-            /* The ring could not be entered (or refused at once): pace the loop instead of spinning. */
+            /* The ring could not be entered (or refused at once): pace the loop instead of spinning.
+             * -EBADR is the kernel reporting a CQE it dropped (a CQ overflow it could not allocate
+             * for). The dropped CQE may have been an op's terminal one, so that op stays tracked:
+             * kept past the bound if the backend owns its storage, and waited for without end if it
+             * is a stream receive. Skipping the successful cancels' CQEs keeps the CQ far from
+             * overflow in the first place. */
             struct timespec pause = { 0, (long)KL_IOU_RETIRE_SLICE_MS * 1000000L };
             nanosleep(&pause, NULL);
         }
     }
 }
 
-/* While the close waits, the kernel runs the requests' pending task work on this thread: a send or
- * WRITE_FIXED retried after its peer went away fails EPIPE there and raises SIGPIPE, after a server
- * has restored the disposition it ran under. So SIGPIPE is blocked in this thread for the retirement,
- * and one raised meanwhile is consumed, unless one was already pending before; the process-wide
- * disposition is never changed. */
+/* While the close waits, the kernel runs the requests' pending task work on the thread that
+ * SUBMITTED them: a send or WRITE_FIXED retried after its peer went away fails EPIPE there and raises
+ * SIGPIPE, after a server has restored the disposition it ran under. So SIGPIPE is blocked in this
+ * thread for the retirement, and one raised meanwhile is consumed, unless one was already pending
+ * before; the process-wide disposition is never changed. Scope: this covers a close on the submitting
+ * thread, Keel's model (the loop thread runs and frees the loop). A close on another thread leaves
+ * the submitter's SIGPIPE to its own mask and disposition. A process-directed SIGPIPE that arrives
+ * in the window, in a process where every other thread blocks SIGPIPE, is consumed with it. */
 static int iou_retire_quiet(KlIouState *st) {
     sigset_t pipe_only, old, pend;
     sigemptyset(&pipe_only);
@@ -707,10 +766,29 @@ static int iou_retire_quiet(KlIouState *st) {
     return retired;
 }
 
+/* Release the ops and watches without retiring them (a fork()ed child's copies only). */
+static void iou_release_copies(KlIouState *st) {
+    while (st->ops) { KlIouOp *n = st->ops->next; iou_op_free(st->ops); st->ops = n; }
+    while (st->watches) { KlIouWatch *n = st->watches->next; kl_free(st->alloc, st->watches, sizeof(*st->watches)); st->watches = n; }
+}
+
 void kl_event_close_builtin(KlEventLoop *loop) {
     KlIouState *st = loop->_backend;
     if (!st) return;
     loop->_backend = NULL;
+    if (getpid() != st->owner_pid || iou_forked_copy(st)) {
+        /* A fork()ed child freeing the loop it inherited. Its requests are the parent's: they use the
+         * parent's memory and the parent reaps them from the shared CQ, so cancelling or reaping here
+         * would end the parent's live operations and steal its completions. The child only drops its
+         * mapping and descriptor (the parent still holds the ring, so nothing is cancelled) and frees
+         * its own copies of the bookkeeping. No unregister either: the buffers are the parent's. */
+        io_uring_queue_exit(&st->ring);
+        iou_release_copies(st);
+        if (st->reg_block)
+            kl_free(st->alloc, st->reg_block, (size_t)KL_IOU_REG_BUFS * KL_IOU_REG_BUFSZ);
+        kl_free(st->alloc, st, sizeof(*st));
+        return;
+    }
     if (!iou_retire_quiet(st)) {
         /* Retirement not established: release nothing the kernel may still reach (see above). */
         IOU_RETIRE_TEST(g_iou_retire_test.retained = 1);
