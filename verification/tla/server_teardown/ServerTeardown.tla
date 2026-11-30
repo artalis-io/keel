@@ -7,7 +7,7 @@
 \*
 \* Models:
 \*   src/protocols/http/http_server_core.c: kl_http_server_free accept_alive kl_async_cancel_all kl_http_conn_pool_end_sessions stop_wake_rd kl_event_ctx_free kl_http_conn_pool_free kl_http_server_drain_progress kl_http_server_drain_wait server_drain_stop_listening kl_http_server_run_completion_loop kl_http_server_conn_release comp_ops
-\*   src/protocols/http/completion_http_server.c: kl_http_comp_quiesce_accepts kl_comp_drain KL_COMP_ACCEPT comp_on_read comp_on_write comp_ops comp_closing
+\*   src/protocols/http/completion_http_server.c: kl_http_comp_quiesce_accepts kl_comp_drain KL_COMP_ACCEPT comp_on_read comp_on_write comp_ops comp_closing kl_http_comp_resume
 \*   src/protocols/http/http_server.c: server_run kl_http_server_stop kl_http_server_stop_claim kl_http_server_stop_publish stop_requested KL_HTTP_STOP_NONE KL_HTTP_STOP_CLAIMED KL_HTTP_STOP_ESTABLISHED drain_deadline_ms kl_timer_fire kl_async_sweep_deadlines
 \*   src/protocols/http/http_connection.c: kl_http_conn_pool_end_sessions kl_http_conn_pool_free kl_http_conn_release comp_closing
 \*   src/protocols/http/async.c: kl_async_suspend comp_closing kl_async_cancel_all async_cancel_conn async_cancel_close async_lookup on_cancel kl_async_complete kl_async_cancel
@@ -274,10 +274,12 @@ DoneFn(i) ==
   /\ IF opPend[i] /\ pc \in {"tick", "returned"}
        THEN /\ opPend' = [opPend EXCEPT ![i] = FALSE] /\ opTerm' = [opTerm EXCEPT ![i] = @ + 1]
             /\ hph' = [hph EXCEPT ![i] = "idle"]
+            \* kl_http_comp_resume: a completion loop posts the resumed connection's I/O
+            /\ outQ' = IF Model = "C" THEN [outQ EXCEPT ![i] = TRUE] ELSE outQ
             /\ ev' = ev \cup (IF pc = "returned" THEN {"resumeAfterReturn"} ELSE {})
        ELSE /\ ev' = ev \cup (IF pc = "done" THEN {"lateDone"} ELSE {})
-            /\ UNCHANGED <<opPend, opTerm, hph>>
-  /\ UNCHANGED <<runV, connV, wsV, h2V, loopV, curV>>
+            /\ UNCHANGED <<opPend, opTerm, hph, outQ>>
+  /\ UNCHANGED <<runV, ph, inFin, closing, wsV, h2V, loopV, curV>>
 
 (* The drain closes the listener; its cancelled accepts are reaped by the ordinary loop. *)
 AcceptRetire ==
@@ -473,11 +475,13 @@ CbBody ==
                 THEN /\ opPend' = [opPend EXCEPT ![j] = FALSE] /\ opTerm' = [opTerm EXCEPT ![j] = @ + 1]
                      /\ cb' = [k |-> "cancel", c |-> j, s |-> 0]   \* its on_resume / on_cancel next
                      /\ ev' = ev \cup {"termInCancel"} \cup LoopErr
-                     /\ UNCHANGED <<work, timer, outQ, inFin>>
+                     /\ UNCHANGED <<work, timer, inFin>>
                      /\ IF t = "complete"
-                          THEN hph' = [hph EXCEPT ![j] = "idle"] /\ UNCHANGED <<ph, closing>>
+                          THEN /\ hph' = [hph EXCEPT ![j] = "idle"] /\ UNCHANGED <<ph, closing>>
+                               \* kl_http_comp_resume: a completion loop posts its I/O
+                               /\ outQ' = IF Model = "C" THEN [outQ EXCEPT ![j] = TRUE] ELSE outQ
                           ELSE \* async_cancel_close: CLOSED and released (deferred on completion)
-                               /\ UNCHANGED hph
+                               /\ UNCHANGED <<hph, outQ>>
                                /\ ph' = [ph EXCEPT ![j] = IF Model = "R" THEN "ended" ELSE "closing"]
                                /\ closing' = IF Model = "C" THEN [closing EXCEPT ![j] = TRUE] ELSE closing
                 ELSE /\ cb' = NoCb /\ UNCHANGED <<connV, h1V, timer, ev>>   \* refused

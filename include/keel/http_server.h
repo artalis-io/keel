@@ -636,7 +636,7 @@ int  kl_http_server_draining(const KlHttpServer *s);
  *   accepted (its on_resume or on_cancel runs); a resumed connection's response is not guaranteed
  *   to reach its client, since the connection is closed by this free.
  * - Writing to another connection is best effort: on a completion loop the send is posted and then
- *   reclaimed by the context free without being delivered.
+ *   reclaimed, undelivered, by the accept quiesce or the context free.
  *
  * The WebSocket on_close and HTTP/2 stream close notifications run once every connection is
  * marked closing:

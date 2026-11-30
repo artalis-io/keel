@@ -105,7 +105,7 @@ The witnesses show:
 - a second stop ends an established drain before its deadline (`SecondStopForces`).
 
 The whole set, 33 configs, runs in about 38 s on `core`. That is mostly JVM startup; the largest
-config is `MC_C`, at 215,656 distinct states.
+config is `MC_C`, at 205,828 distinct states.
 
 ## Bounds, fairness, abstraction
 
@@ -181,9 +181,10 @@ config is `MC_C`, at 215,656 distinct states.
   and a probe): the shutdown touches only the adapter's memory and, on readiness, a plain socket
   send through the stream's provider; the OpenSSL adapter (also built for BoringSSL and LibreSSL),
   the mbedTLS adapter and the test KlTls implementations reference no `kl_event_*`, `kl_timer_*`,
-  `kl_watcher_*`, `kl_comp_*` or `KlEventCtx`. Two residuals: a third-party socket provider whose send
-  uses event-context state would be called after the free on readiness; and on a completion loop
-  the close_notify it produces is never sent (behaviour, not memory).
+  `kl_watcher_*`, `kl_comp_*` or `KlEventCtx`. Three residuals: a third-party socket provider whose send
+  uses event-context state would be called after the free on readiness; a third-party `KlTls` whose
+  shutdown uses the event loop (a timer, a watcher, a completion post) would use it after the free;
+  and on a completion loop the close_notify it produces is never sent (behaviour, not memory).
 - `kl_http_server_stop` from a terminal callback. The model checks only that its wakeup is still open
   (`StopWakeupOpenInCallbacks`); its flag stores have no effect once the run returned.
 - A WebSocket write from a terminal callback (on readiness, best effort to the still-open socket).
