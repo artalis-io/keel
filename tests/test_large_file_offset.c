@@ -215,8 +215,8 @@ UTEST(large_file, response_sendfile_path_serves_the_bytes_past_2gib_and_4gib) {
     ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, sv));
     const uint64_t bounds[2] = { GIB2, GIB4 };
     for (int b = 0; b < 2; b++) {
-        /* A file body longer than size_t can count is refused before its head, so the 4 GiB case
-         * applies only where size_t is wider than 32 bits. */
+        /* A file body longer than size_t can count is refused before its head (the case below),
+         * so the 4 GiB window applies only where size_t is wider than 32 bits. */
         if (bounds[b] + SPAN > (uint64_t)SIZE_MAX) continue;
         uint64_t end = 0;
         ASSERT_EQ(0, response_send_window(sf.fd, bounds[b], (KlSocketHandle)sv[0], NULL, &end));
@@ -246,6 +246,37 @@ UTEST(large_file, response_tls_pread_path_serves_the_bytes_past_2gib_and_4gib) {
         ASSERT_TRUE(matches(cap.buf, cap.len, bounds[b] - SPAN));
     }
     close(sf.fd);
+}
+
+/* Where size_t is 32 bits, a file body past 4 GiB cannot be counted by the send paths: the whole
+ * 4 GiB + 4 KiB file, from offset 0, is refused before its head and nothing reaches the socket,
+ * rather than announced and sent truncated. */
+UTEST(large_file, a_file_longer_than_size_t_is_refused_before_its_head) {
+    if ((uint64_t)SIZE_MAX >= FILE_LEN) UTEST_SKIP("size_t counts this file here");
+    SparseFile sf;
+    OPEN_OR_SKIP(sf);
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) { close(sf.fd); ASSERT_TRUE(0); }
+    /* Non-blocking, so a regression that sends the head and starts on the 4 GiB body fails at once
+     * (the send would block: 1, not -1) instead of hanging on a buffer nobody reads. */
+    (void)fcntl(sv[0], F_SETFL, fcntl(sv[0], F_GETFL, 0) | O_NONBLOCK);
+    KlAllocator a = kl_allocator_default();
+    KlHttpResponse res;
+    kl_http_response_init(&res, &a);
+    res.conn_fd = (KlSocketHandle)sv[0];
+    int dupfd = dup(sf.fd);
+    kl_http_response_file(&res, dupfd, FILE_LEN);
+    int r = dupfd < 0 ? 99 : kl_http_response_send(&res);
+    kl_http_response_free(&res);
+    int fl = fcntl(sv[1], F_GETFL, 0);
+    (void)fcntl(sv[1], F_SETFL, fl | O_NONBLOCK);
+    unsigned char got[64];
+    ssize_t n = read(sv[1], got, sizeof(got));
+    close(sv[0]);
+    close(sv[1]);
+    close(sf.fd);
+    ASSERT_EQ(-1, r);
+    ASSERT_TRUE(n <= 0);                         /* no head, no body */
 }
 
 #endif /* !_WIN32 */

@@ -25,7 +25,15 @@ CFLAGS  += -DKEEL_PLATFORM_LWIP=1 -I. -I$(KEEL_ROOT)/include $(LWIP_INC)
 # _DEFAULT_SOURCE: defines SSIZE_MAX so lwIP's arch.h uses the host ssize_t
 # (else it typedefs ssize_t=int, clashing with <sys/types.h>); also exposes
 # usleep() used by the loopback test under -std=c11.
-CFLAGS  += -D_DEFAULT_SOURCE
+# Large-file support, as libkeel's own Linux build has (KEEL_LFS_DEFS in the top Makefile): the
+# raw glue's file send preads at offsets past 2 GiB, which a 32-bit off_t would wrap. Every rule
+# below that names -D_DEFAULT_SOURCE carries it, so each TU here agrees on off_t (no Keel header
+# carries an off_t, so this does not have to match libkeel's own build).
+LFS_DEFS :=
+ifeq ($(shell uname -s),Linux)
+LFS_DEFS := -D_FILE_OFFSET_BITS=64
+endif
+CFLAGS  += -D_DEFAULT_SOURCE $(LFS_DEFS)
 
 # ── build-gate: providers compile against public Keel API + lwIP headers ──────
 check: socket_lwip.o event_lwip.o resolve_sync_lwip.o platform_wakeup_lwip.o
@@ -153,7 +161,7 @@ RAW_ARCH = $(RAW_BUILD)/arch/cc.h $(RAW_BUILD)/arch/sys_arch.h
 
 liblwip_raw.a: $(RAW_BUILD)/lwipopts.h $(RAW_ARCH) $(RAW_SRCS)
 	@echo "building NO_SYS=1 lwIP ($(words $(RAW_SRCS)) files) ..."
-	@$(CC) -w -std=c11 -O2 -D_DEFAULT_SOURCE $(RAW_INC) -c $(RAW_SRCS)
+	@$(CC) -w -std=c11 -O2 -D_DEFAULT_SOURCE $(LFS_DEFS) $(RAW_INC) -c $(RAW_SRCS)
 	@$(AR) rcs $@ $(notdir $(RAW_SRCS:.c=.o))
 
 # ── Phase 9 / RC-3: lwIP raw COMPLETION backend as a RUNTIME PROVIDER on a STOCK libkeel ──
@@ -187,15 +195,15 @@ LWIPRAW_KEEL_LIB = $(KEEL_ROOT)/libkeel.a
 # includes keel/allocator.h (KlAllocator only, no socket/net type, so the header seam holds),
 # so it needs -I$(KEEL_ROOT)/include.
 event_lwip_raw.o: event_lwip_raw.c keel_lwip_raw.h lwip_raw_glue.h
-	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -fstack-protector-strong -D_DEFAULT_SOURCE \
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -fstack-protector-strong -D_DEFAULT_SOURCE $(LFS_DEFS) \
 	  -I. -I$(KEEL_ROOT)/include -I$(KEEL_ROOT)/src -c -o $@ $<
 
 lwip_raw_glue.o: lwip_raw_glue.c lwip_raw_glue.h $(RAW_BUILD)/lwipopts.h $(RAW_ARCH)
-	$(CC) -std=c11 -O2 -w -D_DEFAULT_SOURCE $(RAW_INC) -I. \
+	$(CC) -std=c11 -O2 -w -D_DEFAULT_SOURCE $(LFS_DEFS) $(RAW_INC) -I. \
 	  -I$(KEEL_ROOT)/include -c -o $@ $<
 
 tests/lwip_raw_testclient.o: tests/lwip_raw_testclient.c tests/lwip_raw_testclient.h $(RAW_BUILD)/lwipopts.h $(RAW_ARCH)
-	$(CC) -std=c11 -O2 -w -D_DEFAULT_SOURCE $(RAW_INC) -I. -c -o $@ $<
+	$(CC) -std=c11 -O2 -w -D_DEFAULT_SOURCE $(LFS_DEFS) $(RAW_INC) -I. -c -o $@ $<
 
 # raw_tick_test (lifetime/close/cancel) + raw_recv_test (Stage A: receive/concurrency/saturation/
 # context) + raw_send_test (Stage B: bounded send/file) + raw_caps_test (Stage C: fail-early
@@ -206,62 +214,62 @@ LWIPRAW_OBJS = event_lwip_raw.o lwip_raw_glue.o tests/lwip_raw_testclient.o
 loopback-raw: $(LWIPRAW_OBJS) liblwip_raw.a
 	@echo "building STOCK libkeel (default readiness backend + completion driver/dispatch) ..."
 	$(MAKE) -C $(KEEL_ROOT)
-	$(CC) -std=c11 -O2 -Wall -Wextra -D_DEFAULT_SOURCE \
+	$(CC) -std=c11 -O2 -Wall -Wextra -D_DEFAULT_SOURCE $(LFS_DEFS) \
 	  -I. -I$(KEEL_ROOT)/include -I$(KEEL_ROOT)/src $(RAW_INC) \
 	  -o tests/raw_tick_test tests/raw_tick_test.c \
 	  $(LWIPRAW_OBJS) \
 	  "$(LWIPRAW_KEEL_LIB)" liblwip_raw.a -lpthread
-	$(CC) -std=c11 -O2 -Wall -Wextra -D_DEFAULT_SOURCE \
+	$(CC) -std=c11 -O2 -Wall -Wextra -D_DEFAULT_SOURCE $(LFS_DEFS) \
 	  -I. -I$(KEEL_ROOT)/include -I$(KEEL_ROOT)/src $(RAW_INC) \
 	  -o tests/raw_recv_test tests/raw_recv_test.c \
 	  $(LWIPRAW_OBJS) \
 	  "$(LWIPRAW_KEEL_LIB)" liblwip_raw.a -lpthread
-	$(CC) -std=c11 -O2 -Wall -Wextra -D_DEFAULT_SOURCE \
+	$(CC) -std=c11 -O2 -Wall -Wextra -D_DEFAULT_SOURCE $(LFS_DEFS) \
 	  -I. -I$(KEEL_ROOT)/include -I$(KEEL_ROOT)/src $(RAW_INC) \
 	  -o tests/raw_send_test tests/raw_send_test.c \
 	  $(LWIPRAW_OBJS) \
 	  "$(LWIPRAW_KEEL_LIB)" liblwip_raw.a -lpthread
-	$(CC) -std=c11 -O2 -Wall -Wextra -D_DEFAULT_SOURCE \
+	$(CC) -std=c11 -O2 -Wall -Wextra -D_DEFAULT_SOURCE $(LFS_DEFS) \
 	  -I. -I$(KEEL_ROOT)/include -I$(KEEL_ROOT)/src $(RAW_INC) \
 	  -o tests/raw_caps_test tests/raw_caps_test.c \
 	  $(LWIPRAW_OBJS) \
 	  "$(LWIPRAW_KEEL_LIB)" liblwip_raw.a -lpthread
-	$(CC) -std=c11 -O2 -Wall -Wextra -D_DEFAULT_SOURCE \
+	$(CC) -std=c11 -O2 -Wall -Wextra -D_DEFAULT_SOURCE $(LFS_DEFS) \
 	  -I. -I$(KEEL_ROOT)/include -I$(KEEL_ROOT)/src $(RAW_INC) \
 	  -o tests/raw_client_test tests/raw_client_test.c \
 	  $(LWIPRAW_OBJS) \
 	  "$(LWIPRAW_KEEL_LIB)" liblwip_raw.a -lpthread
-	$(CC) -std=c11 -O2 -Wall -Wextra -D_DEFAULT_SOURCE \
+	$(CC) -std=c11 -O2 -Wall -Wextra -D_DEFAULT_SOURCE $(LFS_DEFS) \
 	  -I. -I$(KEEL_ROOT)/include -I$(KEEL_ROOT)/src $(RAW_INC) \
 	  -o tests/raw_pool_test tests/raw_pool_test.c \
 	  $(LWIPRAW_OBJS) \
 	  "$(LWIPRAW_KEEL_LIB)" liblwip_raw.a -lpthread
-	$(CC) -std=c11 -O2 -Wall -Wextra -D_DEFAULT_SOURCE \
+	$(CC) -std=c11 -O2 -Wall -Wextra -D_DEFAULT_SOURCE $(LFS_DEFS) \
 	  -I. -I$(KEEL_ROOT)/include -I$(KEEL_ROOT)/src $(RAW_INC) \
 	  -o tests/raw_he_test tests/raw_he_test.c \
 	  $(LWIPRAW_OBJS) \
 	  "$(LWIPRAW_KEEL_LIB)" liblwip_raw.a -lpthread
-	$(CC) -std=c11 -O2 -Wall -Wextra -D_DEFAULT_SOURCE \
+	$(CC) -std=c11 -O2 -Wall -Wextra -D_DEFAULT_SOURCE $(LFS_DEFS) \
 	  -I. -I$(KEEL_ROOT)/include -I$(KEEL_ROOT)/src $(RAW_INC) \
 	  -o tests/raw_udp_test tests/raw_udp_test.c \
 	  $(LWIPRAW_OBJS) \
 	  "$(LWIPRAW_KEEL_LIB)" liblwip_raw.a -lpthread
-	$(CC) -std=c11 -O2 -Wall -Wextra -D_DEFAULT_SOURCE \
+	$(CC) -std=c11 -O2 -Wall -Wextra -D_DEFAULT_SOURCE $(LFS_DEFS) \
 	  -I. -I$(KEEL_ROOT)/include -I$(KEEL_ROOT)/src $(RAW_INC) \
 	  -o tests/raw_dns_test tests/raw_dns_test.c \
 	  $(LWIPRAW_OBJS) \
 	  "$(LWIPRAW_KEEL_LIB)" liblwip_raw.a -lpthread
-	$(CC) -std=c11 -O2 -Wall -Wextra -D_DEFAULT_SOURCE \
+	$(CC) -std=c11 -O2 -Wall -Wextra -D_DEFAULT_SOURCE $(LFS_DEFS) \
 	  -I. -I$(KEEL_ROOT)/include -I$(KEEL_ROOT)/src $(RAW_INC) \
 	  -o tests/raw_datagram_test tests/raw_datagram_test.c \
 	  $(LWIPRAW_OBJS) \
 	  "$(LWIPRAW_KEEL_LIB)" liblwip_raw.a -lpthread
-	$(CC) -std=c11 -O2 -Wall -Wextra -D_DEFAULT_SOURCE \
+	$(CC) -std=c11 -O2 -Wall -Wextra -D_DEFAULT_SOURCE $(LFS_DEFS) \
 	  -I. -I$(KEEL_ROOT)/include -I$(KEEL_ROOT)/src $(RAW_INC) \
 	  -o tests/raw_drain_test tests/raw_drain_test.c \
 	  $(LWIPRAW_OBJS) \
 	  "$(LWIPRAW_KEEL_LIB)" liblwip_raw.a -lpthread
-	$(CC) -std=c11 -O2 -Wall -Wextra -D_DEFAULT_SOURCE \
+	$(CC) -std=c11 -O2 -Wall -Wextra -D_DEFAULT_SOURCE $(LFS_DEFS) \
 	  -I. -I$(KEEL_ROOT)/include -I$(KEEL_ROOT)/src $(RAW_INC) \
 	  -o tests/raw_teardown_test tests/raw_teardown_test.c \
 	  $(LWIPRAW_OBJS) \
@@ -282,7 +290,7 @@ loopback-raw: $(LWIPRAW_OBJS) liblwip_raw.a
 
 # ASan+UBSan+LSan variant: the lifetime/close/cancel + Stage-A receive/context cases need it.
 # Builds a STOCK DEBUG libkeel (make -C .. debug) + sanitizer-instrumented provider objects + tests.
-LWIPRAW_ASAN = -std=c11 -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -D_DEFAULT_SOURCE
+LWIPRAW_ASAN = -std=c11 -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -D_DEFAULT_SOURCE $(LFS_DEFS)
 # `make -C $(KEEL_ROOT) debug` runs the root `clean`, whose integrations-clean cascade removes this
 # backend's raw_build tree; so re-materialize it (liblwip_raw.a pulls lwipopts.h + RAW_ARCH via its
 # own prerequisites) AFTER the root build, before anything here compiles against $(RAW_INC).
@@ -383,7 +391,7 @@ loopback-raw-tls: $(LWIPRAW_OBJS) liblwip_raw.a
 	@echo "building STOCK libkeel (default readiness backend + completion driver/dispatch) ..."
 	$(MAKE) -C $(KEEL_ROOT)
 	$(MAKE) -C ../../tls/mbedtls MBEDTLS_DIR=$(MBEDTLS_DIR)
-	$(CC) -std=c11 -O2 -Wall -Wextra -D_DEFAULT_SOURCE \
+	$(CC) -std=c11 -O2 -Wall -Wextra -D_DEFAULT_SOURCE $(LFS_DEFS) \
 	  -I. -I../../tls/mbedtls $(MBEDTLS_INC) -I$(KEEL_ROOT)/include -I$(KEEL_ROOT)/src $(RAW_INC) \
 	  -o tests/raw_tls_test tests/raw_tls_test.c \
 	  $(LWIPRAW_OBJS) \

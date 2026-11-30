@@ -299,12 +299,14 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   the send fails and the connection closes.
 - **32-bit Linux: file bodies past 2 GiB.** The library was built without large-file support, so
   `off_t` was 32 bits on i386 and the file-response paths (sendfile, and the pread fallback TLS and
-  providers without sendfile use) truncated their 64-bit offsets: from 2 GiB a file response failed,
-  and from 4 GiB the offset wrapped and the response silently served bytes from the start of the
-  file instead. Linux builds now define `_FILE_OFFSET_BITS=64` for every translation unit (library,
-  vendored code, tests, the debug / coverage / fuzz builds), and the two POSIX offset translations
-  refuse (`EOVERFLOW`) an offset their `off_t` cannot hold instead of wrapping it. No public header
-  uses `off_t`, so a consumer's own `_FILE_OFFSET_BITS` does not affect Keel's ABI.
+  providers without sendfile use) truncated their 64-bit offsets: from 2 GiB a file response failed
+  part way (a body past 4 GiB is refused at its head on a 32-bit `size_t`, see above). Linux builds
+  now define `_FILE_OFFSET_BITS=64` for every translation unit (library, vendored code, tests, the
+  debug / coverage / fuzz builds, the lwIP integration), and the two POSIX offset translations
+  refuse (`EOVERFLOW`) an offset their `off_t` cannot hold instead of wrapping it. That refusal is a
+  backstop for an unsupported build that leaves `off_t` at 32 bits: it comes mid-body, after the
+  head, so such a build cuts a 2-4 GiB file response short; the supported build never reaches it. No
+  public header uses `off_t`, so a consumer's own `_FILE_OFFSET_BITS` does not affect Keel's ABI.
 - **Keel builds for 32-bit x86 (i386) again.** A compile-time check held the opaque
   `KlHttpServer.unix_node` storage to `max_align_t`'s alignment, which on i386 glibc is 16 while the
   union's members (and everything stored in it) are 4-aligned, so the library failed to compile
