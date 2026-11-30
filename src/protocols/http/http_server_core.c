@@ -1156,9 +1156,14 @@ void kl_http_conn_request_write(KlHttpConn *c) {
  * states a request is handled in: its handler or a resume (PROCESSING), its body (READING_BODY), its
  * answer (SENDING, which a complete nested in a resume leaves before the resume asks for the body),
  * a suspension (SUSPENDED, resolved by its op). Every other state either precedes or follows request
- * handling: a connection being closed or already released (CLOSED), draining after its final answer
- * (DRAINING), upgraded (WEBSOCKET, HTTP2), or waiting for a head (the rest). A state written there
- * would move a released slot out of CLOSED, and the sweep would release it a second time. */
+ * handling: CLOSED, draining after its final answer (DRAINING), upgraded (WEBSOCKET, HTTP2), or
+ * waiting for a head (the rest). A state written there would move a slot out of CLOSED, and the sweep
+ * would release it a second time. A released slot is already refused by its cleared pointer; CLOSED
+ * here covers a slot that is closed but not yet released, which on a completion loop is a client
+ * that half-closed while output is still queued (kl_comp_close_after_output: the request still
+ * names the slot until the sweep or the last send releases it). A completion release deferred for
+ * posted ops (comp_closing) keeps the state it had and the pointer too; a write then is harmless,
+ * since the last completion releases the slot whatever its state. */
 static KlHttpConn *request_handling_conn(const KlHttpRequest *req) {
     KlHttpConn *c = req ? kl_http_request_conn(req) : NULL;
     if (!c) return NULL;

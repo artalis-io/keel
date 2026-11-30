@@ -1,6 +1,6 @@
 spec KlAsyncOp.tla 1792252661-18614
 file src/protocols/http/async.c 3582823058-35163 model unchanged: async_cancel_conn tests op for NULL locally before async_retire, which already refused a NULL op; the guard only makes that visible to the static analyzer
 file include/keel/async.h 955126793-12493 model unchanged: documentation of the suspend eligibility rule
-file src/protocols/http/http_server_core.c 3522036159-69475 model unchanged: the request-API state writers (await_body, send_response) now act only in PROCESSING, READING_BODY, SENDING or SUSPENDED; SUSPENDED is still accepted and kl_async_complete still overwrites it with PROCESSING, so Suspend/Complete/Cancel are unchanged; a released (CLOSED) slot can no longer be moved out of CLOSED, which matches the model, where a free slot leaves "free" only through Accept
+file src/protocols/http/http_server_core.c 2126421492-69943 model unchanged: comment only: the request_handling_conn comment now names the close-after-output window as what its CLOSED arm covers and the comp_closing deferral as harmless; no code changed
 file src/protocols/http/http_connection.c 260144859-115333 model unchanged: kl_http_conn_release clears req._server_ctx after the async_op reset; pool_slot, comp_gen, async_op and the free-list push are unchanged, so ConnDeath/Accept and the token check (slot + gen, never the op) act as modelled
 file src/protocols/http/http_conn_internal.h 4264233403-27311 model unchanged: the declaration of kl_http_conn_pool_end_sessions; no field changed
