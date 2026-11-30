@@ -28,8 +28,11 @@ typedef struct {
     void (*on_open)(KlWsServerConn *ws, void *user_data);       /**< Connection opened */
     void (*on_message)(KlWsServerConn *ws, const char *data, size_t len,
                        int is_binary, void *user_data);          /**< Message received */
+    /** Close frame received, or the connection went without one (code 1006), including at
+     *  kl_http_server_free, where it runs before the server's event context is freed (that
+     *  function lists what it may do there). The handle is gone when it returns. */
     void (*on_close)(KlWsServerConn *ws, uint16_t code, const char *reason,
-                     size_t reason_len, void *user_data);        /**< Close frame received */
+                     size_t reason_len, void *user_data);
     void (*on_ping)(KlWsServerConn *ws, const char *data, size_t len,
                     void *user_data);                            /**< Ping callback (NULL = auto-pong) */
 } KlWsServerCallbacks;

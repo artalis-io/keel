@@ -543,6 +543,26 @@ void kl_http_server_free(KlHttpServer *s) {
     }
 #endif
 
+    /* Terminate the protocol sessions while the event context is still alive. The order of the
+     * whole teardown is: end the suspended ops (on_cancel) and stop accepting (above), then end
+     * the sessions (WebSocket on_close, each HTTP/2 stream's close notification), free the event
+     * context, and only then release the connections and the remaining infrastructure.
+     *
+     * Inside those terminal callbacks the loop is live but no longer runs: kl_timer_add /
+     * kl_timer_cancel and kl_watcher_add / _mod / _del work, and what they arm is released by the
+     * event context free below without ever being delivered. A write to another connection or
+     * stream is refused on a completion loop (every slot is closing) and best effort on readiness;
+     * kl_http_server_stop sets flags and signals the stop wakeup, whose pipe is closed only after
+     * this pass. kl_async_suspend is refused: every slot is closing before the first callback
+     * runs. Calling kl_http_server_run or kl_http_server_free from them is not allowed.
+     *
+     * Completion ownership: the connections' posted receives and sends stay posted through this
+     * pass and are reclaimed, never dispatched, by kl_event_ctx_free; none of them references
+     * session memory (receives land in the slot's read_buf, sends in its output queue, both freed
+     * by kl_http_conn_pool_free after the reclaim), so no completion is delivered after a session's
+     * terminal callback and no buffer is freed under a posted operation. */
+    kl_http_conn_pool_end_sessions(&s->pool);
+
     /* Tear down the stop-wakeup self-pipe (never opened on freestanding, stop_wake_rd
      * stays KL_INVALID_SOCKET, so this is skipped). */
     if (kl_handle_valid(s->stop_wake_rd)) {
@@ -558,7 +578,8 @@ void kl_http_server_free(KlHttpServer *s) {
         s->proxy_cidrs = NULL;
         s->proxy_cidr_count = 0;
     }
-    kl_http_conn_pool_free(&s->pool);      /* closes every live accepted-child socket */
+    kl_http_conn_pool_free(&s->pool);      /* closes every live accepted-child socket; its
+                                            * sessions already ended above */
     kl_http_router_free(&s->router);
     if (s->config.tls && s->config.tls->ctx_destroy) {
         s->config.tls->ctx_destroy(s->config.tls->ctx);

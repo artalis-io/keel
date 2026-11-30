@@ -8,6 +8,8 @@
 #include <string.h>
 #include <stdint.h>
 #include "net_compat.h"
+#include <keel/http_server.h>
+#include <keel/timer.h>
 
 /* Pull in internal headers for direct testing */
 #include "sha1.h"
@@ -1382,6 +1384,93 @@ UTEST(cleanup, null_ws_is_noop) {
 
     kl_ws_server_cleanup(&conn);  /* Should not crash */
     ASSERT_TRUE(conn.ws == NULL);
+}
+
+/* ═══════════════════════════════════════════════════════════════════
+ * Server teardown: on_close runs while the server's loop is alive
+ * ═══════════════════════════════════════════════════════════════════ */
+
+/* kl_http_server_free tells every open WebSocket it closed abnormally (1006). It used to do so
+ * after it had freed the event context, so an on_close that cancelled its timer found no heap and
+ * one that armed a timer allocated a heap nothing freed again. on_close now runs before the
+ * context is freed: the timer is there to cancel, a timer or watcher it arms is released by the
+ * free without being delivered, every connection is already marked closing (a frame it sends
+ * another connection is never posted on a completion loop), and it may stop the server. */
+static KlHttpServer td_srv;
+static KlHttpConn *td_conn[2];
+static KlWsServerConn *td_ws[2];
+static int64_t td_timer[2];
+static int td_closes, td_codes_ok, td_cancel_rc[2], td_fired, td_add_ok, td_watch_rc;
+static int td_other_closing;
+static KlSocketHandle td_wfd;
+static void td_timer_fn(void *ud) { (void)ud; td_fired++; }
+static void td_watch_fn(KlSocketHandle fd, KlEventMask m, void *ud) {
+    (void)fd; (void)m; (void)ud; td_fired++;
+}
+static void td_on_close(KlWsServerConn *ws, uint16_t code, const char *reason, size_t rlen,
+                        void *ud) {
+    (void)reason; (void)rlen; (void)ud;
+    int i = ws == td_ws[0] ? 0 : 1;
+    td_codes_ok += code == 1006;
+    td_cancel_rc[i] = kl_timer_cancel(&td_srv.ev, td_timer[i]);
+    if (td_closes++ > 0) return;
+    td_other_closing = td_conn[1 - i]->comp_closing;
+    td_add_ok = kl_timer_add(&td_srv.ev, 0, td_timer_fn, NULL) >= 0;
+    td_watch_rc = kl_watcher_add(&td_srv.ev, td_wfd, KL_EVENT_READ, td_watch_fn, NULL);
+    (void)kl_ws_server_send_text(td_ws[1 - i], "x", 1);   /* the other connection */
+    kl_http_server_stop(&td_srv);
+}
+
+UTEST(cleanup, server_free_runs_on_close_while_the_loop_is_alive) {
+    KlHttpServerConfig scfg;
+    memset(&scfg, 0, sizeof scfg);
+    scfg.port = 0;
+    scfg.bind_addr = "127.0.0.1";
+    scfg.max_connections = 2;
+    ASSERT_EQ(kl_http_server_init(&td_srv, &scfg), 0);
+    KlWsServerConfig cfg;
+    kl_ws_server_config_init(&cfg);
+    cfg.callbacks.on_close = td_on_close;
+
+    int pfd[2][2], wfd[2];
+    td_closes = td_codes_ok = td_fired = td_add_ok = td_other_closing = 0;
+    td_cancel_rc[0] = td_cancel_rc[1] = td_watch_rc = 99;
+    for (int i = 0; i < 2; i++) {
+        ASSERT_EQ(kl_test_socketpair(pfd[i]), 0);
+        td_conn[i] = kl_http_conn_acquire(&td_srv.pool, (KlSocketHandle)pfd[i][1]);
+        ASSERT_TRUE(td_conn[i] != NULL);
+        KlWsServerConn *ws = kl_malloc(td_conn[i]->stream.alloc, sizeof(KlWsServerConn));
+        ASSERT_TRUE(ws != NULL);
+        memset(ws, 0, sizeof(*ws));
+        ws->config = &cfg;
+        ws->alloc = td_conn[i]->stream.alloc;
+        ws->conn = td_conn[i];
+        td_conn[i]->ws = ws;
+        td_conn[i]->state = KL_HTTP_CONN_WEBSOCKET;
+        td_ws[i] = ws;
+        td_timer[i] = kl_timer_add(&td_srv.ev, 60000, td_timer_fn, NULL);
+    }
+    ASSERT_EQ(kl_test_socketpair(wfd), 0);
+    ASSERT_EQ(1L, kl_test_sockwrite((KlSocketHandle)wfd[1], "w", 1));   /* readable */
+    td_wfd = (KlSocketHandle)wfd[0];
+
+    kl_http_server_free(&td_srv);
+    int heap_left = td_srv.ev.timers != NULL || td_srv.ev.timer_count != 0;
+    int watchers_left = td_srv.ev.watchers != NULL;
+    kl_test_closesock(pfd[0][0]);
+    kl_test_closesock(pfd[1][0]);
+    kl_test_closesock(wfd[0]);
+    kl_test_closesock(wfd[1]);
+    ASSERT_EQ(2, td_closes);
+    ASSERT_EQ(2, td_codes_ok);
+    ASSERT_EQ(0, td_cancel_rc[0]);                         /* was -1: the heap was already gone */
+    ASSERT_EQ(0, td_cancel_rc[1]);
+    ASSERT_EQ(1, td_other_closing);                        /* every slot closing before any on_close */
+    ASSERT_TRUE(td_add_ok);
+    ASSERT_EQ(0, td_watch_rc);
+    ASSERT_EQ(0, td_fired);                                /* nothing armed there is delivered */
+    ASSERT_FALSE(heap_left);                               /* was 1: a heap nothing freed */
+    ASSERT_FALSE(watchers_left);
 }
 
 UTEST_MAIN();

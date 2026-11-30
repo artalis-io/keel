@@ -353,15 +353,39 @@ void kl_http_conn_release(KlHttpConnPool *pool, KlHttpConn *c) {
     pool->active_count--;
 }
 
+/* End every slot's protocol session (WebSocket, HTTP/2) and fire its terminal callbacks: the
+ * WebSocket on_close (1006 unless a close frame was received) and each open HTTP/2 stream's close
+ * notification (completed 0). kl_http_server_free calls this while its event context is still
+ * alive, so those callbacks may use the loop (see kl_http_server_free for what they may do).
+ *
+ * Every slot is marked closing BEFORE the first callback runs: a callback that writes to another
+ * connection (or to another stream) gets its write refused on a completion loop instead of posting
+ * a send on a connection that is about to be torn down; on readiness a WebSocket write goes to the
+ * still-open socket as far as it takes it, and an HTTP/2 stream write is only queued. Nothing a session owns is referenced by a posted operation (receives land
+ * in the slot's read_buf, sends are copied onto the slot's output queue), so a session may be
+ * destroyed while its connection's operations are still posted; the slot's buffers and socket stay
+ * until kl_http_conn_pool_free, after the loop has reclaimed those operations. Idempotent: a slot
+ * whose session already ended is skipped. */
+void kl_http_conn_pool_end_sessions(KlHttpConnPool *pool) {
+    if (!pool || !pool->conns) return;
+    const KlWsServerHooks *wsh = kl_ws_server_hooks();
+    const KlHttp2ServerHooks *h2h = kl_http2_server_hooks();
+    for (int i = 0; i < pool->capacity; i++)
+        pool->conns[i].comp_closing = 1;   /* nothing is posted while it is torn down */
+    for (int i = 0; i < pool->capacity; i++) {
+        if (wsh && wsh->cleanup) wsh->cleanup(&pool->conns[i]);
+        if (h2h && h2h->cleanup) h2h->cleanup(&pool->conns[i]);
+    }
+}
+
 void kl_http_conn_pool_free(KlHttpConnPool *pool) {
     if (pool->conns) {
-        /* Close any active connections */
-        const KlWsServerHooks *wsh = kl_ws_server_hooks();
-        const KlHttp2ServerHooks *h2h = kl_http2_server_hooks();
+        /* Close any active connections. A session still open here (an init-failure unwind, or a
+         * pool freed without kl_http_server_free) ends now, its callbacks running as they always
+         * did; on the server's own teardown this is a no-op, kl_http_server_free having ended
+         * every session before it freed the event context. */
+        kl_http_conn_pool_end_sessions(pool);
         for (int i = 0; i < pool->capacity; i++) {
-            pool->conns[i].comp_closing = 1;   /* nothing is posted while it is torn down */
-            if (wsh && wsh->cleanup) wsh->cleanup(&pool->conns[i]);
-            if (h2h && h2h->cleanup) h2h->cleanup(&pool->conns[i]);
             conn_cleanup_body_reader(&pool->conns[i]);   /* the reader and the head copy */
             conn_comp_tlsq_reset(&pool->conns[i]);
             if (pool->conns[i].tls && pool->conns[i].tls->shutdown &&

@@ -395,6 +395,9 @@ typedef void (*KlHttpStreamCloseFn)(void *ctx, int completed);
  * sent), with 0 when the client reset the stream, the connection closed, or the server was freed
  * first. From then on the response pointer is not this producer's to use: stop writing and drop it.
  * It fires from the loop, never from inside a response call, and no writable edge fires after it.
+ * When kl_http_server_free ends the stream, it fires before the server's event context is freed:
+ * the producer may still cancel its timers and watchers, and what it arms there is released
+ * without being delivered (kl_http_server_free lists what it may do).
  *
  * Each stream on a connection is bounded and flow-controlled on its own: a stream whose client
  * stops opening its window fills only its own buffer (the response's stream capacity), its writes

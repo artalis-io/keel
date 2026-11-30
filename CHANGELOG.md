@@ -402,6 +402,17 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   late.** A session that finished in the drain's GOAWAY flush or the settle pass was left until the
   next wait timed out (about one second), so every drain of a server with an HTTP/2 connection took
   that much longer. Completion loops already ended it at once; readiness loops now do too.
+- **`kl_http_server_free` ran the WebSocket and HTTP/2 close callbacks after it had freed its event
+  loop.** A WebSocket's `on_close` (1006) and an open HTTP/2 stream's close notification
+  (`completed` 0) fired from the connection teardown, which came after the event context was freed,
+  so a callback that cancelled its timer found no timer heap, one that armed a timer allocated a
+  heap nothing freed again, and one that added a watcher or suspended a connection touched a closed
+  loop. They now run before the event context is freed, after the listener has stopped accepting
+  and the suspended ops have been cancelled, as `on_cancel` already did. A timer or watcher armed
+  there is released by the free without being delivered, a suspension started there is refused,
+  and a write to another connection is refused on a completion loop (every connection is closing)
+  and best effort on readiness. The teardown order and what these callbacks may do are documented
+  on `kl_http_server_free`.
 
 ## [3.6.0]
 

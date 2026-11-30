@@ -608,6 +608,38 @@ int  kl_http_server_draining(const KlHttpServer *s);
 /**
  * @brief Free all server resources (pool, router, event loop).
  *
+ * Call it after kl_http_server_run has returned (or without a run), from the thread that ran the
+ * server, and not from inside a callback the server is running.
+ *
+ * Teardown order: it cancels every suspended op (on_cancel) and stops accepting (the listener is
+ * closed and, on a completion loop, its posted accepts reaped), then ends the protocol sessions:
+ * each WebSocket's on_close (code 1006 unless a close frame was received) and each open HTTP/2
+ * stream's close notification (`completed` 0). All of these terminal callbacks run while the
+ * server's event context is still alive. Only then is the event context freed (a completion loop
+ * reclaims the connections' posted operations without dispatching them), and after it the
+ * connections, the router and the TLS / compression contexts.
+ *
+ * Inside those terminal callbacks:
+ * - kl_timer_add / kl_timer_cancel and kl_watcher_add / _mod / _del on the server's context work.
+ *   Nothing armed there is ever delivered: the context free releases it.
+ * - Writing to another connection or stream is allowed and best effort: every connection is
+ *   already closing, so on a completion loop the write is refused. On readiness a WebSocket write
+ *   goes to the still-open socket as far as the socket takes it (a drain-buffered remainder is
+ *   dropped), and the socket is closed right after; an HTTP/2 stream write is only queued, and no
+ *   loop tick runs to flush it.
+ * - kl_http_server_stop may be called (it sets flags and signals the stop wakeup).
+ * - kl_async_suspend returns -1: every connection is already closing. kl_async_complete and
+ *   kl_async_cancel return -1 for a suspension that has ended, which by then every one has.
+ * - The callback may free its own user data. The handle it was given (the KlWsServerConn, the
+ *   stream's KlHttpResponse) is gone when it returns.
+ * - It must not call kl_http_server_run or kl_http_server_free, and must not free the event
+ *   context. A KlThreadPool on the server's context is freed before kl_http_server_free (see
+ *   kl_event_ctx_free); work submitted to one from here is never completed back.
+ *
+ * A request body reader still attached to an HTTP/1.1 connection is destroyed later, with the
+ * connections, after the event context is freed: its destroy must not use the loop (as after
+ * kl_event_ctx_free, only kl_timer_cancel and kl_watcher_del / _mod are defined there).
+ *
  * io_uring: closing the loop's ring makes the kernel's ring teardown queue task work, with a
  * signal notification, on every thread the ring knows, which includes the thread that created it
  * (kl_http_server_init) even if it never submitted anything. Shortly after this call, one blocking
