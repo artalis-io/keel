@@ -20,6 +20,12 @@
 #include <keel/socket.h>
 #include <keel/sockaddr.h>
 #include "../src/platform_thread.h"
+#include "../src/completion.h"     /* kl_comp_drain, kl_comp_post_*_raw, KlCompletionEvent */
+#include "../src/completion_io.h"  /* kl_comp_cancel */
+#include <keel/stream.h>
+#include <keel/stream_detail.h>    /* struct KlStream layout: a bare stream over one socket */
+#include <fcntl.h>
+#include <io.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -769,6 +775,330 @@ UTEST(iocp, reregister_in_callback_under_oom_still_checks_the_handle) {
     EXPECT_EQ(c.rc, 0);
     EXPECT_GE(r2.calls, 1);
     EXPECT_EQ(blocks, 0);
+}
+
+/* ── A cancelled send is never re-posted ─────────────────────────────────────────────────────────
+ * A send longer than one WSASend (or one TransmitFile chunk) is re-posted by the drain from its
+ * part-way completion. kl_comp_cancel used to issue only CancelIoEx(fd, NULL): when the cancel came
+ * while such a part-way success was queued, not yet drained, there was nothing to abort, the drain
+ * then re-posted the rest, and no cancel ever reached that new send. A connection released once
+ * (comp_closing) to a client that stopped reading kept its slot for good. The cancel now marks the
+ * send op itself, and a marked op that is not complete ends as a failed write.
+ *
+ * These run on a test build of the backend (-DKEEL_IOCP_TEST_HOOKS) whose per-call send cap (and
+ * TransmitFile chunk) is lowered so a send completes part-way on a small buffer, and whose
+ * kl_iocp_test_send_queued waits for the send's completion packet to be on the port (leaving it
+ * there), so each cancel is placed between known kernel events. kl_iocp_test_send_registered says
+ * whether the drain has retired the send. */
+void kl_iocp_test_set_send_cap(size_t cap);
+void kl_iocp_test_set_tf_chunk(unsigned long chunk);
+int  kl_iocp_test_send_registered(struct KlEventCtx *ctx, const KlStream *stream);
+int  kl_iocp_test_send_queued(struct KlEventCtx *ctx, const KlStream *stream, int timeout_ms);
+
+#define SC_CAP   4096u              /* bytes per WSASend / TransmitFile chunk */
+#define SC_TOTAL (32u << 20)        /* far more than a peer that never reads can absorb */
+
+typedef struct {
+    KlAllocator    a;
+    KlEventCtx     ev;
+    KlSocketHandle end, peer;
+    KlStream       st;
+    char          *buf;
+    size_t         total;
+    int            file_fd;
+    char           path[MAX_PATH];
+} SendCase;
+
+static int sc_open(SendCase *c, size_t total) {
+    memset(c, 0, sizeof(*c));
+    c->file_fd = -1;
+    c->a = (KlAllocator){ ca_malloc, ca_realloc, ca_free, NULL };
+    if (kl_event_ctx_init(&c->ev, &c->a) != 0) return -1;
+    if (tcp_pair(&c->end, &c->peer) != 0) return -1;
+    if (kl_sockdef_set_nonblocking(c->peer) != 0) return -1;   /* its reads below never block */
+    u_long blocking = 0;   /* as an accepted server socket is: an overlapped send then pends, never
+                            * fails WSAEWOULDBLOCK on a full buffer */
+    if (ioctlsocket((SOCKET)c->end, FIONBIO, &blocking) != 0) return -1;
+    c->st.fd = c->end; c->st.ctx = &c->ev; c->st.alloc = &c->a;
+    if (kl_event_add(&c->ev.loop, c->end, KL_EVENT_READ, &c->st) != 0) return -1;   /* associate */
+    c->total = total;
+    c->buf = malloc(total ? total : 1);
+    if (!c->buf) return -1;
+    for (size_t i = 0; i < total; i++) c->buf[i] = (char)('a' + i % 26);
+    return 0;
+}
+
+/* A file of `n` bytes for the TransmitFile path, opened read-only (binary). */
+static int sc_file(SendCase *c, size_t n) {
+    char dir[MAX_PATH];
+    if (!GetTempPathA(sizeof dir, dir) || !GetTempFileNameA(dir, "kic", 0, c->path)) return -1;
+    FILE *f = fopen(c->path, "wb");
+    if (!f) return -1;
+    size_t w = fwrite(c->buf, 1, n, f);
+    fclose(f);
+    if (w != n) return -1;
+    c->file_fd = _open(c->path, _O_RDONLY | _O_BINARY);
+    return c->file_fd >= 0 ? 0 : -1;
+}
+
+static int sc_post(SendCase *c, int sendfile) {
+    if (!sendfile) {
+        KlIoVec iov = { .base = c->buf, .len = c->total };
+        return kl_comp_post_send_raw(&c->st, &iov, 1, c->total);
+    }
+    KlIoVec head = { .base = "HEAD", .len = 4 };
+    return kl_comp_post_sendfile_raw(&c->st, &head, 1, 4, c->file_fd, (uint64_t)c->total);
+}
+
+/* 1 once the send's completion packet is on the port, undrained (left there); 0 if none came in
+ * `ms`, so the send is still pending in the kernel. */
+static int sc_queued(SendCase *c, int ms) { return kl_iocp_test_send_queued(&c->ev, &c->st, ms); }
+static int sc_registered(SendCase *c) { return kl_iocp_test_send_registered(&c->ev, &c->st); }
+
+/* Drain for up to `ms`, counting the terminal WRITE completions of the stream (and READs, which
+ * a case may also have posted). Stops early once `stop_writes` WRITEs were seen. */
+static int sc_drain(SendCase *c, int ms, int stop_writes, int *reads, int *last_ok) {
+    int writes = 0;
+    const ULONGLONG until = GetTickCount64() + (ULONGLONG)ms;
+    while (GetTickCount64() < until) {
+        KlCompletionEvent ev[16];
+        int n = kl_comp_drain(&c->ev, ev, 16, 10);
+        for (int i = 0; i < n; i++) {
+            if (ev[i].target != &c->st) continue;
+            if (ev[i].kind == KL_COMP_WRITE) { writes++; if (last_ok) *last_ok = ev[i].ok; }
+            else if (ev[i].kind == KL_COMP_READ && reads) (*reads)++;
+        }
+        if (stop_writes && writes >= stop_writes) break;
+    }
+    return writes;
+}
+
+/* Drain until the send has re-posted at least once and then stalled in the kernel: a re-post is
+ * in flight (pending) and the peer, which never reads, holds no room for it. Stalled means no
+ * progress for half a second (longer than a delayed acknowledgement), then no completion for 300 ms. */
+static int sc_drive_to_stall(SendCase *c) {
+    const ULONGLONG deadline = GetTickCount64() + 20000;
+    ULONGLONG since = GetTickCount64();
+    uint64_t last = c->st.send_progress;
+    while (GetTickCount64() < deadline && GetTickCount64() - since < 500) {
+        KlCompletionEvent ev[16];
+        int n = kl_comp_drain(&c->ev, ev, 16, 10);
+        for (int i = 0; i < n; i++)
+            if (ev[i].target == &c->st && ev[i].kind == KL_COMP_WRITE) return -1;   /* ended early */
+        if (c->st.send_progress != last) { last = c->st.send_progress; since = GetTickCount64(); }
+    }
+    if (GetTickCount64() - since < 500 || c->st.send_progress <= 2 * SC_CAP) return -1;
+    return (sc_registered(c) && !sc_queued(c, 300)) ? 0 : -1;   /* in the kernel, not completing */
+}
+
+static long sc_close(SendCase *c) {
+    kl_iocp_test_set_send_cap(0);
+    kl_iocp_test_set_tf_chunk(0);
+    kl_event_del(&c->ev.loop, c->end);
+    kl_sockdef_close(c->end);
+    kl_sockdef_close(c->peer);
+    kl_event_ctx_free(&c->ev);
+    if (c->file_fd >= 0) _close(c->file_fd);
+    if (c->path[0]) DeleteFileA(c->path);
+    free(c->buf);
+    long b = g_blocks;
+    g_blocks = 0;
+    return b;
+}
+
+/* (1) The cancel comes while the send is still pending in the kernel: CancelIoEx aborts it, its
+ * completion (part-way or not) is not re-posted, and it retires once. */
+static void cancel_before_completion(int *result, int sendfile) {
+    SendCase c;
+    g_blocks = 0;
+    *result = 0;
+    if (sc_open(&c, SC_TOTAL) != 0) { *result = 1; sc_close(&c); return; }
+    if (sendfile) { kl_iocp_test_set_tf_chunk(16u << 20); if (sc_file(&c, SC_TOTAL)) { *result = 1; sc_close(&c); return; } }
+    else {
+        /* One 16 MiB part. Unbuffered (SO_SNDBUF 0), a WSASend completes only once the peer has
+         * taken it, which a peer that never reads does not; buffered, Windows may hold all of it. */
+        int zero = 0;
+        setsockopt((SOCKET)c.end, SOL_SOCKET, SO_SNDBUF, (const char *)&zero, sizeof(zero));
+        kl_iocp_test_set_send_cap(16u << 20);
+    }
+    if (sc_post(&c, sendfile) != 0) *result = 2;
+    else if (sc_queued(&c, 200)) *result = 3;   /* precondition: still pending in the kernel */
+    else {
+        kl_comp_cancel(&c.ev, c.end);
+        int ok = -1;
+        int w = sc_drain(&c, 3000, 1, NULL, &ok);
+        int more = sc_drain(&c, 200, 0, NULL, NULL);
+        if (w != 1 || ok != 0) *result = 4;
+        else if (more != 0) *result = 5;
+        else if (sc_registered(&c)) *result = 6;
+    }
+    if (sc_close(&c) != 0 && *result == 0) *result = 7;
+}
+
+UTEST(iocp_cancel, write_cancelled_while_pending_is_not_reposted) {
+    int r; cancel_before_completion(&r, 0); if (r) printf("  result code %d\n", r); ASSERT_EQ(r, 0);
+}
+UTEST(iocp_cancel, sendfile_cancelled_while_pending_is_not_reposted) {
+    int r; cancel_before_completion(&r, 1); if (r) printf("  result code %d\n", r); ASSERT_EQ(r, 0);
+}
+
+/* (2) A part-way success is already queued when the cancel comes: CancelIoEx finds nothing to
+ * abort. The drain must end the send there, not re-post the rest (was: re-posted, and the new send
+ * to a peer that never reads never completed, so no terminal completion ever came). */
+static void cancel_after_partial_queued(int *result, int sendfile) {
+    SendCase c;
+    g_blocks = 0;
+    *result = 0;
+    if (sc_open(&c, SC_TOTAL) != 0) { *result = 1; sc_close(&c); return; }
+    if (sendfile) { kl_iocp_test_set_tf_chunk(SC_CAP); if (sc_file(&c, SC_TOTAL)) { *result = 1; sc_close(&c); return; } }
+    else kl_iocp_test_set_send_cap(SC_CAP);
+    if (sc_post(&c, sendfile) != 0) *result = 2;
+    else if (!sc_queued(&c, 2000)) *result = 3;   /* precondition: the part-way packet is queued */
+    else {
+        kl_comp_cancel(&c.ev, c.end);
+        int ok = -1;
+        int w = sc_drain(&c, 3000, 1, NULL, &ok);
+        int more = sc_drain(&c, 200, 0, NULL, NULL);
+        if (w != 1) *result = 4;                          /* was 0: re-posted, never ended */
+        else if (ok != 0) *result = 5;
+        else if (more != 0) *result = 6;
+        else if (sc_registered(&c)) *result = 7;
+    }
+    if (sc_close(&c) != 0 && *result == 0) *result = 8;
+}
+
+UTEST(iocp_cancel, write_partial_queued_before_cancel_is_not_reposted) {
+    int r; cancel_after_partial_queued(&r, 0); if (r) printf("  result code %d\n", r); ASSERT_EQ(r, 0);
+}
+UTEST(iocp_cancel, sendfile_partial_queued_before_cancel_is_not_reposted) {
+    int r; cancel_after_partial_queued(&r, 1); if (r) printf("  result code %d\n", r); ASSERT_EQ(r, 0);
+}
+
+/* (3) The part-way completion was drained before the cancel, so the re-post is already in the
+ * kernel (pending: the peer never reads). The same cancel's CancelIoEx reaches it, and it ends. */
+static void cancel_with_repost_in_flight(int *result, int sendfile) {
+    SendCase c;
+    g_blocks = 0;
+    *result = 0;
+    if (sc_open(&c, SC_TOTAL) != 0) { *result = 1; sc_close(&c); return; }
+    if (sendfile) { kl_iocp_test_set_tf_chunk(SC_CAP); if (sc_file(&c, SC_TOTAL)) { *result = 1; sc_close(&c); return; } }
+    else kl_iocp_test_set_send_cap(SC_CAP);
+    if (sc_post(&c, sendfile) != 0) *result = 2;
+    else if (sc_drive_to_stall(&c) != 0) *result = 3;   /* precondition: re-posted, now pending */
+    else {
+        kl_comp_cancel(&c.ev, c.end);
+        int ok = -1;
+        int w = sc_drain(&c, 3000, 1, NULL, &ok);
+        int more = sc_drain(&c, 200, 0, NULL, NULL);
+        if (w != 1 || ok != 0) *result = 4;
+        else if (more != 0) *result = 5;
+        else if (sc_registered(&c)) *result = 6;
+    }
+    if (sc_close(&c) != 0 && *result == 0) *result = 7;
+}
+
+UTEST(iocp_cancel, write_repost_in_flight_is_cancelled) {
+    int r; cancel_with_repost_in_flight(&r, 0); if (r) printf("  result code %d\n", r); ASSERT_EQ(r, 0);
+}
+UTEST(iocp_cancel, sendfile_repost_in_flight_is_cancelled) {
+    int r; cancel_with_repost_in_flight(&r, 1); if (r) printf("  result code %d\n", r); ASSERT_EQ(r, 0);
+}
+
+/* (4a) The final part's completion is queued when the cancel comes: the send is whole, so it is
+ * reported complete, once. Placed exactly: the earlier parts are drained one by one (each re-posts
+ * the next), then the final part is left to complete before the cancel. */
+UTEST(iocp_cancel, final_completion_queued_before_cancel_retires_once) {
+    SendCase c;
+    g_blocks = 0;
+    ASSERT_EQ(sc_open(&c, 4 * SC_CAP), 0);
+    kl_iocp_test_set_send_cap(SC_CAP);
+    ASSERT_EQ(sc_post(&c, 0), 0);
+    int early = 0;
+    for (ULONGLONG until = GetTickCount64() + 3000;
+         GetTickCount64() < until && c.st.send_progress < 3 * SC_CAP;) {
+        KlCompletionEvent ev[16];
+        int n = kl_comp_drain(&c.ev, ev, 16, 10);
+        for (int i = 0; i < n; i++) if (ev[i].target == &c.st && ev[i].kind == KL_COMP_WRITE) early++;
+    }
+    EXPECT_EQ(early, 0);
+    EXPECT_EQ(c.st.send_progress, (uint64_t)(3 * SC_CAP));   /* the final part is posted */
+    EXPECT_TRUE(sc_queued(&c, 2000));                         /* ... and completed, queued */
+    kl_comp_cancel(&c.ev, c.end);
+    int ok = -1;
+    EXPECT_EQ(sc_drain(&c, 2000, 1, NULL, &ok), 1);
+    EXPECT_EQ(ok, 1);                                         /* it did complete: all of it is out */
+    EXPECT_EQ(sc_drain(&c, 200, 0, NULL, NULL), 0);
+    EXPECT_FALSE(sc_registered(&c));
+    char rb[4 * SC_CAP];
+    size_t got = 0;
+    for (int i = 0; i < 200 && got < sizeof rb; i++) {
+        long r = (long)kl_sockdef_recv(c.peer, rb + got, sizeof rb - got);
+        if (r > 0) got += (size_t)r; else Sleep(5);
+    }
+    EXPECT_EQ(got, sizeof rb);
+    EXPECT_EQ(memcmp(rb, c.buf, sizeof rb), 0);
+    EXPECT_EQ(sc_close(&c), 0L);
+}
+
+/* (4b) A cancel racing the kernel: posted, cancelled at once, so the final (or a part-way)
+ * completion and the abort race inside the kernel. Whichever wins, each send retires exactly once.
+ * Not one forced interleaving: many runs over sizes on either side of the part cap. */
+UTEST(iocp_cancel, cancel_racing_completion_retires_exactly_once) {
+    SendCase c;
+    g_blocks = 0;
+    ASSERT_EQ(sc_open(&c, 3 * SC_CAP + 7), 0);
+    kl_iocp_test_set_send_cap(SC_CAP);
+    static const size_t sizes[] = { 1, 100, SC_CAP - 1, SC_CAP, SC_CAP + 1, 2 * SC_CAP + 3, 3 * SC_CAP + 7 };
+    int bad = 0, completes = 0, aborts = 0;
+    for (int it = 0; it < 210 && !bad; it++) {
+        size_t n = sizes[it % (int)(sizeof sizes / sizeof sizes[0])];
+        KlIoVec iov = { .base = c.buf, .len = n };
+        if (kl_comp_post_send_raw(&c.st, &iov, 1, n) != 0) { bad = 1; break; }
+        kl_comp_cancel(&c.ev, c.end);
+        int ok = -1;
+        int w = sc_drain(&c, 2000, 1, NULL, &ok);
+        if (w != 1 || sc_drain(&c, 20, 0, NULL, NULL) != 0 ||
+            sc_registered(&c)) bad = 2;
+        if (ok == 1) completes++; else aborts++;
+        char sink[65536];   /* keep the peer from filling: discard what arrived */
+        while ((long)kl_sockdef_recv(c.peer, sink, sizeof sink) > 0) {}
+    }
+    EXPECT_EQ(bad, 0);
+    EXPECT_EQ(completes + aborts, 210);
+    EXPECT_EQ(sc_close(&c), 0L);
+}
+
+/* (5) A connection released once (the driver's comp_closing: one cancel, never repeated) to a client
+ * that never reads, before or after the cancel. Its receive and its send are both posted, the send
+ * part-way with that completion queued at the cancel (case 2, the one that held the slot). The
+ * release happens when the last of them completes, as completion_http_server.c does it, and must
+ * come within a bound (the OS completes cancelled I/O promptly). Allocations return to zero. */
+UTEST(iocp_cancel, released_connection_to_a_client_that_stopped_reading_returns_its_slot) {
+    for (int sendfile = 0; sendfile < 2; sendfile++) {
+        SendCase c;
+        g_blocks = 0;
+        ASSERT_EQ(sc_open(&c, SC_TOTAL), 0);
+        if (sendfile) { kl_iocp_test_set_tf_chunk(SC_CAP); ASSERT_EQ(sc_file(&c, SC_TOTAL), 0); }
+        else kl_iocp_test_set_send_cap(SC_CAP);
+        char rbuf[256];
+        ASSERT_EQ(kl_comp_post_recv_raw(&c.st, rbuf, sizeof rbuf), 0);
+        ASSERT_EQ(sc_post(&c, sendfile), 0);
+        int comp_ops = 2;
+        ASSERT_TRUE(sc_queued(&c, 2000));
+        kl_comp_cancel(&c.ev, c.end);                 /* the one release-time cancel */
+        int released = 0;
+        for (ULONGLONG until = GetTickCount64() + 5000; GetTickCount64() < until && !released;) {
+            KlCompletionEvent ev[16];
+            int n = kl_comp_drain(&c.ev, ev, 16, 10);
+            for (int i = 0; i < n; i++)
+                if (ev[i].target == &c.st && (ev[i].kind == KL_COMP_WRITE || ev[i].kind == KL_COMP_READ))
+                    if (--comp_ops == 0) released = 1;
+        }
+        EXPECT_EQ(released, 1);                       /* was 0: the re-posted send never ended */
+        EXPECT_EQ(comp_ops, 0);
+        EXPECT_EQ(sc_drain(&c, 200, 0, NULL, NULL), 0);
+        EXPECT_EQ(sc_close(&c), 0L);
+    }
 }
 
 UTEST_MAIN();

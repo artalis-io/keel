@@ -290,6 +290,14 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   sending from `on_resume` (and building a response from a `done_fn` before completing) work as
   before. Code that called either writer while its own op was pending must move the call into
   `on_resume`. `async.h` and `http_request.h` document the restriction.
+- **On IOCP, one cancel now ends a send that was between two of its parts.** A send longer than one
+  WSASend (or one TransmitFile chunk) is re-posted by the backend from each part-way completion.
+  Cancelling a connection's I/O (an idle timeout, or a release while ops are posted) issued only
+  `CancelIoEx`: when a part-way success was already queued, not yet drained, there was nothing to
+  abort, the drain re-posted the rest, and no cancel reached that new send. The connection is
+  cancelled once, so with a client that had stopped reading its slot was never returned to the pool.
+  The cancel now also marks each send op posted on the socket, and the drain ends a marked send that
+  is not complete as a failed write instead of re-posting it.
 
 - **A slow reader now gets the whole tail of a finished HTTP/2 session on a completion loop.** On
   io_uring, IOCP and pollcomp a session can be done while up to about 1 MiB of its last output
