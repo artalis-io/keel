@@ -10,6 +10,7 @@
 #include <time.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>   /* CHAR_BIT (KL_OFF_T_MAX) */
 #include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
@@ -88,8 +89,15 @@ long kl_plat_pid(void)
     return (long)getpid();
 }
 
+/* The largest value of the signed off_t this TU was built with: INT64_MAX under the build's
+ * _FILE_OFFSET_BITS=64 (see the Makefile). Were a build to leave off_t at 32 bits, an offset past
+ * 2 GiB is refused here rather than wrapped onto the wrong file bytes. */
+#define KL_OFF_T_MAX ((uint64_t)(((uint64_t)1 << (sizeof(off_t) * CHAR_BIT - 1)) - 1u))
+
 int kl_plat_file_pread(int fd, void *buf, size_t count, long long offset)
 {
+    if (offset < 0) { errno = EINVAL; return -1; }
+    if ((uint64_t)offset > KL_OFF_T_MAX) { errno = EOVERFLOW; return -1; }
     kl_ssize_t r = pread(fd, buf, count, (off_t)offset);
     return (int)r;
 }

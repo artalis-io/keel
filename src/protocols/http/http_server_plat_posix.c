@@ -30,11 +30,14 @@
 #include <sys/un.h>
 #include "unix_socket_node.h"   /* substrate AF_UNIX filesystem-node lifecycle (transport axis) */
 
-/* The opaque KlHttpServer.unix_node storage must be large enough for the substrate node state
- * (the concrete type is private to the module). Verified here, where both are in scope, so the
- * public header's byte count can never silently fall short of KL_UNIX_NODE_STORAGE. */
+/* The opaque KlHttpServer.unix_node storage must be large enough, and aligned enough, for the
+ * substrate node state (the concrete type is private to the module). Verified here, where both are
+ * in scope, so the public header's byte count and alignment can never silently fall short of
+ * KL_UNIX_NODE_STORAGE / KL_UNIX_NODE_STORAGE_ALIGN. */
 _Static_assert(sizeof(((KlHttpServer *)0)->unix_node) >= KL_UNIX_NODE_STORAGE,
                "KlHttpServer.unix_node is too small for the AF_UNIX node-cleanup state");
+_Static_assert(_Alignof(union KlHttpServerUnixNode) >= KL_UNIX_NODE_STORAGE_ALIGN,
+               "KlHttpServer.unix_node is under-aligned for the AF_UNIX node-cleanup state");
 
 #if !defined(KL_NO_SIGNAL)
 #include <signal.h>

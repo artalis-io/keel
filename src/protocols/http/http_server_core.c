@@ -36,21 +36,17 @@
 #include <stdint.h>
 #include "kl_atomic.h"    /* lock-free int atomics for the running/draining flags */
 
-/* ABI guard for KlHttpServer.unix_node. The public header spells that union's alignment members
- * out (long double / void * / long long) instead of using max_align_t, which MSVC does not define
- * in C mode. The substitution is only ABI-neutral while it yields the SAME alignment, so pin it
- * here rather than trusting the reasoning: gcc's and clang's max_align_t is itself defined in
- * terms of long long and long double, so the two agree on every target they support.
- *
- * Verified to bite: dropping long double from the union takes it from 16-byte to 8-byte alignment
- * on x86-64 and this assert fails. It names the union's own type, which is what the tag in the
- * header is for, so it stays exact regardless of what alignment the other members of KlHttpServer
- * happen to carry. Skipped where max_align_t does not exist, which is the case it exists to
- * permit. */
-#ifndef _MSC_VER
-_Static_assert(_Alignof(union KlHttpServerUnixNode) >= _Alignof(max_align_t),
-               "KlHttpServer.unix_node must stay max_align_t-aligned");
-#endif
+/* Layout guard for KlHttpServer.unix_node. The storage itself needs only
+ * KL_UNIX_NODE_STORAGE_ALIGN, which http_server_plat_*.c assert. This pins the alignment the
+ * public header has always given the union (that of long double, void * and long long, the widest
+ * of which is 16 on x86-64), because KlHttpServer's layout follows it: dropping a member, say long
+ * double, would take the union from 16 to 8 on x86-64 and silently move every member after it.
+ * It names the union's own type (the tag exists for this), so it stays exact whatever the other
+ * members of KlHttpServer carry. */
+_Static_assert(_Alignof(union KlHttpServerUnixNode) >= _Alignof(long double) &&
+               _Alignof(union KlHttpServerUnixNode) >= _Alignof(long long) &&
+               _Alignof(union KlHttpServerUnixNode) >= _Alignof(void *),
+               "KlHttpServer.unix_node must keep its published alignment");
 
 /* Same tick bound http_server.c's readiness loop uses; a local copy keeps this TU
  * independent of http_server.c (both are plain compile-time constants). */

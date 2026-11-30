@@ -131,6 +131,13 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   stopped opening its window, say) without waiting for a writable edge. The stream's buffer is
   dropped, RST_STREAM CANCEL goes out on the next loop iteration, and the close notification fires
   once with `completed` 0; the connection's other streams are unaffected.
+- **A 32-bit Linux CI lane.** Job `Linux 32-bit (i386, epoll, ASan + UBSan)` builds the library and
+  examples with gcc `-m32` and the release flags, runs every unit suite under ASan + UBSan at 32 bits,
+  and replays the parser fuzz corpora there. It covers integer-width, struct-size, alignment and
+  large-file assumptions the 64-bit lanes cannot see; TLS, nghttp2 and io_uring stay out of it.
+- **`make fuzz-replay`**: runs each parser fuzz harness once over its checked-in corpus through a
+  small driver (`fuzz/replay_main.c`) instead of libFuzzer, so any compiler at any word size can
+  memory-check the parsers against the seeds under whatever sanitizer flags the build carries.
 
 ### Changed
 
@@ -290,6 +297,23 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   Content-Length and the bytes still to send were counted in `size_t`, so a file of 2^32 + N bytes
   went out as `Content-Length: N`. Such a response is now refused at its head: nothing is written,
   the send fails and the connection closes.
+- **32-bit Linux: file bodies past 2 GiB.** The library was built without large-file support, so
+  `off_t` was 32 bits on i386 and the file-response paths (sendfile, and the pread fallback TLS and
+  providers without sendfile use) truncated their 64-bit offsets: from 2 GiB a file response failed
+  part way (a body past 4 GiB is refused at its head on a 32-bit `size_t`, see above). Linux builds
+  now define `_FILE_OFFSET_BITS=64` for every translation unit (library, vendored code, tests, the
+  debug / coverage / fuzz builds, the lwIP integration), and the two POSIX offset translations
+  refuse (`EOVERFLOW`) an offset their `off_t` cannot hold instead of wrapping it. That refusal is a
+  backstop for an unsupported build that leaves `off_t` at 32 bits: it comes mid-body, after the
+  head, so such a build cuts a 2-4 GiB file response short; the supported build never reaches it. No
+  public header uses `off_t`, so a consumer's own `_FILE_OFFSET_BITS` does not affect Keel's ABI.
+- **Keel builds for 32-bit x86 (i386) again.** A compile-time check held the opaque
+  `KlHttpServer.unix_node` storage to `max_align_t`'s alignment, which on i386 glibc is 16 while the
+  union's members (and everything stored in it) are 4-aligned, so the library failed to compile
+  there. The storage now has to satisfy, and is checked against, the alignment the AF_UNIX
+  node-cleanup state it holds actually needs (that of a 64-bit integer or a pointer), and a separate
+  check pins the union's published alignment so `KlHttpServer`'s layout cannot move. No layout
+  changes on any target: the union is unchanged.
 - **Concurrent `kl_http_server_stop` calls.** Two stops that overlapped (a SIGTERM and a stop from
   another thread, say) could both see the server not yet draining and both enter the drain, each
   writing the 64-bit drain deadline while the run loop might be reading it: a data race, and on a

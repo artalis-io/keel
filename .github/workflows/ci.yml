@@ -417,6 +417,51 @@ jobs:
         timeout-minutes: 10
         run: make debug-test
 
+  linux-i386:
+    # 32-bit x86 (ILP32): size_t, pointers, long and time_t are 4 bytes, max_align_t is 16 while long
+    # long is 4-aligned, and off_t is 64-bit only through the build's large-file support. That is
+    # what this lane is for: integer-width and overflow arithmetic, struct-size and alignment
+    # assumptions, file sizes and offsets past 2 GiB / 4 GiB (test_large_file_offset), the atomic
+    # lock-free contract (test_atomic_lock_free), and the parsers at 32 bits (corpus replay). gcc -m32
+    # via gcc-multilib on the x86-64 runner: native speed, no emulation. It is x86 only (little-endian,
+    # unaligned access tolerated), so it does not stand in for a strict-alignment or big-endian target.
+    # Not here: the TLS and nghttp2 integrations (they need i386 builds of those libraries) and
+    # io_uring (an i386 liburing); epoll only, since the 64-bit lanes already cover the other backends.
+    name: Linux 32-bit (i386, epoll, ASan + UBSan)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # UBSan reports and carries on by default; a report must fail the lane.
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install the 32-bit toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-multilib
+
+      # The release flags (-O2, -Werror, FORTIFY) at 32 bits, library and examples: -O2 warns about
+      # things -O0 does not, and the examples are the format-string-heavy consumers.
+      - name: Build (i386, release flags)
+        run: |
+          make KEEL_EXTRA_CFLAGS=-m32 KEEL_EXTRA_LDFLAGS=-m32
+          make examples KEEL_EXTRA_CFLAGS=-m32 KEEL_EXTRA_LDFLAGS=-m32
+
+      - name: The objects are 32-bit
+        run: objdump -f build/event_epoll/src/allocator.o | grep -q 'elf32-i386'
+
+      - name: Unit suites under ASan + UBSan (i386, epoll)
+        timeout-minutes: 15
+        run: make debug-test KEEL_EXTRA_CFLAGS=-m32 KEEL_EXTRA_LDFLAGS=-m32
+
+      - name: Parser corpus replay under ASan + UBSan (i386)
+        timeout-minutes: 5
+        run: |
+          make clean
+          SAN="-g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+          make fuzz-replay KEEL_EXTRA_CFLAGS="-m32 $SAN" KEEL_EXTRA_LDFLAGS="-m32 -fsanitize=address,undefined"
+
   sanitized-completion:
     name: Sanitized completion (pollcomp)
     runs-on: ubuntu-latest

@@ -184,7 +184,7 @@ else
     endif
     CFLAGS += -D_DEFAULT_SOURCE
     VENDOR_CFLAGS += -D_DEFAULT_SOURCE
-    FUZZ_PLATFORM_CFLAGS += -D_DEFAULT_SOURCE
+    FUZZ_PLATFORM_CFLAGS += -D_DEFAULT_SOURCE $(KEEL_LFS_DEFS)
     # Linux linker hardening: RELRO + BIND_NOW + non-executable stack.
     # ld64 (macOS) rejects -z flags, so gate to Linux.
     LDFLAGS += -lpthread -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack
@@ -201,6 +201,21 @@ else
       EVENT_SRC = src/event_kqueue.c
     endif
     FILE_IO_SRC = src/file_io.c
+  endif
+endif
+
+# Large-file support, build-wide on Linux: a 64-bit off_t (and the pread / sendfile / fstat that
+# take it) in every TU, so a file offset past 2 GiB reaches the kernel intact on a 32-bit build. It
+# is a no-op where off_t is already 64 bits (every 64-bit target, musl). Applied with `override`
+# below, like the embedder hooks, so it survives the debug / coverage sub-makes that set CFLAGS on
+# the command line: off_t must not differ between TUs. No public header uses off_t or struct stat
+# (file offsets and sizes are uint64_t), so a consumer's own _FILE_OFFSET_BITS does not change
+# Keel's ABI.
+ifeq ($(UNAME_S),Linux)
+  ifndef WINDOWS
+    ifndef COSMO
+      KEEL_LFS_DEFS = -D_FILE_OFFSET_BITS=64
+    endif
   endif
 endif
 
@@ -345,6 +360,9 @@ COMPRESS_MINIZ_OBJ ?=
 # is worse than losing them outright: under LTO it yields an archive of mixed
 # LTO and non-LTO objects, which is exactly the state the hook exists to avoid.
 # KEEL_EXTRA_* reaches the sub-make on its own, via MAKEFLAGS.
+# Large-file support (KEEL_LFS_DEFS, above) rides the same override, ahead of the hooks.
+override CFLAGS        += $(KEEL_LFS_DEFS)
+override VENDOR_CFLAGS += $(KEEL_LFS_DEFS)
 override CFLAGS        += $(KEEL_EXTRA_CFLAGS)
 override VENDOR_CFLAGS += $(KEEL_EXTRA_CFLAGS)
 override LDFLAGS       += $(KEEL_EXTRA_LDFLAGS)
@@ -1409,6 +1427,7 @@ clean:
 	      integrations/tls/mbedtls/tests/smoke_tls_completion integrations/tls/mbedtls/tests/smoke_tls_completion.exe \
 	      integrations/tls/mbedtls/tests/smoke_tls_completion_e2e integrations/tls/mbedtls/tests/smoke_tls_completion_e2e.exe
 	rm -f $(WIN_TEST_BIN) tests/test_*.exe tests/net_compat_posix.o tests/net_compat_win.o
+	rm -f $(FUZZ_REPLAY_BIN) fuzz/replay_*.d
 	# Nested protocol-test artifacts (§9): $(TEST_BIN) already covers the extensionless
 	# binaries; these globs sweep ONLY the Windows .exe, dep files, and macOS .dSYM bundles
 	# (never .c/.h; a `test_*` glob would delete the sources too).
@@ -1471,7 +1490,7 @@ endif
 # usleep, strnlen) on glibc.
 SMOKE_SAN_DEFS =
 ifeq ($(UNAME_S),Linux)
-  SMOKE_SAN_DEFS = -D_DEFAULT_SOURCE
+  SMOKE_SAN_DEFS = -D_DEFAULT_SOURCE $(KEEL_LFS_DEFS)
 endif
 DEBUG_LDFLAGS = -fsanitize=address,undefined
 
@@ -2142,6 +2161,19 @@ decompress-miniz-test: $(KEEL_LIB)
 
 fuzz: fuzz/fuzz_parser fuzz/fuzz_multipart fuzz/fuzz_websocket fuzz/fuzz_response_parser fuzz/fuzz_dns \
       fuzz/fuzz_proxy fuzz/fuzz_url
+
+# Corpus replay without libFuzzer: each harness linked with fuzz/replay_main.c against the plain
+# libkeel.a and run once over its checked-in corpus. Any compiler, any word size; the memory check
+# comes from the flags the library and harness are built with, e.g. the 32-bit CI job's
+#   make fuzz-replay KEEL_EXTRA_CFLAGS="-m32 -fsanitize=address,undefined ..." KEEL_EXTRA_LDFLAGS=...
+FUZZ_REPLAY_TARGETS = parser multipart websocket response_parser dns proxy url
+FUZZ_REPLAY_BIN = $(FUZZ_REPLAY_TARGETS:%=fuzz/replay_%$(EXE))
+fuzz/replay_%$(EXE): fuzz/fuzz_%.c fuzz/replay_main.c $(KEEL_LIB)
+	$(CC) $(CFLAGS) -o $@ $< fuzz/replay_main.c $(LD_SEP) $(LD_KEEL) $(LDFLAGS)
+fuzz-replay: $(FUZZ_REPLAY_BIN)
+	@for t in $(FUZZ_REPLAY_TARGETS); do \
+	  printf '%s: ' "$$t"; ./fuzz/replay_$$t$(EXE) fuzz/corpus_$$t/* || exit 1; \
+	done
 
 # API documentation (requires Doxygen)
 docs:
@@ -2815,7 +2847,7 @@ uefi-dgram-gate:
 	echo "== uefi-dgram-gate OK ($$got/$$want arch(es): datagram [tcp4+udp4+event_efi] + TCP-only [tcp4+event_efi]) =="
 
 .PHONY: check-backend-isolation check-state-dispatch check-state-dispatch-selftest check-tla check-tla-sync check-tla-sync-selftest FORCE version-sync check-version-drift release check-release-artifacts check-release-artifacts-strict check-workflows rc-validate check-install check-installed-consumer check-public-headers check-public-coverage check-allocator-boundaries check-sockaddr-neutral check-tier1-boundary check-pipe-seam check-no-dgram-life check-cloexec check-doc-refs check-test-layout check-no-kludp check-no-httplegacy check-substrate-purity check-protocol-no-integration check-integration-seam check-protocol-home check-old-layout check-no-milestones check-no-em-dash check-no-eventloop-fd check-no-fsnode-in-protocols check-site freestanding-headers freestanding-lib freestanding-lib-dgram freestanding-dgram freestanding-dgram-link freestanding-lib-dns freestanding-dns freestanding-dns-link freestanding-dns-harness uefi-dgram-gate freestanding-lib-selfcontained freestanding-lib-server freestanding-lib-server-selfcontained freestanding-lib-dns-selfcontained freestanding-lib-dgram-selfcontained freestanding-link freestanding-harness
-.PHONY: all test clean examples debug debug-test analyze cppcheck fuzz docs smoke \
+.PHONY: all test clean examples debug debug-test analyze cppcheck fuzz fuzz-replay docs smoke \
         smoke-tcp smoke-dns install uninstall coverage bench bench-build \
         smoke-completion-inject smoke-completion-inject-asan
 

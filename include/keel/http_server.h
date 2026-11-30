@@ -333,14 +333,14 @@ typedef struct KlHttpServer {
      * KL_UNIX_NODE_STORAGE; a static_assert in http_server_plat_posix.c verifies this storage is
      * large enough, and one in unix_socket_node_posix.c bounds the state.
      *
-     * The alignment members give the storage suitable alignment for any member the module
-     * places in it. They spell out the widest scalars rather than using max_align_t, which
-     * MSVC does not define in C mode: a public header must compile for every consumer, not
-     * just the ones that build the library. This is ABI-neutral, because the max_align_t
-     * that gcc and clang ship is itself defined in terms of long long and long double. The
-     * union carries a tag solely so a _Static_assert in http_server_core.c can name its
-     * type and hold it to max_align_t's alignment wherever max_align_t exists; the tag adds
-     * no member and changes no layout.
+     * The alignment members give the storage the alignment the module's state needs (that of
+     * a 64-bit integer or a pointer, KL_UNIX_NODE_STORAGE_ALIGN, asserted where both are in
+     * scope); long double keeps the alignment this union has always had (16 on x86-64), so
+     * KlHttpServer's layout does not move. They spell out scalars rather than max_align_t,
+     * which MSVC does not define in C mode (a public header must compile for every consumer),
+     * and which is wider than any of them on some ABIs (16 on i386 glibc, where these are 4).
+     * The union carries a tag solely so a _Static_assert in http_server_core.c can name its
+     * type and pin that alignment; the tag adds no member and changes no layout.
      * Adding this is a pre-3.0 source/ABI revision; see docs/archive/designs/unix_socket_cleanup_security_design.md. */
     union KlHttpServerUnixNode {
         unsigned char opaque[192];

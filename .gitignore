@@ -91,6 +91,8 @@ fuzz/fuzz_dns
 fuzz/fuzz_proxy
 fuzz/fuzz_url
 fuzz/fuzz_decompress
+fuzz/replay_*
+!fuzz/replay_main.c
 fuzz/crash-*
 fuzz/oom-*
 fuzz/timeout-*
