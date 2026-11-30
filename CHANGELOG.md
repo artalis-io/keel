@@ -236,6 +236,23 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
     wait and the one raised is consumed. The disposition is never changed. A close on another
     thread is not covered.
   - The `kl_http_server_free` and `kl_event_ctx_free` docs now state the guarantee.
+- **A request pointer kept past its request no longer hands one connection slot to two clients.**
+  `kl_http_request_await_body` and `kl_http_request_send_response` wrote the connection state without
+  checking it, and a released slot kept its request's connection pointer. Both calls are documented
+  as harmless outside their handler and may run later (from a timer, say), so a kept pointer could
+  move a released, free slot out of CLOSED. On readiness loops (both calls) and completion loops
+  (`await_body`) the sweep then released the slot a second time: the free list closed into a cycle,
+  `active_connections` went negative (which on UEFI also inflated the accept gate) and the next two
+  clients were given the same slot. On a completion loop a stale `send_response` left the free slot
+  SENDING instead: the sweep cancelled its invalid descriptor on every tick and a graceful drain
+  counted it as active until `drain_timeout_ms`. A released request now names no connection
+  (`kl_http_request_conn` returns NULL, so the request API refuses it and the peer accessors fail),
+  and both state writers act only while the connection is handling a request (its handler, body,
+  answer or suspension), not while it is closing, draining after its final answer, upgraded, or
+  waiting for a head. `include/keel/http_request.h` now states when a request pointer stops being
+  valid. A pointer kept until its slot serves a later request still names that request, which Keel
+  cannot detect: do not keep a request pointer past its request.
+
 - **A slow reader now gets the whole tail of a finished HTTP/2 session on a completion loop.** On
   io_uring, IOCP and pollcomp a session can be done while up to about 1 MiB of its last output
   (plus the send in flight) is still on the connection's output queue. The lingering half-close's

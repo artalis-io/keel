@@ -1150,6 +1150,36 @@ void kl_http_conn_request_write(KlHttpConn *c) {
                        (KlEventMask)(KL_EVENT_READ | KL_EVENT_WRITE), &c->stream);
 }
 
+/* The connection a request-API state writer may act on: the request's own, while that connection is
+ * still handling a request. A released request names no connection (kl_http_conn_release clears it,
+ * and a kept-alive connection clears its request before reading the next head). Otherwise only the
+ * states a request is handled in: its handler or a resume (PROCESSING), its body (READING_BODY), its
+ * answer (SENDING, which a complete nested in a resume leaves before the resume asks for the body),
+ * a suspension (SUSPENDED, resolved by its op). Every other state either precedes or follows request
+ * handling: a connection being closed or already released (CLOSED), draining after its final answer
+ * (DRAINING), upgraded (WEBSOCKET, HTTP2), or waiting for a head (the rest). A state written there
+ * would move a released slot out of CLOSED, and the sweep would release it a second time. */
+static KlHttpConn *request_handling_conn(const KlHttpRequest *req) {
+    KlHttpConn *c = req ? kl_http_request_conn(req) : NULL;
+    if (!c) return NULL;
+    switch (c->state) {
+    case KL_HTTP_CONN_PROCESSING:
+    case KL_HTTP_CONN_READING_BODY:
+    case KL_HTTP_CONN_SENDING:
+    case KL_HTTP_CONN_SUSPENDED:
+        return c;
+    case KL_HTTP_CONN_PROXY_HEADER:
+    case KL_HTTP_CONN_TLS_HANDSHAKE:
+    case KL_HTTP_CONN_READING:
+    case KL_HTTP_CONN_WEBSOCKET:
+    case KL_HTTP_CONN_HTTP2:
+    case KL_HTTP_CONN_DRAINING:
+    case KL_HTTP_CONN_CLOSED:
+        return NULL;
+    }
+    return NULL;
+}
+
 /* Streaming-async yield: the public signal a streaming handler uses to park for more body. The
  * streaming dispatch (conn_invoke_streaming_handler) reads the connection state on return: READING_BODY
  * means "handler parked, keep feeding the body reader and re-enter it"; anything else means "handler
@@ -1157,7 +1187,7 @@ void kl_http_conn_request_write(KlHttpConn *c) {
  * (now-opaque) KlHttpConn no longer permits. No event-axis work here: it only selects the state the
  * dispatch inspects; the actual reads are driven by the existing READING_BODY machinery. */
 void kl_http_request_await_body(const KlHttpRequest *req) {
-    KlHttpConn *c = req ? kl_http_request_conn(req) : NULL;
+    KlHttpConn *c = request_handling_conn(req);
     if (!c) return;
     c->state = KL_HTTP_CONN_READING_BODY;
 }
@@ -1170,9 +1200,10 @@ void kl_http_request_await_body(const KlHttpRequest *req) {
  * write machinery flushes the response (partial/would-block-safe via the WRITE re-arm). It does NOT flush
  * synchronously (unlike kl_http_response_send); it only selects the state the dispatch inspects. This is
  * the public replacement for the direct conn->state = SENDING write the (now-opaque) KlHttpConn no longer
- * permits. Outside a streaming-async handler it has no useful effect. */
+ * permits. Outside a streaming-async handler it has no useful effect, and on a connection that is not
+ * handling a request (request_handling_conn) it does nothing. */
 void kl_http_request_send_response(const KlHttpRequest *req) {
-    KlHttpConn *c = req ? kl_http_request_conn(req) : NULL;
+    KlHttpConn *c = request_handling_conn(req);
     if (!c) return;
     c->state = KL_HTTP_CONN_SENDING;
 }

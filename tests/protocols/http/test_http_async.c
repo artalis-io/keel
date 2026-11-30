@@ -2692,4 +2692,251 @@ UTEST(async_identity, e2e_a_job_outliving_a_deadline_resume_cannot_resume_the_ne
     EXPECT_EQ(tp_job_conn_null, 1);
 }
 
+/* ── A request pointer kept past the end of its request ──────────────────────────────────────────
+ * The request API documents its state writers as harmless outside their context, and a timer may
+ * call them later. A pointer kept past its request used to act on whatever the slot held then: on a
+ * released slot it moved a free connection out of CLOSED, the sweep released it a second time, the
+ * free list closed into a cycle and one slot was handed to two clients (readiness both writers,
+ * completion await_body). On a completion loop a stale send_response left a free slot SENDING: the
+ * sweep re-cancelled its invalid fd on every tick and a graceful drain counted it as active until
+ * the drain deadline. The stale calls run on the loop thread through the stats probe's hook. */
+static KlHttpServer st_srv;
+static KlTestStatsProbe st_probe;
+static KlPlatThread st_tid;
+static KlHttpRequest *g_st_req;          /* the request pointer the handler kept */
+static KlHttpConn *g_st_conn;            /* its slot, white-box */
+static int g_st_action;                  /* what the probe's loop hook does next */
+static int g_st_writer;                  /* which writer the stale call uses */
+static int g_st_state_after;             /* the slot's state right after the stale call */
+static int g_st_conn_after;              /* kl_http_request_conn(stale) was non-NULL */
+static int g_st_free_len, g_st_cyclic, g_st_active, g_st_occupied, g_st_slot_state;
+
+enum { ST_NONE, ST_STALE, ST_CHECK };
+enum { ST_SEND_RESPONSE, ST_AWAIT_BODY };
+
+static void st_thread(void *arg) {
+    (void)arg;
+    kl_http_server_run(&st_srv);
+}
+static void st_handle_keep(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)ud;
+    g_st_req = req;
+    g_st_conn = kl_http_request_conn(req);
+    kl_http_response_json(res, 200, "{\"st\":1}", 8);
+}
+static void st_on_loop(KlHttpServer *srv, void *ud) {
+    (void)ud;
+    if (g_st_action == ST_STALE) {
+        if (g_st_writer == ST_SEND_RESPONSE) kl_http_request_send_response(g_st_req);
+        else if (g_st_writer == ST_AWAIT_BODY) kl_http_request_await_body(g_st_req);
+        g_st_state_after = (int)g_st_conn->state;
+        g_st_conn_after = kl_http_request_conn(g_st_req) != NULL;
+    } else if (g_st_action == ST_CHECK) {
+        KlHttpConnPool *p = &srv->pool;
+        int n = 0;
+        const KlHttpConn *it = p->free_list;
+        while (it && n <= p->capacity) { n++; it = it->next_free; }
+        g_st_free_len = n;
+        g_st_cyclic = it != NULL;                          /* more entries than slots: a cycle */
+        g_st_active = p->active_count;
+        int occ = 0;
+        for (int i = 0; i < p->capacity; i++) occ += p->conns[i].state != KL_HTTP_CONN_CLOSED;
+        g_st_occupied = occ;
+        g_st_slot_state = (int)g_st_conn->state;
+    }
+    g_st_action = ST_NONE;
+}
+static int st_probe_do(int action) {
+    KlHttpServerStats st;
+    g_st_action = action;
+    return kl_test_stats_probe_get(&st_probe, &st);
+}
+static int st_start(int read_timeout_ms, int drain_timeout_ms) {
+    KlHttpServerConfig cfg = { .port = 0, .max_connections = 4, .read_timeout_ms = read_timeout_ms,
+                               .header_timeout_ms = -1, .drain_timeout_ms = drain_timeout_ms };
+    if (kl_http_server_init(&st_srv, &cfg) != 0) return -1;
+    kl_http_server_route(&st_srv, "GET", "/keep", st_handle_keep, NULL, NULL);
+    g_st_req = NULL; g_st_conn = NULL; g_st_action = ST_NONE;
+    g_st_state_after = g_st_conn_after = -1;
+    g_st_free_len = g_st_cyclic = g_st_active = g_st_occupied = g_st_slot_state = -1;
+    if (kl_test_stats_probe_init(&st_probe, &st_srv) != 0) return -1;
+    st_probe.on_loop = st_on_loop;
+    kl_plat_thread_create(&st_tid, st_thread, NULL);
+    for (int i = 0; i < 200 && kl_http_server_bound_port(&st_srv) == 0; i++) kl_test_sleep_ms(10);
+    return kl_http_server_bound_port(&st_srv);
+}
+static void st_stop(void) {
+    kl_http_server_stop(&st_srv);
+    kl_plat_thread_join(&st_tid);
+    kl_test_stats_probe_free(&st_probe);
+    kl_http_server_free(&st_srv);
+}
+/* One request on its own connection, answered and closed: its slot goes back to the pool. */
+static int st_one_request(int port) {
+    int fd = connect_to(port);
+    if (fd < 0) return 0;
+    const char *rq = "GET /keep HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    (void)kl_test_sockwrite(fd, rq, strlen(rq));
+    char b[512];
+    int closed = 0;
+    (void)read_for(fd, b, sizeof b, 1500, &closed);
+    kl_test_closesock(fd);
+    return strstr(b, "{\"st\":1}") != NULL && closed;
+}
+
+static void stale_free_slot_case(int *utest_result, int writer) {
+    g_st_writer = writer;
+    int port = st_start(300, 0);
+    ASSERT_GT(port, 0);
+    int answered = st_one_request(port);
+    kl_test_sleep_ms(150);                                 /* the slot is back in the pool */
+    int p1 = st_probe_do(ST_STALE);                        /* the kept pointer, after its request */
+    kl_test_sleep_ms(1500);                                /* past the read timeout: the sweep ran */
+    int p2 = st_probe_do(ST_CHECK);
+    int st_state_after = g_st_state_after, st_conn_after = g_st_conn_after;
+    int free_len = g_st_free_len, cyclic = g_st_cyclic, active = g_st_active;
+    int slot_state = g_st_slot_state;
+    /* Two clients at once, each holding its connection: each must get a slot of its own. */
+    int a = connect_to(port), b = connect_to(port);
+    const char *part = "GET /keep HTTP/1.1\r\n";            /* an unfinished head keeps them open */
+    if (a >= 0) (void)kl_test_sockwrite(a, part, strlen(part));
+    if (b >= 0) (void)kl_test_sockwrite(b, part, strlen(part));
+    kl_test_sleep_ms(100);
+    int p3 = st_probe_do(ST_CHECK);
+    int occupied = g_st_occupied, active2 = g_st_active;
+    if (a >= 0) kl_test_closesock(a);
+    if (b >= 0) kl_test_closesock(b);
+    st_stop();
+    ASSERT_TRUE(answered);
+    ASSERT_EQ(p1, 0);
+    ASSERT_EQ(p2, 0);
+    ASSERT_EQ(p3, 0);
+    EXPECT_EQ(st_state_after, (int)KL_HTTP_CONN_CLOSED);   /* was: SENDING / READING_BODY */
+    EXPECT_EQ(st_conn_after, 0);                           /* the released request names no slot */
+    EXPECT_EQ(slot_state, (int)KL_HTTP_CONN_CLOSED);
+    EXPECT_EQ(cyclic, 0);                                  /* was: released twice, a cycle */
+    EXPECT_EQ(free_len, 4);
+    EXPECT_EQ(active, 0);                                  /* was: -1 */
+    EXPECT_EQ(occupied, 2);                                /* was: both clients on one slot */
+    EXPECT_EQ(active2, 2);
+}
+
+UTEST(async, a_stale_send_response_on_a_released_slot_is_refused) {
+    stale_free_slot_case(utest_result, ST_SEND_RESPONSE);
+}
+UTEST(async, a_stale_await_body_on_a_released_slot_is_refused) {
+    stale_free_slot_case(utest_result, ST_AWAIT_BODY);
+}
+
+/* A graceful drain is not held by a released slot a stale call moved out of CLOSED (completion:
+ * no sweep releases it, so the drain counted it as active until its deadline). The read timeout is
+ * long so that on readiness, too, nothing but the drain's own accounting ends the run. */
+static void stale_drain_case(int *utest_result, int writer) {
+    g_st_writer = writer;
+    int port = st_start(10000, 3000);
+    ASSERT_GT(port, 0);
+    int answered = st_one_request(port);
+    kl_test_sleep_ms(150);
+    int p1 = st_probe_do(ST_STALE);
+    uint64_t t0 = kl_monotonic_ms();
+    kl_http_server_stop(&st_srv);
+    kl_plat_thread_join(&st_tid);
+    uint64_t took = kl_monotonic_ms() - t0;
+    kl_test_stats_probe_free(&st_probe);
+    kl_http_server_free(&st_srv);
+    ASSERT_TRUE(answered);
+    ASSERT_EQ(p1, 0);
+    EXPECT_EQ(g_st_state_after, (int)KL_HTTP_CONN_CLOSED);
+    EXPECT_LT(took, (uint64_t)1500);                       /* was: the 3000 ms drain deadline */
+}
+
+UTEST(async, a_stale_send_response_does_not_hold_a_graceful_drain) {
+    stale_drain_case(utest_result, ST_SEND_RESPONSE);
+}
+UTEST(async, a_stale_await_body_does_not_hold_a_graceful_drain) {
+    stale_drain_case(utest_result, ST_AWAIT_BODY);
+}
+
+/* After an early answer the connection drains the unread body and handles no request any more (the
+ * request is not reset until a next one, so its pointer still names the slot): a stale call must not
+ * move it back into the body phase or into sending. */
+typedef struct { KlHttpBodyReader base; KlAllocator *alloc; int done; } StEarly;
+static int st_early_on_data(KlHttpBodyReader *self, const char *d, size_t n) {
+    StEarly *r = (StEarly *)self;
+    (void)d; (void)n;
+    if (r->done || !g_st_req) return 0;
+    r->done = 1;
+    KlHttpResponse *res = kl_http_conn_response(kl_http_request_conn(g_st_req));
+    kl_http_response_status(res, 200);
+    (void)kl_http_response_body_borrow(res, "early", 5);
+    kl_http_request_send_response(g_st_req);              /* the rest of the body is never read */
+    return 0;
+}
+static void st_early_noop(KlHttpBodyReader *self) { (void)self; }
+static void st_early_destroy(KlHttpBodyReader *self) {
+    StEarly *r = (StEarly *)self;
+    kl_free(r->alloc, r, sizeof *r);
+}
+static KlHttpBodyReader *st_early_factory(KlAllocator *alloc, const KlHttpRequest *req, void *ud) {
+    (void)req; (void)ud;
+    StEarly *r = kl_malloc(alloc, sizeof *r);
+    if (!r) return NULL;
+    memset(r, 0, sizeof *r);
+    r->base.on_data = st_early_on_data;
+    r->base.on_complete = st_early_noop;
+    r->base.on_error = st_early_noop;
+    r->base.destroy = st_early_destroy;
+    r->alloc = alloc;
+    return &r->base;
+}
+static void st_early_handler(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)res; (void)ud;
+    g_st_req = req;
+    g_st_conn = kl_http_request_conn(req);
+    kl_http_request_await_body(req);
+}
+
+static void stale_draining_case(int *utest_result, int writer) {
+    g_st_writer = writer;
+    KlHttpServerConfig cfg = { .port = 0, .max_connections = 4, .read_timeout_ms = 5000,
+                               .reject_drain_timeout_ms = 1500 };
+    ASSERT_EQ(kl_http_server_init(&st_srv, &cfg), 0);
+    kl_http_server_route_streaming_async(&st_srv, "POST", "/ea", st_early_handler, NULL,
+                                         st_early_factory);
+    g_st_req = NULL; g_st_conn = NULL; g_st_action = ST_NONE; g_st_state_after = -1;
+    ASSERT_EQ(kl_test_stats_probe_init(&st_probe, &st_srv), 0);
+    st_probe.on_loop = st_on_loop;
+    kl_plat_thread_create(&st_tid, st_thread, NULL);
+    for (int i = 0; i < 200 && kl_http_server_bound_port(&st_srv) == 0; i++) kl_test_sleep_ms(10);
+    int port = kl_http_server_bound_port(&st_srv);
+    char b[1024];
+    b[0] = '\0';
+    int closed = 0, p1 = -1, state_before = -1, state_after = -1;
+    int fd = port > 0 ? connect_to(port) : -1;
+    if (fd >= 0) {
+        const char *rq = "POST /ea HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n0123456789";
+        (void)kl_test_sockwrite(fd, rq, strlen(rq));
+        (void)read_for(fd, b, sizeof b, 300, &closed);    /* the answer; the body stays unread */
+        g_st_writer = -1;                                  /* first look: no call, just the state */
+        p1 = st_probe_do(ST_STALE);
+        state_before = g_st_state_after;
+        g_st_writer = writer;
+        p1 |= st_probe_do(ST_STALE);
+        state_after = g_st_state_after;
+        kl_test_closesock(fd);
+    }
+    st_stop();
+    ASSERT_EQ(p1, 0);
+    EXPECT_TRUE(strstr(b, "early") != NULL);
+    EXPECT_EQ(state_before, (int)KL_HTTP_CONN_DRAINING);
+    EXPECT_EQ(state_after, (int)KL_HTTP_CONN_DRAINING);    /* was: SENDING / READING_BODY */
+}
+
+UTEST(async, a_stale_send_response_on_a_draining_connection_is_refused) {
+    stale_draining_case(utest_result, ST_SEND_RESPONSE);
+}
+UTEST(async, a_stale_await_body_on_a_draining_connection_is_refused) {
+    stale_draining_case(utest_result, ST_AWAIT_BODY);
+}
+
 UTEST_MAIN();

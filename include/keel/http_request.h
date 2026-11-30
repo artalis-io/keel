@@ -89,13 +89,32 @@ struct KlHttpRequest {
     KlHttpParam params[KL_HTTP_ROUTER_MAX_PARAMS]; /**< Matched route parameters. */
     int num_params;              /**< Number of matched route parameters. */
 
-    void *_server_ctx;           /**< Opaque: set to KlHttpConn* by connection layer (do not modify). */
+    void *_server_ctx;           /**< Opaque: set to KlHttpConn* by connection layer (do not modify);
+                                      NULL once its connection is released or reads its next
+                                      request (see kl_http_request_conn). */
 };
 
 /** @brief Forward declaration: full definition in http_connection.h. */
 typedef struct KlHttpConn KlHttpConn;
 
-/** @brief Typed accessor for the connection handle (preferred over raw _server_ctx). */
+/**
+ * @brief Typed accessor for the connection handle (preferred over raw _server_ctx).
+ *
+ * Lifetime of a request pointer: a server-owned KlHttpRequest is valid while its request is being
+ * handled, from the dispatch until its answer is complete (including any async suspension and the
+ * body reader's callbacks in between). A pointer kept past that point is stale:
+ *  - once the connection is released (closed and its slot returned to the pool), and once a
+ *    kept-alive connection starts reading its next request, the request names no connection:
+ *    this returns NULL, the request API refuses it (no effect) and the peer accessors fail;
+ *  - while the connection is in no request phase (draining after its final answer, upgraded to
+ *    WebSocket or HTTP/2, or closing), kl_http_request_await_body and kl_http_request_send_response
+ *    refuse it;
+ *  - once the slot is handling a LATER request (the storage is per connection slot and is reused),
+ *    the same pointer names that later request, and Keel cannot tell the two apart. Do not keep a
+ *    request pointer past its request: drop it when the response is sent or the connection's
+ *    on_cancel / body reader on_error / destroy runs.
+ * Using the pointer after kl_http_server_free is undefined.
+ */
 static inline KlHttpConn *kl_http_request_conn(const KlHttpRequest *req) {
     return (KlHttpConn *)req->_server_ctx;
 }
@@ -124,6 +143,8 @@ static inline KlHttpConn *kl_http_request_conn(const KlHttpRequest *req) {
  *    consumer is eventually timed out (slowloris/backpressure defense).
  *  - Pausing before/outside KL_HTTP_CONN_READING_BODY is a no-op-safe state set; resume only re-arms
  *    when a pause is in effect.
+ *  - A request pointer kept past its request (see kl_http_request_conn for when it stops being
+ *    valid) is refused once its connection is released or has moved on to reading its next request.
  */
 /* const: they mutate the *connection's* read state (via kl_http_request_conn), not the KlHttpRequest. */
 void kl_http_request_pause_body(const KlHttpRequest *req);
@@ -142,6 +163,11 @@ void kl_http_request_resume_body(const KlHttpRequest *req);
  * kl_http_request_pause_body / kl_http_request_resume_body, which are read-side flow control WITHIN the
  * body-reading state; this selects the body-reading state itself. Outside a streaming handler it has no
  * useful effect.
+ *
+ * Refused (no effect) when the request no longer names a connection handling a request: its
+ * connection was released, has moved on to its next request's head, is draining after its final
+ * answer, was upgraded, or is closing. See kl_http_request_conn for when a request pointer stops
+ * being valid; a pointer kept until its slot handles a later request acts on that request.
  */
 void kl_http_request_await_body(const KlHttpRequest *req);
 
@@ -160,6 +186,11 @@ void kl_http_request_await_body(const KlHttpRequest *req);
  * (which operates on a KlHttpResponse and writes bytes to the fd). The existing write machinery performs
  * the send, handling partial writes / would-block by re-arming WRITE. Outside a streaming-async handler
  * it has no useful effect.
+ *
+ * Refused (no effect) under the same conditions as kl_http_request_await_body: a request whose
+ * connection was released, has moved on to its next request's head, is draining after its final
+ * answer, was upgraded, or is closing. See kl_http_request_conn for when a request pointer stops
+ * being valid.
  */
 void kl_http_request_send_response(const KlHttpRequest *req);
 
