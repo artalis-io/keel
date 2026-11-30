@@ -197,17 +197,22 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   - An accept that beats its cancel has its descriptor closed.
   - Before cancelling, SQEs the kernel has not consumed yet become NOPs that keep their user_data.
     Their descriptors may have been closed and reused by unrelated connections since the op was
-    posted, so submitting them would send or receive on the wrong connection.
+    posted, so submitting them would send or receive on the wrong connection. Such an op retires
+    on the NOP's result, which is never read as its own: an accept that was neutered this way is
+    not taken to have accepted descriptor 0, which would have closed the process's fd 0.
   - Successful cancels skip their CQE where the kernel supports it (5.17+). A CQE the kernel
     drops after an overflow (-EBADR) leaves its op unretired, so it is kept or, for a stream
-    receive, waited for.
+    receive, waited for. After a drop every later drain fails, so the server's accept shutdown
+    never waits for a lost accept completion.
   - A fork()ed child that frees a loop it inherited retires nothing: the ring's operations and
     completions are the parent's. The paths its teardown reaches check the owner pid and leave the
     shared ring alone: watch add, mod and del, cancels, the accept shutdown (which reports that it
     cannot force, so `kl_http_server_free` skips its accept reap), the drain and the close. The
     child closes its copy of the ring and frees its own memory. This was already broken on main:
     a child's `kl_http_server_free` cancelled the parent's accept and reaped its completion, so
-    the parent's listener stalled. Posting into an inherited loop from a child is unsupported.
+    the parent's listener stalled. Posting into an inherited loop from a child is unsupported,
+    including from a callback the child's free runs (an `on_cancel` that writes, sends a datagram
+    or connects): such a post still lands in the ring the child shares with the parent.
   - Kept memory stays allocated from the context's `KlAllocator`, so an allocator torn down after
     the free defeats it. Each close that keeps memory keeps one ring descriptor plus that memory,
     with no limit across repeated closes.

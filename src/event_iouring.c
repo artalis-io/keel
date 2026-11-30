@@ -142,6 +142,7 @@ typedef struct KlIouOp {
     int            cancel_unsent;         /* aborted, but no SQE was free for its ASYNC_CANCEL:
                                            * re-posted at the next drain (iou_post_unsent_cancels) */
     int            retire_cancel;         /* loop close: an ASYNC_CANCEL for it is still to be queued */
+    int            neutered;              /* its unconsumed SQE became a NOP: its CQE's res is the NOP's */
 } KlIouOp;
 
 /* A registered readiness watch. Armed as a single-shot POLL_ADD; re-armed on each
@@ -176,6 +177,7 @@ typedef struct KlIouState {
     struct KlIouState *retained_next;      /* retained after an unestablished retirement (close) */
     pid_t              owner_pid;          /* the process that created the ring (and submits to it) */
     int                skip_cancel_cqe;    /* IORING_FEAT_CQE_SKIP: successful cancels post no CQE */
+    int                cq_dropped;         /* the kernel reported a dropped CQE (-EBADR): latched */
 #ifdef KEEL_IOURING_TEST_HOOKS
     int             test_fail_next_sqe;    /* test-only: N forced iou_sqe()==NULL (SQ-exhaustion sim) */
     size_t          test_send_cap;         /* test-only: per-SQE send length cap override (0 = none) */
@@ -548,6 +550,7 @@ static struct {
     int drop_rounds, eintr, refuse_submits;
     int retired_ops, retired_watches, normal_completions, cancel_rounds, eintr_seen, retained;
     int fds_closed;
+    int last_closed_fd;
     int no_skip;              /* successful cancels post their CQE even where the kernel can skip it */
     int cancel_res_retired;   /* ops retired on a -EALREADY / -ENOENT result: a cancel's, never an op's */
     uint64_t elapsed_ms;
@@ -555,6 +558,10 @@ static struct {
 /* Call after kl_iou_test_retire_perturb (which resets it). */
 void kl_iou_test_retire_no_skip(void) { g_iou_retire_test.no_skip = 1; }
 int kl_iou_test_retire_cancel_res(void) { return g_iou_retire_test.cancel_res_retired; }
+void kl_iou_test_retire_fds_closed(int *count, int *last_fd) {
+    *count = g_iou_retire_test.fds_closed;
+    *last_fd = g_iou_retire_test.last_closed_fd;
+}
 void kl_iou_test_retire_perturb(int drop_rounds, int eintr, int refuse_submits) {
     memset(&g_iou_retire_test, 0, sizeof(g_iou_retire_test));
     g_iou_retire_test.drop_rounds = drop_rounds;
@@ -609,19 +616,29 @@ static void iou_retire_cancel_flags(const KlIouState *st, struct io_uring_sqe *s
 /* SQEs the kernel has not consumed yet: queued after the last submit, or flushed to the ring by a
  * submit that took only part of it (there is no SQ polling thread, so nothing consumes them until the
  * next io_uring_enter). Their descriptors may have been closed, and the numbers reused by unrelated
- * sockets, since the op was posted: submitting them now would send or receive on the wrong
- * connection. Each becomes a NOP that keeps its user_data, so the op retires on the NOP's CQE without
- * touching any descriptor. */
-static void iou_retire_neuter_unsubmitted(KlIouState *st) {
+ * sockets, since the op was posted: submitting them now would send, receive or accept on the wrong
+ * socket (an accept on a reused number takes another listener's client). Each becomes a NOP that
+ * keeps its user_data, so the op completes on the NOP's CQE without touching any descriptor. The op
+ * is marked: a completion result is interpreted only as the operation that actually ran, so the
+ * NOP's 0 is never read as the op's own (an accept "completing" with descriptor 0 would hand out,
+ * and then close, the process's fd 0). The loop close neuters everything; the accept shutdown only
+ * the accepts. */
+static void iou_neuter_unconsumed(KlIouState *st, int accepts_only) {
     struct io_uring_sq *sq = &st->ring.sq;
     unsigned head = io_uring_smp_load_acquire(sq->khead);
     for (unsigned i = head; i != sq->sqe_tail; i++) {
         struct io_uring_sqe *sqe = &sq->sqes[i & *sq->kring_mask];
         __u64 ud = sqe->user_data;
+        KlIouOp *op = NULL;
+        if (ud != 0 && ud != LIBURING_UDATA_TIMEOUT)
+            for (KlIouOp *o = st->ops; o; o = o->next)
+                if ((__u64)(uintptr_t)o == ud) { op = o; break; }
+        if (accepts_only && !(op && op->type == IOU_ACCEPT)) continue;
         io_uring_prep_nop(sqe);
         sqe->flags = 0;                             /* no link, drain, fixed-file or skip flag left */
         sqe->rw_flags = 0;
         sqe->user_data = ud;
+        if (op) op->neutered = 1;
     }
 }
 
@@ -663,13 +680,16 @@ static void iou_retire_record(KlIouState *st, uint64_t ud, int res, unsigned fla
         KlIouOp *op = *link;
         if ((uint64_t)(uintptr_t)op != ud) continue;
         *link = op->next;
-        if (op->type == IOU_ACCEPT && res >= 0) {
+        /* Only an accept reads its result here; a neutered op's result is the NOP's, never a
+         * descriptor. Every other type is released whatever its result. */
+        if (op->type == IOU_ACCEPT && res >= 0 && !op->neutered) {
             close(res);                                    /* accepted after all: nobody owns it */
             IOU_RETIRE_TEST(g_iou_retire_test.fds_closed++);
+            IOU_RETIRE_TEST(g_iou_retire_test.last_closed_fd = res);
         }
         IOU_RETIRE_TEST(g_iou_retire_test.retired_ops++);
         IOU_RETIRE_TEST(if (res == -EALREADY || res == -ENOENT) g_iou_retire_test.cancel_res_retired++);
-        IOU_RETIRE_TEST(if (res >= 0) g_iou_retire_test.normal_completions++);
+        IOU_RETIRE_TEST(if (res >= 0 && !op->neutered) g_iou_retire_test.normal_completions++);
         iou_op_free(op);       /* send copy (a registered buffer stays in the block), pipes, token ref */
         return;
     }
@@ -711,7 +731,7 @@ static int iou_retire_all(KlIouState *st) {
         *link = w->next;
         kl_free(st->alloc, w, sizeof(*w));
     }
-    iou_retire_neuter_unsubmitted(st);
+    iou_neuter_unconsumed(st, 0);
     uint64_t start = iou_now_ms(), next_round = start;
     for (;;) {
         iou_retire_reap(st);                               /* includes CQEs already in the CQ */
@@ -755,7 +775,8 @@ static int iou_retire_all(KlIouState *st) {
              * for). The dropped CQE may have been an op's terminal one, so that op stays tracked:
              * kept past the bound if the backend owns its storage, and waited for without end if it
              * is a stream receive. Skipping the successful cancels' CQEs keeps the CQ far from
-             * overflow in the first place. */
+             * overflow in the first place. A drop reported to an earlier drain latched cq_dropped,
+             * so every later drain failed and nothing above waited for the lost completion. */
             struct timespec pause = { 0, (long)KL_IOU_RETIRE_SLICE_MS * 1000000L };
             nanosleep(&pause, NULL);
         }
@@ -1193,7 +1214,8 @@ static int iou_comp_cancel_dgram(struct KlEventCtx *ctx, KlCompLife *life, KlDgr
 
 /* Classify retirement (§4.3): a matching op still tracked in st->ops is PENDING (its cancelled CQE
  * has not yet drained + released); none tracked means it physically retired. io_uring never
- * quarantines: a posted op always yields a terminal CQE the drain reaps. */
+ * quarantines: absent a dropped CQE (-EBADR, a CQ overflow the kernel could not allocate for), a
+ * posted op always yields a terminal CQE the drain reaps; after a drop the op stays PENDING. */
 static KlDgramRetireResult iou_comp_retire_dgram(struct KlEventCtx *ctx, KlCompLife *life,
                                                  KlDgramOpKind kind, int *transport_err) {
     const KlIouState *st = ctx->loop._backend;
@@ -1276,6 +1298,7 @@ static int iou_complete(KlIouState *st, KlIouOp *op, int res, KlCompletionEvent 
          * but a cancel that races a successful accept still yields a real fd (res>=0). Deliver that
          * fd even though op->aborted is set, so the completion listener disposes it on its CLOSING
          * path (total accepted-fd ownership during shutdown) instead of leaking it. */
+        if (op->neutered) { ev->ok = 0; return 1; }   /* a NOP ran, not the accept: no descriptor */
         if (res < 0) {
             ev->ok = 0;
             /* Out of descriptors or kernel memory: the connection is still queued, so an accept
@@ -1497,6 +1520,11 @@ static int iou_comp_drain(struct KlEventCtx *ctx, KlCompletionEvent *out, int ma
     /* A fork()ed child: submitting or reaping here would take the parent's completions. A loop error
      * ends whatever teardown loop or run is draining. */
     if (iou_forked_copy(st)) return -1;
+    /* A dropped CQE (-EBADR) means some op will never complete: every later drain fails too, whether
+     * or not the kernel reports the drop again, so no caller waits on a completion that cannot come
+     * (the server's accept quiesce loops until its listener detaches). The close then retires what
+     * it can and keeps the rest. */
+    if (st->cq_dropped) return -1;
     iou_post_unsent_cancels(st);
 
     struct __kernel_timespec ts, *tsp = NULL;
@@ -1522,6 +1550,7 @@ static int iou_comp_drain(struct KlEventCtx *ctx, KlCompletionEvent *out, int ma
      * failure: reap below, and the unsubmitted SQEs go in on the next drain. The kernel returned at
      * once without waiting, so when there is nothing to reap the drain waits for one completion (or
      * the timeout) below instead of returning straight to a run loop that would call it again. */
+    if (r == -EBADR) { st->cq_dropped = 1; return -1; }
     if (r < 0 && r != -ETIME && r != -EINTR && r != -EBUSY && r != -EAGAIN)
         return -1;
     int waited = 0;
@@ -1624,6 +1653,9 @@ static int iou_shutdown_accepts(struct KlEventCtx *ctx) {
     /* A fork()ed child: the accepts are the parent's. -1 ("cannot force") makes the server skip its
      * accept reap; the close then drops only the child's copies. */
     if (iou_forked_copy(st)) return -1;
+    /* Before anything is flushed: an accept still queued would run against the listen descriptor the
+     * server has already closed, whose number another listener may have taken. */
+    iou_neuter_unconsumed(st, 1);
     for (KlIouOp *o = st->ops; o; o = o->next) {
         if (o->type != IOU_ACCEPT) continue;
         o->aborted = 1;

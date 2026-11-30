@@ -39,6 +39,7 @@
 #include <unistd.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 
@@ -49,6 +50,8 @@ void kl_iou_test_retire_stats(int *retired_ops, int *retired_watches, int *norma
                               uint64_t *elapsed_ms);
 void kl_iou_test_retire_no_skip(void);
 int kl_iou_test_retire_cancel_res(void);
+void kl_iou_test_retire_fds_closed(int *count, int *last_fd);
+void kl_iou_test_submit_skip_next(struct KlEventCtx *ctx, int rc);
 
 #define POISON 0xA5
 #define RETIRE_BOUND_MS 1000u          /* KL_IOU_RETIRE_BOUND_MS */
@@ -580,6 +583,161 @@ UTEST(iouring_retire, forked_child_accept_teardown_leaves_parent_accept) {
     kl_sockdef_close(cli);
     kl_sockdef_close(lis);
     if (accepted) kl_event_ctx_free(&ctx);           /* else the child took its completions */
+    graves_release();
+}
+
+/* An accept still queued (never submitted) at the close becomes a NOP whose result is 0. That result
+ * is not a descriptor: the close must not "dispose" of fd 0. */
+UTEST(iouring_retire, neutered_accept_does_not_close_fd_0) {
+    int saved0 = dup(0);
+    ASSERT_TRUE(saved0 >= 0);
+    int pfd[2];
+    ASSERT_EQ(pipe(pfd), 0);
+    ASSERT_EQ(dup2(pfd[0], 0), 0);
+    struct stat want;
+    ASSERT_EQ(fstat(0, &want), 0);
+    KlEventCtx ctx;
+    ASSERT_EQ(kl_event_ctx_init(&ctx, &g_grave), 0);
+    int completion = (kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    KlSocketHandle lis = KL_INVALID_SOCKET;
+    if (completion) {
+        KlCompletionEvent evs[16];
+        (void)kl_comp_drain(&ctx, evs, 16, 0);       /* anything init queued is submitted */
+        lis = kl_sockdef_socket(AF_INET, SOCK_STREAM, 0);
+        uint8_t lo[4] = { 127, 0, 0, 1 };
+        KlSockAddr addr; kl_sockaddr_from_ipv4(&addr, lo, 0);
+        EXPECT_EQ(kl_sockdef_bind(lis, &addr), 0);
+        EXPECT_EQ(kl_sockdef_listen(lis, 8), 0);
+        EXPECT_TRUE(kl_comp_prime_accepts_raw(&ctx, lis) >= 0);
+        EXPECT_EQ(kl_comp_post_accept_raw(&ctx), 0);  /* queued, not submitted */
+        kl_iou_test_retire_perturb(0, 0, 0);
+    }
+    kl_event_ctx_free(&ctx);
+    struct stat got;
+    int open0 = fstat(0, &got) == 0;
+    int same = open0 && got.st_ino == want.st_ino && got.st_dev == want.st_dev;
+    int ops = 0, watches, normal = -1, rounds, eintr, retained; uint64_t el;
+    if (completion) kl_iou_test_retire_stats(&ops, &watches, &normal, &rounds, &eintr, &retained, &el);
+    dup2(saved0, 0);
+    close(saved0);
+    close(pfd[0]);
+    close(pfd[1]);
+    if (kl_handle_valid(lis)) kl_sockdef_close(lis);
+    graves_release();
+    EXPECT_TRUE(open0);                              /* fd 0 survived the close */
+    EXPECT_TRUE(same);                               /* and is still the same file */
+    if (completion) { EXPECT_EQ(ops, 1); EXPECT_EQ(normal, 0); }
+}
+
+/* The other half of the same rule: an accept that really ran and took a connection during
+ * retirement hands back a real descriptor, which nobody owns. The close closes it, exactly once. */
+UTEST(iouring_retire, accept_completed_during_retirement_is_closed_once) {
+    KlEventCtx ctx;
+    ASSERT_EQ(kl_event_ctx_init(&ctx, &g_grave), 0);
+    if (!(kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
+    KlSocketHandle lis = kl_sockdef_socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_TRUE(kl_handle_valid(lis));
+    uint8_t lo[4] = { 127, 0, 0, 1 };
+    KlSockAddr addr; kl_sockaddr_from_ipv4(&addr, lo, 0);
+    KlSockAddr bound;
+    ASSERT_EQ(kl_sockdef_bind(lis, &addr), 0);
+    ASSERT_EQ(kl_sockdef_listen(lis, 8), 0);
+    ASSERT_EQ(kl_sockdef_get_local_addr(lis, &bound), 0);
+    ASSERT_TRUE(kl_comp_prime_accepts_raw(&ctx, lis) >= 0);
+    ASSERT_EQ(kl_comp_post_accept_raw(&ctx), 0);
+    KlCompletionEvent evs[16];
+    ASSERT_TRUE(kl_comp_drain(&ctx, evs, 16, 0) >= 0);       /* the accept is in the kernel */
+    KlSocketHandle cli = kl_sockdef_socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_EQ(kl_sockdef_connect(cli, &bound), 0);
+    usleep(30 * 1000);                               /* it completes into the CQ, unreaped */
+    kl_iou_test_retire_perturb(0, 0, 0);
+    kl_event_ctx_free(&ctx);
+    int closed = 0, last_fd = -1;
+    kl_iou_test_retire_fds_closed(&closed, &last_fd);
+    EXPECT_EQ(closed, 1);                            /* the accepted descriptor, closed once */
+    EXPECT_TRUE(last_fd > 0);
+    EXPECT_TRUE(last_fd > 0 && fcntl(last_fd, F_GETFD) == -1 && errno == EBADF);   /* not leaked */
+    /* The peer sees the server side go away. */
+    char b;
+    struct timeval tv = { 1, 0 };
+    setsockopt((int)cli, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    EXPECT_EQ(recv((int)cli, &b, 1, 0), (ssize_t)0);
+    kl_sockdef_close(cli);
+    kl_sockdef_close(lis);
+    graves_release();
+}
+
+/* The server closes its listen descriptor before the accept shutdown flushes the SQ. An accept still
+ * queued at that point must not run against the number, which another listener may have taken: it
+ * would take that listener's client. It completes as a failed accept, and the other listener keeps
+ * its client. */
+UTEST(iouring_retire, queued_accept_never_runs_on_a_reused_listen_descriptor) {
+    KlEventCtx ctx;
+    ASSERT_EQ(kl_event_ctx_init(&ctx, &g_grave), 0);
+    if (!(kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
+    KlCompletionEvent evs[16];
+    (void)kl_comp_drain(&ctx, evs, 16, 0);
+    uint8_t lo[4] = { 127, 0, 0, 1 };
+    KlSockAddr addr; kl_sockaddr_from_ipv4(&addr, lo, 0);
+    KlSocketHandle a = kl_sockdef_socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_EQ(kl_sockdef_bind(a, &addr), 0);
+    ASSERT_EQ(kl_sockdef_listen(a, 8), 0);
+    ASSERT_TRUE(kl_comp_prime_accepts_raw(&ctx, a) >= 0);
+    ASSERT_EQ(kl_comp_post_accept_raw(&ctx), 0);       /* queued, not submitted */
+    kl_sockdef_close(a);                               /* as kl_http_server_free does first */
+    KlSocketHandle b = kl_sockdef_socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_EQ(kl_sockdef_bind(b, &addr), 0);
+    ASSERT_EQ(kl_sockdef_listen(b, 8), 0);
+    KlSockAddr bbound;
+    ASSERT_EQ(kl_sockdef_get_local_addr(b, &bbound), 0);
+    int reused = ((int)b == (int)a);
+    if (!reused) {                                     /* force the reuse the test is about */
+        ASSERT_EQ(dup2((int)b, (int)a), (int)a);
+        kl_sockdef_close(b);
+        b = a;
+    }
+    KlSocketHandle cli = kl_sockdef_socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_EQ(kl_sockdef_connect(cli, &bbound), 0);    /* a client of the other listener */
+    EXPECT_EQ(kl_comp_shutdown_accepts_raw(&ctx), 0);
+    int seen = 0, ok = -1;
+    for (int i = 0; i < 20 && !seen; i++) {
+        int n = kl_comp_drain(&ctx, evs, 16, 20);
+        if (n < 0) break;
+        for (int k = 0; k < n; k++)
+            if (evs[k].kind == KL_COMP_ACCEPT) {
+                seen = 1; ok = evs[k].ok;
+                if (evs[k].ok && (int)evs[k].accepted_fd >= 0) close((int)evs[k].accepted_fd);
+            }
+    }
+    EXPECT_EQ(seen, 1);                                /* the accept completed (so the listener retires) */
+    EXPECT_EQ(ok, 0);                                  /* as a failure: it never ran */
+    fcntl((int)b, F_SETFL, fcntl((int)b, F_GETFL) | O_NONBLOCK);
+    usleep(20 * 1000);
+    int mine = accept((int)b, NULL, NULL);
+    EXPECT_TRUE(mine >= 0);                            /* the other listener still has its client */
+    if (mine >= 0) close(mine);
+    kl_sockdef_close(cli);
+    kl_sockdef_close(b);
+    kl_event_ctx_free(&ctx);
+    graves_release();
+}
+
+/* A dropped CQE (-EBADR) means some posted op will never complete. Every later drain fails, whether
+ * or not the kernel reports the drop again, so a teardown loop waiting for that op (the server's accept
+ * quiesce) ends instead of waiting forever; the close then retires the rest. */
+UTEST(iouring_retire, dropped_cqe_fails_every_later_drain) {
+    KlEventCtx ctx;
+    ASSERT_EQ(kl_event_ctx_init(&ctx, &g_grave), 0);
+    if (!(kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
+    KlCompletionEvent evs[16];
+    EXPECT_TRUE(kl_comp_drain(&ctx, evs, 16, 0) >= 0);
+    kl_iou_test_submit_skip_next(&ctx, -EBADR);
+    EXPECT_EQ(kl_comp_drain(&ctx, evs, 16, 0), -1);
+    EXPECT_EQ(kl_comp_drain(&ctx, evs, 16, 0), -1);   /* latched: the kernel need not repeat it */
+    EXPECT_EQ(kl_comp_drain(&ctx, evs, 16, 10), -1);
+    kl_iou_test_retire_perturb(0, 0, 0);
+    uint64_t ms = timed_ctx_free(&ctx);
+    EXPECT_TRUE(ms < RETIRE_BOUND_MS);
     graves_release();
 }
 

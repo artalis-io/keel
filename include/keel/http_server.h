@@ -673,14 +673,18 @@ int  kl_http_server_draining(const KlHttpServer *s);
  * freed after this point. The call waits for every posted receive, however long that takes. A socket
  * receive always honours its cancel, so this wait ends unless the kernel fails to cancel it, the ring
  * can no longer be entered, or the kernel drops the receive's completion after a completion-queue
- * overflow it could not allocate for (reported as -EBADR).
+ * overflow it could not allocate for (reported as -EBADR). After such a drop every later drain of
+ * the loop fails, so the accept shutdown in this call never waits for a lost accept completion.
  *
  * A child created with fork() (no exec) that frees a server it inherited does none of this: the ring
- * and its operations belong to the parent, which keeps them running. In the child, the free neither
- * queues, submits, cancels nor reaps anything on that ring. The accept shutdown reports that it
- * cannot force the accepts, so the accept reap is skipped. The free then unmaps and closes the
- * child's copy of the ring and frees the child's own memory, without waiting for any operation.
- * Posting new operations into an inherited loop from a child is unsupported.
+ * and its operations belong to the parent, which keeps them running. In the child, Keel's own
+ * teardown neither queues, submits, cancels nor reaps anything on that ring. The accept shutdown
+ * reports that it cannot force the accepts, so the accept reap is skipped. The free then unmaps and
+ * closes the child's copy of the ring and frees the child's own memory, without waiting for any
+ * operation. Posting new operations into an inherited loop from a child is unsupported, and that
+ * includes the callbacks this free runs: an on_cancel that writes to another connection, sends a
+ * datagram or starts a client connect queues into the ring the child shares with the parent, which
+ * can corrupt the parent.
  */
 void kl_http_server_free(KlHttpServer *s);
 
