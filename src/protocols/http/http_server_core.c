@@ -1068,13 +1068,16 @@ int kl_http_server_use_post(KlHttpServer *s, const char *method, const char *pat
 /* ── Read-side body flow control (event-axis-agnostic) ────────────────────────
  * Readiness drops/re-arms READ interest (kl_event_mod); completion stops posting /
  * re-posts the recv via the completion seam. Both idempotent; loop-thread only.
- * While the connection is suspended its fd carries only the hang-up watch (async.c), which must not
- * be overwritten: only the flag changes, and kl_async_complete re-arms with it on resume. */
+ * Interest changes apply only while the body is being read. In every other state only the flag
+ * changes: a suspended fd carries only the hang-up watch (async.c; kl_async_complete re-arms with
+ * the flag on resume), a sending connection carries the WRITE interest its answer needs, and the
+ * transition into READING_BODY applies a pause set before it. The completion re-post gates on the
+ * same state itself. */
 void kl_http_request_pause_body(const KlHttpRequest *req) {
     KlHttpConn *c = req ? kl_http_request_conn(req) : NULL;
     if (!c || c->stream.read_paused) return;                 /* idempotent */
     c->stream.read_paused = 1;
-    if (c->state == KL_HTTP_CONN_SUSPENDED) return;          /* applied by the resume */
+    if (c->state != KL_HTTP_CONN_READING_BODY) return;       /* applied when the body is read */
     if (!(kl_event_caps(&c->stream.ctx->loop) & KL_EVENT_CAP_COMPLETION))
         (void)kl_event_mod(&c->stream.ctx->loop, c->stream.fd, 0, &c->stream);   /* readiness: stop READ now */
     /* completion: comp_start_body_read skips the next recv; the in-flight recv may
@@ -1087,7 +1090,7 @@ void kl_http_request_resume_body(const KlHttpRequest *req) {
     c->stream.read_paused = 0;
     if (kl_event_caps(&c->stream.ctx->loop) & KL_EVENT_CAP_COMPLETION)
         kl_http_comp_post_read(c);                    /* completion: re-post the body recv */
-    else if (c->state != KL_HTTP_CONN_SUSPENDED)      /* suspended: applied by the resume */
+    else if (c->state == KL_HTTP_CONN_READING_BODY)   /* elsewhere: applied when the body is read */
         (void)kl_event_mod(&c->stream.ctx->loop, c->stream.fd, KL_EVENT_READ, &c->stream);   /* readiness: re-arm READ */
 }
 

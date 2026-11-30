@@ -174,7 +174,8 @@ static int h2c_hop_by_hop(const char *name, size_t len);
 
 /* The response's header fields as HTTP/2 sends them: connection-specific fields are malformed in
  * HTTP/2 (RFC 9113 8.2.2), the same list the h2c upgrade strips from the request. Splits hdr_buf in
- * place. Returns the field count. */
+ * place (NULs over each field's first ':' and its CR); h2_response_fields_restore puts it back once
+ * the session has copied the fields. Returns the field count. */
 static int h2_response_fields(KlHttpResponse *res, const char **filt_names, const char **filt_values) {
     const char *names[H2_MAX_RESP_HEADERS];
     const char *values[H2_MAX_RESP_HEADERS];
@@ -188,6 +189,17 @@ static int h2_response_fields(KlHttpResponse *res, const char **filt_names, cons
         filt_count++;
     }
     return filt_count;
+}
+
+/* Undo h2_response_fields' split. kl_http_response_header() writes every field as
+ * "name: value\r\n" from C strings it has checked for CR and LF, so every NUL in the block is one
+ * the split wrote: the one before an LF was the CR, any other was the ':'. A submit borrows the
+ * fields for the call only, so the block is whole again for whatever follows it (the buffered
+ * answer a handler gives after a refused begin_stream). */
+static void h2_response_fields_restore(KlHttpResponse *res) {
+    for (size_t i = 0; i < res->hdr_len; i++)
+        if (res->hdr_buf[i] == '\0')
+            res->hdr_buf[i] = (i + 1 < res->hdr_len && res->hdr_buf[i + 1] == '\n') ? '\r' : ':';
 }
 
 static int h2_submit_response(KlHttp2ServerConn *h2c, KlHttp2ServerStream *stream) {
@@ -242,6 +254,7 @@ static int h2_submit_response(KlHttp2ServerConn *h2c, KlHttp2ServerStream *strea
                                             res->status, filt_names,
                                             filt_values, filt_count,
                                             body, body_len);
+    h2_response_fields_restore(res);
 
     if (file_buf)
         kl_free(h2c->alloc, file_buf, (size_t)res->file_size);
@@ -331,6 +344,7 @@ static int h2_sink_begin(void *ctx) {
         rc = h2c->session->submit_stream_response(h2c->session, s->stream_id, s->res.status,
                                                   names, values, n);
     }
+    h2_response_fields_restore(&s->res);   /* a refused begin leaves the headers for a fallback */
     if (rc != 0) return -1;
     s->response_submitted = 1;
     s->streaming = 1;
@@ -1139,11 +1153,21 @@ int kl_http2_server_upgrade_from_h1(KlHttpConn *c, KlHttpRouter *router,
     if (rc == 0 && h2_stream_find(h2c, 1))      /* not already answered by middleware */
         rc = h2_cb_on_stream_end(h2c, 1);
     h2c->upgrading = 0;
-    if (rc < 0) return KL_HTTP_CONN_CLOSED;     /* c->h2 is freed by the connection's cleanup */
+    /* Every close below is this event's, as in kl_http2_server_feed: the streams end here, so their
+     * producers hear of it now rather than when a completion close's queued output drains. c->h2
+     * itself is freed by the connection's cleanup. A session whose flush failed while stream 1 was
+     * answered can answer nothing more, so the leftover is not parsed: its requests would run
+     * handlers for answers that could only be the close. */
+    if (rc < 0 || h2c->failed) {
+        h2_streams_release_all(h2c);
+        return KL_HTTP_CONN_CLOSED;
+    }
 
     if (leftover && leftover_len > 0 &&
-        h2c->session->recv(h2c->session, leftover, leftover_len) < 0)
+        h2c->session->recv(h2c->session, leftover, leftover_len) < 0) {
+        h2_streams_release_all(h2c);
         return KL_HTTP_CONN_CLOSED;
+    }
 
     (void)h2_flush(h2c);
     return KL_HTTP_CONN_HTTP2;

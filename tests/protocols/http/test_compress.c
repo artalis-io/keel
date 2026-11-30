@@ -475,4 +475,51 @@ UTEST(compress, stream_null_args) {
     ASSERT_EQ(kl_http_compress_stream_end(NULL), -1);
 }
 
+/* A begun stream is the response's body: compressing a buffered body onto it is refused like every
+ * other body setter, whatever the body (empty or not), and nothing changes: no new head, no mode
+ * switch, no Content-Encoding added, and no codec made. */
+UTEST(compress, buffer_refused_on_a_begun_stream) {
+    KlAllocator a = kl_allocator_default();
+    KlHttpResponse res;
+    kl_http_response_init(&res, &a);
+    int pipefd[2];
+    ASSERT_EQ(kl_test_socketpair(pipefd), 0);
+    res.conn_fd = pipefd[1];
+
+    KlHttpResponseWriteFn w = NULL;
+    void *wc = NULL;
+    ASSERT_EQ(kl_http_response_begin_stream(&res, 200, &w, &wc), 0);
+    ASSERT_EQ(w(wc, "hello", 5), 0);
+    int mode = (int)res.body_mode;
+    size_t hdr_len = res.hdr_len;
+
+    KlCompressConfig cfg = { .ctx = NULL, .factory = mock_factory };
+    g_factory_fail = 0;
+    memset(&g_mock, 0, sizeof(g_mock));
+    int rc_empty = kl_http_response_body_compress(&res, &cfg, NULL, 0);
+    int rc_data = kl_http_response_body_compress(&res, &cfg, "some body data", 14);
+    ASSERT_EQ(rc_empty, -1);
+    ASSERT_EQ(rc_data, -1);
+    ASSERT_EQ((int)res.body_mode, mode);          /* still the stream */
+    ASSERT_EQ(res.hdr_len, hdr_len);              /* no Content-Encoding appended */
+    ASSERT_TRUE(g_mock.base.compress == NULL);    /* the factory was never called */
+
+    /* The stream still ends normally, and the wire carries one head and one chunked body. */
+    ASSERT_EQ(kl_http_response_end_stream(&res), 0);
+    kl_test_closesock(pipefd[1]);
+    char buf[1024];
+    size_t n = 0;
+    for (;;) {
+        if (kl_test_poll1(pipefd[0], 0, 200) <= 0) break;
+        long k = kl_test_sockread(pipefd[0], buf + n, sizeof(buf) - 1 - n);
+        if (k <= 0) break;
+        n += (size_t)k;
+        if (n >= sizeof(buf) - 1) break;
+    }
+    buf[n] = 0;
+    kl_test_closesock(pipefd[0]);
+    kl_http_response_free(&res);
+    ASSERT_STREQ(buf, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+}
+
 UTEST_MAIN();

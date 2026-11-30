@@ -6,6 +6,7 @@
 #include "event_caps.h"   /* kl_event_caps: the loop's drive model decides the stream writer */
 #include "http_response_internal.h"
 #include "net_compat.h"
+#include <stdint.h>
 #include <string.h>
 #include <fcntl.h>
 #include <errno.h>
@@ -1553,6 +1554,68 @@ UTEST(response, stream_abort_terminates_a_sink_stream_once) {
     ASSERT_EQ(1, g_close_calls);
     ASSERT_EQ(0, g_close_completed);
     kl_http_response_free(&res);
+}
+
+/* A file body larger than the send paths can count (size_t: 4 GiB - 1 on a 32-bit build) is
+ * refused at its head, before any byte goes out, rather than announced and sent truncated (2^32 + N
+ * bytes as "Content-Length: N"). The bound is lowered here to exercise it on a 64-bit host; HEAD
+ * keeps the file itself out of it, the head alone carries the length. */
+UTEST(response, a_file_larger_than_the_send_paths_count_is_refused_at_its_head) {
+    KlAllocator a = kl_allocator_default();
+    uint64_t saved = kl_http_response_file_max;
+    ASSERT_EQ(saved, (uint64_t)SIZE_MAX);
+    /* Every assertion that can return early runs before the bound is lowered or after it is
+     * restored, so a failure here never leaves it lowered for the rest of the binary. */
+    int over_pfd[2], fit_pfd[2];
+    ASSERT_EQ(kl_test_socketpair(over_pfd), 0);
+    if (kl_test_socketpair(fit_pfd) != 0) {
+        kl_test_closesock(over_pfd[0]); kl_test_closesock(over_pfd[1]);
+        ASSERT_TRUE(0);
+    }
+    kl_http_response_file_max = 4096;
+
+    int over_build, over_send, fit_build, fit_send;
+    size_t over_n, fit_n;
+    char over_buf[512], fit_buf[512];
+    {
+        KlHttpResponse res;
+        kl_http_response_init(&res, &a);
+        int *pfd = over_pfd;
+        res.conn_fd = pfd[1];
+        res.head_request = 1;
+        kl_http_response_file(&res, -1, 4097);
+        char cl_buf[48]; KlIoVec iov[7]; size_t total = 0;
+        over_build = kl_http_response_build_iovec(&res, iov, 7, cl_buf, sizeof cl_buf, &total);
+        over_send = kl_http_response_send(&res);
+        over_n = read_all_now(pfd[0], over_buf, sizeof over_buf);
+        kl_test_closesock(pfd[0]); kl_test_closesock(pfd[1]);
+        res.file_fd = -1;
+        kl_http_response_free(&res);
+    }
+    {
+        KlHttpResponse res;
+        kl_http_response_init(&res, &a);
+        int *pfd = fit_pfd;
+        res.conn_fd = pfd[1];
+        res.head_request = 1;
+        kl_http_response_file(&res, -1, 4096);
+        char cl_buf[48]; KlIoVec iov[7]; size_t total = 0;
+        fit_build = kl_http_response_build_iovec(&res, iov, 7, cl_buf, sizeof cl_buf, &total);
+        fit_send = kl_http_response_send(&res);
+        fit_n = read_all_now(pfd[0], fit_buf, sizeof fit_buf);
+        kl_test_closesock(pfd[0]); kl_test_closesock(pfd[1]);
+        res.file_fd = -1;
+        kl_http_response_free(&res);
+    }
+    kl_http_response_file_max = saved;
+
+    ASSERT_EQ(-1, over_build);
+    ASSERT_EQ(-1, over_send);
+    ASSERT_EQ((size_t)0, over_n);                 /* not one byte of a head */
+    ASSERT_GT(fit_build, 0);
+    ASSERT_EQ(0, fit_send);
+    ASSERT_GT(fit_n, (size_t)0);
+    ASSERT_TRUE(strstr(fit_buf, "Content-Length: 4096\r\n") != NULL);
 }
 
 UTEST_MAIN();

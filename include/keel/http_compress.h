@@ -45,6 +45,8 @@ typedef struct {
  * Creates a compression session, compresses data, sets Content-Encoding
  * and Vary: Accept-Encoding headers. If compression expands the data,
  * falls back to uncompressed (no Content-Encoding header).
+ * Refused (-1, nothing changed) on a response whose stream has begun, like the other body
+ * setters (kl_http_response_body_borrow()).
  *
  * @param res  Response to set body on.
  * @param cfg  Compression config (factory + context).

@@ -14,6 +14,7 @@
 #include <keel/http_response.h>
 #include <keel/socket.h>   /* KlIoVec */
 #include <stddef.h>
+#include <stdint.h>
 
 /* Assemble the full wire bytes of a buffered response (KL_HTTP_BODY_BUFFER/KL_HTTP_BODY_NONE)
  * into iov[0..return). `cl_buf` is caller-owned scratch (>= 48 bytes) that holds the
@@ -41,6 +42,15 @@ int kl_http_comp_owns_output(const KlHttpResponse *res);
  * not reset or released since. Every stream write, legacy or bounded, compressed or not, is refused
  * when it is 0, so nothing follows the terminating chunk. */
 int kl_http_response_stream_open(const KlHttpResponse *res);
+
+/* The largest file body (kl_http_response_file) a response sends: SIZE_MAX, since the send paths
+ * count in size_t. A larger one is refused at its head (the build and the send return -1, nothing
+ * written). Tests lower it to exercise the 32-bit bound on a 64-bit host; nothing else writes it. */
+extern uint64_t kl_http_response_file_max;
+
+/* 1 when the response's stream has begun (its head is out): its body is the stream, so every body
+ * setter, compressed or not, refuses it. */
+int kl_http_response_stream_begun(const KlHttpResponse *res);
 
 /* 1 while kl_http_response_begin_stream() would accept the response: no head sent, no stream begun
  * or ended. Wrappers that add headers first (SSE, compression) check it before touching the

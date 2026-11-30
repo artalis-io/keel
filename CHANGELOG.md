@@ -261,6 +261,35 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   and in size only by nghttp2 (upstream releases before 1.61.0 do not cap CONTINUATION frames;
   distributions such as Ubuntu 24.04, 1.59.0-1ubuntu0.4, carry the backport); it can stall only
   its own connection.
+- **Pausing or resuming a request body after an early answer stalled the answer.** On a readiness
+  loop (epoll, kqueue, poll, Windows select()), `kl_http_request_pause_body()` and
+  `kl_http_request_resume_body()` rewrote the connection's interest in every state but a suspended
+  one. Called once the handler had answered before the body ended (the documented flow: `on_data`
+  pauses, the handler answers, a timer resumes), they dropped the WRITE interest the answer needed:
+  a large answer stopped part way and was cut by the idle timeout. On a connection already draining
+  to its end, a resume turned reading back on and dropped the WRITE a pending close_notify needed.
+  Outside READING_BODY both calls now
+  only set the flag, as the header says and as a completion loop already did; the flag still belongs
+  to the request and is cleared for the next one.
+- **`kl_http_response_body_compress()` on a begun stream.** It was the one body setter that did not
+  refuse a response whose stream had begun: on HTTP/1.1 a second response head went out inside the
+  chunked body of a kept-alive connection, and on HTTP/2 the stream never ended. It now returns -1
+  and changes nothing, like the other body setters.
+- **HTTP/2: a refused `begin_stream` garbled the fallback answer's headers.** The begin split the
+  response's header block in place for the session; when the session refused the stream's HEADERS
+  (no memory, say) the response stayed uncommitted, and the buffered answer the handler gave instead
+  was sent with fields parsed from the split block (one field, `X-A: text/plain`, in place of three).
+  The block is now restored once the session has copied the fields.
+- **HTTP/2: an h2c upgrade on a failed session.** When stream 1's answer could not be flushed, the
+  upgrade still parsed the bytes that came after the request on the failed session, running handlers
+  for requests that could only be answered by the close. It now closes at once, and both that close
+  and a session error on those bytes end the connection's streams in the same event (their producers
+  hear of it then, not when a completion loop's queued output drains), as an HTTP/2 connection's
+  other input already did.
+- **32-bit builds: a file body of 4 GiB or more was announced and sent truncated.** The head's
+  Content-Length and the bytes still to send were counted in `size_t`, so a file of 2^32 + N bytes
+  went out as `Content-Length: N`. Such a response is now refused at its head: nothing is written,
+  the send fails and the connection closes.
 - **Concurrent `kl_http_server_stop` calls.** Two stops that overlapped (a SIGTERM and a stop from
   another thread, say) could both see the server not yet draining and both enter the drain, each
   writing the 64-bit drain deadline while the run loop might be reading it: a data race, and on a
