@@ -480,6 +480,23 @@ descriptor.
 
 ### Fixed
 
+- **lwIP raw: an outbound connection's handle names that connection alone.** A client socket was
+  its `tcp_pcb` pointer, and lwIP's error callback was keyed by the watcher the client registered
+  at connect. Two consequences:
+  - After the async client re-added its watcher (a pool hit, a body pause or resume), a peer reset
+    found no connection: the request waited for its deadline, and its close then called
+    `tcp_close` on the pcb lwIP had already freed. When the allocator reused the old watcher's
+    address for another client's watcher, the reset instead marked that other, live connection
+    dead: a spurious end of stream, and its pcb was never closed.
+  - lwIP hands a freed pcb's address to the next `tcp_new`, so a dead client's close, peek or send
+    acted on whichever connection came next.
+
+  A TCP socket on the raw provider is now a slot handle (index plus generation) from creation, as
+  accepted connections already were, and the error callback is keyed by that handle. A reset
+  reaches its own connection whatever watcher it records, a watcher added after the reset still
+  sees the end of stream, and a stale handle matches nothing. A listener's handle is released by
+  `listen`; the relocated listen pcb is adopted as before.
+
 - **A file body replaced by another body closes its descriptor.** `kl_http_response_file` hands the
   descriptor to the response, but a second `kl_http_response_file` on the same response overwrote
   it without closing it, so the first descriptor stayed open after the response was sent, reset
@@ -907,6 +924,7 @@ descriptor.
   already taken is cancelled as before. Server connections, the accept listener and datagrams close their
   descriptor only after the cancelled op completes, so they were not exposed; for them a cancelled
   request that was still queued now never runs instead of running once before its cancel.
+
 - **A slow reader now gets the whole tail of a finished HTTP/2 session on a completion loop.** On
   io_uring, IOCP and pollcomp a session can be done while up to about 1 MiB of its last output
   (plus the send in flight) is still on the connection's output queue. The lingering half-close's
