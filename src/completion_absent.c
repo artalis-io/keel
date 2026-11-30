@@ -43,6 +43,7 @@ int kl_comp_prime_accepts_raw(struct KlEventCtx *ctx, KlSocketHandle listen_fd) 
 }
 
 int kl_comp_shutdown_accepts_raw(struct KlEventCtx *ctx) { (void)ctx; abort(); }
+void kl_comp_teardown_begin_raw(struct KlEventCtx *ctx) { (void)ctx; }   /* nothing to establish */
 
 int kl_comp_post_recv_raw(KlStream *stream, void *buf, size_t cap) {
     (void)stream; (void)buf; (void)cap; abort();

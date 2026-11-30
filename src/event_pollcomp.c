@@ -887,6 +887,7 @@ const KlCompletionOps kl_pollcomp_completion_ops = {
     pc_comp_cancel_dgram, pc_comp_retire_dgram, pc_comp_post_connect,
     pc_shutdown_accepts,
     0,      /* send_max: no limit (a post of any size is taken) */
+    NULL,   /* teardown_begin: no shared ring, nothing queued to fence */
 };
 
 /* ── Runtime event provider ────────────────────────────────────────

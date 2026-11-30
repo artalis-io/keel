@@ -178,6 +178,8 @@ typedef struct KlIouState {
     pid_t              owner_pid;          /* the process that created the ring (and submits to it) */
     int                skip_cancel_cqe;    /* IORING_FEAT_CQE_SKIP: successful cancels post no CQE */
     int                cq_dropped;         /* the kernel reported a dropped CQE (-EBADR): latched */
+    int                forked;             /* latched: this process does not own the ring (a fork()ed
+                                            * child); every submission is refused */
 #ifdef KEEL_IOURING_TEST_HOOKS
     int             test_fail_next_sqe;    /* test-only: N forced iou_sqe()==NULL (SQ-exhaustion sim) */
     size_t          test_send_cap;         /* test-only: per-SQE send length cap override (0 = none) */
@@ -192,14 +194,39 @@ typedef struct KlIouState {
 /* A fork()ed child shares the parent's ring: the SQ and CQ memory, and the kernel's requests, which
  * read and write the PARENT's memory and which the parent reaps. A child that tears down the loop it
  * inherited must not queue SQEs into that shared array (they would overwrite slots the parent is
- * filling), submit, cancel or reap. The teardown entry points (watch add/mod/del, cancel, the accept
- * shutdown, the drain, the close) check the owner pid: getpid is a syscall, negligible next to the
- * io_uring_enter those paths make, so it stays off the per-op post paths. A child POSTING into the
- * loop it inherited is unsupported. */
-static int iou_forked_copy(const KlIouState *st) { return getpid() != st->owner_pid; }
+ * filling, and the parent would then run the child's request with a user_data in the child's heap),
+ * submit, cancel or reap. Ownership is established ONCE per teardown, by one getpid comparison, and
+ * latched in st->forked:
+ *  - at kl_event_ctx_teardown_begin (iou_teardown_begin), which a free calls before any application
+ *    callback it runs, so a post from such a callback (an on_cancel that writes) is refused;
+ *  - again at each teardown entry point (watch add/mod/del, cancel, the accept shutdown, the drain,
+ *    the close), for an embedder that frees objects without calling it first.
+ * iou_sqe then refuses with one load and no syscall; every caller already handles a NULL SQE as an
+ * ordinary failure. The per-op post paths never call getpid. */
+static int iou_forked_copy(KlIouState *st) {
+    if (!st->forked && getpid() != st->owner_pid) st->forked = 1;
+    return st->forked;
+}
+
+static void iou_neuter_unconsumed(KlIouState *st, int accepts_only);
+
+/* Teardown begins (kl_event_ctx_teardown_begin). Two guarantees from here on:
+ *  - a fork()ed child: every submission is refused (st->forked), and the shared SQ is left alone;
+ *  - the owner: no request queued before this point becomes active any more. Each one still
+ *    unconsumed becomes a NOP (iou_neuter_unconsumed), so a later flush (a watch delete finding the
+ *    SQ full, a post, the accept shutdown) cannot run it against a descriptor closed and reused since
+ *    it was queued. Its op completes as cancelled. Cancels and poll removes stay as they are:
+ *    retirement needs them and they act on a request, not a descriptor. Requests posted after this
+ *    point (a callback the teardown runs) are submitted as usual. */
+static void iou_teardown_begin(struct KlEventCtx *ctx) {
+    KlIouState *st = ctx->loop._backend;
+    if (!st || iou_forked_copy(st)) return;
+    iou_neuter_unconsumed(st, 0);
+}
 
 /* ── SQE helper: flush the SQ if it is full, then retry once. ─────────── */
 static struct io_uring_sqe *iou_sqe(KlIouState *st) {
+    if (st->forked) return NULL;           /* a fork()ed child: the ring is the parent's */
 #ifdef KEEL_IOURING_TEST_HOOKS
     /* Deterministically simulate submission-queue exhaustion for the L2 regression test:
      * return NULL as if no SQE were available, without touching the real ring. */
@@ -621,8 +648,8 @@ static void iou_retire_cancel_flags(const KlIouState *st, struct io_uring_sqe *s
  * keeps its user_data, so the op completes on the NOP's CQE without touching any descriptor. The op
  * is marked: a completion result is interpreted only as the operation that actually ran, so the
  * NOP's 0 is never read as the op's own (an accept "completing" with descriptor 0 would hand out,
- * and then close, the process's fd 0). The loop close neuters everything; the accept shutdown only
- * the accepts. */
+ * and then close, the process's fd 0): a drained neutered op completes as cancelled. Teardown begin
+ * and the loop close neuter every descriptor request; the accept shutdown only the accepts. */
 static void iou_neuter_unconsumed(KlIouState *st, int accepts_only) {
     struct io_uring_sq *sq = &st->ring.sq;
     unsigned head = io_uring_smp_load_acquire(sq->khead);
@@ -634,6 +661,11 @@ static void iou_neuter_unconsumed(KlIouState *st, int accepts_only) {
             for (KlIouOp *o = st->ops; o; o = o->next)
                 if ((__u64)(uintptr_t)o == ud) { op = o; break; }
         if (accepts_only && !(op && op->type == IOU_ACCEPT)) continue;
+        /* A cancel or a poll remove/update names a request by user_data, never a descriptor, and
+         * retirement may depend on it: it stays. */
+        if (sqe->opcode == IORING_OP_ASYNC_CANCEL || sqe->opcode == IORING_OP_POLL_REMOVE ||
+            sqe->opcode == IORING_OP_NOP)
+            continue;
         io_uring_prep_nop(sqe);
         sqe->flags = 0;                             /* no link, drain, fixed-file or skip flag left */
         sqe->rw_flags = 0;
@@ -1289,6 +1321,9 @@ static void iou_comp_cancel(struct KlEventCtx *ctx, KlSocketHandle fd) {
  * (keep it in-flight, no event). */
 static int iou_complete(KlIouState *st, KlIouOp *op, int res, KlCompletionEvent *ev) {
     memset(ev, 0, sizeof(*ev));
+    /* A neutered op's CQE is a NOP's: the operation never ran. It completes as cancelled, whatever
+     * its type would make of the NOP's 0 (a connect "connected", a splice "socket closed"). */
+    if (op->neutered) { res = -ECANCELED; op->aborted = 1; }
     switch (op->type) {
     case IOU_ACCEPT:
         st->accept_pending = 0;
@@ -1298,7 +1333,6 @@ static int iou_complete(KlIouState *st, KlIouOp *op, int res, KlCompletionEvent 
          * but a cancel that races a successful accept still yields a real fd (res>=0). Deliver that
          * fd even though op->aborted is set, so the completion listener disposes it on its CLOSING
          * path (total accepted-fd ownership during shutdown) instead of leaking it. */
-        if (op->neutered) { ev->ok = 0; return 1; }   /* a NOP ran, not the accept: no descriptor */
         if (res < 0) {
             ev->ok = 0;
             /* Out of descriptors or kernel memory: the connection is still queued, so an accept
@@ -1688,6 +1722,7 @@ static const KlCompletionOps iou_completion_ops = {
     iou_comp_cancel_dgram, iou_comp_retire_dgram, iou_comp_post_connect,
     iou_shutdown_accepts,
     KL_IOU_SEND_MAX,   /* send_max: one SQE's worth (a longer post is still taken, sent in parts) */
+    iou_teardown_begin,
 };
 
 const KlCompletionOps *kl_comp_ops_builtin(void) { return &iou_completion_ops; }

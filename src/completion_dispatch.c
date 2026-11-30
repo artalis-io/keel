@@ -47,6 +47,11 @@ int kl_comp_shutdown_accepts_raw(struct KlEventCtx *ctx) {
     return 0;
 }
 
+void kl_comp_teardown_begin_raw(struct KlEventCtx *ctx) {
+    const KlCompletionOps *ops = kl_comp_ops(&ctx->loop);
+    if (ops && ops->teardown_begin) ops->teardown_begin(ctx);
+}
+
 /* Raw transport routers (all neutral: KlEventCtx/KlStream). The HTTP-adapter wrappers
  * (kl_comp_prime_accepts / post_accept / shutdown_accepts / post_recv / post_send / post_sendfile, in
  * KlHttpServer/KlHttpConn form) live in completion_http_server.c and forward the neutral arg here; the

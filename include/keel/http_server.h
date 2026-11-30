@@ -681,10 +681,12 @@ int  kl_http_server_draining(const KlHttpServer *s);
  * teardown neither queues, submits, cancels nor reaps anything on that ring. The accept shutdown
  * reports that it cannot force the accepts, so the accept reap is skipped. The free then unmaps and
  * closes the child's copy of the ring and frees the child's own memory, without waiting for any
- * operation. Posting new operations into an inherited loop from a child is unsupported, and that
- * includes the callbacks this free runs: an on_cancel that writes to another connection, sends a
- * datagram or starts a client connect queues into the ring the child shares with the parent, which
- * can corrupt the parent.
+ * operation. This free begins teardown on the loop first (kl_event_ctx_teardown_begin), before any
+ * callback it runs, so in the child a post from such a callback (an on_cancel that writes to another
+ * connection, sends a datagram or starts a client connect) is refused as an ordinary failure and
+ * never reaches the parent's ring. Running an inherited loop from a child is unsupported. In the
+ * owning process the same call means that a request queued but not yet submitted when the free
+ * begins is never submitted: it completes as cancelled.
  */
 void kl_http_server_free(KlHttpServer *s);
 

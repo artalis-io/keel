@@ -210,9 +210,20 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
     cannot force, so `kl_http_server_free` skips its accept reap), the drain and the close. The
     child closes its copy of the ring and frees its own memory. This was already broken on main:
     a child's `kl_http_server_free` cancelled the parent's accept and reaped its completion, so
-    the parent's listener stalled. Posting into an inherited loop from a child is unsupported,
-    including from a callback the child's free runs (an `on_cancel` that writes, sends a datagram
-    or connects): such a post still lands in the ring the child shares with the parent.
+    the parent's listener stalled. Running an inherited loop from a child is unsupported.
+  - New `kl_event_ctx_teardown_begin(KlEventCtx *)` (`<keel/event_ctx.h>`): marks the start of a
+    context's teardown, before any callback it runs. `kl_http_server_free` and `kl_event_ctx_free`
+    call it first. On io_uring:
+    - In the owning process, a request queued but not yet submitted is never submitted any more:
+      it completes as cancelled. Before, a flush during teardown (a watcher delete finding the SQ
+      full, a post) could run it against a descriptor closed and reused since it was queued.
+      Cancels and poll removes are kept, and requests posted after the call are submitted.
+    - In a fork()ed child, the loop compares the process with its owner once and refuses every
+      later submission (one load in the SQE path, no syscall), so a child's `on_cancel` that
+      writes, sends a datagram or connects fails as an ordinary error. Before, such a post was
+      written into the SQ slot the child shares with the parent and could run in the parent.
+    - Other engines do nothing. Remaining gap: an embedder that frees its own objects in a child
+      without calling it first.
   - Kept memory stays allocated from the context's `KlAllocator`, so an allocator torn down after
     the free defeats it. Each close that keeps memory keeps one ring descriptor plus that memory,
     with no limit across repeated closes.

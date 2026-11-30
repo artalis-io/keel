@@ -475,6 +475,9 @@ int kl_http_server_init(KlHttpServer *s, const KlHttpServerConfig *config) {
  * precondition for a clean ExitBootServices. Hosted-only pieces (async-op cancel, the
  * self-pipe, the AF_UNIX unlink) are compiled out under KEEL_FREESTANDING. */
 void kl_http_server_free(KlHttpServer *s) {
+    /* Teardown begins on the loop first, before any callback below can post into it: a fork()ed
+     * child freeing a server it inherited has its submissions refused from here on. */
+    kl_event_ctx_teardown_begin(&s->ev);
     /* Invalidate the accept liveness token BEFORE any teardown: a slot lease released
      * while connections drain below must see accept_alive == 0 and no-op, never touching the
      * about-to-be-destroyed listener/pool. Ordered first, before the pool is freed. */

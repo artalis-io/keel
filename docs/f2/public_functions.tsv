@@ -86,6 +86,7 @@ kl_event_ctx_init_ex	event_ctx.h
 kl_event_ctx_loop	event_ctx.h
 kl_event_ctx_loop_const	event_ctx.h
 kl_event_ctx_run	event_ctx.h
+kl_event_ctx_teardown_begin	event_ctx.h
 kl_event_del	event.h
 kl_event_dispatch	event_ctx.h
 kl_event_init	event.h

@@ -28,7 +28,9 @@
 #include "../src/socket.h"
 #include "../src/completion.h"
 #include "../src/event_caps.h"
+#include "../src/completion_io.h"   /* kl_comp_cancel: an idle-sweep cancel */
 #include "net_compat.h"
+#include <keel/async.h>
 #include <pthread.h>
 #include <signal.h>
 #include <string.h>
@@ -741,6 +743,53 @@ UTEST(iouring_retire, dropped_cqe_fails_every_later_drain) {
     graves_release();
 }
 
+/* kl_event_ctx_free deletes its watchers before the close neuters the queued SQEs. With the SQ full,
+ * a delete that flushed for a slot would submit every queued SQE first, against descriptors closed
+ * (and reused) since. Here 1024 receives fill the SQ, their descriptor's number then names an
+ * unrelated socket with data waiting, and a watcher is deleted by the free: the data must stay put. */
+static void noop_watch(KlSocketHandle fd, KlEventMask m, void *ud) { (void)fd; (void)m; (void)ud; }
+UTEST(iouring_retire, full_sq_watch_delete_never_submits_stale_sqes) {
+    KlEventCtx ctx;
+    ASSERT_EQ(kl_event_ctx_init(&ctx, &g_grave), 0);
+    if (!(kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
+    int wp[2];
+    ASSERT_EQ(pipe(wp), 0);
+    ASSERT_EQ(kl_watcher_add(&ctx, (KlSocketHandle)wp[0], KL_EVENT_READ, noop_watch, NULL), 0);
+    KlCompletionEvent evs[16];
+    ASSERT_TRUE(kl_comp_drain(&ctx, evs, 16, 0) >= 0);   /* the poll is in the kernel; SQ empty */
+    KlSocketHandle end, peer, u_end, u_peer;
+    ASSERT_EQ(make_pair(&end, &peer, 0), 0);
+    ASSERT_EQ(make_pair(&u_end, &u_peer, 0), 0);
+    KlStream st; stream_init(&st, &ctx, end);
+    enum { N = 1024, CAP = 64 };                        /* exactly the SQ: no post flushes */
+    static char *bufs[N];
+    for (int i = 0; i < N; i++) {
+        bufs[i] = kl_malloc(&g_grave, CAP);
+        ASSERT_TRUE(bufs[i] != NULL);
+        memset(bufs[i], 0, CAP);
+        ASSERT_EQ(kl_comp_post_recv_raw(&st, bufs[i], CAP), 0);
+    }
+    ASSERT_EQ(dup2((int)u_end, (int)end), (int)end);    /* the number now names another socket */
+    ASSERT_EQ(send((int)u_peer, "unrelated", 9, MSG_NOSIGNAL), 9);
+    usleep(20 * 1000);
+    kl_iou_test_retire_perturb(0, 0, 0);
+    kl_event_ctx_free(&ctx);                            /* deletes the watcher, then closes */
+    int written = 0;
+    for (int i = 0; i < N; i++) {
+        if (bufs[i][0] != 0) written++;
+        kl_free(&g_grave, bufs[i], CAP);
+    }
+    char got[32];
+    fcntl((int)end, F_SETFL, fcntl((int)end, F_GETFL) | O_NONBLOCK);
+    ssize_t n = recv((int)end, got, sizeof got, 0);
+    EXPECT_EQ(written, 0);                              /* no stale receive ran */
+    EXPECT_EQ(n, (ssize_t)9);                           /* the other socket's data is still there */
+    close(wp[0]); close(wp[1]);
+    KlSocketHandle all[] = { end, peer, u_end, u_peer };
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) kl_sockdef_close(all[i]);
+    graves_release();
+}
+
 /* Ops posted but never submitted, whose descriptors were then closed and their numbers taken by
  * unrelated connections: the close must not submit them. The unrelated peer receives nothing, and
  * data waiting on the unrelated socket is not stolen into the receive buffer. */
@@ -948,6 +997,209 @@ UTEST(iouring_retire, server_free_with_fork_holder) {
     EXPECT_EQ(retained, 0);
     EXPECT_TRUE(ops > 0);
     EXPECT_TRUE(ms < RETIRE_BOUND_MS);
+}
+
+/* ── a forked child's server free: callbacks it runs cannot post into the parent's ring ── */
+
+static KlHttpServer g_srv2;
+static KlAsyncOp g_op2;
+static KlStream g_side;                 /* the child's on_cancel posts here */
+static volatile int g_in_child;
+static int g_child_post_rc = 1;
+static void on_cancel2(KlAsyncOp *op, void *ud) {
+    (void)op; (void)ud;
+    if (!g_in_child) return;            /* the parent's own free: nothing to post */
+    static char msg[] = "CHILD!";
+    KlIoVec iov = { .base = msg, .len = 6 };
+    g_child_post_rc = kl_comp_post_send_raw(&g_side, &iov, 1, 6);
+}
+static void h_suspend(KlHttpRequest *q, KlHttpResponse *r, void *u) {
+    (void)r; (void)u;
+    memset(&g_op2, 0, sizeof g_op2);
+    g_op2.on_cancel = on_cancel2;
+    (void)kl_async_suspend(&g_srv2, kl_http_request_conn(q), &g_op2, NULL);
+}
+static void *client_suspend(void *arg) {
+    int *ok = arg;
+    int port = 0;
+    for (int i = 0; i < 500 && port <= 0; i++) { port = kl_http_server_bound_port(&g_srv2); usleep(2000); }
+    int fd = port > 0 ? dial(port) : -1;
+    if (fd >= 0) {
+        const char *rq = "GET /s HTTP/1.1\r\nHost: x\r\n\r\n";
+        *ok = send(fd, rq, strlen(rq), MSG_NOSIGNAL) == (ssize_t)strlen(rq);
+        usleep(100 * 1000);             /* the handler suspends the request */
+    }
+    kl_http_server_stop(&g_srv2);
+    return (void *)(intptr_t)fd;
+}
+
+/* The parent queues a send (not submitted) after the fork; the child then frees the server, whose
+ * on_cancel posts a send of its own. Without the teardown hook that post is written into the SQ slot
+ * the child shares with the parent, over the parent's queued SQE, and the parent's next submit runs
+ * the child's request. With it, the child's post is refused, and the parent's send goes out intact
+ * to its own peer. */
+UTEST(iouring_retire, forked_child_server_free_callback_cannot_post) {
+    signal(SIGPIPE, SIG_IGN);
+    KlHttpServerConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.port = 0;
+    cfg.bind_addr = "127.0.0.1";
+    cfg.max_connections = 8;
+    cfg.drain_timeout_ms = 0;
+    cfg.read_timeout_ms = 30000;
+    /* No hang-up watch: removing one would reach a teardown entry of the loop before on_cancel and
+     * hide whether the free's own teardown hook comes first. */
+    cfg.suspended_hangup = KL_HTTP_SUSPEND_HANGUP_OFF;
+    ASSERT_EQ(kl_http_server_init(&g_srv2, &cfg), 0);
+    KlEventCtx *ctx = kl_http_server_event_ctx(&g_srv2);
+    if (!(kl_event_caps(&ctx->loop) & KL_EVENT_CAP_COMPLETION)) { kl_http_server_free(&g_srv2); return; }
+    kl_http_server_route(&g_srv2, "GET", "/s", h_suspend, NULL, NULL);
+    KlAllocator a = kl_allocator_default();
+    KlSocketHandle side_end, side_peer, par_end, par_peer;
+    ASSERT_EQ(make_pair(&side_end, &side_peer, 0), 0);
+    ASSERT_EQ(make_pair(&par_end, &par_peer, 0), 0);
+    memset(&g_side, 0, sizeof g_side);
+    g_side.fd = side_end; g_side.ctx = ctx; g_side.alloc = &a;
+    KlStream par; memset(&par, 0, sizeof par);
+    par.fd = par_end; par.ctx = ctx; par.alloc = &a;
+
+    int ok = 0;
+    pthread_t th;
+    ASSERT_EQ(pthread_create(&th, NULL, client_suspend, &ok), 0);
+    kl_http_server_run(&g_srv2);
+    void *ret = NULL;
+    pthread_join(th, &ret);
+    int cfd = (int)(intptr_t)ret;
+    ASSERT_EQ(ok, 1);
+
+    int go[2];
+    ASSERT_EQ(pipe(go), 0);
+    pid_t child = fork();
+    ASSERT_TRUE(child >= 0);
+    if (child == 0) {
+        g_in_child = 1;
+        char c;
+        if (read(go[0], &c, 1) != 1) _exit(5);
+        kl_http_server_free(&g_srv2);     /* runs on_cancel, which tries to post */
+        _exit(g_child_post_rc == -1 ? 0 : 4);
+    }
+    /* Parent, after the fork: a send queued, not submitted. */
+    static char pmsg[] = "PARENT";
+    KlIoVec iov = { .base = pmsg, .len = 6 };
+    ASSERT_EQ(kl_comp_post_send_raw(&par, &iov, 1, 6), 0);
+    ASSERT_EQ(write(go[1], "g", 1), 1);
+    int status = 0, reaped = 0;
+    for (int i = 0; i < 300 && !reaped; i++) {
+        if (waitpid(child, &status, WNOHANG) == child) reaped = 1;
+        else usleep(10 * 1000);
+    }
+    if (!reaped) { kill(child, SIGKILL); waitpid(child, &status, 0); }
+    EXPECT_TRUE(reaped && WIFEXITED(status) && WEXITSTATUS(status) == 0);   /* the child's post was refused */
+
+    /* The parent submits its queued send and goes on. */
+    KlCompletionEvent evs[16];
+    int wrote = 0;
+    for (int i = 0; i < 50 && !wrote; i++) {
+        int n = kl_comp_drain(ctx, evs, 16, 20);
+        if (n < 0) break;
+        for (int k = 0; k < n; k++)
+            if (evs[k].kind == KL_COMP_WRITE && evs[k].target == &par && evs[k].ok) wrote = 1;
+    }
+    EXPECT_EQ(wrote, 1);
+    char got[32];
+    size_t pg = 0, sg = 0;
+    fcntl((int)par_peer, F_SETFL, O_NONBLOCK);
+    fcntl((int)side_peer, F_SETFL, O_NONBLOCK);
+    for (int i = 0; i < 50 && pg < 6; i++) {
+        ssize_t r = recv((int)par_peer, got + pg, sizeof got - pg, 0);
+        if (r > 0) pg += (size_t)r; else usleep(5000);
+    }
+    EXPECT_EQ(pg, (size_t)6);
+    EXPECT_EQ(memcmp(got, "PARENT", 6), 0);           /* the parent's bytes, to the parent's peer */
+    usleep(50 * 1000);
+    ssize_t sr = recv((int)side_peer, got, sizeof got, 0);
+    sg = sr > 0 ? (size_t)sr : 0;
+    EXPECT_EQ(sg, (size_t)0);                          /* nothing on the child's target */
+
+    if (wrote) kl_http_server_free(&g_srv2);           /* the owner's teardown, as before */
+    if (cfd >= 0) close(cfd);
+    close(go[0]); close(go[1]);
+    KlSocketHandle all[] = { side_end, side_peer, par_end, par_peer };
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) kl_sockdef_close(all[i]);
+}
+
+/* The hook in the owning process: a request queued before it is never submitted (it completes as
+ * cancelled, and its peer receives nothing); requests posted after it run as usual; calling it again,
+ * with NULL, or after the free, is harmless. */
+static int g_writes2, g_write_ok2;
+static void rw_dispatch(struct KlEventCtx *ctx, const void *evp) {
+    read_dispatch(ctx, evp);
+    const KlCompletionEvent *ev = evp;
+    if (ev->kind == KL_COMP_WRITE) { g_writes2++; g_write_ok2 = ev->ok; }
+}
+UTEST(iouring_retire, teardown_begin_in_the_owner) {
+    kl_event_ctx_teardown_begin(NULL);
+    Rig r;
+    int rc = rig_open(&r, 0);
+    if (rc == 1) { kl_event_ctx_free(&r.ctx); return; }
+    ASSERT_EQ(rc, 0);
+    r.ctx.comp_conn_dispatch = rw_dispatch;
+    g_reads = g_read_ok = g_read_bytes = 0;
+    g_writes2 = 0; g_write_ok2 = -1;
+    KlStream tx; stream_init(&tx, &r.ctx, r.rx_end);
+    static char msg[] = "queued";
+    KlIoVec iov = { .base = msg, .len = 6 };
+    ASSERT_EQ(kl_comp_post_send_raw(&tx, &iov, 1, 6), 0);      /* queued, not submitted */
+    kl_event_ctx_teardown_begin(&r.ctx);
+    kl_event_ctx_teardown_begin(&r.ctx);
+    for (int i = 0; i < 50 && g_writes2 == 0; i++) (void)kl_event_ctx_run(&r.ctx, 16, 20);
+    EXPECT_EQ(g_writes2, 1);
+    EXPECT_EQ(g_write_ok2, 0);                                  /* completed as cancelled */
+    char got[16];
+    fcntl((int)r.rx_peer, F_SETFL, O_NONBLOCK);
+    usleep(20 * 1000);
+    EXPECT_TRUE(recv((int)r.rx_peer, got, sizeof got, 0) < 0);  /* and never sent */
+    /* The receive posted before it was already in the kernel: it still completes. */
+    ASSERT_EQ(send((int)r.rx_peer, "ping", 4, MSG_NOSIGNAL), 4);
+    for (int i = 0; i < 50 && g_reads == 0; i++) (void)kl_event_ctx_run(&r.ctx, 16, 20);
+    EXPECT_EQ(g_read_ok, 1);
+    EXPECT_EQ(g_read_bytes, 4);
+    /* A post after it runs as usual. */
+    g_writes2 = 0;
+    ASSERT_EQ(kl_comp_post_send_raw(&tx, &iov, 1, 6), 0);
+    for (int i = 0; i < 50 && g_writes2 == 0; i++) (void)kl_event_ctx_run(&r.ctx, 16, 20);
+    EXPECT_EQ(g_write_ok2, 1);
+    size_t pg = 0;
+    for (int i = 0; i < 50 && pg < 6; i++) {
+        ssize_t n = recv((int)r.rx_peer, got + pg, sizeof got - pg, 0);
+        if (n > 0) pg += (size_t)n; else usleep(5000);
+    }
+    EXPECT_EQ(pg, (size_t)6);
+    kl_event_ctx_free(&r.ctx);
+    kl_event_ctx_teardown_begin(&r.ctx);                        /* after the free: does nothing */
+    kl_free(&g_grave, r.rx_buf, r.rx_cap);
+    r.rx_buf = NULL;
+    rig_close_fds(&r);
+}
+
+/* A cancel queued before teardown begins is kept: it names a request, not a descriptor, and the
+ * request it targets (a receive already in the kernel) still completes, as cancelled. */
+UTEST(iouring_retire, teardown_begin_keeps_queued_cancels) {
+    Rig r;
+    int rc = rig_open(&r, 0);
+    if (rc == 1) { kl_event_ctx_free(&r.ctx); return; }
+    ASSERT_EQ(rc, 0);
+    r.ctx.comp_conn_dispatch = read_dispatch;
+    g_reads = g_read_ok = g_read_bytes = 0;
+    kl_comp_cancel(&r.ctx, r.rx_end);                 /* queued, not submitted */
+    kl_event_ctx_teardown_begin(&r.ctx);
+    for (int i = 0; i < 50 && g_reads == 0; i++) (void)kl_event_ctx_run(&r.ctx, 16, 20);
+    EXPECT_EQ(g_reads, 1);                             /* the receive ended: its cancel ran */
+    EXPECT_EQ(g_read_ok, 0);
+    kl_event_ctx_free(&r.ctx);
+    kl_free(&g_grave, r.rx_buf, r.rx_cap);
+    r.rx_buf = NULL;
+    rig_close_fds(&r);
 }
 
 UTEST_MAIN();

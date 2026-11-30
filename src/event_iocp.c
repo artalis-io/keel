@@ -1919,6 +1919,7 @@ static const KlCompletionOps iocp_completion_ops = {
     iocp_comp_cancel_dgram, iocp_comp_retire_dgram, iocp_comp_post_connect,
     iocp_shutdown_accepts,
     0,      /* send_max: no limit (a post of any size is taken) */
+    NULL,   /* teardown_begin: no fork, and nothing is queued unsubmitted */
 };
 
 const KlCompletionOps *kl_comp_ops_builtin(void) { return &iocp_completion_ops; }

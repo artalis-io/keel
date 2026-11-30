@@ -206,6 +206,13 @@ typedef struct KlCompletionOps {
      * at most this much at a time, and a buffered response larger than it goes through that queue
      * instead of one direct post. */
     size_t send_max;
+    /* Optional (NULL = nothing to do): teardown is beginning on `ctx` (kl_event_ctx_teardown_begin),
+     * before any application callback a free runs. A backend whose loop can be inherited by a
+     * fork()ed child (io_uring: the ring is shared) establishes here, once, whether this process
+     * owns the loop, and from then on refuses every submission from a process that does not. The
+     * owner's teardown is unchanged. Idempotent. Last on purpose: tables initialised positionally
+     * leave it NULL. */
+    void (*teardown_begin)(struct KlEventCtx *ctx);
 } KlCompletionOps;
 
 /* The compiled-in completion backend's vtable (one per completion backend TU). A
@@ -230,6 +237,8 @@ int kl_comp_prime_accepts_raw(struct KlEventCtx *ctx, KlSocketHandle listen_fd);
  * KlCompletionOps.shutdown_accepts. Returns 0 (incl. a NULL/autonomous/readiness no-op), -1 if the
  * force could not be guaranteed. Call only after kl_listener_close() + closing the listen socket. */
 int kl_comp_shutdown_accepts_raw(struct KlEventCtx *ctx);
+/* KlCompletionOps.teardown_begin, or nothing when the backend has none. */
+void kl_comp_teardown_begin_raw(struct KlEventCtx *ctx);
 
 /* Raw receive (dispatch router, completion_dispatch.c): post one async recv of up to `cap`
  * bytes into `buf` on `stream`. buf != NULL and cap > 0 are validated by the backend. On
