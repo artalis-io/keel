@@ -180,6 +180,8 @@ typedef struct KlIouState {
     int                cq_dropped;         /* the kernel reported a dropped CQE (-EBADR): latched */
     int                forked;             /* latched: this process does not own the ring (a fork()ed
                                             * child); every submission is refused */
+    int                teardown;           /* latched by teardown begin in the owner: a full SQ is never
+                                            * flushed to make room (see iou_sqe) */
 #ifdef KEEL_IOURING_TEST_HOOKS
     int             test_fail_next_sqe;    /* test-only: N forced iou_sqe()==NULL (SQ-exhaustion sim) */
     size_t          test_send_cap;         /* test-only: per-SQE send length cap override (0 = none) */
@@ -208,20 +210,18 @@ static int iou_forked_copy(KlIouState *st) {
     return st->forked;
 }
 
-static void iou_neuter_unconsumed(KlIouState *st, int accepts_only);
-
-/* Teardown begins (kl_event_ctx_teardown_begin). Two guarantees from here on:
+/* Teardown begins (kl_event_ctx_teardown_begin). From here on:
  *  - a fork()ed child: every submission is refused (st->forked), and the shared SQ is left alone;
- *  - the owner: no request queued before this point becomes active any more. Each one still
- *    unconsumed becomes a NOP (iou_neuter_unconsumed), so a later flush (a watch delete finding the
- *    SQ full, a post, the accept shutdown) cannot run it against a descriptor closed and reused since
- *    it was queued. Its op completes as cancelled. Cancels and poll removes stay as they are:
- *    retirement needs them and they act on a request, not a descriptor. Requests posted after this
- *    point (a callback the teardown runs) are submitted as usual. */
+ *  - the owner: nothing queued is dropped (a server's last response still goes out with the next
+ *    drain), but teardown never flushes the queue on its own (the accept shutdown does submit it, but
+ *    only after it has neutered its queued accepts): iou_sqe no longer submits a full SQ to
+ *    make room, since the queue may hold requests whose descriptors the teardown has since closed
+ *    and whose numbers may be reused. What is still queued at the close is neutered there; a queued
+ *    accept is neutered by the accept shutdown, before the listen descriptor's number can matter. */
 static void iou_teardown_begin(struct KlEventCtx *ctx) {
     KlIouState *st = ctx->loop._backend;
     if (!st || iou_forked_copy(st)) return;
-    iou_neuter_unconsumed(st, 0);
+    st->teardown = 1;
 }
 
 /* ── SQE helper: flush the SQ if it is full, then retry once. ─────────── */
@@ -234,6 +234,11 @@ static struct io_uring_sqe *iou_sqe(KlIouState *st) {
 #endif
     struct io_uring_sqe *sqe = io_uring_get_sqe(&st->ring);
     if (!sqe) {
+        /* Once teardown has begun, a full SQ is never flushed to make room: the queue may hold
+         * requests whose descriptors the teardown has closed (and whose numbers may be reused) since
+         * they were queued. The caller fails or defers as for any missing SQE; the drain still
+         * submits the queue, and the close neuters what is left. */
+        if (st->teardown) return NULL;
         io_uring_submit(&st->ring);        /* drain queued SQEs to free ring slots */
         sqe = io_uring_get_sqe(&st->ring);
     }
@@ -648,8 +653,10 @@ static void iou_retire_cancel_flags(const KlIouState *st, struct io_uring_sqe *s
  * keeps its user_data, so the op completes on the NOP's CQE without touching any descriptor. The op
  * is marked: a completion result is interpreted only as the operation that actually ran, so the
  * NOP's 0 is never read as the op's own (an accept "completing" with descriptor 0 would hand out,
- * and then close, the process's fd 0): a drained neutered op completes as cancelled. Teardown begin
- * and the loop close neuter every descriptor request; the accept shutdown only the accepts. */
+ * and then close, the process's fd 0): a drained neutered op completes as cancelled. The loop close
+ * neuters every descriptor request; the accept shutdown only the accepts. A neutered POLL_ADD
+ * completes as a watch CQE with res 0, which raises no event (and only the close neuters one, where
+ * the CQE just retires the watch). */
 static void iou_neuter_unconsumed(KlIouState *st, int accepts_only) {
     struct io_uring_sq *sq = &st->ring.sq;
     unsigned head = io_uring_smp_load_acquire(sq->khead);

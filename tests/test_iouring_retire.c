@@ -1128,14 +1128,22 @@ UTEST(iouring_retire, forked_child_server_free_callback_cannot_post) {
     for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) kl_sockdef_close(all[i]);
 }
 
-/* The hook in the owning process: a request queued before it is never submitted (it completes as
- * cancelled, and its peer receives nothing); requests posted after it run as usual; calling it again,
- * with NULL, or after the free, is harmless. */
+/* The hook in the owning process drops nothing: a request queued before it is still submitted by
+ * the next drain and delivered; requests posted after it run as usual; calling it again, with NULL,
+ * or after the free, is harmless. */
 static int g_writes2, g_write_ok2;
 static void rw_dispatch(struct KlEventCtx *ctx, const void *evp) {
     read_dispatch(ctx, evp);
     const KlCompletionEvent *ev = evp;
     if (ev->kind == KL_COMP_WRITE) { g_writes2++; g_write_ok2 = ev->ok; }
+}
+static size_t recv_exact(KlSocketHandle fd, char *buf, size_t want) {
+    size_t got = 0;
+    for (int i = 0; i < 100 && got < want; i++) {
+        ssize_t n = recv((int)fd, buf + got, want - got, 0);
+        if (n > 0) got += (size_t)n; else usleep(5000);
+    }
+    return got;
 }
 UTEST(iouring_retire, teardown_begin_in_the_owner) {
     kl_event_ctx_teardown_begin(NULL);
@@ -1144,7 +1152,6 @@ UTEST(iouring_retire, teardown_begin_in_the_owner) {
     if (rc == 1) { kl_event_ctx_free(&r.ctx); return; }
     ASSERT_EQ(rc, 0);
     r.ctx.comp_conn_dispatch = rw_dispatch;
-    g_reads = g_read_ok = g_read_bytes = 0;
     g_writes2 = 0; g_write_ok2 = -1;
     KlStream tx; stream_init(&tx, &r.ctx, r.rx_end);
     static char msg[] = "queued";
@@ -1153,33 +1160,72 @@ UTEST(iouring_retire, teardown_begin_in_the_owner) {
     kl_event_ctx_teardown_begin(&r.ctx);
     kl_event_ctx_teardown_begin(&r.ctx);
     for (int i = 0; i < 50 && g_writes2 == 0; i++) (void)kl_event_ctx_run(&r.ctx, 16, 20);
-    EXPECT_EQ(g_writes2, 1);
-    EXPECT_EQ(g_write_ok2, 0);                                  /* completed as cancelled */
+    EXPECT_EQ(g_write_ok2, 1);                                  /* still submitted, and sent */
     char got[16];
     fcntl((int)r.rx_peer, F_SETFL, O_NONBLOCK);
-    usleep(20 * 1000);
-    EXPECT_TRUE(recv((int)r.rx_peer, got, sizeof got, 0) < 0);  /* and never sent */
-    /* The receive posted before it was already in the kernel: it still completes. */
-    ASSERT_EQ(send((int)r.rx_peer, "ping", 4, MSG_NOSIGNAL), 4);
-    for (int i = 0; i < 50 && g_reads == 0; i++) (void)kl_event_ctx_run(&r.ctx, 16, 20);
-    EXPECT_EQ(g_read_ok, 1);
-    EXPECT_EQ(g_read_bytes, 4);
+    EXPECT_EQ(recv_exact(r.rx_peer, got, 6), (size_t)6);
+    EXPECT_EQ(memcmp(got, "queued", 6), 0);
     /* A post after it runs as usual. */
-    g_writes2 = 0;
-    ASSERT_EQ(kl_comp_post_send_raw(&tx, &iov, 1, 6), 0);
+    g_writes2 = 0; g_write_ok2 = -1;
+    static char msg2[] = "after!";
+    KlIoVec iov2 = { .base = msg2, .len = 6 };
+    ASSERT_EQ(kl_comp_post_send_raw(&tx, &iov2, 1, 6), 0);
     for (int i = 0; i < 50 && g_writes2 == 0; i++) (void)kl_event_ctx_run(&r.ctx, 16, 20);
     EXPECT_EQ(g_write_ok2, 1);
-    size_t pg = 0;
-    for (int i = 0; i < 50 && pg < 6; i++) {
-        ssize_t n = recv((int)r.rx_peer, got + pg, sizeof got - pg, 0);
-        if (n > 0) pg += (size_t)n; else usleep(5000);
-    }
-    EXPECT_EQ(pg, (size_t)6);
+    EXPECT_EQ(recv_exact(r.rx_peer, got, 6), (size_t)6);
+    EXPECT_EQ(memcmp(got, "after!", 6), 0);
     kl_event_ctx_free(&r.ctx);
     kl_event_ctx_teardown_begin(&r.ctx);                        /* after the free: does nothing */
     kl_free(&g_grave, r.rx_buf, r.rx_cap);
     r.rx_buf = NULL;
     rig_close_fds(&r);
+}
+
+/* A handler builds its response and stops the server; main frees the server as soon as the run
+ * returns. The response was queued in the run's last tick: the free must still deliver it. */
+static KlHttpServer g_srv3;
+static void h_quit(KlHttpRequest *q, KlHttpResponse *r, void *u) {
+    (void)q; (void)u;
+    kl_http_response_json(r, 200, "{\"bye\":1}", 9);
+    kl_http_server_stop(&g_srv3);
+}
+typedef struct { int got_body; } QuitClient;
+static void *client_quit(void *arg) {
+    QuitClient *qc = arg;
+    int port = 0;
+    for (int i = 0; i < 500 && port <= 0; i++) { port = kl_http_server_bound_port(&g_srv3); usleep(2000); }
+    int fd = port > 0 ? dial(port) : -1;
+    if (fd < 0) { kl_http_server_stop(&g_srv3); return NULL; }
+    const char *rq = "GET /quit HTTP/1.1\r\nHost: x\r\n\r\n";
+    if (send(fd, rq, strlen(rq), MSG_NOSIGNAL) != (ssize_t)strlen(rq)) { close(fd); return NULL; }
+    struct timeval tv = { 2, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    char buf[1024]; size_t got = 0; buf[0] = 0;
+    for (;;) {
+        ssize_t n = recv(fd, buf + got, sizeof buf - 1 - got, 0);
+        if (n <= 0) break;
+        got += (size_t)n; buf[got] = 0;
+        if (strstr(buf, "{\"bye\":1}")) break;
+    }
+    qc->got_body = strstr(buf, "{\"bye\":1}") != NULL;
+    close(fd);
+    return NULL;
+}
+UTEST(iouring_retire, final_response_survives_server_free) {
+    signal(SIGPIPE, SIG_IGN);
+    KlHttpServerConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.port = 0;
+    cfg.bind_addr = "127.0.0.1";
+    ASSERT_EQ(kl_http_server_init(&g_srv3, &cfg), 0);
+    kl_http_server_route(&g_srv3, "GET", "/quit", h_quit, NULL, NULL);
+    QuitClient qc = { 0 };
+    pthread_t th;
+    ASSERT_EQ(pthread_create(&th, NULL, client_quit, &qc), 0);
+    kl_http_server_run(&g_srv3);
+    kl_http_server_free(&g_srv3);                     /* at once, as the probe's main did */
+    pthread_join(th, NULL);
+    EXPECT_EQ(qc.got_body, 1);
 }
 
 /* A cancel queued before teardown begins is kept: it names a request, not a descriptor, and the

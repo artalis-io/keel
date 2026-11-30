@@ -685,8 +685,10 @@ int  kl_http_server_draining(const KlHttpServer *s);
  * callback it runs, so in the child a post from such a callback (an on_cancel that writes to another
  * connection, sends a datagram or starts a client connect) is refused as an ordinary failure and
  * never reaches the parent's ring. Running an inherited loop from a child is unsupported. In the
- * owning process the same call means that a request queued but not yet submitted when the free
- * begins is never submitted: it completes as cancelled.
+ * owning process nothing queued is dropped: a response queued before the free (by a handler that
+ * then stopped the server, say) is still submitted by the accept shutdown this free runs while the
+ * listener is attached; if that does not run, the loop's close neuters it. Teardown never flushes a
+ * full submission queue on its own otherwise.
  */
 void kl_http_server_free(KlHttpServer *s);
 

@@ -170,10 +170,14 @@ void kl_event_ctx_free(KlEventCtx *ctx);
  * its own objects on a context one by one calls it before the first of them.
  *
  * What it does depends on the engine; readiness engines, IOCP and pollcomp do nothing. On io_uring:
- *   - In the process that owns the loop: a request queued but not yet handed to the kernel is not
- *     submitted any more (its descriptor may be closed and its number reused during teardown); it
- *     completes as cancelled. Cancels stay as they are, and requests posted after this call (from a
- *     callback the teardown runs) are submitted as usual.
+ *   - In the process that owns the loop: nothing queued is dropped. A request queued but not yet
+ *     handed to the kernel (a server's last response, say) is still submitted by the next drain, as
+ *     are requests posted after this call. But teardown never flushes the queue on its own, except
+ *     in the accept shutdown, which submits the queue only after it has neutered its queued accepts:
+ *     once this call has run, a post or a watcher removal that finds the submission queue full fails
+ *     or is deferred instead of submitting it, because the queue may hold requests whose descriptors
+ *     the teardown has since closed. kl_event_ctx_free calls this again before it removes its
+ *     watchers; what is still queued when the loop closes is never submitted.
  *   - In a child created with fork() (no exec), which shares the parent's ring: the loop compares
  *     the calling process with its owner, once, and refuses every later submission. A post, a
  *     cancel or a drain fails as an ordinary error, including one made from a callback the

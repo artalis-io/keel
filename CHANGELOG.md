@@ -214,10 +214,13 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   - New `kl_event_ctx_teardown_begin(KlEventCtx *)` (`<keel/event_ctx.h>`): marks the start of a
     context's teardown, before any callback it runs. `kl_http_server_free` and `kl_event_ctx_free`
     call it first. On io_uring:
-    - In the owning process, a request queued but not yet submitted is never submitted any more:
-      it completes as cancelled. Before, a flush during teardown (a watcher delete finding the SQ
-      full, a post) could run it against a descriptor closed and reused since it was queued.
-      Cancels and poll removes are kept, and requests posted after the call are submitted.
+    - In the owning process, nothing queued is dropped: a request queued before the call (a
+      server's last response) is still submitted by the next drain, as are requests posted after
+      it. Teardown never flushes the queue on its own, except in the accept shutdown, which submits
+      it only after neutering its queued accepts: a post or a watcher delete that finds
+      the SQ full fails or is deferred instead. Before, such a flush (a watcher delete in
+      `kl_event_ctx_free`) could submit a request against a descriptor closed and reused since it
+      was queued. What is still queued when the loop closes is never submitted.
     - In a fork()ed child, the loop compares the process with its owner once and refuses every
       later submission (one load in the SQE path, no syscall), so a child's `on_cancel` that
       writes, sends a datagram or connects fails as an ordinary error. Before, such a post was
