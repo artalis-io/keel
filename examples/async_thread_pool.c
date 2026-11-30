@@ -26,11 +26,20 @@
 
 typedef struct {
     KlAsyncOp op;
+    KlAsyncToken tok;      /* this suspension, from kl_async_suspend */
     KlHttpServer *server;
     KlThreadPool *pool;
     int work_ms;
     int result;
+    /* Two owners, both on the event loop thread: the suspension (ended by on_resume or on_cancel)
+     * and the pool item (ended by done_fn or cancel_fn). The context is freed once both are done,
+     * because a client that disconnects early cancels the suspension while the worker still runs. */
+    int op_ended;
+    int pool_released;
 } WorkCtx;
+
+static void ctx_end_op(WorkCtx *ctx)   { ctx->op_ended = 1;      if (ctx->pool_released) free(ctx); }
+static void ctx_end_pool(WorkCtx *ctx) { ctx->pool_released = 1; if (ctx->op_ended) free(ctx); }
 
 static void work_fn(void *user_data) {
     WorkCtx *ctx = user_data;
@@ -47,26 +56,33 @@ static void done_fn(void *user_data) {
                      ctx->work_ms, ctx->result);
     if (n < 0) n = 0;
 
-    KlHttpConn *conn = ctx->op.conn;
-    kl_http_response_json(kl_http_conn_response(conn), 200, body, (size_t)n);
-
-    kl_async_complete(ctx->server, &ctx->op);
-    free(ctx);
+    /* Only while this suspension is still pending: after a cancel (the client hung up) the
+     * connection slot may already serve another client, and the token is then refused. */
+    KlHttpConn *conn = kl_async_conn(ctx->server, ctx->tok);
+    if (conn) {
+        kl_http_response_json(kl_http_conn_response(conn), 200, body, (size_t)n);
+        kl_async_complete(ctx->server, ctx->tok);   /* on_resume ends the suspension's half */
+    }
+    ctx_end_pool(ctx);
 }
 
 static void on_resume(KlAsyncOp *op, void *user_data) {
-    (void)op; (void)user_data;
+    (void)user_data;
+    ctx_end_op((WorkCtx *)op);
 }
 
-/* Only from kl_http_server_free here (a buffered response posts nothing while suspended); a handler
- * that streams while suspended frees its context only once its job is done (async_lifecycle.md). */
+/* The client hung up, or the server is being freed. The worker may still be running: end only the
+ * suspension's half; the pool's done_fn or cancel_fn ends the other. */
 static void on_cancel(KlAsyncOp *op, void *user_data) {
     (void)user_data;
-    free(op);
+    ctx_end_op((WorkCtx *)op);
 }
 
+/* kl_thread_pool_free, for an item that never ran: its suspension may still be pending. */
 static void cancel_fn(void *user_data) {
-    free(user_data);
+    WorkCtx *ctx = user_data;
+    if (!ctx->op_ended) kl_async_cancel(ctx->server, ctx->tok);   /* on_cancel ends that half */
+    ctx_end_pool(ctx);
 }
 
 /* ── Handlers ───────────────────────────────────────────────────────── */
@@ -82,19 +98,22 @@ static void handle_work(KlHttpRequest *req, KlHttpResponse *res, void *user_data
     AppCtx *app = user_data;
     KlHttpConn *conn = kl_http_request_conn(req);
 
-    WorkCtx *ctx = malloc(sizeof(*ctx));
+    WorkCtx *ctx = calloc(1, sizeof(*ctx));   /* zeroed: a KlAsyncOp starts zero-initialised */
     if (!ctx) {
         kl_http_response_error(res, 500, "Out of memory");
         return;
     }
-    memset(ctx, 0, sizeof(*ctx));
     ctx->server  = app->server;
     ctx->pool    = app->pool;
     ctx->work_ms = work_ms;
     ctx->op.on_resume = on_resume;
     ctx->op.on_cancel = on_cancel;
 
-    kl_async_suspend(app->server, conn, &ctx->op);
+    if (kl_async_suspend(app->server, conn, &ctx->op, &ctx->tok) < 0) {
+        free(ctx);
+        kl_http_response_error(res, 500, "suspend failed");
+        return;
+    }
 
     KlWorkItem item = {
         .work_fn   = work_fn,
@@ -104,8 +123,8 @@ static void handle_work(KlHttpRequest *req, KlHttpResponse *res, void *user_data
     };
     if (kl_thread_pool_submit(app->pool, &item) < 0) {
         kl_http_response_error(res, 503, "Server busy");
-        kl_async_complete(app->server, &ctx->op);
-        free(ctx);
+        kl_async_complete(app->server, ctx->tok);   /* on_resume ends the suspension's half */
+        ctx_end_pool(ctx);                          /* the pool never took it */
     }
 }
 
@@ -124,10 +143,10 @@ static void handle_hello(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
 
 /* ── Main ───────────────────────────────────────────────────────────── */
 
-int main(void) {
+int main(int argc, char **argv) {
     KlHttpServer s;
     KlHttpServerConfig cfg = {
-        .port = 8080,
+        .port = argc > 1 ? atoi(argv[1]) : 8080,   /* optional port (the smoke test uses it) */
         .install_signal_handlers = 1,
     };
     if (kl_http_server_init(&s, &cfg) < 0) return 1;
@@ -146,7 +165,7 @@ int main(void) {
     kl_http_server_route(&s, "GET", "/fast", handle_fast,  &app, NULL);
     kl_http_server_route(&s, "GET", "/slow", handle_slow,  &app, NULL);
 
-    printf("async_thread_pool example listening on :8080\n");
+    printf("async_thread_pool example listening on :%d\n", cfg.port);
     printf("  curl localhost:8080/fast   # 10ms work\n");
     printf("  curl localhost:8080/slow   # 200ms work\n");
     printf("  curl localhost:8080/       # immediate\n");

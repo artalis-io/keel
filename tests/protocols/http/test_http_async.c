@@ -17,6 +17,10 @@
 #include "server_stats_probe.h"   /* kl_http_server_stats of a running server, from this thread */
 #include <string.h>
 #include "platform_thread.h"   /* Keel PAL threads: portable to MSVC */
+#include "platform.h"          /* kl_plat_thread_tag: the KEEL_DEBUG loop-thread check */
+#include "kl_atomic.h"
+#include <keel/timer.h>
+#include <stdlib.h>
 
 /* ── Helpers ─────────────────────────────────────────────────────── */
 
@@ -60,6 +64,7 @@ typedef struct {
     int deadline_called;
     int cancel_called;
     KlHttpServer *server;         /* for kl_async_complete in deadline cb */
+    const KlAsyncToken *tok;      /* the suspension the deadline cb completes */
 } AsyncCtx;
 
 static void test_resume_cb(KlAsyncOp *op, void *user_data) {
@@ -74,8 +79,9 @@ static void test_deadline_cb(KlAsyncOp *op, void *user_data) {
     AsyncCtx *ctx = user_data;
     ctx->deadline_called++;
     /* For sleep: deadline = success, call complete */
-    if (ctx->server)
-        kl_async_complete(ctx->server, op);
+    (void)op;
+    if (ctx->server && ctx->tok)
+        kl_async_complete(ctx->server, *ctx->tok);
 }
 
 static void test_cancel_cb(KlAsyncOp *op, void *user_data) {
@@ -104,6 +110,7 @@ UTEST(async, suspend_sets_state) {
     /* Use fds[1] as the "server side" connection */
     KlHttpConn *c = kl_http_conn_acquire(&s.pool, fds[1]);
     ASSERT_TRUE(c != NULL);
+    c->state = KL_HTTP_CONN_PROCESSING;   /* as in the handler that suspends */
     ASSERT_EQ(kl_event_add(&s.ev.loop, fds[1], KL_EVENT_READ, c), 0);
 
     AsyncCtx actx = {0};
@@ -115,8 +122,9 @@ UTEST(async, suspend_sets_state) {
         .on_cancel = test_cancel_cb,
         .user_data = &actx,
     };
+    KlAsyncToken op_tok = {0};
 
-    ASSERT_EQ(kl_async_suspend(&s, c, &op), 0);
+    ASSERT_EQ(kl_async_suspend(&s, c, &op, &op_tok), 0);
 
     /* Verify state */
     ASSERT_EQ(c->state, KL_HTTP_CONN_SUSPENDED);
@@ -128,10 +136,11 @@ UTEST(async, suspend_sets_state) {
 
     /* Suspending again should fail */
     KlAsyncOp op2 = {0};
-    ASSERT_EQ(kl_async_suspend(&s, c, &op2), -1);
+    KlAsyncToken op2_tok = {0};
+    ASSERT_EQ(kl_async_suspend(&s, c, &op2, &op2_tok), -1);
 
     /* Clean up: complete the op before releasing */
-    kl_async_complete(&s, &op);
+    kl_async_complete(&s, op_tok);
     c->stream.fd = -1;
     kl_test_closesock(fds[0]);
     kl_test_closesock(fds[1]);
@@ -154,6 +163,8 @@ UTEST(async, complete_calls_on_resume) {
     set_nonblocking(fds[1]);
 
     KlHttpConn *c = kl_http_conn_acquire(&s.pool, fds[1]);
+
+    c->state = KL_HTTP_CONN_PROCESSING;   /* as in the handler that suspends */
     ASSERT_TRUE(c != NULL);
     ASSERT_EQ(kl_event_add(&s.ev.loop, fds[1], KL_EVENT_READ, c), 0);
 
@@ -172,12 +183,13 @@ UTEST(async, complete_calls_on_resume) {
         .on_cancel = test_cancel_cb,
         .user_data = &actx,
     };
+    KlAsyncToken op_tok = {0};
 
-    ASSERT_EQ(kl_async_suspend(&s, c, &op), 0);
+    ASSERT_EQ(kl_async_suspend(&s, c, &op, &op_tok), 0);
     ASSERT_EQ(c->state, KL_HTTP_CONN_SUSPENDED);
 
     /* Complete the op */
-    kl_async_complete(&s, &op);
+    kl_async_complete(&s, op_tok);
 
     /* on_resume should have been called */
     ASSERT_EQ(actx.resume_called, 1);
@@ -211,6 +223,8 @@ UTEST(async, deadline_fires_on_timeout) {
     set_nonblocking(fds[1]);
 
     KlHttpConn *c = kl_http_conn_acquire(&s.pool, fds[1]);
+
+    c->state = KL_HTTP_CONN_PROCESSING;   /* as in the handler that suspends */
     ASSERT_TRUE(c != NULL);
     ASSERT_EQ(kl_event_add(&s.ev.loop, fds[1], KL_EVENT_READ, c), 0);
 
@@ -219,7 +233,8 @@ UTEST(async, deadline_fires_on_timeout) {
     kl_http_response_json(&c->res, 200, "{}", 2);
     c->res.conn_fd = fds[1];
 
-    AsyncCtx actx = {.server = &s};
+    KlAsyncToken op_tok = {0};
+    AsyncCtx actx = {.server = &s, .tok = &op_tok};
     KlAsyncOp op = {
         .conn = c,
         .deadline_ms = kl_monotonic_ms() + 10,  /* 10ms deadline */
@@ -229,7 +244,7 @@ UTEST(async, deadline_fires_on_timeout) {
         .user_data = &actx,
     };
 
-    ASSERT_EQ(kl_async_suspend(&s, c, &op), 0);
+    ASSERT_EQ(kl_async_suspend(&s, c, &op, &op_tok), 0);
 
     /* Wait for the deadline to pass */
     kl_test_sleep_ms(30);  /* 30ms */
@@ -254,6 +269,7 @@ UTEST(async, deadline_fires_on_timeout) {
  * A's on_deadline would then fire the overwritten B. */
 static KlHttpServer *g_sw_srv;
 static KlAsyncOp *g_sw_victim;
+static KlAsyncToken g_sw_victim_tok, g_sw_a_tok;
 static int g_sw_stale_fired, g_sw_a_fired, g_sw_b_cancelled;
 static void sw_stale_deadline(KlAsyncOp *op, void *ud) { (void)op; (void)ud; g_sw_stale_fired++; }
 static void sw_b_cancel(KlAsyncOp *op, void *ud) {
@@ -266,8 +282,9 @@ static void sw_b_cancel(KlAsyncOp *op, void *ud) {
 static void sw_a_deadline(KlAsyncOp *op, void *ud) {
     (void)ud;
     g_sw_a_fired++;
-    kl_async_cancel(g_sw_srv, g_sw_victim);   /* the op after this one in the list */
-    kl_async_complete(g_sw_srv, op);
+    (void)op;
+    kl_async_cancel(g_sw_srv, g_sw_victim_tok);   /* the op after this one in the list */
+    kl_async_complete(g_sw_srv, g_sw_a_tok);
 }
 static void sw_noop(KlAsyncOp *op, void *ud) { (void)op; (void)ud; }
 
@@ -277,6 +294,7 @@ static KlHttpConn *sw_conn(KlHttpServer *s, int fds[2]) {
     set_nonblocking(fds[1]);
     KlHttpConn *c = kl_http_conn_acquire(&s->pool, fds[1]);
     if (!c) return NULL;
+    c->state = KL_HTTP_CONN_PROCESSING;   /* as in the handler that suspends */
     if (kl_event_add(&s->ev.loop, fds[1], KL_EVENT_READ, c) != 0) return NULL;
     c->res.alloc = &s->alloc_storage;
     kl_http_response_init(&c->res, c->res.alloc);
@@ -303,11 +321,15 @@ UTEST(async, deadline_sweep_survives_a_callback_that_releases_the_next_op) {
     g_sw_stale_fired = g_sw_a_fired = g_sw_b_cancelled = 0;
     const uint64_t past = kl_monotonic_ms() > 1 ? kl_monotonic_ms() - 1 : 1;
     KlAsyncOp b = { .deadline_ms = past + 100000, .on_resume = sw_noop, .on_cancel = sw_b_cancel };
+    KlAsyncToken b_tok = {0};
     KlAsyncOp a = { .deadline_ms = past, .on_resume = sw_noop, .on_deadline = sw_a_deadline,
                     .on_cancel = sw_noop };
+    KlAsyncToken a_tok = {0};
     g_sw_victim = &b;
-    ASSERT_EQ(kl_async_suspend(&s, cb, &b), 0);   /* B first: the list is A -> B */
-    ASSERT_EQ(kl_async_suspend(&s, ca, &a), 0);
+    ASSERT_EQ(kl_async_suspend(&s, cb, &b, &b_tok), 0);   /* B first: the list is A -> B */
+    ASSERT_EQ(kl_async_suspend(&s, ca, &a, &a_tok), 0);
+    g_sw_victim_tok = b_tok;
+    g_sw_a_tok = a_tok;
     ASSERT_TRUE(s.async_ops == &a && a.next == &b);
 
     kl_async_sweep_deadlines(&s, kl_monotonic_ms());
@@ -322,12 +344,13 @@ UTEST(async, deadline_sweep_survives_a_callback_that_releases_the_next_op) {
     cleanup_test_server(&s);
 }
 
-/* An on_deadline that sets a past deadline again (on its own op, still pending) fires once per sweep,
- * not in a loop, and does not starve the due ops after it. */
+/* An on_deadline that sets a past deadline again (on its own op, still pending) fires once and is
+ * then treated as unresolved: the sweep cancels it rather than firing it on every tick (the loop
+ * would wait 0 and spin). It does not starve the due ops after it. */
 static int g_sw_rearm_fired;
 static void sw_rearm_deadline(KlAsyncOp *op, void *ud) { (void)ud; g_sw_rearm_fired++; op->deadline_ms = 1; }
 
-UTEST(async, deadline_sweep_fires_a_rearmed_deadline_once_per_sweep) {
+UTEST(async, deadline_sweep_cancels_a_deadline_rearmed_into_the_past) {
     KlHttpServer s;
     init_test_server(&s);
     ASSERT_EQ(kl_event_ctx_init(&s.ev, &s.alloc_storage), 0);
@@ -342,12 +365,15 @@ UTEST(async, deadline_sweep_fires_a_rearmed_deadline_once_per_sweep) {
     g_sw_rearm_fired = 0;
     KlAsyncOp op = { .deadline_ms = 1, .on_resume = sw_noop, .on_deadline = sw_rearm_deadline,
                      .on_cancel = sw_noop };
-    ASSERT_EQ(kl_async_suspend(&s, c, &op), 0);
+    KlAsyncToken op_tok = {0};
+    ASSERT_EQ(kl_async_suspend(&s, c, &op, &op_tok), 0);
     kl_async_sweep_deadlines(&s, kl_monotonic_ms());
     EXPECT_EQ(g_sw_rearm_fired, 1);
+    EXPECT_TRUE(s.async_ops == NULL);                    /* cancelled, not left to spin */
+    EXPECT_TRUE(kl_async_conn(&s, op_tok) == NULL);
     kl_async_sweep_deadlines(&s, kl_monotonic_ms());
-    EXPECT_EQ(g_sw_rearm_fired, 2);
-    kl_async_cancel(&s, &op);
+    EXPECT_EQ(g_sw_rearm_fired, 1);                      /* never fires again */
+    EXPECT_EQ(kl_async_cancel(&s, op_tok), -1);
     kl_test_closesock(f[0]);
     cleanup_test_server(&s);
 }
@@ -371,16 +397,19 @@ UTEST(async, deadline_sweep_rearm_does_not_starve_the_next_op) {
     g_sw_rearm_fired = g_sw_other_fired = 0;
     KlAsyncOp b = { .deadline_ms = 1, .on_resume = sw_noop, .on_deadline = sw_other_deadline,
                     .on_cancel = sw_noop };
+    KlAsyncToken b_tok = {0};
     KlAsyncOp a = { .deadline_ms = 1, .on_resume = sw_noop, .on_deadline = sw_rearm_deadline,
                     .on_cancel = sw_noop };
-    ASSERT_EQ(kl_async_suspend(&s, cb, &b), 0);
-    ASSERT_EQ(kl_async_suspend(&s, ca, &a), 0);   /* the list is A -> B; both due, both re-arm */
+    KlAsyncToken a_tok = {0};
+    ASSERT_EQ(kl_async_suspend(&s, cb, &b, &b_tok), 0);
+    ASSERT_EQ(kl_async_suspend(&s, ca, &a, &a_tok), 0);   /* the list is A -> B; both due, both re-arm */
     for (int i = 0; i < 5; i++)
         kl_async_sweep_deadlines(&s, kl_monotonic_ms());
-    EXPECT_EQ(g_sw_rearm_fired, 5);
-    EXPECT_EQ(g_sw_other_fired, 5);
-    kl_async_cancel(&s, &a);
-    kl_async_cancel(&s, &b);
+    EXPECT_EQ(g_sw_rearm_fired, 1);                       /* each fired once in the first sweep */
+    EXPECT_EQ(g_sw_other_fired, 1);
+    EXPECT_TRUE(s.async_ops == NULL);                     /* both cancelled: past re-arms */
+    EXPECT_EQ(kl_async_cancel(&s, a_tok), -1);
+    EXPECT_EQ(kl_async_cancel(&s, b_tok), -1);
     kl_test_closesock(fa[0]);
     kl_test_closesock(fb[0]);
     cleanup_test_server(&s);
@@ -402,6 +431,8 @@ UTEST(async, cancel_on_server_free) {
     set_nonblocking(fds[1]);
 
     KlHttpConn *c = kl_http_conn_acquire(&s.pool, fds[1]);
+
+    c->state = KL_HTTP_CONN_PROCESSING;   /* as in the handler that suspends */
     ASSERT_TRUE(c != NULL);
     ASSERT_EQ(kl_event_add(&s.ev.loop, fds[1], KL_EVENT_READ, c), 0);
 
@@ -414,8 +445,9 @@ UTEST(async, cancel_on_server_free) {
         .on_cancel = test_cancel_cb,
         .user_data = &actx,
     };
+    KlAsyncToken op_tok = {0};
 
-    ASSERT_EQ(kl_async_suspend(&s, c, &op), 0);
+    ASSERT_EQ(kl_async_suspend(&s, c, &op, &op_tok), 0);
 
     /* Server free should cancel the op */
     c->stream.fd = -1;
@@ -455,6 +487,8 @@ UTEST(async, suspend_exempt_from_idle_timeout) {
     set_nonblocking(fds[1]);
 
     KlHttpConn *c = kl_http_conn_acquire(&s.pool, fds[1]);
+
+    c->state = KL_HTTP_CONN_PROCESSING;   /* as in the handler that suspends */
     ASSERT_TRUE(c != NULL);
     ASSERT_EQ(kl_event_add(&s.ev.loop, fds[1], KL_EVENT_READ, c), 0);
 
@@ -466,8 +500,9 @@ UTEST(async, suspend_exempt_from_idle_timeout) {
         .on_cancel = test_cancel_cb,
         .user_data = &actx,
     };
+    KlAsyncToken op_tok = {0};
 
-    ASSERT_EQ(kl_async_suspend(&s, c, &op), 0);
+    ASSERT_EQ(kl_async_suspend(&s, c, &op, &op_tok), 0);
 
     /* Set last_active_ms to far in the past: simulates long idle */
     c->last_active_ms = kl_monotonic_ms() - 60000;  /* 60s ago */
@@ -492,7 +527,7 @@ UTEST(async, suspend_exempt_from_idle_timeout) {
     ASSERT_EQ(c->state, KL_HTTP_CONN_SUSPENDED);
 
     /* Clean up */
-    kl_async_complete(&s, &op);
+    kl_async_complete(&s, op_tok);
     c->stream.fd = -1;
     kl_test_closesock(fds[0]);
     kl_test_closesock(fds[1]);
@@ -503,7 +538,7 @@ UTEST(async, suspend_exempt_from_idle_timeout) {
 
 typedef struct {
     KlHttpServer *server;
-    KlAsyncOp *op;
+    KlAsyncToken tok;
     int pipe_read_fd;
 } WatcherCompleteCtx;
 
@@ -516,7 +551,7 @@ static void watcher_complete_cb(KlSocketHandle fd, KlEventMask ready, void *user
     (void)kl_test_sockread(fd, buf, sizeof(buf));
 
     /* Complete the async op: resumes the connection */
-    kl_async_complete(ctx->server, ctx->op);
+    kl_async_complete(ctx->server, ctx->tok);
 }
 
 UTEST(async, watcher_completes_suspended_conn) {
@@ -536,6 +571,7 @@ UTEST(async, watcher_completes_suspended_conn) {
     set_nonblocking(conn_fds[1]);
 
     KlHttpConn *c = kl_http_conn_acquire(&s.pool, conn_fds[1]);
+    c->state = KL_HTTP_CONN_PROCESSING;   /* as in the handler that suspends */
     ASSERT_TRUE(c != NULL);
     ASSERT_EQ(kl_event_add(&s.ev.loop, conn_fds[1], KL_EVENT_READ, c), 0);
 
@@ -560,14 +596,15 @@ UTEST(async, watcher_completes_suspended_conn) {
         .on_cancel = test_cancel_cb,
         .user_data = &actx,
     };
-    ASSERT_EQ(kl_async_suspend(&s, c, &op), 0);
+    KlAsyncToken op_tok = {0};
+    ASSERT_EQ(kl_async_suspend(&s, c, &op, &op_tok), 0);
     ASSERT_EQ(c->state, KL_HTTP_CONN_SUSPENDED);
 
     /* Register a watcher on the pipe read end: when the pipe is written to,
      * the watcher fires and completes the async op */
     WatcherCompleteCtx wctx = {
         .server = &s,
-        .op = &op,
+        .tok = op_tok,
         .pipe_read_fd = pipe_fds[0],
     };
     ASSERT_EQ(kl_watcher_add(&s.ev, pipe_fds[0], KL_EVENT_READ,
@@ -631,6 +668,7 @@ static void async_server_thread(void *arg) {
 /* Handler that suspends, then completes synchronously via a watcher */
 typedef struct {
     KlAsyncOp op;
+    KlAsyncToken tok;      /* this suspension, from kl_async_suspend */
     KlHttpServer *server;
     int pipe_fds[2];
 } SleepCtx;
@@ -651,7 +689,7 @@ static void sleep_watcher(KlSocketHandle fd, KlEventMask ready, void *user_data)
     kl_watcher_del(&ctx->server->ev, fd);
     kl_test_closesock(ctx->pipe_fds[0]);
     kl_test_closesock(ctx->pipe_fds[1]);
-    kl_async_complete(ctx->server, &ctx->op);
+    kl_async_complete(ctx->server, ctx->tok);
 }
 
 static void handle_async_sleep(KlHttpRequest *req, KlHttpResponse *res, void *user_data) {
@@ -679,7 +717,7 @@ static void handle_async_sleep(KlHttpRequest *req, KlHttpResponse *res, void *us
     kl_watcher_add(&srv->ev, sctx.pipe_fds[0], KL_EVENT_READ, sleep_watcher, &sctx);
 
     /* Suspend the connection */
-    kl_async_suspend(srv, conn, &sctx.op);
+    kl_async_suspend(srv, conn, &sctx.op, &sctx.tok);
 
     /* Schedule completion (write to pipe: watcher fires on next tick) */
     (void)kl_test_sockwrite(sctx.pipe_fds[1], "!", 1);
@@ -749,6 +787,7 @@ UTEST(async, e2e_handler_suspend_resume) {
  * request hangs) and the completion path closes the socket with no response. */
 typedef struct {
     KlAsyncOp op;
+    KlAsyncToken tok;      /* this suspension, from kl_async_suspend */
     KlHttpServer *server;
     int signal_fds[2];
     int resume_called;
@@ -773,7 +812,7 @@ static void nostate_watcher(KlSocketHandle fd, KlEventMask ready, void *user_dat
     /* Public surface only: the response goes through the borrowed-handle accessor. */
     kl_http_response_json(kl_http_conn_response(ctx->op.conn), 200,
                           "{\"resumed\":true}", 16);
-    kl_async_complete(ctx->server, &ctx->op);
+    kl_async_complete(ctx->server, ctx->tok);
 }
 
 static void handle_async_nostate(KlHttpRequest *req, KlHttpResponse *res, void *user_data) {
@@ -792,7 +831,7 @@ static void handle_async_nostate(KlHttpRequest *req, KlHttpResponse *res, void *
     kl_watcher_add(kl_http_server_event_ctx(srv), nostate_ctx.signal_fds[0],
                    KL_EVENT_READ, nostate_watcher, &nostate_ctx);
 
-    kl_async_suspend(srv, conn, &nostate_ctx.op);
+    kl_async_suspend(srv, conn, &nostate_ctx.op, &nostate_ctx.tok);
     (void)kl_test_sockwrite(nostate_ctx.signal_fds[1], "!", 1);
 }
 
@@ -851,6 +890,7 @@ static void terminal_resume_cb(KlAsyncOp *op, void *ud) {
     set_nonblocking(fds[0]); set_nonblocking(fds[1]);                          \
     KlHttpConn *c = kl_http_conn_acquire(&s.pool, fds[1]);                              \
     ASSERT_TRUE(c != NULL);                                                    \
+    c->state = KL_HTTP_CONN_PROCESSING;    /* as in the handler that suspends */\
     ASSERT_EQ(kl_event_add(&s.ev.loop, fds[1], KL_EVENT_READ, c), 0);          \
     c->res.alloc = &s.alloc_storage;                                           \
     ASSERT_EQ(kl_http_response_init(&c->res, c->res.alloc), 0);                \
@@ -860,7 +900,8 @@ static void terminal_resume_cb(KlAsyncOp *op, void *ud) {
     AsyncCtx actx = {0};                                                       \
     KlAsyncOp op = { .conn = c, .on_resume = terminal_resume_cb,              \
                      .on_cancel = test_cancel_cb, .user_data = &actx };        \
-    ASSERT_EQ(kl_async_suspend(&s, c, &op), 0)
+    KlAsyncToken op_tok = {0};                                                 \
+    ASSERT_EQ(kl_async_suspend(&s, c, &op, &op_tok), 0)
 
 #define RFC_TERMINAL_TEARDOWN()                                                \
     c->stream.fd = -1; kl_test_closesock(fds[0]); kl_test_closesock(fds[1]);          \
@@ -869,20 +910,20 @@ static void terminal_resume_cb(KlAsyncOp *op, void *ud) {
 /* A: double complete fires on_resume exactly once. */
 UTEST(async, complete_twice_is_idempotent) {
     RFC_TERMINAL_SETUP();
-    kl_async_complete(&s, &op);
-    kl_async_complete(&s, &op);                 /* second call: no-op */
+    kl_async_complete(&s, op_tok);
+    kl_async_complete(&s, op_tok);                 /* second call: no-op */
     ASSERT_EQ(actx.resume_called, 1);
     ASSERT_EQ(actx.cancel_called, 0);
     ASSERT_TRUE(s.async_ops == NULL);
-    ASSERT_TRUE(op._terminal == 1);
+    ASSERT_TRUE(op._gen == 0);                    /* not pending */
     RFC_TERMINAL_TEARDOWN();
 }
 
 /* Cancel is idempotent: on_cancel fires exactly once. */
 UTEST(async, cancel_twice_is_idempotent) {
     RFC_TERMINAL_SETUP();
-    kl_async_cancel(&s, &op);
-    kl_async_cancel(&s, &op);                   /* second call: no-op */
+    kl_async_cancel(&s, op_tok);
+    kl_async_cancel(&s, op_tok);                   /* second call: no-op */
     ASSERT_EQ(actx.cancel_called, 1);
     ASSERT_EQ(actx.resume_called, 0);
     ASSERT_TRUE(s.async_ops == NULL);
@@ -893,8 +934,8 @@ UTEST(async, cancel_twice_is_idempotent) {
 /* C, cancel racing a completion: complete wins, later cancel is a no-op. */
 UTEST(async, cancel_after_complete_is_noop) {
     RFC_TERMINAL_SETUP();
-    kl_async_complete(&s, &op);
-    kl_async_cancel(&s, &op);                   /* already terminal → no-op */
+    kl_async_complete(&s, op_tok);
+    kl_async_cancel(&s, op_tok);                   /* already terminal → no-op */
     ASSERT_EQ(actx.resume_called, 1);
     ASSERT_EQ(actx.cancel_called, 0);
     RFC_TERMINAL_TEARDOWN();
@@ -903,8 +944,8 @@ UTEST(async, cancel_after_complete_is_noop) {
 /* C (other order): cancel wins, later completion is a no-op (no resume). */
 UTEST(async, complete_after_cancel_is_noop) {
     RFC_TERMINAL_SETUP();
-    kl_async_cancel(&s, &op);
-    kl_async_complete(&s, &op);                 /* already terminal → no-op */
+    kl_async_cancel(&s, op_tok);
+    kl_async_complete(&s, op_tok);                 /* already terminal → no-op */
     ASSERT_EQ(actx.cancel_called, 1);
     ASSERT_EQ(actx.resume_called, 0);
     RFC_TERMINAL_TEARDOWN();
@@ -913,13 +954,14 @@ UTEST(async, complete_after_cancel_is_noop) {
 /* Op reuse: after a terminal transition, a fresh suspend makes it pending again. */
 UTEST(async, resuspend_after_terminal_is_pending) {
     RFC_TERMINAL_SETUP();
-    kl_async_complete(&s, &op);
+    kl_async_complete(&s, op_tok);
     ASSERT_EQ(actx.resume_called, 1);
-    ASSERT_TRUE(op._terminal == 1);
-    /* Reuse the same op struct for a new suspension (conn is back to PROCESSING). */
-    ASSERT_EQ(kl_async_suspend(&s, c, &op), 0);
-    ASSERT_TRUE(op._terminal == 0);             /* suspend re-armed it */
-    kl_async_complete(&s, &op);
+    ASSERT_TRUE(op._gen == 0);
+    /* Reuse the same op struct for a new suspension, from the next request's handler. */
+    c->state = KL_HTTP_CONN_PROCESSING;
+    ASSERT_EQ(kl_async_suspend(&s, c, &op, &op_tok), 0);
+    ASSERT_TRUE(op._gen != 0);                  /* pending again, with a new identity */
+    kl_async_complete(&s, op_tok);
     ASSERT_EQ(actx.resume_called, 2);           /* fired again on reuse */
     RFC_TERMINAL_TEARDOWN();
 }
@@ -943,6 +985,7 @@ static void end_noop_resume(KlAsyncOp *op, void *ud) { (void)op; (void)ud; }
 static void end_count_cancel(KlAsyncOp *op, void *ud) { (void)op; (void)ud; g_end_cancels++; }
 
 static KlAsyncOp g_end_op;
+static KlAsyncToken g_end_op_tok;
 
 /* Suspend, then complete before returning (the response is already built). */
 static void handle_suspend_then_complete(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
@@ -950,8 +993,8 @@ static void handle_suspend_then_complete(KlHttpRequest *req, KlHttpResponse *res
     kl_http_response_json(res, 200, "{\"sc\":1}", 8);
     memset(&g_end_op, 0, sizeof g_end_op);
     g_end_op.on_resume = end_noop_resume;
-    if (kl_async_suspend(&end_srv, kl_http_request_conn(req), &g_end_op) < 0) return;
-    kl_async_complete(&end_srv, &g_end_op);
+    if (kl_async_suspend(&end_srv, kl_http_request_conn(req), &g_end_op, &g_end_op_tok) < 0) return;
+    kl_async_complete(&end_srv, g_end_op_tok);
 }
 
 /* Suspend, then cancel before returning. */
@@ -960,21 +1003,21 @@ static void handle_suspend_then_cancel(KlHttpRequest *req, KlHttpResponse *res, 
     memset(&g_end_op, 0, sizeof g_end_op);
     g_end_op.on_resume = end_noop_resume;
     g_end_op.on_cancel = end_count_cancel;
-    if (kl_async_suspend(&end_srv, kl_http_request_conn(req), &g_end_op) < 0) return;
-    kl_async_cancel(&end_srv, &g_end_op);
+    if (kl_async_suspend(&end_srv, kl_http_request_conn(req), &g_end_op, &g_end_op_tok) < 0) return;
+    kl_async_cancel(&end_srv, g_end_op_tok);
 }
 
 /* Suspend; a timer cancels it later (a deadline handled as failure). */
 static void end_cancel_timer(void *ud) {
     (void)ud;
-    kl_async_cancel(&end_srv, &g_end_op);
+    kl_async_cancel(&end_srv, g_end_op_tok);
 }
 static void handle_suspend_cancel_later(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
     (void)res; (void)ud;
     memset(&g_end_op, 0, sizeof g_end_op);
     g_end_op.on_resume = end_noop_resume;
     g_end_op.on_cancel = end_count_cancel;
-    if (kl_async_suspend(&end_srv, kl_http_request_conn(req), &g_end_op) < 0) return;
+    if (kl_async_suspend(&end_srv, kl_http_request_conn(req), &g_end_op, &g_end_op_tok) < 0) return;
     (void)kl_timer_add(kl_http_server_event_ctx(&end_srv), 50, end_cancel_timer, NULL);
 }
 
@@ -1132,24 +1175,25 @@ UTEST(async, a_cancelled_op_releases_its_connection) {
  * at once. The cancel closed the connection, and then the kl_async_complete that called on_resume
  * closed it again: the slot went onto the free list twice and two later connections shared it. */
 static KlAsyncOp g_chain_op2;
+static KlAsyncToken g_chain_op2_tok;
 
 static void chain_resume(KlAsyncOp *op, void *ud) {
     (void)ud;
     memset(&g_chain_op2, 0, sizeof g_chain_op2);
     g_chain_op2.on_resume = end_noop_resume;
     g_chain_op2.on_cancel = end_count_cancel;
-    if (kl_async_suspend(&end_srv, op->conn, &g_chain_op2) < 0) return;
-    kl_async_cancel(&end_srv, &g_chain_op2);              /* the second op could not be started */
+    if (kl_async_suspend(&end_srv, op->conn, &g_chain_op2, &g_chain_op2_tok) < 0) return;
+    kl_async_cancel(&end_srv, g_chain_op2_tok);              /* the second op could not be started */
 }
 static void chain_complete_timer(void *ud) {
     (void)ud;
-    kl_async_complete(&end_srv, &g_end_op);
+    kl_async_complete(&end_srv, g_end_op_tok);
 }
 static void handle_chain(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
     (void)res; (void)ud;
     memset(&g_end_op, 0, sizeof g_end_op);
     g_end_op.on_resume = chain_resume;
-    if (kl_async_suspend(&end_srv, kl_http_request_conn(req), &g_end_op) < 0) return;
+    if (kl_async_suspend(&end_srv, kl_http_request_conn(req), &g_end_op, &g_end_op_tok) < 0) return;
     (void)kl_timer_add(kl_http_server_event_ctx(&end_srv), 50, chain_complete_timer, NULL);
 }
 
@@ -1183,20 +1227,21 @@ UTEST(async, a_cancel_inside_on_resume_releases_once) {
  * the fd, and the outer one registered it again. epoll refuses a second add, and that refusal
  * released the live connection: the keep-alive connection was dropped after its response. */
 static KlAsyncOp g_nest_op2;
+static KlAsyncToken g_nest_op2_tok;
 
 static void nest_resume(KlAsyncOp *op, void *ud) {
     (void)ud;
     memset(&g_nest_op2, 0, sizeof g_nest_op2);
     g_nest_op2.on_resume = end_noop_resume;
-    if (kl_async_suspend(&end_srv, op->conn, &g_nest_op2) < 0) return;
+    if (kl_async_suspend(&end_srv, op->conn, &g_nest_op2, &g_nest_op2_tok) < 0) return;
     kl_http_response_json(kl_http_conn_response(op->conn), 200, "{\"nest\":1}", 10);
-    kl_async_complete(&end_srv, &g_nest_op2);             /* the second op finished at once */
+    kl_async_complete(&end_srv, g_nest_op2_tok);             /* the second op finished at once */
 }
 static void handle_nest(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
     (void)res; (void)ud;
     memset(&g_end_op, 0, sizeof g_end_op);
     g_end_op.on_resume = nest_resume;
-    if (kl_async_suspend(&end_srv, kl_http_request_conn(req), &g_end_op) < 0) return;
+    if (kl_async_suspend(&end_srv, kl_http_request_conn(req), &g_end_op, &g_end_op_tok) < 0) return;
     (void)kl_timer_add(kl_http_server_event_ctx(&end_srv), 50, chain_complete_timer, NULL);
 }
 
@@ -1244,9 +1289,9 @@ static int od_on_data(KlHttpBodyReader *self, const char *d, size_t n) {
     memset(&g_end_op, 0, sizeof g_end_op);
     g_end_op.on_resume = end_noop_resume;
     g_end_op.on_cancel = end_count_cancel;
-    if (kl_async_suspend(&end_srv, kl_http_request_conn(g_end_req), &g_end_op) < 0) return 0;
+    if (kl_async_suspend(&end_srv, kl_http_request_conn(g_end_req), &g_end_op, &g_end_op_tok) < 0) return 0;
     if (g_od_cancel_now) {
-        kl_async_cancel(&end_srv, &g_end_op);              /* the work could not be started */
+        kl_async_cancel(&end_srv, g_end_op_tok);              /* the work could not be started */
     } else {
         kl_http_response_json(kl_http_conn_response(kl_http_request_conn(g_end_req)), 200,
                               "{\"od\":1}", 8);
@@ -1382,6 +1427,7 @@ static size_t g_aw_len;
 static int g_aw_delay_ms;
 static int g_aw_pause;                                   /* pause at dispatch, resume in on_resume */
 static KlAsyncOp g_aw_op;
+static KlAsyncToken g_aw_op_tok;
 static KlHttpRequest *g_aw_req;
 
 static int aw_on_data(KlHttpBodyReader *self, const char *d, size_t n) {
@@ -1424,6 +1470,7 @@ static int g_aw_nest;                                    /* on_resume completes 
 static int g_aw_hold_ms;                                 /* >0: keep the read paused this long */
 static size_t g_aw_len_at_unpause;                       /* what the reader had when it un-paused */
 static KlAsyncOp g_aw_op2;
+static KlAsyncToken g_aw_op2_tok;
 static void aw_noop_resume(KlAsyncOp *op, void *ud) { (void)op; (void)ud; }
 static void aw_unpause(void *ud) {
     (void)ud;
@@ -1435,8 +1482,8 @@ static void aw_resume(KlAsyncOp *op, void *ud) {
     if (g_aw_nest) {                                     /* a second op that finishes at once */
         memset(&g_aw_op2, 0, sizeof g_aw_op2);
         g_aw_op2.on_resume = aw_noop_resume;
-        if (kl_async_suspend(&end_srv, op->conn, &g_aw_op2) == 0)
-            kl_async_complete(&end_srv, &g_aw_op2);
+        if (kl_async_suspend(&end_srv, op->conn, &g_aw_op2, &g_aw_op2_tok) == 0)
+            kl_async_complete(&end_srv, g_aw_op2_tok);
     }
     kl_http_request_await_body(g_aw_req);
     if (g_aw_pause && g_aw_hold_ms > 0)
@@ -1448,7 +1495,7 @@ static void aw_resume(KlAsyncOp *op, void *ud) {
 }
 static void aw_complete_timer(void *ud) {
     (void)ud;
-    kl_async_complete(&end_srv, &g_aw_op);
+    kl_async_complete(&end_srv, g_aw_op_tok);
 }
 static void handle_aw(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
     (void)res; (void)ud;
@@ -1457,7 +1504,7 @@ static void handle_aw(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
     memset(&g_aw_op, 0, sizeof g_aw_op);
     g_aw_op.on_resume = aw_resume;
     if (g_aw_pause) kl_http_request_pause_body(req);
-    if (kl_async_suspend(&end_srv, kl_http_request_conn(req), &g_aw_op) < 0) return;
+    if (kl_async_suspend(&end_srv, kl_http_request_conn(req), &g_aw_op, &g_aw_op_tok) < 0) return;
     (void)kl_timer_add(kl_http_server_event_ctx(&end_srv), (uint64_t)g_aw_delay_ms,
                        aw_complete_timer, NULL);
 }
@@ -1595,6 +1642,1054 @@ UTEST(async, a_paused_body_read_stays_paused_after_a_nested_complete) {
     g_aw_hold_ms = 0;
     ASSERT_EQ(at_unpause, (size_t)0);                      /* was (kqueue): 11, read while paused */
     ASSERT_TRUE(ok);
+}
+
+/* ── Suspension identity ──────────────────────────────────────────────────────────────────────────
+ * Every suspension has its own token; only the newest suspension of an op can be resumed or
+ * cancelled, a duplicate terminal is rejected, and a token is checked against the connection slot,
+ * never against the (possibly freed or reused) op. */
+
+typedef struct { int resumed, cancelled; KlHttpConn *resumed_on; } IdRec;
+static void id_resume(KlAsyncOp *op, void *ud) {
+    IdRec *r = ud; r->resumed++; r->resumed_on = op->conn;
+    op->conn->state = KL_HTTP_CONN_CLOSED;     /* end the request: released after the resume */
+}
+static void id_cancel(KlAsyncOp *op, void *ud) { (void)op; IdRec *r = ud; r->cancelled++; }
+
+#define ID_SETUP(N)                                                                \
+    KlHttpServer s; init_test_server(&s);                                          \
+    ASSERT_EQ(kl_event_ctx_init(&s.ev, &s.alloc_storage), 0);                      \
+    s.config.suspended_hangup = KL_HTTP_SUSPEND_HANGUP_OFF;                        \
+    ASSERT_EQ(kl_http_conn_pool_init(&s.pool, (N), &s.alloc_storage), 0);          \
+    for (int i_ = 0; i_ < (N); i_++) {                                             \
+        s.pool.conns[i_].parser = kl_http1_parser_llhttp(&s.alloc_storage);        \
+        s.pool.conns[i_].stream.ctx = &s.ev;                                       \
+    }
+
+static KlHttpConn *id_conn(KlHttpServer *s, int *peer) {
+    int fds[2];
+    if (kl_test_socketpair(fds) != 0) return NULL;
+    set_nonblocking(fds[0]);
+    set_nonblocking(fds[1]);
+    *peer = fds[0];
+    KlHttpConn *c = kl_http_conn_acquire(&s->pool, fds[1]);
+    if (c) c->state = KL_HTTP_CONN_PROCESSING;
+    return c;
+}
+
+/* A stale complete from an earlier suspension of a reused op (the connection was cancelled and its
+ * slot now serves another client, suspended with the same op storage) is rejected: the new
+ * suspension is not resumed. Pool of one, so the second connection reuses the first one's slot. */
+UTEST(async_identity, stale_complete_after_op_reuse_is_rejected) {
+    ID_SETUP(1);
+    int pa, pb;
+    KlHttpConn *a = id_conn(&s, &pa);
+    ASSERT_TRUE(a != NULL);
+    IdRec r = {0};
+    KlAsyncOp op = { .on_resume = id_resume, .on_cancel = id_cancel, .user_data = &r };
+    KlAsyncToken ta, tb;
+    ASSERT_EQ(kl_async_suspend(&s, a, &op, &ta), 0);
+    ASSERT_EQ(kl_async_cancel(&s, ta), 0);                     /* A closed, its slot freed */
+    ASSERT_EQ(r.cancelled, 1);
+    KlHttpConn *b = id_conn(&s, &pb);
+    ASSERT_TRUE(b == a);                                       /* the same slot, a new client */
+    ASSERT_EQ(kl_async_suspend(&s, b, &op, &tb), 0);           /* the same op storage */
+    ASSERT_EQ(tb.slot, ta.slot);
+    ASSERT_NE(tb.gen, ta.gen);
+    ASSERT_EQ(kl_async_complete(&s, ta), -1);                  /* A's late completion */
+    ASSERT_EQ(r.resumed, 0);
+    ASSERT_EQ(b->state, KL_HTTP_CONN_SUSPENDED);
+    ASSERT_TRUE(b->async_op == &op && s.async_ops == &op);
+    ASSERT_EQ(kl_async_complete(&s, tb), 0);                   /* the right one resumes */
+    ASSERT_EQ(r.resumed, 1);
+    kl_test_closesock(pa); kl_test_closesock(pb);
+    cleanup_test_server(&s);
+}
+
+/* The same for a stale cancel: an earlier suspension's cancel cannot cancel the newer one. */
+UTEST(async_identity, stale_cancel_after_op_reuse_is_rejected) {
+    ID_SETUP(1);
+    int pa, pb;
+    KlHttpConn *a = id_conn(&s, &pa);
+    ASSERT_TRUE(a != NULL);
+    IdRec r = {0};
+    KlAsyncOp op = { .on_resume = id_resume, .on_cancel = id_cancel, .user_data = &r };
+    KlAsyncToken ta, tb;
+    ASSERT_EQ(kl_async_suspend(&s, a, &op, &ta), 0);
+    ASSERT_EQ(kl_async_complete(&s, ta), 0);                   /* resumed, then closed */
+    KlHttpConn *b = id_conn(&s, &pb);
+    ASSERT_TRUE(b == a);
+    ASSERT_EQ(kl_async_suspend(&s, b, &op, &tb), 0);
+    ASSERT_EQ(kl_async_cancel(&s, ta), -1);                    /* stale */
+    ASSERT_EQ(r.cancelled, 0);
+    ASSERT_EQ(b->state, KL_HTTP_CONN_SUSPENDED);
+    ASSERT_TRUE(kl_async_conn(&s, tb) == b);
+    ASSERT_TRUE(kl_async_conn(&s, ta) == NULL);
+    ASSERT_EQ(kl_async_cancel(&s, tb), 0);
+    ASSERT_EQ(r.cancelled, 1);
+    ASSERT_EQ(r.resumed, 1);
+    kl_test_closesock(pa); kl_test_closesock(pb);
+    cleanup_test_server(&s);
+}
+
+/* Duplicate terminals are rejected with -1 and change nothing. */
+UTEST(async_identity, duplicate_terminals_are_rejected) {
+    ID_SETUP(2);
+    int pa;
+    KlHttpConn *a = id_conn(&s, &pa);
+    ASSERT_TRUE(a != NULL);
+    IdRec r = {0};
+    KlAsyncOp op = { .on_resume = id_resume, .on_cancel = id_cancel, .user_data = &r };
+    KlAsyncToken t;
+    ASSERT_EQ(kl_async_suspend(&s, a, &op, &t), 0);
+    ASSERT_EQ(kl_async_suspended(&s, a), 1);
+    ASSERT_EQ(kl_async_complete(&s, t), 0);
+    ASSERT_EQ(kl_async_complete(&s, t), -1);
+    ASSERT_EQ(kl_async_cancel(&s, t), -1);
+    ASSERT_EQ(r.resumed, 1);
+    ASSERT_EQ(r.cancelled, 0);
+    ASSERT_EQ(kl_async_suspended(&s, a), 0);
+    kl_test_closesock(pa);
+    cleanup_test_server(&s);
+}
+
+/* Tokens that name no suspension of this server: zero, another server's, an out-of-range slot. */
+UTEST(async_identity, foreign_and_malformed_tokens_are_rejected) {
+    ID_SETUP(2);
+    int pa;
+    KlHttpConn *a = id_conn(&s, &pa);
+    ASSERT_TRUE(a != NULL);
+    IdRec r = {0};
+    KlAsyncOp op = { .on_resume = id_resume, .on_cancel = id_cancel, .user_data = &r };
+    KlAsyncToken t;
+    ASSERT_EQ(kl_async_suspend(&s, a, &op, &t), 0);
+    KlAsyncToken zero = KL_ASYNC_TOKEN_NONE;
+    ASSERT_EQ(kl_async_complete(&s, zero), -1);
+    KlHttpServer other;
+    memset(&other, 0, sizeof other);
+    KlAsyncToken foreign = t; foreign.server = &other;
+    ASSERT_EQ(kl_async_complete(&s, foreign), -1);
+    ASSERT_EQ(kl_async_complete(&other, t), -1);               /* the wrong server for this token */
+    KlAsyncToken beyond = t; beyond.slot = 99;
+    ASSERT_EQ(kl_async_cancel(&s, beyond), -1);
+    KlAsyncToken older = t; older.gen = t.gen - 1;
+    ASSERT_EQ(kl_async_cancel(&s, older), -1);
+    ASSERT_EQ(r.resumed + r.cancelled, 0);
+    ASSERT_EQ(kl_async_cancel(&s, t), 0);
+    kl_test_closesock(pa);
+    cleanup_test_server(&s);
+}
+
+/* After the server's teardown cancelled everything and freed its pool, every token is rejected: a
+ * thread pool drained after kl_http_server_free calls complete from its done_fn. */
+UTEST(async_identity, tokens_are_rejected_after_teardown) {
+    ID_SETUP(2);
+    int pa;
+    KlHttpConn *a = id_conn(&s, &pa);
+    ASSERT_TRUE(a != NULL);
+    IdRec r = {0};
+    KlAsyncOp op = { .on_resume = id_resume, .on_cancel = id_cancel, .user_data = &r };
+    KlAsyncToken t;
+    ASSERT_EQ(kl_async_suspend(&s, a, &op, &t), 0);
+    kl_async_cancel_all(&s);                                   /* kl_http_server_free's first step */
+    ASSERT_EQ(r.cancelled, 1);
+    ASSERT_EQ(op._gen, (uint64_t)0);
+    a->stream.fd = -1;
+    kl_test_closesock(pa);
+    cleanup_test_server(&s);                                   /* the pool is gone */
+    ASSERT_EQ(kl_async_complete(&s, t), -1);
+    ASSERT_EQ(kl_async_cancel(&s, t), -1);
+    ASSERT_TRUE(kl_async_conn(&s, t) == NULL);
+    ASSERT_EQ(r.resumed, 0);
+    ASSERT_EQ(r.cancelled, 1);
+}
+
+/* The generation starts at 1, increases per suspension, and skips 0 if it ever wraps. */
+UTEST(async_identity, generation_is_nonzero_and_skips_zero_on_wrap) {
+    ID_SETUP(2);
+    int pa;
+    KlHttpConn *a = id_conn(&s, &pa);
+    ASSERT_TRUE(a != NULL);
+    ASSERT_EQ(s.async_gen_last, (uint64_t)0);
+    IdRec r = {0};
+    KlAsyncOp op = { .on_resume = id_resume, .on_cancel = id_cancel, .user_data = &r };
+    KlAsyncToken t1;
+    ASSERT_EQ(kl_async_suspend(&s, a, &op, &t1), 0);
+    ASSERT_EQ(t1.gen, (uint64_t)1);
+    ASSERT_EQ(kl_async_cancel(&s, t1), 0);
+    KlHttpConn *b = id_conn(&s, &pa);
+    ASSERT_TRUE(b != NULL);
+    s.async_gen_last = UINT64_MAX;
+    KlAsyncToken t2;
+    ASSERT_EQ(kl_async_suspend(&s, b, &op, &t2), 0);
+    ASSERT_EQ(t2.gen, (uint64_t)1);                            /* not 0 */
+    ASSERT_EQ(kl_async_cancel(&s, t2), 0);
+    kl_test_closesock(pa);
+    cleanup_test_server(&s);
+}
+
+/* An op still pending on one connection is refused for a second one, before anything changes: no
+ * list cycle, the second connection untouched, the first still suspended on it. */
+UTEST(async_identity, a_pending_op_is_refused_for_a_second_suspension) {
+    ID_SETUP(4);
+    int pa, pb;
+    KlHttpConn *a = id_conn(&s, &pa);
+    KlHttpConn *b = id_conn(&s, &pb);
+    ASSERT_TRUE(a && b);
+    IdRec r = {0};
+    KlAsyncOp op = { .on_resume = id_resume, .on_cancel = id_cancel, .user_data = &r };
+    KlAsyncToken ta, tb = KL_ASYNC_TOKEN_NONE;
+    ASSERT_EQ(kl_async_suspend(&s, a, &op, &ta), 0);
+    const uint64_t gen_last = s.async_gen_last;
+    ASSERT_EQ(kl_async_suspend(&s, b, &op, &tb), -1);
+    ASSERT_EQ(tb.gen, (uint64_t)0);                            /* token untouched */
+    ASSERT_EQ(s.async_gen_last, gen_last);
+    ASSERT_TRUE(s.async_ops == &op && op.next == NULL);        /* no self-cycle */
+    ASSERT_TRUE(op.conn == a && a->async_op == &op);
+    ASSERT_EQ(a->state, KL_HTTP_CONN_SUSPENDED);
+    ASSERT_EQ(b->state, KL_HTTP_CONN_PROCESSING);
+    ASSERT_TRUE(b->async_op == NULL);
+    KlHttpServerStats st;
+    kl_http_server_stats(&s, &st);                             /* walks the list: terminates */
+    ASSERT_EQ(st.async_suspended, 1);
+    /* Also refused: a connection that is not this server's. */
+    KlHttpConn stray;
+    memset(&stray, 0, sizeof stray);
+    KlAsyncOp op2 = {0};
+    ASSERT_EQ(kl_async_suspend(&s, &stray, &op2, NULL), -1);
+    ASSERT_EQ(kl_async_complete(&s, ta), 0);
+    ASSERT_EQ(r.resumed, 1);
+    ASSERT_TRUE(r.resumed_on == a);
+    kl_test_closesock(pa); kl_test_closesock(pb);
+    cleanup_test_server(&s);
+}
+
+/* Immediate resuspension from a terminal callback. on_resume suspends the same connection again with
+ * the same op: the new suspension is pending, and the old token cannot touch it. on_cancel cannot
+ * resuspend its own connection (it is being closed) but may reuse the op on another one. */
+static KlHttpServer *g_rs_srv;
+static KlAsyncToken g_rs_tok2;
+static int g_rs_resumes, g_rs_cancels, g_rs_rc;
+static KlHttpConn *g_rs_other;
+static void rs_resume(KlAsyncOp *op, void *ud) {
+    (void)ud;
+    if (g_rs_resumes++ == 0)
+        g_rs_rc = kl_async_suspend(g_rs_srv, op->conn, op, &g_rs_tok2);
+    else
+        op->conn->state = KL_HTTP_CONN_CLOSED;
+}
+static void rs_cancel(KlAsyncOp *op, void *ud) {
+    (void)ud;
+    if (g_rs_cancels++ == 0) {
+        g_rs_rc = kl_async_suspend(g_rs_srv, op->conn, op, &g_rs_tok2);   /* its own conn: refused */
+        if (g_rs_rc == -1)
+            g_rs_rc = kl_async_suspend(g_rs_srv, g_rs_other, op, &g_rs_tok2);
+    }
+}
+
+UTEST(async_identity, on_resume_resuspends_the_same_op) {
+    ID_SETUP(2);
+    int pa;
+    KlHttpConn *a = id_conn(&s, &pa);
+    ASSERT_TRUE(a != NULL);
+    g_rs_srv = &s; g_rs_resumes = g_rs_cancels = 0; g_rs_rc = 99;
+    KlAsyncOp op = { .on_resume = rs_resume, .on_cancel = rs_cancel };
+    KlAsyncToken t1;
+    ASSERT_EQ(kl_async_suspend(&s, a, &op, &t1), 0);
+    ASSERT_EQ(kl_async_complete(&s, t1), 0);
+    ASSERT_EQ(g_rs_rc, 0);
+    ASSERT_EQ(a->state, KL_HTTP_CONN_SUSPENDED);               /* left parked by the new suspension */
+    ASSERT_TRUE(s.async_ops == &op);
+    ASSERT_EQ(kl_async_complete(&s, t1), -1);                  /* the first token is spent */
+    ASSERT_EQ(kl_async_cancel(&s, t1), -1);
+    ASSERT_EQ(g_rs_resumes, 1);
+    ASSERT_EQ(kl_async_complete(&s, g_rs_tok2), 0);
+    ASSERT_EQ(g_rs_resumes, 2);
+    kl_test_closesock(pa);
+    cleanup_test_server(&s);
+}
+
+UTEST(async_identity, on_cancel_reuses_the_op_on_another_connection) {
+    ID_SETUP(2);
+    int pa, pb;
+    KlHttpConn *a = id_conn(&s, &pa);
+    KlHttpConn *b = id_conn(&s, &pb);
+    ASSERT_TRUE(a && b);
+    g_rs_srv = &s; g_rs_resumes = g_rs_cancels = 0; g_rs_rc = 99; g_rs_other = b;
+    KlAsyncOp op = { .on_resume = rs_resume, .on_cancel = rs_cancel };
+    KlAsyncToken t1;
+    ASSERT_EQ(kl_async_suspend(&s, a, &op, &t1), 0);
+    ASSERT_EQ(kl_async_cancel(&s, t1), 0);
+    ASSERT_EQ(g_rs_rc, 0);
+    ASSERT_EQ(a->state, KL_HTTP_CONN_CLOSED);                  /* A closed and released */
+    ASSERT_EQ(b->state, KL_HTTP_CONN_SUSPENDED);
+    ASSERT_TRUE(kl_async_conn(&s, g_rs_tok2) == b);
+    ASSERT_EQ(kl_async_cancel(&s, t1), -1);
+    ASSERT_EQ(g_rs_cancels, 1);
+    ASSERT_EQ(kl_async_cancel(&s, g_rs_tok2), 0);
+    ASSERT_EQ(g_rs_cancels, 2);
+    kl_test_closesock(pa); kl_test_closesock(pb);
+    cleanup_test_server(&s);
+}
+
+/* Defensive: retire acts only when the connection's record and the op agree on the suspension. An
+ * op re-initialised while pending (a contract violation) no longer matches its connection: the
+ * suspension's token is then refused rather than resuming through storage that is no longer the op,
+ * and the server's teardown still empties its list instead of looping. */
+UTEST(async_identity, retire_needs_the_connection_and_the_op_to_agree) {
+    ID_SETUP(2);
+    int pa;
+    KlHttpConn *a = id_conn(&s, &pa);
+    ASSERT_TRUE(a != NULL);
+    IdRec r = {0};
+    KlAsyncOp op = { .on_resume = id_resume, .on_cancel = id_cancel, .user_data = &r };
+    KlAsyncToken t;
+    ASSERT_EQ(kl_async_suspend(&s, a, &op, &t), 0);
+    memset(&op, 0, sizeof op);                                 /* re-initialised while pending */
+    op.on_resume = id_resume; op.on_cancel = id_cancel; op.user_data = &r;
+    ASSERT_EQ(kl_async_complete(&s, t), -1);
+    ASSERT_EQ(kl_async_cancel(&s, t), -1);
+    ASSERT_EQ(r.resumed + r.cancelled, 0);
+    kl_async_cancel_all(&s);                                   /* terminates: the op is unlinked */
+    ASSERT_TRUE(s.async_ops == NULL);
+    ASSERT_EQ(r.cancelled, 0);
+    a->async_op = NULL;
+    kl_test_closesock(pa);
+    cleanup_test_server(&s);
+}
+
+/* A connection that is not handling a request cannot be suspended. A released slot (CLOSED, back on
+ * the free list) used to be accepted: the next acquire of the slot then dropped the suspension with
+ * no terminal, the op could never be completed, cancelled or suspended again, and freeing it left the
+ * deadline sweep walking freed memory. Also refused: a slot a completion loop is closing, and an idle
+ * keep-alive connection between requests. */
+UTEST(async_identity, only_a_connection_handling_a_request_can_be_suspended) {
+    ID_SETUP(1);
+    int p1;
+    KlHttpConn *c = id_conn(&s, &p1);
+    ASSERT_TRUE(c != NULL);
+    c->stream.fd = KL_INVALID_SOCKET;                /* the test closes its own socket pair */
+    kl_http_server_conn_release(&s, c);              /* slot back on the free list, CLOSED */
+    ASSERT_EQ(c->state, KL_HTTP_CONN_CLOSED);
+    IdRec r = {0};
+    KlAsyncOp *op = calloc(1, sizeof *op);
+    ASSERT_TRUE(op != NULL);
+    op->on_cancel = id_cancel; op->user_data = &r; op->deadline_ms = 1;
+    KlAsyncToken t = KL_ASYNC_TOKEN_NONE;
+    ASSERT_EQ(kl_async_suspend(&s, c, op, &t), -1);
+    ASSERT_EQ(t.gen, (uint64_t)0);
+    ASSERT_TRUE(s.async_ops == NULL);
+    ASSERT_EQ(op->_gen, (uint64_t)0);
+    int p2;
+    KlHttpConn *b = id_conn(&s, &p2);               /* reacquire the same slot */
+    ASSERT_TRUE(b == c);
+    ASSERT_TRUE(b->async_op == NULL);
+    ASSERT_EQ(kl_async_suspend(&s, b, op, &t), 0);  /* the op is usable on the live connection */
+    ASSERT_EQ(kl_async_cancel(&s, t), 0);
+    ASSERT_EQ(r.cancelled, 1);
+    KlAsyncOp op2 = {0};
+    int p3;
+    KlHttpConn *d = id_conn(&s, &p3);
+    ASSERT_TRUE(d != NULL);
+    d->state = KL_HTTP_CONN_READING;                 /* idle keep-alive: no request in progress */
+    ASSERT_EQ(kl_async_suspend(&s, d, &op2, NULL), -1);
+    d->state = KL_HTTP_CONN_PROCESSING;
+    d->comp_closing = 1;                             /* a completion loop is closing it */
+    ASSERT_EQ(kl_async_suspend(&s, d, &op2, NULL), -1);
+    d->comp_closing = 0;
+    d->state = KL_HTTP_CONN_READING_BODY;            /* a body reader's frame ... */
+    ASSERT_EQ(kl_async_suspend(&s, d, &op2, NULL), -1);   /* ... with no route */
+    KlHttpRoute plain_route, stream_route;
+    memset(&plain_route, 0, sizeof plain_route);
+    memset(&stream_route, 0, sizeof stream_route);
+    stream_route.streaming_handler = 1;
+    d->route = &plain_route;                         /* a plain route answers after the body */
+    ASSERT_EQ(kl_async_suspend(&s, d, &op2, NULL), -1);
+    d->route = &stream_route;                        /* a streaming route looks for it */
+    ASSERT_EQ(kl_async_suspend(&s, d, &op2, NULL), 0);
+    kl_async_cancel_all(&s);
+    free(op);
+    kl_async_sweep_deadlines(&s, kl_monotonic_ms()); /* nothing listed: no walk of freed memory */
+    kl_test_closesock(p1); kl_test_closesock(p2); kl_test_closesock(p3);
+    cleanup_test_server(&s);
+}
+
+/* A body reader on a plain (non-streaming) route cannot suspend in on_data. Only the streaming body
+ * paths look for a suspension after on_data; on a plain route the dispatch went on to the handler and
+ * answered the request with the op still pending, and the op's later complete "resumed" the idle
+ * keep-alive connection, which answered the client's next request twice. Now suspend is refused,
+ * the request is answered once, and the connection's next request gets exactly one response. */
+static size_t read_until(int fd, char *buf, size_t cap, const char *needle, int ms);
+static KlHttpServer pr_srv;
+static KlPlatThread pr_tid;
+static KlHttpRequest *pr_req;
+static KlAsyncOp pr_op;
+static KlAsyncToken pr_tok;
+static int pr_susp_rc = 99, pr_late_rc = 99, pr_handled;
+typedef struct { KlHttpBodyReader base; KlAllocator *a; } PrReader;
+static void pr_noop_resume(KlAsyncOp *op, void *ud) { (void)op; (void)ud; }
+static void pr_late(void *ud) { (void)ud; pr_late_rc = kl_async_complete(&pr_srv, pr_tok); }
+static int pr_on_data(KlHttpBodyReader *self, const char *d, size_t n) {
+    (void)self; (void)d; (void)n;
+    if (pr_susp_rc == 99) {
+        memset(&pr_op, 0, sizeof pr_op);
+        pr_op.on_resume = pr_noop_resume;
+        pr_susp_rc = kl_async_suspend(&pr_srv, kl_http_request_conn(pr_req), &pr_op, &pr_tok);
+        if (pr_susp_rc == 0)   /* what a caller would do with an accepted suspension */
+            (void)kl_timer_add(kl_http_server_event_ctx(&pr_srv), 150, pr_late, NULL);
+    }
+    return 0;
+}
+static void pr_nop(KlHttpBodyReader *self) { (void)self; }
+static void pr_destroy(KlHttpBodyReader *self) { PrReader *r = (PrReader *)self; kl_free(r->a, r, sizeof *r); }
+static KlHttpBodyReader *pr_factory(KlAllocator *a, const KlHttpRequest *req, void *ud) {
+    (void)ud;
+    pr_req = (KlHttpRequest *)req;
+    PrReader *r = kl_malloc(a, sizeof *r);
+    if (!r) return NULL;
+    memset(r, 0, sizeof *r);
+    r->a = a;
+    r->base.on_data = pr_on_data; r->base.on_complete = pr_nop; r->base.on_error = pr_nop;
+    r->base.destroy = pr_destroy;
+    return &r->base;
+}
+static void pr_handle(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)req; (void)ud;
+    pr_handled++;
+    kl_http_response_json(res, 200, "{\"n\":1}", 7);
+}
+static void pr_thread(void *a) { (void)a; kl_http_server_run(&pr_srv); }
+
+UTEST(async_identity, a_plain_routes_body_reader_cannot_suspend_and_no_response_is_doubled) {
+    pr_susp_rc = 99; pr_late_rc = 99; pr_handled = 0;
+    KlHttpServerConfig cfg = {.port = 0};
+    ASSERT_EQ(kl_http_server_init(&pr_srv, &cfg), 0);
+    ASSERT_EQ(kl_http_server_route(&pr_srv, "POST", "/b", pr_handle, NULL, pr_factory), 0);
+    ASSERT_EQ(kl_http_server_route(&pr_srv, "GET", "/b", pr_handle, NULL, NULL), 0);
+    ASSERT_EQ(kl_plat_thread_create(&pr_tid, pr_thread, NULL), 0);
+    for (int i = 0; i < 200 && kl_http_server_bound_port(&pr_srv) == 0; i++) kl_test_sleep_ms(10);
+    int fd = connect_to(kl_http_server_bound_port(&pr_srv));
+    ASSERT_TRUE(fd >= 0);
+    const char *head = "POST /b HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\n";
+    (void)kl_test_sockwrite(fd, head, strlen(head));
+    kl_test_sleep_ms(100);                              /* the body comes in a later read */
+    (void)kl_test_sockwrite(fd, "abcd", 4);
+    char b1[2048], b2[2048];
+    read_until(fd, b1, sizeof b1, "{\"n\":1}", 2000);
+    kl_test_sleep_ms(300);                              /* a late complete would have run by now */
+    const char *rq2 = "GET /b HTTP/1.1\r\nHost: x\r\n\r\n";
+    (void)kl_test_sockwrite(fd, rq2, strlen(rq2));
+    size_t n2 = read_until(fd, b2, sizeof b2, "{\"n\":1}", 2000);
+    kl_test_sleep_ms(200);
+    int closed = 0;
+    char extra[512];
+    size_t nx = read_for(fd, extra, sizeof extra, 200, &closed);
+    kl_test_closesock(fd);
+    kl_http_server_stop(&pr_srv);
+    kl_plat_thread_join(&pr_tid);
+    kl_http_server_free(&pr_srv);
+    EXPECT_EQ(pr_susp_rc, -1);                          /* refused in a plain route's on_data */
+    EXPECT_EQ(count_of(b1, "HTTP/1.1 200"), 1);
+    EXPECT_TRUE(n2 > 0);
+    EXPECT_EQ(count_of(b2, "HTTP/1.1 200"), 1);         /* the second request: one response */
+    EXPECT_EQ(nx, (size_t)0);                           /* and nothing stray after it */
+    EXPECT_EQ(pr_handled, 2);
+    EXPECT_EQ(pr_late_rc, 99);                          /* no suspension, so nothing completed */
+}
+
+/* ── Deadlines resolve their suspension ───────────────────────────────────────────────────────────
+ * on_deadline that does not complete, cancel or re-arm (or is NULL) leaves its suspension to the
+ * sweep, which cancels it: on_cancel once, the connection closed. */
+static int g_dl_fired;
+static void dl_nothing(KlAsyncOp *op, void *ud) { (void)op; (void)ud; g_dl_fired++; }
+
+static void deadline_unresolved_case(int *utest_result, KlAsyncFn on_deadline) {
+    ID_SETUP(2);
+    int pa;
+    KlHttpConn *a = id_conn(&s, &pa);
+    ASSERT_TRUE(a != NULL);
+    IdRec r = {0};
+    g_dl_fired = 0;
+    KlAsyncOp op = { .deadline_ms = 1, .on_resume = id_resume, .on_deadline = on_deadline,
+                     .on_cancel = id_cancel, .user_data = &r };
+    KlAsyncToken t;
+    ASSERT_EQ(kl_async_suspend(&s, a, &op, &t), 0);
+    kl_async_sweep_deadlines(&s, kl_monotonic_ms());
+    ASSERT_EQ(g_dl_fired, on_deadline ? 1 : 0);
+    ASSERT_EQ(r.cancelled, 1);
+    ASSERT_EQ(r.resumed, 0);
+    ASSERT_TRUE(s.async_ops == NULL);
+    ASSERT_EQ(a->state, KL_HTTP_CONN_CLOSED);                  /* released, not stuck SUSPENDED */
+    ASSERT_EQ(kl_async_complete(&s, t), -1);
+    kl_async_sweep_deadlines(&s, kl_monotonic_ms());           /* nothing left to fire */
+    ASSERT_EQ(r.cancelled, 1);
+    kl_test_closesock(pa);
+    cleanup_test_server(&s);
+}
+UTEST(async_deadline, a_null_on_deadline_cancels) { deadline_unresolved_case(utest_result, NULL); }
+UTEST(async_deadline, an_on_deadline_that_resolves_nothing_cancels) {
+    deadline_unresolved_case(utest_result, dl_nothing);
+}
+
+/* A re-armed deadline keeps the suspension: nothing is cancelled until a deadline passes unresolved. */
+static void dl_rearm_far(KlAsyncOp *op, void *ud) { (void)ud; g_dl_fired++; op->deadline_ms = kl_monotonic_ms() + 100000; }
+static void dl_rearm_later(KlAsyncOp *op, void *ud) { (void)ud; g_dl_fired++; op->deadline_ms = kl_monotonic_ms() + 200000; }
+UTEST(async_deadline, a_rearmed_deadline_keeps_the_suspension) {
+    ID_SETUP(2);
+    int pa;
+    KlHttpConn *a = id_conn(&s, &pa);
+    ASSERT_TRUE(a != NULL);
+    IdRec r = {0};
+    g_dl_fired = 0;
+    KlAsyncOp op = { .deadline_ms = 1, .on_resume = id_resume, .on_deadline = dl_rearm_far,
+                     .on_cancel = id_cancel, .user_data = &r };
+    KlAsyncToken t;
+    ASSERT_EQ(kl_async_suspend(&s, a, &op, &t), 0);
+    kl_async_sweep_deadlines(&s, kl_monotonic_ms());
+    ASSERT_EQ(g_dl_fired, 1);
+    ASSERT_EQ(r.cancelled, 0);
+    ASSERT_EQ(a->state, KL_HTTP_CONN_SUSPENDED);
+    op.on_deadline = dl_rearm_later;                           /* re-arms beyond the sweep's now */
+    kl_async_sweep_deadlines(&s, op.deadline_ms);              /* the new deadline, unresolved */
+    ASSERT_EQ(g_dl_fired, 2);
+    ASSERT_EQ(r.cancelled, 0);                                 /* re-armed again */
+    op.on_deadline = dl_nothing;
+    kl_async_sweep_deadlines(&s, op.deadline_ms);
+    ASSERT_EQ(r.cancelled, 1);
+    kl_test_closesock(pa);
+    cleanup_test_server(&s);
+}
+
+/* An expired re-arm is unresolved: on_deadline that sets deadline_ms to now or earlier is cancelled
+ * (on_cancel once), so the loop never waits 0 and fires it again on every tick. */
+static void dl_rearm_now(KlAsyncOp *op, void *ud) { (void)ud; g_dl_fired++; op->deadline_ms = kl_monotonic_ms(); }
+UTEST(async_deadline, a_deadline_rearmed_to_now_is_cancelled_not_spun) {
+    ID_SETUP(2);
+    int pa;
+    KlHttpConn *a = id_conn(&s, &pa);
+    ASSERT_TRUE(a != NULL);
+    IdRec r = {0};
+    g_dl_fired = 0;
+    KlAsyncOp op = { .deadline_ms = 1, .on_resume = id_resume, .on_deadline = dl_rearm_now,
+                     .on_cancel = id_cancel, .user_data = &r };
+    KlAsyncToken t;
+    ASSERT_EQ(kl_async_suspend(&s, a, &op, &t), 0);
+    for (int i = 0; i < 10; i++)
+        kl_async_sweep_deadlines(&s, kl_monotonic_ms() + 1);
+    ASSERT_EQ(g_dl_fired, 1);
+    ASSERT_EQ(r.cancelled, 1);
+    ASSERT_TRUE(s.async_ops == NULL);
+    kl_test_closesock(pa);
+    cleanup_test_server(&s);
+}
+
+/* The two supported shapes of a deadline-driven suspension. (a) A sleep that resumes successfully
+ * keeps its token in its own context, and its on_deadline completes with it. (b) A suspension
+ * suspended without a token cannot be resumed by token; it ends by the deadline's own cancel. */
+typedef struct { KlAsyncOp op; KlAsyncToken tok; KlHttpServer *s; int resumed, cancelled; } SleepKeep;
+static void sk_resume(KlAsyncOp *op, void *ud) { (void)ud; SleepKeep *k = (SleepKeep *)op; k->resumed++; op->conn->state = KL_HTTP_CONN_CLOSED; }
+static void sk_cancel(KlAsyncOp *op, void *ud) { (void)ud; ((SleepKeep *)op)->cancelled++; }
+static void sk_deadline(KlAsyncOp *op, void *ud) {
+    (void)ud;
+    SleepKeep *k = (SleepKeep *)op;
+    (void)kl_async_complete(k->s, k->tok);               /* the token kept in the context */
+}
+UTEST(async_deadline, a_deadline_sleep_resumes_with_its_kept_token) {
+    ID_SETUP(2);
+    int pa;
+    KlHttpConn *a = id_conn(&s, &pa);
+    ASSERT_TRUE(a != NULL);
+    SleepKeep k;
+    memset(&k, 0, sizeof k);
+    k.s = &s;
+    k.op.deadline_ms = 1; k.op.on_resume = sk_resume; k.op.on_cancel = sk_cancel;
+    k.op.on_deadline = sk_deadline;
+    ASSERT_EQ(kl_async_suspend(&s, a, &k.op, &k.tok), 0);
+    kl_async_sweep_deadlines(&s, kl_monotonic_ms());
+    ASSERT_EQ(k.resumed, 1);                              /* success, not the sweep's cancel */
+    ASSERT_EQ(k.cancelled, 0);
+    ASSERT_TRUE(s.async_ops == NULL);
+    kl_test_closesock(pa);
+    cleanup_test_server(&s);
+}
+UTEST(async_deadline, a_suspension_without_a_token_ends_by_the_deadline_cancel) {
+    ID_SETUP(2);
+    int pa;
+    KlHttpConn *a = id_conn(&s, &pa);
+    ASSERT_TRUE(a != NULL);
+    SleepKeep k;
+    memset(&k, 0, sizeof k);
+    k.op.deadline_ms = 1; k.op.on_resume = sk_resume; k.op.on_cancel = sk_cancel;   /* no on_deadline */
+    ASSERT_EQ(kl_async_suspend(&s, a, &k.op, NULL), 0);
+    ASSERT_EQ(k.tok.gen, (uint64_t)0);                    /* nothing to resume it with */
+    kl_async_sweep_deadlines(&s, kl_monotonic_ms());
+    ASSERT_EQ(k.cancelled, 1);
+    ASSERT_EQ(k.resumed, 0);
+    ASSERT_EQ(a->state, KL_HTTP_CONN_CLOSED);
+    ASSERT_TRUE(s.async_ops == NULL);
+    kl_test_closesock(pa);
+    cleanup_test_server(&s);
+}
+
+/* The re-arm is judged against the clock after the callback, not the sweep's captured now: a slow
+ * on_deadline that re-arms to "now" has set a deadline that is already due. */
+static void dl_slow_rearm_now(KlAsyncOp *op, void *ud) {
+    (void)ud; g_dl_fired++;
+    kl_test_sleep_ms(30);
+    op->deadline_ms = kl_monotonic_ms();
+}
+UTEST(async_deadline, a_slow_callbacks_rearm_to_now_is_judged_on_the_fresh_clock) {
+    ID_SETUP(2);
+    int pa;
+    KlHttpConn *a = id_conn(&s, &pa);
+    ASSERT_TRUE(a != NULL);
+    IdRec r = {0};
+    g_dl_fired = 0;
+    KlAsyncOp op = { .deadline_ms = 1, .on_resume = id_resume, .on_deadline = dl_slow_rearm_now,
+                     .on_cancel = id_cancel, .user_data = &r };
+    KlAsyncToken t;
+    ASSERT_EQ(kl_async_suspend(&s, a, &op, &t), 0);
+    kl_async_sweep_deadlines(&s, kl_monotonic_ms());     /* now is captured before the slow callback */
+    ASSERT_EQ(g_dl_fired, 1);
+    ASSERT_EQ(r.cancelled, 1);                            /* already due: unresolved */
+    kl_test_closesock(pa);
+    cleanup_test_server(&s);
+}
+
+/* on_deadline releases the op storage through its own terminal (complete, whose on_resume frees the
+ * heap op; or cancel, whose on_cancel does), and the sweep reads nothing of it afterwards (ASan). */
+typedef struct { KlAsyncOp op; KlAsyncToken tok; KlHttpServer *s; int cancel; } HeapOp;
+static int g_heap_frees;
+static void heap_resume(KlAsyncOp *op, void *ud) {
+    (void)ud; op->conn->state = KL_HTTP_CONN_CLOSED; free(op); g_heap_frees++;
+}
+static void heap_cancel(KlAsyncOp *op, void *ud) { (void)ud; free(op); g_heap_frees++; }
+static void heap_deadline(KlAsyncOp *op, void *ud) {
+    (void)ud;
+    HeapOp *h = (HeapOp *)op;
+    if (h->cancel) (void)kl_async_cancel(h->s, h->tok);
+    else (void)kl_async_complete(h->s, h->tok);
+}
+static void heap_deadline_case(int *utest_result, int cancel) {
+    ID_SETUP(2);
+    int pa;
+    KlHttpConn *a = id_conn(&s, &pa);
+    ASSERT_TRUE(a != NULL);
+    g_heap_frees = 0;
+    HeapOp *h = calloc(1, sizeof *h);
+    ASSERT_TRUE(h != NULL);
+    h->s = &s; h->cancel = cancel;
+    h->op.deadline_ms = 1; h->op.on_resume = heap_resume; h->op.on_cancel = heap_cancel;
+    h->op.on_deadline = heap_deadline;
+    ASSERT_EQ(kl_async_suspend(&s, a, &h->op, &h->tok), 0);
+    const KlAsyncToken t = h->tok;
+    kl_async_sweep_deadlines(&s, kl_monotonic_ms());
+    ASSERT_EQ(g_heap_frees, 1);
+    ASSERT_TRUE(s.async_ops == NULL);
+    ASSERT_EQ(kl_async_complete(&s, t), -1);                   /* the freed op is never read */
+    kl_test_closesock(pa);
+    cleanup_test_server(&s);
+}
+UTEST(async_deadline, on_deadline_completes_and_frees_its_op) { heap_deadline_case(utest_result, 0); }
+UTEST(async_deadline, on_deadline_cancels_and_frees_its_op) { heap_deadline_case(utest_result, 1); }
+
+/* on_deadline completes, and the resume suspends the same connection again with a NEW op and no
+ * deadline (a handler that sleeps, then awaits other work): the sweep must leave the new suspension
+ * alone, judging by identity rather than by "the connection is still suspended". */
+static KlAsyncOp g_chain_next;
+static KlAsyncToken g_chain_next_tok, g_chain_first_tok;
+static KlHttpServer *g_chain_srv;
+static void chain2_resume(KlAsyncOp *op, void *ud) {
+    (void)ud;
+    if (op != &g_chain_next) {
+        memset(&g_chain_next, 0, sizeof g_chain_next);
+        g_chain_next.on_resume = chain2_resume;
+        (void)kl_async_suspend(g_chain_srv, op->conn, &g_chain_next, &g_chain_next_tok);
+        free(op);                                          /* the first op's storage goes */
+    } else {
+        op->conn->state = KL_HTTP_CONN_CLOSED;
+    }
+}
+static void chain2_deadline(KlAsyncOp *op, void *ud) {
+    (void)op; (void)ud;
+    (void)kl_async_complete(g_chain_srv, g_chain_first_tok);
+}
+UTEST(async_deadline, a_suspension_started_by_the_resume_is_not_cancelled) {
+    ID_SETUP(2);
+    int pa;
+    KlHttpConn *a = id_conn(&s, &pa);
+    ASSERT_TRUE(a != NULL);
+    g_chain_srv = &s;
+    KlAsyncOp *first = calloc(1, sizeof *first);
+    ASSERT_TRUE(first != NULL);
+    first->deadline_ms = 1; first->on_resume = chain2_resume; first->on_deadline = chain2_deadline;
+    ASSERT_EQ(kl_async_suspend(&s, a, first, &g_chain_first_tok), 0);
+    kl_async_sweep_deadlines(&s, kl_monotonic_ms());
+    ASSERT_EQ(a->state, KL_HTTP_CONN_SUSPENDED);               /* the second suspension holds */
+    ASSERT_TRUE(kl_async_conn(&s, g_chain_next_tok) == a);
+    ASSERT_TRUE(a->async_op == &g_chain_next);
+    ASSERT_EQ(kl_async_complete(&s, g_chain_next_tok), 0);
+    kl_test_closesock(pa);
+    cleanup_test_server(&s);
+}
+
+/* ── Execution-context hand-off ───────────────────────────────────────────────────────────────────
+ * The loop may hand its execution context to another thread that it then waits for (a baton). The
+ * hand-off is synchronized by the caller (here a PAL mutex and condition variable) and only annotated
+ * with kl_http_server_exec_transfer_in/out; a KEEL_DEBUG build checks the annotations and every
+ * kl_async_* caller against them. */
+static size_t read_until(int fd, char *buf, size_t cap, const char *needle, int ms);
+typedef struct {
+    KlPlatMutex mu;
+    KlPlatCond cv;
+    int phase;                 /* 0 idle, 1 handed to the helper, 2 handed back */
+    void (*job)(void *);
+    void *ud;
+} Baton;
+static void baton_init(Baton *b) { kl_plat_mutex_init(&b->mu); kl_plat_cond_init(&b->cv); b->phase = 0; }
+static void baton_free(Baton *b) { kl_plat_cond_destroy(&b->cv); kl_plat_mutex_destroy(&b->mu); }
+/* The helper thread: wait for the baton, run the job while holding the context, give it back. */
+static void baton_helper(void *arg) {
+    Baton *b = arg;
+    kl_plat_mutex_lock(&b->mu);
+    while (b->phase != 1) kl_plat_cond_wait(&b->cv, &b->mu);
+    kl_plat_mutex_unlock(&b->mu);
+    b->job(b->ud);
+    kl_plat_mutex_lock(&b->mu);
+    b->phase = 2;
+    kl_plat_cond_broadcast(&b->cv);
+    kl_plat_mutex_unlock(&b->mu);
+}
+/* The current owner: hand the baton over and block until it comes back. */
+static void baton_run(Baton *b, void (*job)(void *), void *ud) {
+    KlPlatThread t;
+    b->job = job; b->ud = ud; b->phase = 0;
+    kl_plat_thread_create(&t, baton_helper, b);
+    kl_plat_mutex_lock(&b->mu);
+    b->phase = 1;
+    kl_plat_cond_broadcast(&b->cv);
+    while (b->phase != 2) kl_plat_cond_wait(&b->cv, &b->mu);
+    kl_plat_mutex_unlock(&b->mu);
+    kl_plat_thread_join(&t);
+}
+
+static KlHttpServer ho_srv;
+static KlPlatThread ho_tid;
+static KlAsyncOp ho_op;
+static KlAsyncToken ho_tok;
+static int ho_complete_rc = 99, ho_conn_seen, ho_after_null, ho_nested_ok;
+static void ho_noop_resume(KlAsyncOp *op, void *ud) { (void)op; (void)ud; }
+static void ho_inner(void *ud) {                       /* a nested hand-off: helper to helper */
+    (void)ud;
+    KlHttpServerExecOwner prev = kl_http_server_exec_transfer_in(&ho_srv);
+    ho_nested_ok = kl_async_conn(&ho_srv, ho_tok) != NULL;
+    kl_http_server_exec_transfer_out(&ho_srv, prev);
+}
+static void ho_job(void *ud) {                         /* on the helper, holding the context */
+    (void)ud;
+    KlHttpServerExecOwner prev = kl_http_server_exec_transfer_in(&ho_srv);
+    Baton inner; baton_init(&inner);
+    baton_run(&inner, ho_inner, NULL);                 /* hands on, blocks until it comes back */
+    baton_free(&inner);
+    KlHttpConn *c = kl_async_conn(&ho_srv, ho_tok);    /* the owner was restored to this thread */
+    ho_conn_seen = c != NULL;
+    if (c) kl_http_response_json(kl_http_conn_response(c), 200, "{\"via\":\"helper\"}", 16);
+    ho_complete_rc = kl_async_complete(&ho_srv, ho_tok);
+    kl_http_server_exec_transfer_out(&ho_srv, prev);
+}
+static void ho_timer(void *ud) {                       /* on the loop thread */
+    (void)ud;
+    Baton b; baton_init(&b);
+    baton_run(&b, ho_job, NULL);
+    baton_free(&b);
+    ho_after_null = kl_async_conn(&ho_srv, ho_tok) == NULL;   /* the loop holds it again */
+}
+static void ho_handle(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)res; (void)ud;
+    memset(&ho_op, 0, sizeof ho_op);
+    ho_op.on_resume = ho_noop_resume;
+    if (kl_async_suspend(&ho_srv, kl_http_request_conn(req), &ho_op, &ho_tok) < 0) return;
+    (void)kl_timer_add(kl_http_server_event_ctx(&ho_srv), 0, ho_timer, NULL);
+}
+static void ho_thread(void *a) { (void)a; kl_http_server_run(&ho_srv); }
+
+UTEST(async_exec, a_synchronized_cross_thread_hand_off_completes_and_restores_the_owner) {
+    ho_complete_rc = 99; ho_conn_seen = ho_after_null = ho_nested_ok = 0;
+    KlHttpServerConfig cfg = {.port = 0};
+    ASSERT_EQ(kl_http_server_init(&ho_srv, &cfg), 0);
+    ASSERT_EQ(kl_http_server_route(&ho_srv, "GET", "/h", ho_handle, NULL, NULL), 0);
+    ASSERT_EQ(kl_plat_thread_create(&ho_tid, ho_thread, NULL), 0);
+    for (int i = 0; i < 200 && kl_http_server_bound_port(&ho_srv) == 0; i++) kl_test_sleep_ms(10);
+    int fd = connect_to(kl_http_server_bound_port(&ho_srv));
+    ASSERT_TRUE(fd >= 0);
+    const char *rq = "GET /h HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    (void)kl_test_sockwrite(fd, rq, strlen(rq));
+    char buf[2048];
+    read_until(fd, buf, sizeof buf, "helper\"}", 3000);
+    kl_test_closesock(fd);
+    kl_http_server_stop(&ho_srv);
+    kl_plat_thread_join(&ho_tid);
+    kl_http_server_free(&ho_srv);
+    EXPECT_TRUE(strstr(buf, "200 OK") != NULL);
+    EXPECT_TRUE(strstr(buf, "{\"via\":\"helper\"}") != NULL);
+    EXPECT_EQ(ho_complete_rc, 0);
+    EXPECT_EQ(ho_conn_seen, 1);
+    EXPECT_EQ(ho_nested_ok, 1);
+    EXPECT_EQ(ho_after_null, 1);
+}
+
+/* In a release build the annotations are no-ops and nothing is checked. */
+UTEST(async_exec, the_annotations_are_callable_in_every_build) {
+#ifndef KEEL_DEBUG
+    KlHttpServer s;
+    memset(&s, 0, sizeof s);
+    KlHttpServerExecOwner p = kl_http_server_exec_transfer_in(&s);
+    kl_http_server_exec_transfer_out(&s, p);
+    EXPECT_EQ(p.depth, 0);
+#endif
+    EXPECT_TRUE(1);
+}
+
+#if defined(KEEL_DEBUG) && !defined(NDEBUG) && !defined(_WIN32)
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+/* KEEL_DEBUG death tests: each scenario runs in a forked child, which binds the server's execution
+ * context to its main thread as kl_http_server_run does, and must abort. */
+static KlHttpServer dt_srv;
+static KlHttpServerExecOwner dt_prev;
+static void dt_bind(void) {
+    memset(&dt_srv, 0, sizeof dt_srv);
+    dt_srv.exec_owner_tag = kl_plat_thread_tag();
+    dt_srv.exec_depth = 0;
+    dt_srv.exec_bound = 1;
+}
+static void dt_on_thread(void (*fn)(void *)) {
+    KlPlatThread t;
+    kl_plat_thread_create(&t, fn, NULL);
+    kl_plat_thread_join(&t);
+}
+static int dt_aborts(void (*scenario)(void)) {
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid < 0) return 0;
+    if (pid == 0) { dt_bind(); scenario(); _exit(0); }   /* reaching _exit: nothing was detected */
+    int st = 0;
+    if (waitpid(pid, &st, 0) != pid) return 0;
+    return WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT;
+}
+static void dt_complete(void *u) { (void)u; (void)kl_async_complete(&dt_srv, KL_ASYNC_TOKEN_NONE); }
+static void dt_suspend(void *u) { (void)u; KlAsyncOp o = {0}; (void)kl_async_suspend(&dt_srv, NULL, &o, NULL); }
+static void dt_suspend_conn(void *u) {
+    (void)u;
+    static KlHttpConn c;
+    KlAsyncOp o = {0};
+    (void)kl_async_suspend(&dt_srv, &c, &o, NULL);
+}
+static void dt_query(void *u) { (void)u; (void)kl_async_suspended(&dt_srv, NULL); }
+static void dt_in_out_then_query(void *u) {
+    (void)u;
+    KlHttpServerExecOwner p = kl_http_server_exec_transfer_in(&dt_srv);
+    kl_http_server_exec_transfer_out(&dt_srv, p);
+    (void)kl_async_conn(&dt_srv, KL_ASYNC_TOKEN_NONE);   /* no longer the owner */
+}
+static void dt_in_only(void *u) { (void)u; dt_prev = kl_http_server_exec_transfer_in(&dt_srv); }
+
+static void sc_foreign_complete(void) { dt_on_thread(dt_complete); }
+static void sc_foreign_suspend(void) { dt_on_thread(dt_suspend_conn); }
+static void sc_foreign_query(void) { dt_on_thread(dt_query); }
+static void sc_owner_restored(void) { (void)kl_async_suspended(&dt_srv, NULL); dt_on_thread(dt_in_out_then_query); }
+static void sc_loop_not_blocked(void) {          /* handed off, then the old owner acts anyway */
+    dt_on_thread(dt_in_only);
+    (void)kl_async_complete(&dt_srv, KL_ASYNC_TOKEN_NONE);
+}
+static void sc_release_by_non_owner(void) { dt_on_thread(dt_in_only); kl_http_server_exec_transfer_out(&dt_srv, dt_prev); }
+static void sc_out_of_order(void) {
+    KlHttpServerExecOwner p1 = kl_http_server_exec_transfer_in(&dt_srv);
+    KlHttpServerExecOwner p2 = kl_http_server_exec_transfer_in(&dt_srv);
+    (void)p2;
+    kl_http_server_exec_transfer_out(&dt_srv, p1);   /* the outer one first */
+}
+static void sc_release_without_transfer(void) {
+    KlHttpServerExecOwner p = { 0, 0 };
+    kl_http_server_exec_transfer_out(&dt_srv, p);
+}
+static void sc_forged_depth(void) {             /* a made-up value with the wrong depth */
+    (void)kl_http_server_exec_transfer_in(&dt_srv);
+    KlHttpServerExecOwner p = { 0, 5 };
+    kl_http_server_exec_transfer_out(&dt_srv, p);
+}
+static void sc_transfer_outside_a_run(void) {   /* control: a no-op, must NOT abort */
+    dt_srv.exec_bound = 0;
+    KlHttpServerExecOwner p = kl_http_server_exec_transfer_in(&dt_srv);
+    kl_http_server_exec_transfer_out(&dt_srv, p);
+    KlHttpServerExecOwner none = { 0, 0 };
+    kl_http_server_exec_transfer_out(&dt_srv, none);
+}
+/* A real run whose loop thread goes on instead of blocking: a timer hands the context to a helper,
+ * which keeps it, and returns. The next tick's check aborts. */
+static KlHttpServer tk_srv;
+static KlPlatMutex tk_mu;
+static KlPlatCond tk_cv;
+static int tk_in;
+static void tk_holder(void *u) {
+    (void)u;
+    (void)kl_http_server_exec_transfer_in(&tk_srv);
+    kl_plat_mutex_lock(&tk_mu);
+    tk_in = 1;
+    kl_plat_cond_broadcast(&tk_cv);
+    for (;;) kl_plat_cond_wait(&tk_cv, &tk_mu);      /* holds the context and never gives it back */
+}
+static void tk_timer(void *u) {
+    (void)u;
+    static KlPlatThread t;
+    kl_plat_thread_create(&t, tk_holder, NULL);
+    kl_plat_mutex_lock(&tk_mu);
+    while (!tk_in) kl_plat_cond_wait(&tk_cv, &tk_mu);
+    kl_plat_mutex_unlock(&tk_mu);                    /* returns without waiting for it to come back */
+}
+static void sc_loop_ticks_while_handed_off(void) {
+    kl_plat_mutex_init(&tk_mu); kl_plat_cond_init(&tk_cv);
+    KlHttpServerConfig cfg = {.port = 0};
+    if (kl_http_server_init(&tk_srv, &cfg) != 0) _exit(3);
+    (void)kl_timer_add(kl_http_server_event_ctx(&tk_srv), 0, tk_timer, NULL);
+    alarm(10);                                       /* a missing check must not hang the suite */
+    kl_http_server_run(&tk_srv);
+}
+static void sc_valid_nesting(void) {             /* control: must NOT abort */
+    KlHttpServerExecOwner p1 = kl_http_server_exec_transfer_in(&dt_srv);
+    KlHttpServerExecOwner p2 = kl_http_server_exec_transfer_in(&dt_srv);
+    kl_http_server_exec_transfer_out(&dt_srv, p2);
+    kl_http_server_exec_transfer_out(&dt_srv, p1);
+    (void)kl_async_suspended(&dt_srv, NULL);
+    (void)dt_suspend;
+}
+
+UTEST(async_exec, debug_build_refuses_a_thread_without_the_context) {
+    EXPECT_TRUE(dt_aborts(sc_foreign_complete));
+    EXPECT_TRUE(dt_aborts(sc_foreign_suspend));
+    EXPECT_TRUE(dt_aborts(sc_foreign_query));
+}
+UTEST(async_exec, debug_build_restores_the_owner_on_transfer_out) {
+    EXPECT_TRUE(dt_aborts(sc_owner_restored));
+    EXPECT_TRUE(dt_aborts(sc_loop_not_blocked));
+}
+UTEST(async_exec, debug_build_detects_invalid_and_misnested_hand_offs) {
+    EXPECT_TRUE(dt_aborts(sc_release_by_non_owner));
+    EXPECT_TRUE(dt_aborts(sc_out_of_order));
+    EXPECT_TRUE(dt_aborts(sc_release_without_transfer));
+    EXPECT_TRUE(dt_aborts(sc_forged_depth));
+    EXPECT_FALSE(dt_aborts(sc_transfer_outside_a_run));
+    EXPECT_FALSE(dt_aborts(sc_valid_nesting));
+}
+UTEST(async_exec, debug_build_detects_a_loop_tick_while_handed_off) {
+    EXPECT_TRUE(dt_aborts(sc_loop_ticks_while_handed_off));
+}
+#endif
+
+/* ── Real server: a thread-pool job outlives a deadline-driven resume ─────────────────────────────
+ * One keep-alive connection, one KlAsyncOp storage reused for both of its requests. Request 1
+ * suspends with a 60 ms deadline and starts a 400 ms job; the deadline answers 504 and resumes. The
+ * client sends request 2 at once, which suspends with the same op and is answered by a timer at
+ * 900 ms. The job's done_fn then runs (about 400 ms in) with request 1's token: it must be rejected,
+ * and must not resume request 2 early or write into it. */
+#include <keel/thread_pool.h>
+static KlHttpServer tp_srv;
+static KlPlatThread tp_tid;
+static KlThreadPool *tp_pool;
+typedef struct { KlAsyncOp op; KlAsyncToken tok; int n; } TpReq;
+static TpReq tp_req;                                     /* reused for every request */
+typedef struct { KlAsyncToken tok; } TpJob;
+static int tp_job_rc = 99, tp_job_conn_null = -1, tp_job_done;
+static void tp_noop_resume(KlAsyncOp *op, void *ud) { (void)op; (void)ud; }
+static void tp_work(void *ud) { (void)ud; kl_test_sleep_ms(400); }
+static void tp_done(void *ud) {                          /* loop thread */
+    TpJob *j = ud;
+    tp_job_conn_null = kl_async_conn(&tp_srv, j->tok) == NULL;
+    tp_job_rc = kl_async_complete(&tp_srv, j->tok);
+    kl_atomic_store_int(&tp_job_done, 1);
+    free(j);
+}
+static void tp_cancel_fn(void *ud) { free(ud); }
+static void tp_deadline(KlAsyncOp *op, void *ud) {
+    (void)ud;
+    kl_http_response_json(kl_http_conn_response(op->conn), 504, "{\"r\":\"timeout\"}", 15);
+    (void)kl_async_complete(&tp_srv, tp_req.tok);
+}
+static void tp_finish(void *ud) {
+    (void)ud;
+    KlHttpConn *c = kl_async_conn(&tp_srv, tp_req.tok);
+    if (c) kl_http_response_json(kl_http_conn_response(c), 200, "{\"r\":\"second\"}", 14);
+    (void)kl_async_complete(&tp_srv, tp_req.tok);
+}
+static void tp_handle(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)res; (void)ud;
+    KlHttpConn *conn = kl_http_request_conn(req);
+    tp_req.op.on_resume = tp_noop_resume;
+    if (++tp_req.n == 1) {
+        tp_req.op.on_deadline = tp_deadline;
+        tp_req.op.deadline_ms = kl_monotonic_ms() + 60;
+        if (kl_async_suspend(&tp_srv, conn, &tp_req.op, &tp_req.tok) < 0) return;
+        TpJob *j = calloc(1, sizeof *j);
+        j->tok = tp_req.tok;                               /* captured when the work starts */
+        KlWorkItem it = { .work_fn = tp_work, .done_fn = tp_done, .cancel_fn = tp_cancel_fn, .user_data = j };
+        if (kl_thread_pool_submit(tp_pool, &it) != 0) free(j);
+    } else {
+        tp_req.op.on_deadline = NULL;
+        tp_req.op.deadline_ms = 0;
+        if (kl_async_suspend(&tp_srv, conn, &tp_req.op, &tp_req.tok) < 0) return;
+        (void)kl_timer_add(kl_http_server_event_ctx(&tp_srv), 900, tp_finish, NULL);
+    }
+}
+static void tp_thread(void *a) { (void)a; kl_http_server_run(&tp_srv); }
+static size_t read_until(int fd, char *buf, size_t cap, const char *needle, int ms) {
+    size_t have = 0;
+    uint64_t start = kl_monotonic_ms();
+    buf[0] = '\0';
+    while (kl_monotonic_ms() - start < (uint64_t)ms && have + 1 < cap && !strstr(buf, needle)) {
+        if (kl_test_poll1(fd, 0, 20) <= 0) continue;
+        kl_ssize_t n = kl_test_sockread(fd, buf + have, cap - 1 - have);
+        if (n <= 0) break;
+        have += (size_t)n;
+        buf[have] = '\0';
+    }
+    return have;
+}
+
+UTEST(async_identity, e2e_a_job_outliving_a_deadline_resume_cannot_resume_the_next_request) {
+    memset(&tp_req, 0, sizeof tp_req);
+    tp_job_rc = 99; tp_job_conn_null = -1; tp_job_done = 0;
+    KlHttpServerConfig cfg = {.port = 0};
+    ASSERT_EQ(kl_http_server_init(&tp_srv, &cfg), 0);
+    ASSERT_EQ(kl_http_server_route(&tp_srv, "GET", "/r", tp_handle, NULL, NULL), 0);
+    KlThreadPoolConfig pc = { .num_workers = 1, .queue_capacity = 4 };
+    tp_pool = kl_thread_pool_create(kl_http_server_event_ctx(&tp_srv), &pc);
+    ASSERT_TRUE(tp_pool != NULL);
+    ASSERT_EQ(kl_plat_thread_create(&tp_tid, tp_thread, NULL), 0);
+    for (int i = 0; i < 200 && kl_http_server_bound_port(&tp_srv) == 0; i++) kl_test_sleep_ms(10);
+    int fd = connect_to(kl_http_server_bound_port(&tp_srv));
+    ASSERT_TRUE(fd >= 0);
+    const char *rq = "GET /r HTTP/1.1\r\nHost: x\r\n\r\n";
+    char b1[2048], b2[2048];
+    (void)kl_test_sockwrite(fd, rq, strlen(rq));
+    read_until(fd, b1, sizeof b1, "timeout\"}", 2000);
+    const uint64_t t2 = kl_monotonic_ms();
+    (void)kl_test_sockwrite(fd, rq, strlen(rq));
+    read_until(fd, b2, sizeof b2, "}", 3000);
+    const uint64_t took = kl_monotonic_ms() - t2;
+    for (int i = 0; i < 200 && !kl_atomic_load_int(&tp_job_done); i++) kl_test_sleep_ms(10);
+    kl_test_closesock(fd);
+    kl_http_server_stop(&tp_srv);
+    kl_plat_thread_join(&tp_tid);
+    kl_thread_pool_free(tp_pool);
+    kl_http_server_free(&tp_srv);
+
+    EXPECT_TRUE(strstr(b1, "504") != NULL);
+    EXPECT_TRUE(strstr(b2, "200 OK") != NULL);
+    EXPECT_TRUE(strstr(b2, "{\"r\":\"second\"}") != NULL);     /* answered by its own timer */
+    EXPECT_GE(took, (uint64_t)700);                            /* not resumed early by the job */
+    EXPECT_EQ(tp_job_rc, -1);                                  /* the stale token was refused */
+    EXPECT_EQ(tp_job_conn_null, 1);
 }
 
 UTEST_MAIN();

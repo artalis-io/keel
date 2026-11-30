@@ -513,6 +513,20 @@ endif
 examples/%: examples/%.c $(KEEL_LIB)
 	$(CC) $(CFLAGS) -o $@ $< $(LD_SEP) $(LD_KEEL) $(LDFLAGS)
 
+# The async examples under clients that hang up early, and a shutdown with work queued
+# (tools/smoke_examples_async.sh). The -asan variant rebuilds everything with sanitizers, where the
+# smoke is a lifetime check of the examples' two-owner contexts.
+smoke-examples-async: examples/async examples/thread_pool examples/async_thread_pool
+	sh tools/smoke_examples_async.sh
+
+smoke-examples-async-asan:
+	$(MAKE) clean
+	$(MAKE) debug
+	$(MAKE) CFLAGS="$(DEBUG_CFLAGS)" LDFLAGS="$(DEBUG_LDFLAGS)" examples/async examples/thread_pool examples/async_thread_pool
+	sh tools/smoke_examples_async.sh
+
+.PHONY: smoke-examples-async smoke-examples-async-asan
+
 # TLS example: only built when KEEL_TLS=mbedtls
 ifeq ($(KEEL_TLS),mbedtls)
 EXAMPLES += examples/tls_server examples/tls_client
@@ -1445,7 +1459,8 @@ clean:
 	find . -name '*.gcno' -delete
 
 # Debug build with sanitizers: make debug
-DEBUG_CFLAGS  = -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Werror -g -O0 \
+# KEEL_DEBUG enables debug-only contract checks (the async loop-thread assertion, async.c).
+DEBUG_CFLAGS  = -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Werror -g -O0 -DKEEL_DEBUG \
                 -fsanitize=address,undefined -fno-omit-frame-pointer \
                 -Iinclude -Ivendor/llhttp
 ifeq ($(UNAME_S),Linux)

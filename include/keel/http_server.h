@@ -74,8 +74,8 @@ typedef enum {
  * Linux, Cosmopolitan, lwIP, UEFI, an injected backend without the capability) the server peeks each suspended
  * connection once a second, which is BEST EFFORT: a FIN or reset behind unread bytes (a pipelined
  * request, an unread body) is invisible to the peek. Keel does not require a finite
- * KlAsyncOp.deadline_ms, so on those backends only an op deadline that ends the op guarantees that
- * such a connection is eventually released.
+ * KlAsyncOp.deadline_ms, so on those backends only an op deadline guarantees that such a connection
+ * is eventually released (a deadline its on_deadline leaves unresolved cancels the suspension).
  *
  * Whatever the policy, a suspended streamed response with output waiting is watched for writability
  * on a readiness loop (the hang-up interest rides along but is not reported on its own), so while its
@@ -363,7 +363,73 @@ typedef struct KlHttpServer {
     /* Appended after 3.5.0: run-once enforcement. INTERNAL. */
     int     run_started;           /**< 1 = kl_http_server_run has been entered since init */
     int     stop_requested;        /**< nonzero = kl_http_server_stop was called (atomic; honoured by a later run) */
+    /* Suspension identity (async.c). INTERNAL. */
+    uint64_t async_gen_last;       /**< the last KlAsyncToken generation issued (0 = none yet) */
+    /* The loop's execution context, for the KEEL_DEBUG ownership check (async.c) and the hand-off
+     * annotations (kl_http_server_exec_transfer_in/out). Present in every build so the layout does
+     * not depend on it. INTERNAL. */
+    /* exec_owner_tag (relaxed), exec_depth and exec_bound (the int helpers, sequentially
+     * consistent) are read and written atomically so that an off-context caller's diagnostic read
+     * is not itself a data race. They are diagnostic metadata only: they do
+     * NOT establish execution ownership or any happens-before; the embedder's synchronization does. */
+    uint64_t exec_owner_tag;       /**< kl_plat_thread_tag() of the thread holding the context */
+    int      exec_bound;           /**< 1 while kl_http_server_run is in progress (atomic) */
+    int      exec_depth;           /**< hand-offs in effect (0 = the run's own thread holds it) */
 } KlHttpServer;
+
+/**
+ * @brief The execution owner a hand-off replaced, returned by kl_http_server_exec_transfer_in() and
+ * given back to kl_http_server_exec_transfer_out(). A value type; its fields are KEEL's.
+ */
+typedef struct KlHttpServerExecOwner {
+    uint64_t tag;     /**< internal */
+    int depth;        /**< internal */
+} KlHttpServerExecOwner;
+
+/**
+ * @brief Annotate that the calling thread now holds the server loop's execution context.
+ *
+ * The server's loop-owned state (the kl_async_* calls, and everything a callback reached from the
+ * loop may touch) has exactly one execution owner at a time: the thread running kl_http_server_run,
+ * or a thread that thread has handed control to through a synchronizing primitive while it stays
+ * blocked until control returns (a mutex and condition variable, say). These two calls ANNOTATE such
+ * a transfer; they do not establish it. The caller provides the exclusion and the happens-before in
+ * both directions; KEEL adds no synchronization.
+ *
+ * Call transfer_in on the receiving thread once it holds control, and transfer_out on that same
+ * thread, passing the value transfer_in returned, before it hands control back. Hand-offs nest
+ * (the receiver may hand on again); they must end in reverse order. Outside kl_http_server_run (a
+ * callback reached from kl_http_server_free, from kl_thread_pool_free after the run returned, or on
+ * a server driven by hand) there is no loop owner and nothing is checked: both calls are no-ops, as
+ * the kl_async_* checks are then. An embedder that serves several servers from one hand-off thread
+ * annotates the hand-off for each server whose loop handed control to it.
+ *
+ * A build with KEEL_DEBUG defined records the owner while the run is in progress and asserts, in
+ * kl_async_suspend / kl_async_complete / kl_async_cancel / kl_async_conn / kl_async_suspended, that the
+ * caller holds the context. It also asserts a transfer_out from a thread that does not hold the
+ * context, one whose saved depth is not the one below the current hand-off (hand-offs ended out of
+ * order, or unmatched), and, at the top of each loop tick, that no hand-off is still in effect (the
+ * loop thread went on instead of blocking). The owner record is accessed atomically (the tag
+ * relaxed, the depth and bound sequentially consistent): diagnostic metadata that does NOT
+ * establish ownership or happens-before.
+ *
+ * Not detectable: two hand-offs that overlap but happen to end in nested order; a saved owner that
+ * is wrong but has the correct nesting depth; a previous owner that keeps running without calling
+ * kl_async_* (or reaching the tick check); KEEL's own loop internals, which are not checked. The
+ * hand-off API is a debug diagnostic: not an authentication mechanism, not a synchronization
+ * primitive. A release build makes both calls no-ops (the functions and the
+ * layout are the same in both).
+ *
+ * @param s Server whose loop is handing control to the calling thread.
+ * @return The previous owner, to pass to kl_http_server_exec_transfer_out().
+ */
+KlHttpServerExecOwner kl_http_server_exec_transfer_in(KlHttpServer *s);
+
+/**
+ * @brief Annotate that the calling thread gives the loop's execution context back to the owner
+ * it took it from (@p previous, as returned by the matching kl_http_server_exec_transfer_in()).
+ */
+void kl_http_server_exec_transfer_out(KlHttpServer *s, KlHttpServerExecOwner previous);
 
 /**
  * @brief Initialize server with the given configuration.

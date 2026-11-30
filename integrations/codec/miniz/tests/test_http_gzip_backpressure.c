@@ -53,6 +53,7 @@ static KlAllocator g_alloc = { ca_malloc, ca_realloc, ca_free, NULL };
 /* ── The producer: a suspended handler writing compressed, paced by the writable edge ────────── */
 typedef struct {
     KlAsyncOp op;
+    KlAsyncToken tok;      /* this suspension, from kl_async_suspend */
     KlHttpResponse *res;
     KlHttpCompressStream cs;
     size_t produced;           /* uncompressed bytes accepted */
@@ -84,15 +85,15 @@ static void pump(void) {
         if (g_p.produced >= GB_TOTAL) {
             KlHttpStreamStatus st = kl_http_compress_stream_try_end(&g_p.cs);
             if (st == KL_HTTP_STREAM_WOULD_BLOCK) { g_p.end_would_blocks++; return; }
-            if (st != KL_HTTP_STREAM_ACCEPTED) { g_p.errors++; kl_async_cancel(&g_srv, &g_p.op); return; }
+            if (st != KL_HTTP_STREAM_ACCEPTED) { g_p.errors++; kl_async_cancel(&g_srv, g_p.tok); return; }
             __atomic_store_n(&g_p.ended, 1, __ATOMIC_RELEASE);
-            kl_async_complete(&g_srv, &g_p.op);
+            kl_async_complete(&g_srv, g_p.tok);
             return;
         }
         if (g_p.block_len == 0) g_p.block_len = next_block(g_p.produced, g_p.block);
         KlHttpStreamStatus st = kl_http_compress_stream_try_write(&g_p.cs, g_p.block, g_p.block_len);
         if (st == KL_HTTP_STREAM_WOULD_BLOCK) { __atomic_fetch_add(&g_p.would_blocks, 1, __ATOMIC_RELEASE); return; }
-        if (st != KL_HTTP_STREAM_ACCEPTED) { g_p.errors++; kl_async_cancel(&g_srv, &g_p.op); return; }
+        if (st != KL_HTTP_STREAM_ACCEPTED) { g_p.errors++; kl_async_cancel(&g_srv, g_p.tok); return; }
         __atomic_store_n(&g_p.produced, g_p.produced + g_p.block_len, __ATOMIC_RELEASE);
         g_p.block_len = 0;
         size_t pend = kl_http_response_stream_pending(g_p.res);
@@ -116,7 +117,7 @@ static void handle(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
     (void)kl_http_response_stream_on_writable(res, on_writable, NULL);
     g_p.op.on_resume = on_resume;
     g_p.op.on_cancel = on_cancel;
-    if (kl_async_suspend(&g_srv, kl_http_request_conn(req), &g_p.op) < 0) return;
+    if (kl_async_suspend(&g_srv, kl_http_request_conn(req), &g_p.op, &g_p.tok) < 0) return;
     (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 0, start, NULL);
 }
 

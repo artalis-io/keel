@@ -91,6 +91,7 @@ int kl_http_conn_pool_init(KlHttpConnPool *pool, int capacity, KlAllocator *allo
          * and clears all facet state. The read_buf was allocated just above; kl_stream_init records
          * it as the stable receive buffer. Arguments are known-valid, but check the result and
          * unwind on failure to keep initialization discipline intact against future changes. */
+        pool->conns[i].pool_slot = (uint32_t)i;   /* a suspension token names its slot by this */
         char *rb = pool->conns[i].stream.read_buf;
         if (kl_stream_init(&pool->conns[i].stream, rb, KL_HTTP_CONN_READ_BUF_SIZE) < 0) {
             for (int j = 0; j <= i; j++)   /* free through i (rb for slot i was set above) */
@@ -182,7 +183,10 @@ KlHttpConn *kl_http_conn_acquire(KlHttpConnPool *pool, KlSocketHandle fd) {
     c->last_active_ms = kl_monotonic_ms();
     c->ws = NULL;
     c->h2 = NULL;
-    c->async_op = NULL;
+#ifdef KEEL_DEBUG
+    assert(c->async_op == NULL && "a free connection slot held a pending suspension");
+#endif
+    c->async_op = NULL;   /* never set on a free slot (kl_async_suspend refuses CLOSED); a reset */
     c->suspend_start_ms = 0;
     c->body_start_ms = 0;          /* a reused slot's stale value would fire the body deadline */
     /* The first request's header deadline runs from the accept, so it covers a TLS handshake, a
@@ -335,6 +339,12 @@ void kl_http_conn_release(KlHttpConnPool *pool, KlHttpConn *c) {
     if (c->res.hdr_buf) {
         kl_http_response_free(&c->res);
     }
+    /* Every release goes through kl_http_server_conn_release, which cancels the suspension first,
+     * and kl_async_suspend refuses a released (CLOSED) or closing slot: nothing can be pending here.
+     * A debug build checks it; the store stays as the slot's reset. */
+#ifdef KEEL_DEBUG
+    assert(c->async_op == NULL && "a released connection still had a pending suspension");
+#endif
     c->async_op = NULL;
     c->state = KL_HTTP_CONN_CLOSED;
     c->route = NULL;

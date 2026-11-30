@@ -127,7 +127,9 @@ Below the axes, orthogonal modules, each independently testable:
 | `KlTlsFactory` | `tls.h` | Factory: creates per-connection KlTls from shared context |
 | `KlWatcher` | `event_ctx.h` | Registered FD watcher: fd, callback, user_data, ctx-owned list |
 | `KlWatcherFn` | `event_ctx.h` | Watcher callback: `void (*)(KlSocketHandle fd, KlEventMask ready, void *user_data)` |
-| `KlAsyncOp` | `async.h` | In-flight async operation: conn, deadline, on_resume/deadline/cancel |
+| `KlAsyncOp` | `async.h` | Caller-owned async operation: conn, deadline, on_resume/deadline/cancel |
+| `KlAsyncToken` | `async.h` | One suspension's identity (server, slot, generation): returned by suspend, passed to complete/cancel |
+| `KlHttpServerExecOwner` | `http_server.h` | Saved execution owner of a loop hand-off (`kl_http_server_exec_transfer_in` / `_out`) |
 | `KlAsyncFn` | `async.h` | Async callback: `void (*)(KlAsyncOp *op, void *user_data)` |
 | `KlThreadPool` | `thread_pool.h` | Opaque thread pool: workers, work/done queues, pipe watcher |
 | `KlWorkItem` | `thread_pool.h` | Work item: work_fn (worker), done_fn (event loop), cancel_fn (shutdown) |
@@ -317,18 +319,38 @@ while (!done) {
 Suspend a connection for an async operation. The connection is removed from the event loop and exempt from idle timeouts while suspended.
 
 ```c
-int  kl_async_suspend(KlHttpServer *s, KlHttpConn *conn, KlAsyncOp *op);
-void kl_async_complete(KlHttpServer *s, KlAsyncOp *op);
+int  kl_async_suspend(KlHttpServer *s, KlHttpConn *conn, KlAsyncOp *op, KlAsyncToken *token);
+int  kl_async_complete(KlHttpServer *s, KlAsyncToken token);   /* 0, or -1: not pending (stale/duplicate) */
+int  kl_async_cancel(KlHttpServer *s, KlAsyncToken token);
+KlHttpConn *kl_async_conn(const KlHttpServer *s, KlAsyncToken token);   /* NULL unless still pending */
+int  kl_async_suspended(const KlHttpServer *s, const KlHttpConn *conn);
 ```
+
+**Identity.** Every suspension gets its own `KlAsyncToken` (server, connection slot, a per-server 64-bit
+generation that is never 0). Copy it into the work's own state when the work starts and present that
+copy to complete or cancel: only the newest suspension of an op can be ended, a duplicate or stale
+call returns -1, and the check reads the KEEL-owned connection slot, never the op, so it is safe after
+the op storage was freed or reused. `kl_async_suspend` refuses an op that is still pending, and a
+connection that is not handling a request (only the handler's frame, `PROCESSING`, and, on a
+streaming route only, a body frame, `READING_BODY`; a plain route's body reader, `on_complete` and
+post-body middleware must not suspend). The `KlHttpServer` itself must outlive every `kl_async_*` call made with it.
+
+**Storage.** Zero-initialise the op before its first suspension. It must stay valid until its terminal
+callback (`on_resume` / `on_cancel`) is entered; that callback may free or reuse it.
 
 Three callbacks per op (separate because deadline semantics differ per use case):
 - `on_resume`: called by `kl_async_complete`. Building the response (on `kl_http_conn_response(op->conn)`,
   from here or from the `done_fn` that ran first) is enough: `kl_async_complete` transitions the connection
   to sending on its own. `KlHttpConn` is opaque, so a caller could not set the state anyway
-- `on_deadline`: called when `deadline_ms` reached (sleep = success, HTTP = timeout)
+- `on_deadline`: called when `deadline_ms` reached (sleep = success, HTTP = timeout). It completes or
+  cancels with the token, or sets a new, future `deadline_ms`; if it does none of these (or is NULL),
+  the sweep cancels that suspension. A suspension with no deadline, or one re-armed indefinitely, is
+  unbounded by application choice
 - `on_cancel`: called if connection dies while suspended, including (by default) when its client hangs up: a FIN or a reset, watched without reading (`KlHttpServerConfig.suspended_hangup`: `CANCEL` default / `RESET_ONLY` / `OFF`; prompt on loops with `KL_EVENT_CAP_HANGUP`, a best-effort 1 s peek sweep elsewhere)
 
-**Important**: `kl_async_complete()` is NOT thread-safe; it manipulates the ops linked list and calls `kl_event_add`. Always call it from the event loop thread (e.g. from a watcher callback or the thread pool's `done_fn`).
+**Important**: the `kl_async_*` calls (suspend, complete, cancel, and the queries `kl_async_conn` / `kl_async_suspended`) are NOT thread-safe; they manipulate the ops linked list and call `kl_event_add`. They require the server loop's execution context. That means either the thread running `kl_http_server_run` (a watcher callback, a timer, the thread pool's `done_fn`), or a thread that thread has handed control to through a synchronizing primitive while it stays blocked until control returns. Such a hand-off is annotated with `kl_http_server_exec_transfer_in()` / `kl_http_server_exec_transfer_out()`, which annotate but do not synchronize. A `KEEL_DEBUG` build (`make debug`) asserts the invariant while the run loop is running; release builds compile it out.
+
+**Token**: pass NULL to `kl_async_suspend` only for a suspension that ends by a cancel KEEL makes (hang-up, connection death, teardown, an unresolved deadline). Anything that resumes successfully, a deadline-driven sleep included, keeps its token.
 
 ### Typical async flow
 
@@ -337,8 +359,8 @@ void handler(KlHttpRequest *req, KlHttpResponse *res, void *user_data) {
     KlHttpServer *srv = user_data;
     KlHttpConn *conn = kl_http_request_conn(req);
 
-    /* Set up async op (caller-owned, must remain valid until completion) */
-    MyCtx *ctx = ...;
+    /* Set up async op (caller-owned, zero-initialised, valid until on_resume/on_cancel) */
+    MyCtx *ctx = calloc(1, sizeof *ctx);
     ctx->op.on_resume = my_resume;
     ctx->op.on_cancel = my_cancel;
 
@@ -346,8 +368,8 @@ void handler(KlHttpRequest *req, KlHttpResponse *res, void *user_data) {
     kl_wakeup_open(&ctx->wakeup);
     kl_watcher_add(kl_http_server_event_ctx(srv), ctx->wakeup.rd, KL_EVENT_READ, my_watcher, ctx);
 
-    /* Suspend the connection */
-    kl_async_suspend(srv, conn, &ctx->op);
+    /* Suspend the connection; the watcher completes it with kl_async_complete(srv, ctx->tok) */
+    kl_async_suspend(srv, conn, &ctx->op, &ctx->tok);
 
     /* Trigger completion later: kl_wakeup_signal(&ctx->wakeup) from any thread */
 }
@@ -416,6 +438,7 @@ Thread safety is guaranteed by construction:
 ```c
 typedef struct {
     KlAsyncOp op;
+    KlAsyncToken tok;      /* this suspension's identity, captured before the work starts */
     KlHttpServer *server;
     /* ... blocking work context ... */
 } MyWork;
@@ -427,12 +450,15 @@ static void my_work_fn(void *ud) {
 
 static void my_done_fn(void *ud) {
     MyWork *w = ud;
-    /* runs on event loop thread; safe to resume connection */
-    kl_async_complete(w->server, &w->op);
+    /* runs on event loop thread; safe to resume connection. A cancelled suspension (the client
+     * hung up, a deadline passed) refuses the token: kl_async_conn is NULL, complete returns -1. */
+    KlHttpConn *c = kl_async_conn(w->server, w->tok);
+    if (c) kl_http_response_json(kl_http_conn_response(c), 200, "{}", 2);
+    kl_async_complete(w->server, w->tok);
 }
 
 /* In handler: */
-kl_async_suspend(srv, conn, &work->op);
+kl_async_suspend(srv, conn, &work->op, &work->tok);
 KlWorkItem item = { .work_fn = my_work_fn, .done_fn = my_done_fn, .user_data = work };
 kl_thread_pool_submit(pool, &item);
 ```

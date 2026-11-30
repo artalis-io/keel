@@ -17,6 +17,9 @@
 #include "completion_http.h"  /* kl_http_comp_accept_setup: a completion loop's accept path */
 #include "http_server_plat.h"  /* AF_UNIX bind, peer creds, signals: per-platform, no #ifdef here */
 #include "platform.h"     /* KlPlatWakeup: self-pipe so kl_http_server_stop wakes the run loop */
+#ifdef KEEL_DEBUG
+#include <assert.h>       /* the execution-context hand-off checks */
+#endif
 /* No websocket_server.h / http2_server.h / http2_internal.h: the readiness data plane now
  * dispatches ws/h2 (and PROXY) through http_proto_hooks.h (the same seam the completion
  * driver uses) so this TU names no optional-protocol type or symbol. */
@@ -320,7 +323,78 @@ static int server_start_failed(KlHttpServer *s) {
     return -1;
 }
 
+static int server_run(KlHttpServer *s);
+
+/* KEEL_DEBUG: while the run is in progress, its thread holds the loop's execution context, unless
+ * it has handed it on (kl_http_server_exec_transfer_in/out). The kl_async_* checks in async.c compare
+ * the caller with that owner. A release build compiles this to the plain run. */
 int kl_http_server_run(KlHttpServer *s) {
+#ifdef KEEL_DEBUG
+    const int bind = s && !s->run_started;   /* a refused second run must not unbind the first */
+    if (bind) {
+        kl_atomic_store_u64_relaxed(&s->exec_owner_tag, kl_plat_thread_tag());
+        kl_atomic_store_int(&s->exec_depth, 0);
+        kl_atomic_store_int(&s->exec_bound, 1);
+    }
+    const int rc = server_run(s);
+    if (bind) {
+        assert(kl_atomic_load_int(&s->exec_depth) == 0 &&
+               "kl_http_server_run returned with a hand-off still in effect");
+        kl_atomic_store_int(&s->exec_bound, 0);
+    }
+    return rc;
+#else
+    return server_run(s);
+#endif
+}
+
+/* http_server.h: annotations of an execution-context hand-off the caller has already synchronized.
+ * They change only the debug owner record (atomic accesses: diagnostic metadata, never ordering).
+ * Outside a run there is no owner, and both are no-ops. */
+KlHttpServerExecOwner kl_http_server_exec_transfer_in(KlHttpServer *s) {
+    KlHttpServerExecOwner prev = { 0, 0 };
+#ifdef KEEL_DEBUG
+    if (!s || !kl_atomic_load_int(&s->exec_bound))
+        return prev;
+    prev.tag = kl_atomic_load_u64_relaxed(&s->exec_owner_tag);
+    prev.depth = kl_atomic_load_int(&s->exec_depth);
+    kl_atomic_store_u64_relaxed(&s->exec_owner_tag, kl_plat_thread_tag());
+    kl_atomic_store_int(&s->exec_depth, prev.depth + 1);
+#else
+    (void)s;
+#endif
+    return prev;
+}
+
+void kl_http_server_exec_transfer_out(KlHttpServer *s, KlHttpServerExecOwner previous) {
+#ifdef KEEL_DEBUG
+    if (!s || !kl_atomic_load_int(&s->exec_bound))
+        return;
+    assert(kl_atomic_load_u64_relaxed(&s->exec_owner_tag) == kl_plat_thread_tag() &&
+           "kl_http_server_exec_transfer_out from a thread that does not hold the context");
+    assert(kl_atomic_load_int(&s->exec_depth) > 0 &&
+           previous.depth + 1 == kl_atomic_load_int(&s->exec_depth) &&
+           "kl_http_server_exec_transfer_out out of order or unmatched (hand-offs nest)");
+    kl_atomic_store_u64_relaxed(&s->exec_owner_tag, previous.tag);
+    kl_atomic_store_int(&s->exec_depth, previous.depth);
+#else
+    (void)s; (void)previous;
+#endif
+}
+
+/* KEEL_DEBUG: at the top of each loop tick no hand-off may still be in effect: the loop thread is
+ * running, so it did not block until control came back. */
+void kl_http_server_exec_tick_check(const KlHttpServer *s) {
+#ifdef KEEL_DEBUG
+    assert(kl_atomic_load_int(&s->exec_depth) == 0 &&
+           "the server loop ran a tick while its execution context was handed off "
+           "(the loop thread must block until control returns)");
+#else
+    (void)s;
+#endif
+}
+
+static int server_run(KlHttpServer *s) {
     KlAllocator *alloc = &s->alloc_storage;
     (void)alloc;   /* the readiness accept path now configures conns via the listener adapter */
 
@@ -452,6 +526,9 @@ int kl_http_server_run(KlHttpServer *s) {
         kl_atomic_store_int(&s->bound_port, port);
 
     while (!run_failed && kl_atomic_load_int(&s->running)) {
+        /* KEEL_DEBUG: no hand-off may be in effect while the loop itself ticks, readiness or
+         * completion (a no-op in a release build). */
+        kl_http_server_exec_tick_check(s);
         if (completion_loop) {
             /* One completion-loop tick: factored into the freestanding-safe server
              * core (http_server_core.c) so a freestanding EFI server shares it verbatim. */

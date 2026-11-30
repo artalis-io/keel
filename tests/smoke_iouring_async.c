@@ -41,7 +41,7 @@ static void nap_ms(int ms) {
  * the pool before the server, so cancel_fn can run while the op is still suspended. All of these run
  * on the loop thread, or on main() once the loop thread has been joined: never concurrently. */
 /* op MUST be first: on_cancel recovers the context from the op pointer. */
-typedef struct { KlAsyncOp op; int result; int op_ended; int pool_released; } WorkCtx;
+typedef struct { KlAsyncOp op; KlAsyncToken tok; int result; int op_ended; int pool_released; } WorkCtx;
 
 static void ctx_release_op(WorkCtx *w)   { w->op_ended = 1;      if (w->pool_released) free(w); }
 static void ctx_release_pool(WorkCtx *w) { w->pool_released = 1; if (w->op_ended) free(w); }
@@ -68,7 +68,7 @@ static void done_fn(void *ud) {          /* event-loop thread (via the wakeup wa
     if (!w->op_ended) {                  /* not cancelled meanwhile: send the reply */
         KlHttpConn *conn = w->op.conn;
         kl_http_response_json(&conn->res, 200, WANT, sizeof(WANT) - 1);
-        kl_async_complete(&g_srv, &w->op);
+        kl_async_complete(&g_srv, w->tok);
         w->op_ended = 1;                 /* resumed: on_cancel can no longer run for it */
     }
     ctx_release_pool(w);
@@ -81,12 +81,12 @@ static void handle_async(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
     memset(w, 0, sizeof(*w));
     w->op.on_resume = ud ? on_resume : on_resume_nostate;   /* route user_data picks the shape */
     w->op.on_cancel = on_cancel;
-    kl_async_suspend(&g_srv, conn, &w->op);
+    kl_async_suspend(&g_srv, conn, &w->op, &w->tok);
     KlWorkItem item = { .work_fn = work_fn, .done_fn = done_fn,
                         .cancel_fn = cancel_fn, .user_data = w };
     if (kl_thread_pool_submit(g_pool, &item) < 0) {
         kl_http_response_error(res, 503, "busy");
-        kl_async_complete(&g_srv, &w->op);   /* the pool never took it: free it here */
+        kl_async_complete(&g_srv, w->tok);   /* the pool never took it: free it here */
         free(w);
     }
 }

@@ -212,3 +212,5 @@ anon_pipe.h	KlAnonPipeEnd	struct	caller-owned-value	caller-owned value; zero = e
 http_response.h	KlHttpStreamStatus	enum	enum-constants	-
 http_response.h	KlHttpStreamWritableFn	callback	api-signature	-
 http_response.h	KlHttpStreamCloseFn	callback	api-signature	-
+async.h	KlAsyncToken	struct	caller-owned-value	caller-owned value; library-filled by kl_async_suspend, passed back by value; fields internal
+http_server.h	KlHttpServerExecOwner	struct	caller-owned-value	caller-owned value; library-filled by kl_http_server_exec_transfer_in, passed back by value; fields internal

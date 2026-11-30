@@ -79,6 +79,11 @@ void kl_plat_wakeup_close(KlPlatWakeup *w);
  * sysconf(_SC_NPROCESSORS_ONLN). Windows: GetSystemInfo. Returns 1 if unknown. */
 int kl_plat_cpu_count(void);
 
+/* An identity of the calling thread, equal for two calls on the same thread and different for two
+ * live threads (pthread_self / GetCurrentThreadId, as an integer). For the KEEL_DEBUG loop-thread
+ * check only; implemented next to the PAL threads (platform_thread_posix.c / _win.c). */
+uint64_t kl_plat_thread_tag(void);
+
 /* This process's id, for the systemd socket-activation LISTEN_PID check, which must confirm the
  * inherited fds were meant for THIS process. POSIX: getpid(). Windows: GetCurrentProcessId(), where
  * socket activation never happens, so the check simply never matches. Here rather than branched inside

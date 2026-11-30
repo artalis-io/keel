@@ -34,10 +34,30 @@
 
 typedef struct {
     KlAsyncOp op;
+    KlAsyncToken tok;      /* this suspension, from kl_async_suspend */
     KlHttpServer *server;
     KlWakeup wakeup;       /* .rd watched by the loop, .wr signalled by the thread */
     int delay_ms;
+    /* Two owners: the suspension (ended by on_resume or on_cancel) and the detached thread, which
+     * reads delay_ms and signals the wakeup. The thread's half ends when its signal is seen on the
+     * loop (delay_watcher): after kl_wakeup_signal it touches nothing. A client that disconnects
+     * early cancels the suspension while the thread still sleeps, so on_cancel must not free or
+     * close what the thread still uses. Both halves end on the loop thread: no atomics needed. */
+    int op_ended;
+    int thread_done;
+    /* A known limitation of this example: when the server is freed while a delay thread still
+     * sleeps, the suspension is cancelled but the thread's half never ends, so ctx and its wakeup
+     * are left behind (a leak at shutdown, never a use-after-free). A real application joins or
+     * cancels its threads before kl_http_server_free. */
 } DelayCtx;
+
+static void ctx_free(DelayCtx *ctx) {
+    kl_watcher_del(kl_http_server_event_ctx(ctx->server), ctx->wakeup.rd);
+    kl_wakeup_close(&ctx->wakeup);
+    free(ctx);
+}
+static void ctx_end_op(DelayCtx *ctx)     { ctx->op_ended = 1;    if (ctx->thread_done) ctx_free(ctx); }
+static void ctx_end_thread(DelayCtx *ctx) { ctx->thread_done = 1; if (ctx->op_ended) ctx_free(ctx); }
 
 /* Called on event loop thread when async op completes */
 static void delay_on_resume(KlAsyncOp *op, void *user_data) {
@@ -52,16 +72,14 @@ static void delay_on_resume(KlAsyncOp *op, void *user_data) {
     KlHttpConn *conn = op->conn;
     kl_http_response_json(kl_http_conn_response(conn),200, body, (size_t)n);
 
-    kl_wakeup_close(&ctx->wakeup);
-    free(ctx);
+    ctx_end_op(ctx);
 }
 
-/* Called if connection dies while suspended */
+/* Called if the connection dies while suspended (by default when the client hangs up), and from
+ * kl_http_server_free. The thread may still be sleeping: end only the suspension's half. */
 static void delay_on_cancel(KlAsyncOp *op, void *user_data) {
     (void)user_data;
-    DelayCtx *ctx = (DelayCtx *)op;
-    kl_wakeup_close(&ctx->wakeup);
-    free(ctx);
+    ctx_end_op((DelayCtx *)op);
 }
 
 /* Watcher callback: the wakeup became readable → complete the async op */
@@ -71,11 +89,11 @@ static void delay_watcher(KlSocketHandle fd, KlEventMask ready, void *user_data)
 
     kl_wakeup_drain(&ctx->wakeup);
 
-    /* Remove watcher before completing */
-    kl_watcher_del(kl_http_server_event_ctx(ctx->server), ctx->wakeup.rd);
-
-    /* Resume connection (must be on event loop thread, we are) */
-    kl_async_complete(ctx->server, &ctx->op);
+    /* Resume connection (must be on event loop thread, we are). Refused (-1) if the client hung up
+     * meanwhile and the suspension was cancelled. */
+    if (!ctx->op_ended)
+        kl_async_complete(ctx->server, ctx->tok);   /* on_resume ends the suspension's half */
+    ctx_end_thread(ctx);   /* the thread is done with ctx: free once both halves ended */
 }
 
 /* Worker thread: sleep then signal the event loop */
@@ -108,13 +126,12 @@ static void handle_delay(KlHttpRequest *req, KlHttpResponse *res, void *user_dat
         if (delay_ms > 5000) delay_ms = 5000;
     }
 
-    /* Allocate context (freed in on_resume or on_cancel) */
-    DelayCtx *ctx = malloc(sizeof(*ctx));
+    /* Allocate a zeroed context (freed once the suspension and the thread are both done) */
+    DelayCtx *ctx = calloc(1, sizeof(*ctx));
     if (!ctx) {
         kl_http_response_error(res, 500, "Out of memory");
         return;
     }
-    memset(ctx, 0, sizeof(*ctx));
     ctx->server   = srv;
     ctx->delay_ms = delay_ms;
     ctx->op.on_resume = delay_on_resume;
@@ -137,7 +154,13 @@ static void handle_delay(KlHttpRequest *req, KlHttpResponse *res, void *user_dat
     }
 
     /* Suspend connection */
-    kl_async_suspend(srv, conn, &ctx->op);
+    if (kl_async_suspend(srv, conn, &ctx->op, &ctx->tok) < 0) {
+        kl_watcher_del(kl_http_server_event_ctx(srv), ctx->wakeup.rd);
+        kl_wakeup_close(&ctx->wakeup);
+        free(ctx);
+        kl_http_response_error(res, 500, "suspend failed");
+        return;
+    }
 
     /* Spawn detached thread to do the "work" */
     pthread_t th;
@@ -146,11 +169,13 @@ static void handle_delay(KlHttpRequest *req, KlHttpResponse *res, void *user_dat
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     if (pthread_create(&th, &attr, delay_thread, ctx) != 0) {
         pthread_attr_destroy(&attr);
-        /* Thread creation failed; resume connection with error */
-        kl_watcher_del(kl_http_server_event_ctx(srv), ctx->wakeup.rd);
+        /* Thread creation failed; resume connection with error. No thread owns ctx. */
+        ctx->thread_done = 1;
         kl_http_response_json(kl_http_conn_response(conn),500,
                          "{\"error\":\"thread create failed\"}", 32);
-        kl_async_complete(srv, &ctx->op);
+        ctx->op.on_resume = NULL;                  /* keep the error response */
+        kl_async_complete(srv, ctx->tok);
+        ctx_end_op(ctx);
         return;
     }
     pthread_attr_destroy(&attr);
@@ -163,10 +188,10 @@ static void handle_hello(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
 
 /* ── Main ───────────────────────────────────────────────────────────── */
 
-int main(void) {
+int main(int argc, char **argv) {
     KlHttpServer s;
     KlHttpServerConfig cfg = {
-        .port = 8080,
+        .port = argc > 1 ? atoi(argv[1]) : 8080,   /* optional port (the smoke test uses it) */
         .install_signal_handlers = 1,
     };
     if (kl_http_server_init(&s, &cfg) < 0) return 1;
@@ -174,7 +199,7 @@ int main(void) {
     kl_http_server_route(&s, "GET", "/",          handle_hello, NULL, NULL);
     kl_http_server_route(&s, "GET", "/delay/:ms", handle_delay, &s,   NULL);
 
-    printf("async example listening on :8080\n");
+    printf("async example listening on :%d\n", cfg.port);
     printf("  curl localhost:8080/delay/200\n");
     printf("  curl localhost:8080/\n");
     kl_http_server_run(&s);

@@ -360,8 +360,9 @@ typedef enum {
 
 Verified in the code: **Keel does not guarantee a finite deadline for a suspended op.**
 `KlAsyncOp.deadline_ms` is documented as "0 = no deadline", and both run loops (`http_server.c`,
-`http_server_core.c`) skip an op whose deadline is 0. Even with a deadline, `on_deadline` is only a
-trigger: the caller's callback must itself call `kl_async_complete` or `kl_async_cancel`.
+`http_server_core.c`) skip an op whose deadline is 0. An expired deadline that is neither resolved
+nor re-armed cancels its suspension; a suspension with no deadline, or one re-armed indefinitely, is
+unbounded by application choice (`docs/contracts/async_lifecycle.md`).
 
 Consequence: where detection is impossible (a FIN or reset behind unread bytes, on a connection
 covered only by the sweep, or the Windows reset-after-half-close case above), **the fallback cannot
