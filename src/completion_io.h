@@ -91,12 +91,15 @@ int kl_comp_run(struct KlEventCtx *ctx, int max, int timeout_ms);
  * indefinitely; the server's idle-timeout sweep calls this to abort it. The op then
  * completes with an error, and the driver releases the connection through its normal
  * completion path (so there is never a dangling op or a double release). One call is enough:
- * every op posted on `fd` when it runs reaches its terminal completion without a second cancel,
- * including a send the backend would otherwise re-post from a part-way completion (it is ended
- * there instead, as a failed write; one whose completion was already whole may still report it
- * whole). Backend-defined (event_pollcomp.c marks the ops aborted; event_iouring.c marks them and
- * submits a cancel; event_iocp.c marks its sends and CancelIoEx's every op on the socket);
- * stubbed in completion_readiness_stub.c on readiness builds, where it is never called. */
+ * every stream op (receive, send, sendfile) posted on `fd` when it runs reaches its terminal
+ * completion without a second cancel, including a send the backend would otherwise re-post from
+ * a part-way completion (it is ended there instead, as a failed write; one whose completion was
+ * already whole may still report it whole). A pending connect op on `fd` is different: it is
+ * dropped with no completion at all, because the async client frees its connect watcher and
+ * closes the socket right after the cancel. Backend-defined (event_pollcomp.c marks the ops
+ * aborted; event_iouring.c marks them and submits a cancel; event_iocp.c marks its sends and
+ * CancelIoEx's every op on the socket); stubbed in completion_readiness_stub.c on readiness
+ * builds, where it is never called. */
 void kl_comp_cancel(struct KlEventCtx *ctx, KlSocketHandle fd);
 
 /* 1 when the loop's completion provider implements what a completion-driven server needs:

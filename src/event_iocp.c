@@ -1470,9 +1470,14 @@ static int iocp_comp_prime_accepts(struct KlEventCtx *ctx, KlSocketHandle listen
  * one cancel ends every send in every interleaving: a pending one is aborted, a queued partial one
  * is not re-posted, and a re-post already issued is pending, so the CancelIoEx below aborts it.
  * The mark lives on the op, which is that send's identity until its terminal completion frees it.
- * `fd` only selects the ops at the moment of the cancel, while the caller still holds the socket
- * open (no other socket can have that value then). An op still registered under the value from an
- * earlier socket was ended by that socket's close, and the mark only keeps it from being re-posted.
+ * `fd` only selects the ops at the moment of the cancel: an op is marked when both the socket it was
+ * posted on and its stream's socket are `fd`. The caller still holds the socket open then, so no
+ * other socket can have that value, and no op from an earlier socket of that value is still
+ * registered: the HTTP driver closes a connection's socket only once its posted ops have all
+ * completed (comp_ops / comp_closing). Were that broken, such an op was ended by its socket's close,
+ * and the mark would only keep it from being re-posted. A per-op generation carried through the
+ * cancel would make the backend independent of that rule, but needs a seam change (the cancel names
+ * only a socket), which nothing needs today.
  *
  * The NULL OVERLAPPED cancels ALL outstanding I/O the loop thread issued on `fd`, which is
  * exactly what we want when tearing a connection down (recv and, if any, an in-flight send).
@@ -1487,7 +1492,8 @@ static void iocp_comp_cancel(struct KlEventCtx *ctx, KlSocketHandle fd) {
     for (KlIocpConnect *tr = st->connects; tr; tr = tr->next)
         if (tr->fd == (SOCKET)fd) tr->op->watcher_removed = 1;
     for (KlIocpOp *o = st->ops; o; o = o->g_next)
-        if ((o->type == KL_IOCP_WRITE || o->type == KL_IOCP_SENDFILE) && o->op_sock == (SOCKET)fd)
+        if ((o->type == KL_IOCP_WRITE || o->type == KL_IOCP_SENDFILE) && o->op_sock == (SOCKET)fd &&
+            o->stream && o->stream->fd == fd)   /* posted on this socket, for the stream that owns it */
             o->send_cancelled = 1;   /* a part-way completion ends the send: never re-posted */
     CancelIoEx((HANDLE)(uintptr_t)fd, NULL);
 }

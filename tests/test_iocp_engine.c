@@ -1006,65 +1006,126 @@ UTEST(iocp_cancel, sendfile_repost_in_flight_is_cancelled) {
 
 /* (4a) The final part's completion is queued when the cancel comes: the send is whole, so it is
  * reported complete, once. Placed exactly: the earlier parts are drained one by one (each re-posts
- * the next), then the final part is left to complete before the cancel. */
-UTEST(iocp_cancel, final_completion_queued_before_cancel_retires_once) {
+ * the next), then the final part is left to complete before the cancel. For SENDFILE the parts are
+ * TransmitFile chunks (the 4-byte head rides the first). */
+static void final_queued_before_cancel(int *result, int sendfile) {
     SendCase c;
     g_blocks = 0;
-    ASSERT_EQ(sc_open(&c, 4 * SC_CAP), 0);
-    kl_iocp_test_set_send_cap(SC_CAP);
-    ASSERT_EQ(sc_post(&c, 0), 0);
+    *result = 0;
+    const size_t head = sendfile ? 4 : 0;
+    if (sc_open(&c, 4 * SC_CAP) != 0) { *result = 1; sc_close(&c); return; }
+    if (sendfile) { kl_iocp_test_set_tf_chunk(SC_CAP); if (sc_file(&c, 4 * SC_CAP)) { *result = 1; sc_close(&c); return; } }
+    else kl_iocp_test_set_send_cap(SC_CAP);
+    if (sc_post(&c, sendfile) != 0) { *result = 2; sc_close(&c); return; }
     int early = 0;
     for (ULONGLONG until = GetTickCount64() + 3000;
-         GetTickCount64() < until && c.st.send_progress < 3 * SC_CAP;) {
+         GetTickCount64() < until && c.st.send_progress < head + 3 * SC_CAP;) {
         KlCompletionEvent ev[16];
         int n = kl_comp_drain(&c.ev, ev, 16, 10);
         for (int i = 0; i < n; i++) if (ev[i].target == &c.st && ev[i].kind == KL_COMP_WRITE) early++;
     }
-    EXPECT_EQ(early, 0);
-    EXPECT_EQ(c.st.send_progress, (uint64_t)(3 * SC_CAP));   /* the final part is posted */
-    EXPECT_TRUE(sc_queued(&c, 2000));                         /* ... and completed, queued */
-    kl_comp_cancel(&c.ev, c.end);
-    int ok = -1;
-    EXPECT_EQ(sc_drain(&c, 2000, 1, NULL, &ok), 1);
-    EXPECT_EQ(ok, 1);                                         /* it did complete: all of it is out */
-    EXPECT_EQ(sc_drain(&c, 200, 0, NULL, NULL), 0);
-    EXPECT_FALSE(sc_registered(&c));
-    char rb[4 * SC_CAP];
-    size_t got = 0;
-    for (int i = 0; i < 200 && got < sizeof rb; i++) {
-        long r = (long)kl_sockdef_recv(c.peer, rb + got, sizeof rb - got);
-        if (r > 0) got += (size_t)r; else Sleep(5);
+    if (early != 0) *result = 3;
+    else if (c.st.send_progress != (uint64_t)(head + 3 * SC_CAP)) *result = 4;   /* final part posted */
+    else if (!sc_queued(&c, 2000)) *result = 5;                                   /* ... and queued */
+    else {
+        kl_comp_cancel(&c.ev, c.end);
+        int ok = -1;
+        if (sc_drain(&c, 2000, 1, NULL, &ok) != 1) *result = 6;
+        else if (ok != 1) *result = 7;                 /* it did complete: all of it is out */
+        else if (sc_drain(&c, 200, 0, NULL, NULL) != 0 || sc_registered(&c)) *result = 8;
+        else {
+            char rb[4 + 4 * SC_CAP];
+            const size_t want = head + 4 * SC_CAP;
+            size_t got = 0;
+            for (int i = 0; i < 200 && got < want; i++) {
+                long r = (long)kl_sockdef_recv(c.peer, rb + got, want - got);
+                if (r > 0) got += (size_t)r; else Sleep(5);
+            }
+            if (got != want || (head && memcmp(rb, "HEAD", 4) != 0) ||
+                memcmp(rb + head, c.buf, 4 * SC_CAP) != 0)
+                *result = 9;
+        }
     }
-    EXPECT_EQ(got, sizeof rb);
-    EXPECT_EQ(memcmp(rb, c.buf, sizeof rb), 0);
-    EXPECT_EQ(sc_close(&c), 0L);
+    if (sc_close(&c) != 0 && *result == 0) *result = 10;
 }
 
-/* (4b) A cancel racing the kernel: posted, cancelled at once, so the final (or a part-way)
- * completion and the abort race inside the kernel. Whichever wins, each send retires exactly once.
- * Not one forced interleaving: many runs over sizes on either side of the part cap. */
-UTEST(iocp_cancel, cancel_racing_completion_retires_exactly_once) {
+UTEST(iocp_cancel, write_final_completion_queued_before_cancel_retires_once) {
+    int r; final_queued_before_cancel(&r, 0); if (r) printf("  result code %d\n", r); ASSERT_EQ(r, 0);
+}
+UTEST(iocp_cancel, sendfile_final_completion_queued_before_cancel_retires_once) {
+    int r; final_queued_before_cancel(&r, 1); if (r) printf("  result code %d\n", r); ASSERT_EQ(r, 0);
+}
+
+/* (4b) Exactly-once size sweep: a send posted and cancelled at once, over sizes on either side of
+ * the part cap. Each send retires with exactly one WRITE and leaves nothing registered. This is
+ * not a race test: on loopback the outcome is decided by size (a send up to the cap completes
+ * inline, before the cancel; a longer one has its first part queued and is ended by the mark), so
+ * it checks the exactly-once accounting across those shapes, and it passes without the mark. No
+ * test here forces a kernel-level race between CancelIoEx and a WSASend still completing. */
+UTEST(iocp_cancel, cancel_right_after_post_retires_exactly_once_size_sweep) {
     SendCase c;
     g_blocks = 0;
     ASSERT_EQ(sc_open(&c, 3 * SC_CAP + 7), 0);
     kl_iocp_test_set_send_cap(SC_CAP);
     static const size_t sizes[] = { 1, 100, SC_CAP - 1, SC_CAP, SC_CAP + 1, 2 * SC_CAP + 3, 3 * SC_CAP + 7 };
-    int bad = 0, completes = 0, aborts = 0;
-    for (int it = 0; it < 210 && !bad; it++) {
+    int bad = 0, retired = 0;
+    for (int it = 0; it < 70 && !bad; it++) {
         size_t n = sizes[it % (int)(sizeof sizes / sizeof sizes[0])];
         KlIoVec iov = { .base = c.buf, .len = n };
         if (kl_comp_post_send_raw(&c.st, &iov, 1, n) != 0) { bad = 1; break; }
         kl_comp_cancel(&c.ev, c.end);
         int ok = -1;
         int w = sc_drain(&c, 2000, 1, NULL, &ok);
-        if (w != 1 || sc_drain(&c, 20, 0, NULL, NULL) != 0 ||
-            sc_registered(&c)) bad = 2;
-        if (ok == 1) completes++; else aborts++;
+        if (w != 1 || sc_drain(&c, 20, 0, NULL, NULL) != 0 || sc_registered(&c)) bad = 2;
+        else retired++;
         char sink[65536];   /* keep the peer from filling: discard what arrived */
         while ((long)kl_sockdef_recv(c.peer, sink, sizeof sink) > 0) {}
     }
     EXPECT_EQ(bad, 0);
-    EXPECT_EQ(completes + aborts, 210);
+    EXPECT_EQ(retired, 70);
+    EXPECT_EQ(sc_close(&c), 0L);
+}
+
+/* Identity: a cancel names one socket, and marks only the sends posted on it. A send on another
+ * socket of the same loop, part-way with its packet queued when the cancel comes, goes on and
+ * completes whole. (Marking every send of the loop passed every other test here.) */
+UTEST(iocp_cancel, cancel_on_one_socket_leaves_another_sockets_send_whole) {
+    SendCase c;   /* A: the cancelled socket; nothing posted on it */
+    g_blocks = 0;
+    ASSERT_EQ(sc_open(&c, 4 * SC_CAP), 0);
+    KlSocketHandle e2, p2;
+    ASSERT_EQ(tcp_pair(&e2, &p2), 0);
+    ASSERT_EQ(kl_sockdef_set_nonblocking(p2), 0);
+    u_long blocking = 0;
+    ASSERT_EQ(ioctlsocket((SOCKET)e2, FIONBIO, &blocking), 0);
+    KlStream b; memset(&b, 0, sizeof b);
+    b.fd = e2; b.ctx = &c.ev; b.alloc = &c.a;
+    ASSERT_EQ(kl_event_add(&c.ev.loop, e2, KL_EVENT_READ, &b), 0);
+    kl_iocp_test_set_send_cap(SC_CAP);
+    KlIoVec iov = { .base = c.buf, .len = c.total };
+    ASSERT_EQ(kl_comp_post_send_raw(&b, &iov, 1, c.total), 0);
+    EXPECT_TRUE(kl_iocp_test_send_queued(&c.ev, &b, 2000));   /* B's first part queued */
+    kl_comp_cancel(&c.ev, c.end);                              /* cancel A only */
+    int writes = 0, ok = -1;
+    for (ULONGLONG until = GetTickCount64() + 3000; GetTickCount64() < until && !writes;) {
+        KlCompletionEvent ev[16];
+        int n = kl_comp_drain(&c.ev, ev, 16, 10);
+        for (int i = 0; i < n; i++)
+            if (ev[i].target == &b && ev[i].kind == KL_COMP_WRITE) { writes++; ok = ev[i].ok; }
+    }
+    EXPECT_EQ(writes, 1);
+    EXPECT_EQ(ok, 1);                                          /* not ended by A's cancel */
+    EXPECT_FALSE(kl_iocp_test_send_registered(&c.ev, &b));
+    char rb[4 * SC_CAP];
+    size_t got = 0;
+    for (int i = 0; i < 200 && got < sizeof rb; i++) {
+        long r = (long)kl_sockdef_recv(p2, rb + got, sizeof rb - got);
+        if (r > 0) got += (size_t)r; else Sleep(5);
+    }
+    EXPECT_EQ(got, sizeof rb);
+    kl_event_del(&c.ev.loop, e2);
+    kl_sockdef_close(e2);
+    kl_sockdef_close(p2);
     EXPECT_EQ(sc_close(&c), 0L);
 }
 
