@@ -24,6 +24,12 @@
  *   I4  stale handle. A client is closed; a new client takes its slot. Every op through the
  *       closed client's handle (close, send, peek, recv, watch) is a no-op or a failure, and
  *       never reaches the new client.
+ *   I5  socket lifecycle edges. After tcp_new, bind and listen the socket's handle is stale:
+ *       local_port, abort and close through it are no-ops (the listener lives on), and every
+ *       slot can be taken again. A socket() on a full slot table fails cleanly and leaks no
+ *       pcb. A connect that fails locally leaves the slot dead (still reserved) until the
+ *       caller closes it, and that close frees it. kl_lwr_tcp_local_port refuses a stale
+ *       handle and a pointer that is not the listener without reading through it.
  *
  * Must be ASan+UBSan+LSan-clean.
  *
@@ -42,6 +48,8 @@
 #include <string.h>
 
 #define ID_PORT   7880
+#define LISTEN_PORT 7881
+#define CONN_CAP  16
 #define MAX_PEERS 8
 #define TICKS     64
 
@@ -311,9 +319,108 @@ static void case_stale_handle(void) {
     tick(16);
 }
 
+/* Take every free slot (up to CONN_CAP + 1 tries); the handles go to `hs`. Returns the count. */
+static int fill_slots(void **hs) {
+    int n = 0;
+    for (int i = 0; i < CONN_CAP + 1; i++) {
+        void *h = kl_lwr_tcp_new();
+        if (!h) break;
+        hs[n++] = h;
+    }
+    return n;
+}
+static void close_all(void **hs, int n) {
+    for (int i = 0; i < n; i++) kl_lwr_tcp_close(g_ctx, hs[i]);
+}
+/* Free lwIP pcbs right now: take raw pcbs until the pool refuses, then give them back. */
+static int pcb_pool_free(void) {
+    struct tcp_pcb *ps[64];
+    int n = 0;
+    while (n < 64 && (ps[n] = tcp_new()) != NULL) n++;
+    for (int i = 0; i < n; i++) tcp_abort(ps[i]);
+    return n;
+}
+
+static void case_lifecycle_edges(void) {
+    printf("-- I5 socket lifecycle edges --\n");
+    void *hs[CONN_CAP + 1];
+
+    /* listen releases the socket's slot: its handle is stale, the listener is a pcb */
+    void *h = kl_lwr_tcp_new();
+    CHECK(h != NULL, "I5 listener socket created");
+    if (!h) return;
+    CHECK(kl_lwr_tcp_bind(h, LO, LISTEN_PORT) == 0, "I5 bind");
+    CHECK(kl_lwr_tcp_local_port(h) == LISTEN_PORT, "I5 local_port through the bound socket");
+    void *lp = kl_lwr_tcp_listen(g_ctx, h);
+    CHECK(lp != NULL && lp != h, "I5 listen returns the relocated listen pcb, not the handle");
+    if (!lp) return;
+    uint16_t sp = kl_lwr_tcp_local_port(h);
+    CHECK(sp == 0, "I5 local_port through the listened socket's stale handle is 0 (got %u)", sp);
+    CHECK(kl_lwr_tcp_local_port(lp) == LISTEN_PORT, "I5 local_port of the listen pcb");
+    int n = fill_slots(hs);
+    CHECK(n == CONN_CAP, "I5 every slot is free again after listen (%d of %d)", n, CONN_CAP);
+    close_all(hs, n);
+    if (sp == 0) {   /* a live slot holding the freed pcb would make these touch freed memory */
+        kl_lwr_tcp_abort(g_ctx, h);
+        kl_lwr_tcp_close(g_ctx, h);
+        CHECK(kl_lwr_listen_pcb(g_ctx) == lp, "I5 abort and close through the stale handle "
+                                              "leave the listener alone");
+        CHECK(kl_lwr_tcp_local_port(lp) == LISTEN_PORT, "I5 the listener still has its port");
+    }
+    kl_lwr_tcp_close(g_ctx, lp);
+    CHECK(kl_lwr_listen_pcb(g_ctx) == NULL, "I5 listener closed");
+
+    /* a full slot table: socket() fails cleanly, without leaking the pcb it took */
+    n = fill_slots(hs);
+    CHECK(n == CONN_CAP, "I5 the table fills to its capacity (%d)", n);
+    int before = pcb_pool_free();
+    int refused = 0;
+    for (int i = 0; i < 50; i++) if (kl_lwr_tcp_new() == NULL) refused++;
+    int after = pcb_pool_free();
+    CHECK(refused == 50, "I5 socket() on a full table fails (%d of 50)", refused);
+    CHECK(after >= before, "I5 the refused sockets leaked no pcb (free %d before, %d after)",
+          before, after);
+    close_all(hs, n);
+
+    /* a local connect failure: the slot stays reserved (dead) until the caller's close */
+    void *a = client_connect(TAG_A);
+    CHECK(a != NULL, "I5 client A connecting");
+    if (!a) return;
+    int rc = kl_lwr_connect(g_ctx, a, LO, ID_PORT, TAG_A);   /* not CLOSED: tcp_connect refuses */
+    CHECK(rc != 0, "I5 a second connect on A fails locally");
+    int wb = 0;
+    long r = cli_recv(a, &wb);
+    CHECK(r == 0, "I5 A is dead after the failed connect: recv is EOF (got %ld)", r);
+    CHECK(cli_send(a) < 0, "I5 A is dead: send fails");
+    n = fill_slots(hs);
+    CHECK(n == CONN_CAP - 1, "I5 A's dead slot stays reserved until its close (%d free)", n);
+    close_all(hs, n);
+    kl_lwr_tcp_close(g_ctx, a);
+    n = fill_slots(hs);
+    CHECK(n == CONN_CAP, "I5 A's close frees its slot (%d free)", n);
+    close_all(hs, n);
+    wb = 0;
+    CHECK(cli_recv(a, &wb) < 0, "I5 A's handle is stale after its close");
+
+    /* local_port refuses a stale handle and any pointer that is not the listener */
+    static uint8_t not_a_pcb[512];
+    memset(not_a_pcb, 0xff, sizeof(not_a_pcb));
+    void *b = kl_lwr_tcp_new();                    /* takes A's slot, a newer generation */
+    CHECK(b != NULL && kl_lwr_tcp_bind(b, LO, LISTEN_PORT + 1) == 0, "I5 socket B bound");
+    CHECK(kl_lwr_tcp_local_port(a) == 0, "I5 local_port of a stale handle is 0, not B's port");
+    if (b) kl_lwr_tcp_close(g_ctx, b);
+    CHECK(kl_lwr_tcp_local_port(not_a_pcb) == 0, "I5 local_port of a non-handle pointer is 0");
+    CHECK(kl_lwr_tcp_local_port(NULL) == 0, "I5 local_port of NULL is 0");
+    kl_lwr_tcp_close(g_ctx, not_a_pcb);       /* not ours: no-ops */
+    kl_lwr_tcp_abort(g_ctx, not_a_pcb);
+
+    peers_reset_all();
+    tick(16);
+}
+
 int main(void) {
     KlAllocator alloc = kl_allocator_default();
-    g_ctx = kl_lwr_ctx_create(&alloc, 16);
+    g_ctx = kl_lwr_ctx_create(&alloc, CONN_CAP);
     if (!g_ctx) { printf("FAIL ctx create\n"); return 1; }
 
     struct tcp_pcb *lp = tcp_new();
@@ -328,6 +435,7 @@ int main(void) {
     case_tag_reuse();
     case_pcb_reuse();
     case_stale_handle();
+    case_lifecycle_edges();
 
     tcp_accept(lp, NULL);
     tcp_close(lp);
