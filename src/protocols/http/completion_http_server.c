@@ -848,9 +848,18 @@ static int comp_try_reading(struct KlHttpServer *s, KlHttpConn *c) {
     }
     if (pr == KL_HTTP1_PARSE_ERROR) { kl_comp_close(s, c); return 0; }
 
+    /* The dispatch runs the application (middleware, the handler, the body reader), which may end
+     * the connection: a body read the handler re-posts (kl_http_request_resume_body) can fail and
+     * release the slot inside it, and a new connection may hold the slot again by the time it
+     * returns. Act on its state only if the slot is still this connection's and not being released;
+     * otherwise the release already did everything (acting on CLOSED released it a second time). */
+    const unsigned gen = c->comp_gen;
     KlHttpConnState st = (pr == KL_HTTP1_PARSE_HEADERS_OK)
         ? kl_http_conn_dispatch_request(c, &s->router, rest, rest_len)
         : kl_http_conn_dispatch_request(c, &s->router, NULL, 0);
+    /* The callback may release c (comp_gen bumped), which cppcheck cannot see through it. */
+    /* cppcheck-suppress knownConditionTrueFalse */
+    if (c->comp_gen != gen || c->comp_closing) return 0;
     comp_after_state(s, c, st);
     return 0;
 }

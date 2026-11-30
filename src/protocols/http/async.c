@@ -486,13 +486,24 @@ int kl_async_complete(KlHttpServer *s, KlAsyncToken token) {
 
     /* Call the resume callback. It is a frame driving this connection: an op it starts and ends
      * at once (a cancel because the work could not be started) is left to this function. It may
-     * free or reuse the op: nothing below reads it. */
+     * free or reuse the op: nothing below reads it.
+     *
+     * It may also end the connection: on a completion loop a body read it re-posts
+     * (kl_http_request_resume_body) can fail and release the slot there and then, and a new
+     * connection may already hold the slot again. The slot's release generation (comp_gen, bumped by
+     * every release) tells: only the bracket's own count is restored on a changed slot, nothing else
+     * is read or driven (the release already did all of it; a second one corrupted the pool). One
+     * being released (comp_closing: its last completion releases it) is driven no further either. */
+    const unsigned rgen = conn->comp_gen;
     KlAsyncFn on_resume = op->on_resume;
     if (on_resume) {
         conn->dispatch_depth++;
         on_resume(op, op->user_data);
         conn->dispatch_depth--;
     }
+    /* The callback may release conn (comp_gen bumped), which cppcheck cannot see through it. */
+    /* cppcheck-suppress knownConditionTrueFalse */
+    if (conn->comp_gen != rgen || conn->comp_closing) return 0;
 
     /* If the handler suspended again, a new op is active, nothing to do */
     if (conn->state == KL_HTTP_CONN_SUSPENDED)

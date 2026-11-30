@@ -173,6 +173,21 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ### Fixed
 
+- **A connection ended inside an `on_resume` or a handler is released once, and its slot is left to
+  whoever holds it next.** On io_uring, IOCP and pollcomp, a body read that the application re-posts
+  (`kl_http_request_resume_body`) can end the connection on the spot: with TLS when the drive it
+  starts meets a record the engine cannot read, and in plaintext when the receive cannot be posted
+  (no memory for it, or, on IOCP, a socket the client already reset). When that ran inside
+  `kl_async_complete`'s `on_resume`, `kl_async_complete` then acted on the connection's CLOSED state
+  and released the slot a second time: the pool's free list held the slot twice, the active count
+  went to -1, and the next two connections were given the same slot, the second overwriting the
+  first's socket and request state. The same happened when a handler did it in its own frame (pause, await and
+  resume the body), the dispatch acting on CLOSED afterwards. Every place that resumes after such a
+  callback now first checks the slot's release generation, which every release bumps (whether or
+  not a new connection has taken the slot since), and touches nothing if it changed:
+  `kl_async_complete` after `on_resume`, the completion driver after a dispatch, and the dispatch
+  after a handler. Readiness loops never release a connection inside these callbacks and are
+  unchanged.
 - **Closing an io_uring loop no longer lets the kernel use memory Keel has released.**
   `kl_event_ctx_free`, and so `kl_http_server_free`, closed the ring without cancelling its posted
   operations and then freed every operation's storage: send copies, sockaddr and msghdr storage, the
