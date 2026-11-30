@@ -1,0 +1,10 @@
+spec ServerTeardown.tla 3652507768-34026
+file src/protocols/http/http_server_core.c 2466625477-67671 model unchanged: the Models: cite list changed for this file: kl_http_comp_quiesce_accepts moved to completion_http_server.c, where it is defined (kl_http_server_free still calls it, the FQuiesce steps), and comp_ops was added (kl_http_server_drain_progress counts a slot with ops posted as active: DrainWaitsForClosing); the file itself changed in comments only (the free's comment separates the on_cancel window, FCancel's callbacks before FMark, from the session-end callbacks after FMark, as the model orders them); rebased onto #559, which changed only a _Static_assert on KlHttpServer.unix_node's alignment (no runtime code)
+file src/protocols/http/completion_http_server.c 2122759184-98856 spec updated: newly cited: kl_http_comp_quiesce_accepts (moved here from http_server_core.c, where it is only called) is FQuiesceAccept / FQuiesceReap / FQuiesce: while an accept is posted it drains raw completions with kl_comp_drain, routes only KL_COMP_ACCEPT to the listener and drops every other kind undispatched (NothingDeliveredInFree); comp_on_read / comp_on_write with comp_ops and comp_closing are the deferred release, the last completion of a closing slot releasing it (OpsRetire, and the drain counting such a slot active, DrainWaitsForClosing); kl_http_comp_resume is the completion resume, which posts the resumed connection's I/O (DoneFn and an on_cancel complete set outQ on a completion loop)
+file src/protocols/http/http_server.c 2908878670-49126 initial
+file src/protocols/http/http_connection.c 2814751896-115116 model unchanged: comment only: end_sessions says an HTTP/2 stream write is queued on either loop (SiblingWriteRefused / h2_sink_write), a posted send refused on completion
+file src/protocols/http/async.c 3582823058-35163 initial
+file src/protocols/websocket/http_server_ws.c 1248868430-37231 initial
+file src/protocols/http2/http2_server.c 4294691141-70280 initial
+file src/protocols/http/http_response.c 1443054656-57039 initial
+file src/event_ctx.c 382107505-17745 initial

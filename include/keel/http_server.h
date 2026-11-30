@@ -619,22 +619,33 @@ int  kl_http_server_draining(const KlHttpServer *s);
  * reclaims the connections' posted operations without dispatching them), and after it the
  * connections, the router and the TLS / compression contexts.
  *
- * Inside those terminal callbacks:
+ * In every one of these terminal callbacks (on_cancel, on_close, the stream close notifications):
  * - kl_timer_add / kl_timer_cancel and kl_watcher_add / _mod / _del on the server's context work.
  *   Nothing armed there is ever delivered: the context free releases it.
- * - Writing to another connection or stream is allowed and best effort: every connection is
- *   already closing, so on a completion loop the write is refused. On readiness a WebSocket write
- *   goes to the still-open socket as far as the socket takes it (a drain-buffered remainder is
- *   dropped), and the socket is closed right after; an HTTP/2 stream write is only queued, and no
- *   loop tick runs to flush it.
  * - kl_http_server_stop may be called (it sets flags and signals the stop wakeup).
- * - kl_async_suspend returns -1: every connection is already closing. kl_async_complete and
- *   kl_async_cancel return -1 for a suspension that has ended, which by then every one has.
- * - The callback may free its own user data. The handle it was given (the KlWsServerConn, the
- *   stream's KlHttpResponse) is gone when it returns.
+ * - The callback may free its own user data. The handle it was given (the op, the
+ *   KlWsServerConn, the stream's KlHttpResponse) is gone or ended when it returns.
  * - It must not call kl_http_server_run or kl_http_server_free, and must not free the event
  *   context. A KlThreadPool on the server's context is freed before kl_http_server_free (see
  *   kl_event_ctx_free); work submitted to one from here is never completed back.
+ *
+ * The on_cancel callbacks run first, before any connection is marked closing:
+ * - kl_async_suspend on another connection that is handling a request is accepted, and the same
+ *   cancel pass then cancels it (its on_cancel runs as well).
+ * - kl_async_complete and kl_async_cancel on another suspension that is still pending are
+ *   accepted (its on_resume or on_cancel runs); a resumed connection's response is not guaranteed
+ *   to reach its client, since the connection is closed by this free.
+ * - Writing to another connection is best effort: on a completion loop the send is posted and then
+ *   reclaimed, undelivered, by the accept quiesce or the context free.
+ *
+ * The WebSocket on_close and HTTP/2 stream close notifications run once every connection is
+ * marked closing:
+ * - Writing to another connection or stream is best effort. On a completion loop a posted send is
+ *   refused; an HTTP/2 stream write is only queued, on either loop, and no loop tick runs to flush
+ *   it. On readiness a WebSocket write goes to the still-open socket as far as the socket takes it
+ *   (a drain-buffered remainder is dropped), and the socket is closed right after.
+ * - kl_async_suspend returns -1: every connection is already closing. kl_async_complete and
+ *   kl_async_cancel return -1 for a suspension that has ended, which by then every one has.
  *
  * A request body reader still attached to an HTTP/1.1 connection is destroyed later, with the
  * connections, after the event context is freed: its destroy must not use the loop (as after

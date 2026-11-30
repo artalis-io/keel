@@ -359,9 +359,10 @@ void kl_http_conn_release(KlHttpConnPool *pool, KlHttpConn *c) {
  * alive, so those callbacks may use the loop (see kl_http_server_free for what they may do).
  *
  * Every slot is marked closing BEFORE the first callback runs: a callback that writes to another
- * connection (or to another stream) gets its write refused on a completion loop instead of posting
- * a send on a connection that is about to be torn down; on readiness a WebSocket write goes to the
- * still-open socket as far as it takes it, and an HTTP/2 stream write is only queued. Nothing a session owns is referenced by a posted operation (receives land
+ * connection gets its send refused on a completion loop instead of posting one on a connection
+ * that is about to be torn down; on readiness a WebSocket write goes to the still-open socket as
+ * far as it takes it, and an HTTP/2 stream write is only queued, on either loop. Nothing a session
+ * owns is referenced by a posted operation (receives land
  * in the slot's read_buf, sends are copied onto the slot's output queue), so a session may be
  * destroyed while its connection's operations are still posted; the slot's buffers and socket stay
  * until kl_http_conn_pool_free, after the loop has reclaimed those operations. Idempotent: a slot

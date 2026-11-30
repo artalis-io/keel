@@ -1,0 +1,211 @@
+# server_teardown: stop, drain and kl_http_server_free
+
+`ServerTeardown.tla` models the end of a server's life on both event models: readiness
+(`Model = "R"`) and completion (`Model = "C"`). The spec's `Models:` block and action map tie each
+action to its source symbol. It covers:
+- `kl_http_server_stop`: a plain stop, and the drain's claim and publish
+  (`kl_http_server_stop_claim`, `kl_http_server_stop_publish`, `stop_requested`);
+- the run: its startup store and re-read of `stop_requested` (`server_run`), the loop, and
+  `kl_http_server_drain_progress` at the end of each tick;
+- `kl_http_server_free`, step by step:
+  1. `accept_alive = 0`;
+  2. `kl_async_cancel_all`, with one `on_cancel` per step, until the list is empty;
+  3. on a completion loop, the accept quiesce (`kl_http_comp_quiesce_accepts`), while an accept is
+     still posted: `kl_comp_drain` reaps raw completions, a `KL_COMP_ACCEPT` goes to the listener,
+     and every other kind is dropped undispatched;
+  4. `kl_http_conn_pool_end_sessions`: every slot is marked `comp_closing` first, then per slot
+     `kl_ws_server_cleanup` and `kl_http2_server_cleanup` (`h2_streams_release_all` seals, notifies,
+     destroys);
+  5. the stop wakeup closes;
+  6. `kl_event_ctx_free`;
+  7. `kl_http_conn_pool_free`, including its own `end_sessions` call.
+
+Each terminal callback then takes one step (`CbBody`). It may do nothing, arm a timer or watcher, try
+`kl_async_suspend` on an HTTP/1.1 connection still reading a streamed body, or write to an HTTP/2
+stream (queued). On a completion loop it may also write to another connection (post a send). The two
+callback windows differ, as the `kl_http_server_free` header says:
+- **`on_cancel`** runs before any slot is marked closing. A suspend of another connection is
+  accepted, and the same `kl_async_cancel_all` cancels it. `kl_async_complete` or `kl_async_cancel`
+  of another pending suspension is accepted, and its own `on_resume` or `on_cancel` runs next. A
+  completion send is posted, and the context free later reclaims it undelivered.
+- **The session-end callbacks** (`on_close`, stream close) run once every slot is closing: a suspend
+  and a posted send are refused.
+
+**The drain deadline bounds `kl_http_server_run`, not each connection.** When the deadline passes, or
+a second stop arrives, the run returns. The connections and suspensions still open are released only
+by `kl_http_server_free`. The model checks that the run stops at the deadline (`RunStopsAtDeadline`)
+and that every stop ends the run (`StopEndsRun`). It does **not** assert that connections end at the
+deadline, and `MC_Witness_OpenAtReturn` shows the run returning with one still open.
+
+## Properties
+
+| Property | Kind | Meaning | Broken by |
+| --- | --- | --- | --- |
+| `TerminalAtMostOnce` | invariant | per connection: WebSocket `on_close` at most once, each stream's close notification at most once, the async op's `on_resume` / `on_cancel` at most once | `WsIgnoresCloseReceived`, `SessionNotCleared` |
+| `TerminalsComplete` | invariant | once the free is done, every WebSocket heard `on_close`, every streamed response its close, every suspension its resume or cancel | `SkipClosing` |
+| `CallbacksWhileLoopAlive` | invariant | every terminal callback, anything it arms, and the quiesce run while the event context is alive | `SessionsAfterCtxFree` |
+| `NothingDeliveredInFree` | invariant | once the free began, no timer, watcher or connection completion is dispatched; the quiesce dispatches only accepts | `QuiesceLiveTick` |
+| `NoSuspensionOutlivesCancel` | invariant | after `kl_async_cancel_all`, no suspension is pending (a later one would never hear `on_cancel`) | `CancelSinglePass`, `NoClosingMarkFirst` |
+| `NoBufferUnderPostedOp` | invariant | the pool's buffers are never freed while a completion loop still has an operation posted on them | `PoolBeforeCtx` |
+| `SiblingWriteRefused` | invariant | a producer told its stream closed finds every sibling stream of its connection sealed: a write there is refused, not queued | `NoSealFirst` |
+| `StopWakeupOpenInCallbacks` | invariant | while a terminal callback runs, the stop wakeup (which `kl_http_server_stop` signals) is still open | `WakeFirst` |
+| `DeadlineOneWriter` | invariant | the drain deadline is written once | `StopNoClaim` |
+| `RunStopsAtDeadline` | invariant | once the drain deadline passed, the loop starts no further tick: the run returns | `DeadlineIgnored` |
+| `DrainWaitsForClosing` | invariant | a drain that ends before its deadline, and not by a second stop, leaves no slot with a release in progress (ops posted) | `ActiveOpenOnly` |
+| `StopEndsRun` | temporal | every stop ends the run (a drain by its deadline at the latest), whether or not any connection ends | `NoStartupRecheck` |
+
+**What a Buggy config shows.** The harness checks each Buggy config against its named property only,
+and requires a violation of exactly that one with the trace steps it names. Several regressions break
+more than one property. The full matrix, every Buggy config against every invariant, is:
+- `NoClosingMarkFirst` also breaks `TerminalsComplete`;
+- `QuiesceLiveTick` also breaks `NoSuspensionOutlivesCancel` and `TerminalsComplete`;
+- `CancelSinglePass` also breaks `TerminalsComplete`;
+- `SessionNotCleared` also breaks `CallbacksWhileLoopAlive` (the second `on_close` runs in the pool
+  free, after the context free);
+- `SessionsAfterCtxFree` also breaks `StopWakeupOpenInCallbacks` (the wakeup closes before the
+  callbacks in that order).
+
+Each other Buggy config breaks only its named property.
+
+## Configs
+
+| Config | Expect | What it selects |
+| --- | --- | --- |
+| `MC_R`, `MC_C` | ok, every invariant | a WebSocket, an HTTP/1.1 and an HTTP/2 connection with two streamed responses |
+| `MC_R_h1h1`, `MC_C_h1h1` | ok, every invariant | two HTTP/1.1 connections: an `on_cancel` suspends, completes, cancels or posts to the other one inside `kl_async_cancel_all` |
+| `MC_Stop` | ok, every invariant | two stoppers racing the run's startup, the drain and its deadline |
+| `MC_Live_Drain`, `MC_Live_Plain`, `MC_Live_C` | ok, `StopEndsRun` | a drain, a plain stop (`drain_timeout_ms` 0), and a drain on a completion loop (a release in progress counts as active) |
+| `MC_Buggy_SessionsAfterCtxFree` | `CallbacksWhileLoopAlive` | the order before #557: the sessions end inside the pool free, after `kl_event_ctx_free` |
+| `MC_Buggy_WsIgnoresCloseReceived` | `TerminalAtMostOnce` | the WebSocket cleanup does not check `close_received`: a closed connection's deferred release, or the free, fires `on_close` again |
+| `MC_Buggy_SessionNotCleared` | `TerminalAtMostOnce` | the cleanup leaves `c->ws` set: a later session-end pass fires `on_close` again |
+| `MC_Buggy_SkipClosing` | `TerminalsComplete` | the session-end pass skips a completion slot whose release is in progress: its ops are reclaimed undispatched, so its `on_close` never fires |
+| `MC_Buggy_QuiesceLiveTick` | `NothingDeliveredInFree` | the accept quiesce dispatches every completion kind it reaps (and fires timers), not only `KL_COMP_ACCEPT` |
+| `MC_Buggy_NoClosingMarkFirst` | `NoSuspensionOutlivesCancel` | a slot is marked closing only as its own cleanup runs: an `on_close` suspends a later slot |
+| `MC_Buggy_CancelSinglePass` | `NoSuspensionOutlivesCancel` | `kl_async_cancel_all` walks the list once, as it was at the start: a suspension an `on_cancel` starts is never cancelled |
+| `MC_Buggy_PoolBeforeCtx` | `NoBufferUnderPostedOp` | the pool is freed before the event context reclaims the posted ops |
+| `MC_Buggy_NoSealFirst` | `SiblingWriteRefused` | `h2_streams_release_all` seals each stream only as its own notification runs |
+| `MC_Buggy_WakeFirst` | `StopWakeupOpenInCallbacks` | the stop wakeup is closed before the terminal callbacks |
+| `MC_Buggy_StopNoClaim` | `DeadlineOneWriter` | no claim: every stop that does not see the drain established publishes it |
+| `MC_Buggy_DeadlineIgnored` | `RunStopsAtDeadline` | the drain stops only when nothing is active |
+| `MC_Buggy_ActiveOpenOnly` | `DrainWaitsForClosing` | the drain counts only open connections, not a release whose ops are still posted |
+| `MC_Buggy_NoStartupRecheck` | temporal `StopEndsRun` | the run does not re-read `stop_requested` after its `running = 1` store: a stop during startup is lost |
+| `MC_Witness_*` | the named `W_*` | reachability of the situations below |
+
+The witnesses show:
+- the deadline ends the run with a connection still open (`OpenAtReturn`);
+- a timer armed in a terminal callback is dropped by the context free (`TimerDroppedInFree`);
+- a done_fn after the free is refused (`LateDoneFn`);
+- a done_fn run by `kl_thread_pool_free` after the run returned resumes its suspension
+  (`ResumeAfterReturn`);
+- an `on_cancel` suspends another connection (`SuspendInOnCancel`), completes or cancels another
+  suspension (`TermInOnCancel`), or posts a send on a completion loop (`PostInOnCancel`);
+- the quiesce drops a connection's completion undispatched (`DroppedInQuiesce`);
+- an HTTP/2 write from a WebSocket `on_close` is queued and never sent (`H2WriteLostInFree`);
+- a WebSocket whose close frame came is still releasing when the free runs (`ClosingAtFree`);
+- a second stop ends an established drain before its deadline (`SecondStopForces`).
+
+The whole set, 33 configs, runs in about 38 s on `core`. That is mostly JVM startup; the largest
+config is `MC_C`, at 205,828 distinct states.
+
+## Bounds, fairness, abstraction
+
+- **Slots** (`Layout`): `"ws_h1_h2"` (a WebSocket, an HTTP/1.1 and an HTTP/2 connection, in that pool
+  order, so the session-end pass meets a WebSocket callback before the HTTP/2 connection's streams are
+  sealed). `"h1_h1"` is two HTTP/1.1 connections, for the cancel pass. `"h1"` is used for the stop and
+  liveness configs. `Streams = {1, 2}` on the HTTP/2 connection.
+- **Stoppers**: two in the stop, liveness and drain-race configs, and one elsewhere (the teardown
+  properties do not read the stop state).
+- **Time** is one boolean, "the drain deadline has passed". A publish sets it back. The deadline
+  value is not modeled.
+- **Independent dimensions.** Output queued (`outQ`) and input closed (`inFin`) are separate per
+  connection, and a completion slot has ops posted while either holds. They change only on a
+  completion loop's HTTP/1.1 slot (on readiness no teardown step reads them); a send posted from
+  `on_cancel` sets `outQ` on any slot. The WebSocket and HTTP/2 slots keep their output queued and
+  input open, so their ops stay posted, which is the case that stresses `NoBufferUnderPostedOp`.
+- **Async op**: one suspension per HTTP/1.1 connection, abstracted to pending / terminal count / work
+  outstanding. Its identity guard (token, generation) is `async_op`'s model; here a terminal is just
+  refused once the suspension is no longer pending.
+- **The stop's decision is one step.** `kl_http_server_stop` does a compare-and-swap
+  (`kl_http_server_stop_claim`) and, when that fails, a separate load of `stop_requested`.
+  `StopCall` takes both as one step at the load. This is sound for two reasons:
+  - `stop_requested` only moves forward (NONE, CLAIMED, ESTABLISHED), and a failed compare-and-swap
+    writes nothing;
+  - so the outcome is a function of that one load (ESTABLISHED: force the stop; CLAIMED: only wake),
+    and every value the load can return is a value the merged step can read.
+
+  A split version (separate CAS and load steps), checked by the independent review, passed every
+  config and kept `W_SecondStopForces` reachable.
+- **Fairness**: weak fairness for the run (startup store, re-read, loop test, end of tick) and for
+  each stopper's second store, and strong fairness for time passing the deadline (it can happen only
+  during a tick). There is none for clients (a connection may never end), for new stop calls, or for
+  the free.
+- **Liveness assumptions.** `StopEndsRun` assumes every loop wait returns. The wait is bounded by
+  `KL_POLL_TIMEOUT_MS` and by `kl_http_server_drain_wait`, which the model takes as given (`EndTick`
+  is weakly fair). No property assumes that the embedder ever calls `kl_http_server_free`: the free
+  has no fairness, and its guarantees are safety properties about the steps it takes when called.
+- **Readiness versus completion.** The free's order is the same on both. They differ in four places:
+  - the accept quiesce: completion only, and only while an accept is posted (`acc`); on readiness it
+    is a no-op step;
+  - the deferred release: `ConnEnd` on a completion loop always defers until `OpsRetire`, which is an
+    over-approximation (a slot with nothing posted is released at once in the code);
+  - the reclaim: the context free reclaims posted ops on completion;
+  - the send posted from `on_cancel`, which exists only on completion.
+- **`ConnEnd` is disabled while a connection is suspended.** A suspended connection's ends (hang-up,
+  deadline, death) are `kl_async_*` terminals, the `async_op` model's subject.
+- **`SessWs` is one step.** It sets `close_sent`, fires `on_close` and clears `c->ws` together, and
+  the callback body (`CbBody`) follows it. On a completion loop the code also relies on `close_sent`
+  against re-entry: a frame `on_close` tries to send on its own connection fails. The model has no
+  such action, since a write to the connection's own WebSocket is not modeled.
+- **Stream close exactly-once is structural.** `h2_stream_closed` clears `streaming`, and
+  `kl_http_response_stream_closed` clears its fn, before the producer runs. A stream reset notifies
+  and destroys in one step, and nothing a producer can call re-enters the notification:
+  `kl_http_response_stream_abort` only schedules a flush. The model keeps the once-guard (`stOwed`),
+  but no single plausible regression breaks it, so `TerminalAtMostOnce`'s Buggy configs are the
+  WebSocket ones.
+
+## Not modelled
+
+- `kl_http_server_free` called from inside a callback. That is a contract violation:
+  `kl_event_ctx_free` fails closed while `dispatch_depth != 0`, and the pool free goes on anyway.
+- The io_uring ring close. On a completion loop the model takes "the ctx free reclaims every posted
+  op" as given. IOCP establishes it by quiescing its port (`iocp_quiesce_port_for_close`), and
+  pollcomp's ops live in user space. For io_uring it is **not established**: `kl_event_close` calls
+  `io_uring_queue_exit` without cancelling or reaping its ops, so it rests on the kernel retiring
+  every op at ring close. That holds for ops waiting on poll (the ring is marked dying before
+  close returns), but not for an op already running on an io-wq worker (cancelled later,
+  asynchronously), nor when another reference to the ring file exists (a fork without exec, a dup):
+  then nothing is cancelled, and a probe saw the kernel send from a freed send buffer. Tracked as
+  an open finding.
+- The TLS shutdown `kl_http_conn_pool_free` sends after `kl_event_ctx_free`. `FPool` is one step and
+  does not model that I/O. It does not depend on the freed context (established by source review
+  and a probe): the shutdown touches only the adapter's memory and, on readiness, a plain socket
+  send through the stream's provider; the OpenSSL adapter (also built for BoringSSL and LibreSSL),
+  the mbedTLS adapter and the test KlTls implementations reference no `kl_event_*`, `kl_timer_*`,
+  `kl_watcher_*`, `kl_comp_*` or `KlEventCtx`. Three residuals: a third-party socket provider whose send
+  uses event-context state would be called after the free on readiness; a third-party `KlTls` whose
+  shutdown uses the event loop (a timer, a watcher, a completion post) would use it after the free;
+  and on a completion loop the close_notify it produces is never sent (behaviour, not memory).
+- `kl_http_server_stop` from a terminal callback. The model checks only that its wakeup is still open
+  (`StopWakeupOpenInCallbacks`); its flag stores have no effect once the run returned.
+- A WebSocket write from a terminal callback (on readiness, best effort to the still-open socket).
+  Only HTTP/2 stream writes (queued, never flushed during the free) and completion sends (posted
+  from `on_cancel`, refused from the session-end callbacks) are modeled.
+- A resumed connection's response after `on_cancel` completes it, and a `KlThreadPool` on the
+  server's context. The header says the response is not guaranteed and the pool must be freed first.
+- Accepting new connections, the file I/O backend, the PROXY CIDRs, the router and the TLS and
+  compression contexts. A completion released by a dropped quiesce completion's life reference
+  (`kl_comp_life_release`) is not modeled either.
+- The drain's per-connection work (GOAWAY, WebSocket close frames, keep-alive closes, lingering). A
+  connection's end is one nondeterministic, unfair `ConnEnd`. The linger itself is `h2_linger`'s
+  model.
+- Run failures (`run_failed`). The run here returns only after a stop.
+
+## Follow-ups (Lean)
+
+The audit proposed two finite, pure decision rules for Lean 4, both not yet written:
+- **The stop arbitration table** (`kl_http_server_stop` over `stop_requested` NONE / CLAIMED /
+  ESTABLISHED and `drain_timeout_ms`). The theorem: every input has exactly one action, and only the
+  claimer writes the deadline.
+- **What a terminal callback may call during `kl_http_server_free`**, per window (`on_cancel`,
+  session end): suspend, complete and cancel, timer and watcher, stop, and writes. An exported table
+  would catch a contract text that disagrees with `comp_closing`, as the audit's F2 did.

@@ -138,3 +138,12 @@ bounded by `Q`, because each needs a send that moved, so `Termination` holds wit
 - The readiness kernel send buffer. On readiness a session is done only once the kernel took its
   output, so the queue has no readiness counterpart.
 - Wall-clock granularity: sweep cadence, and the loop's wait of up to one second.
+
+## server_teardown: stop, drain and kl_http_server_free
+
+`server_teardown/ServerTeardown.tla` models the stop (plain or drained, with its claim and deadline),
+the run returning, and `kl_http_server_free` step by step on both event models, with each terminal
+callback (`on_cancel`, WebSocket `on_close`, an HTTP/2 stream's close) acting in its own step. The
+drain deadline bounds the run, not each connection: the model checks that the run returns by the
+deadline, and shows a connection still open when it does. Properties, configs, bounds and what is
+not modeled are in [server_teardown/README.md](server_teardown/README.md).
