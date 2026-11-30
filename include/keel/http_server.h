@@ -657,10 +657,38 @@ int  kl_http_server_draining(const KlHttpServer *s);
  * socket call with a timeout (SO_RCVTIMEO / SO_SNDTIMEO) on that thread can therefore fail with
  * EINTR, as for any signal (socket(7): such calls are not restarted); calls without a timeout are
  * restarted transparently. No io_uring setup flag changes this. It is only that interruption: the
- * kernel runs no application code for it, no Keel callback fires after the free, and the ring's
- * posted operations are cancelled without writing to their buffers once the ring is closed. Keel's
- * own blocking API (the sync HTTP client) is not affected: it uses non-blocking sockets and a
+ * kernel runs no application code for it and no Keel callback fires after the free. Keel's own
+ * blocking API (the sync HTTP client) is not affected: it uses non-blocking sockets and a
  * deadline-bounded poll that treats an interruption as "not ready yet".
+ *
+ * io_uring, posted operations: before the loop releases anything, it cancels every operation it
+ * posted (receives into connection read buffers, sends, file splices, accepts) and waits until the
+ * kernel has posted each one's final completion. The completions are discarded, never dispatched.
+ * So when this call returns, no posted operation can read or write memory the server or the
+ * backend has released, even when another process still holds the ring (a child forked without
+ * exec). Closing the ring alone does not give that. Cancellation normally takes microseconds. If it
+ * has not finished within one second, the loop stops waiting for operations on memory it owns: it
+ * keeps that memory and the ring open for the life of the process, so they can still complete
+ * safely. A posted receive is different, because it targets the connection's read buffer, which is
+ * freed after this point. The call waits for every posted receive, however long that takes. A socket
+ * receive always honours its cancel, so this wait ends unless the kernel fails to cancel it, the ring
+ * can no longer be entered, or the kernel drops the receive's completion after a completion-queue
+ * overflow it could not allocate for (reported as -EBADR). After such a drop every later drain of
+ * the loop fails, so the accept shutdown in this call never waits for a lost accept completion.
+ *
+ * A child created with fork() (no exec) that frees a server it inherited does none of this: the ring
+ * and its operations belong to the parent, which keeps them running. In the child, Keel's own
+ * teardown neither queues, submits, cancels nor reaps anything on that ring. The accept shutdown
+ * reports that it cannot force the accepts, so the accept reap is skipped. The free then unmaps and
+ * closes the child's copy of the ring and frees the child's own memory, without waiting for any
+ * operation. This free begins teardown on the loop first (kl_event_ctx_teardown_begin), before any
+ * callback it runs, so in the child a post from such a callback (an on_cancel that writes to another
+ * connection, sends a datagram or starts a client connect) is refused as an ordinary failure and
+ * never reaches the parent's ring. Running an inherited loop from a child is unsupported. In the
+ * owning process nothing queued is dropped: a response queued before the free (by a handler that
+ * then stopped the server, say) is still submitted by the accept shutdown this free runs while the
+ * listener is attached; if that does not run, the loop's close neuters it. Teardown never flushes a
+ * full submission queue on its own otherwise.
  */
 void kl_http_server_free(KlHttpServer *s);
 

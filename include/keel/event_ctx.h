@@ -121,8 +121,22 @@ int  kl_event_ctx_init_ex(KlEventCtx *ctx, KlAllocator *alloc,
  *     terminal, on_close, done callback or detachment.
  * Everything the loop itself allocated is freed. On the readiness engines, IOCP and pollcomp the free
  * also leaves no registration or operation referencing an attached object's storage (each is removed,
- * or cancelled and dequeued, before the call returns). What it cannot do is finish those objects'
- * lifecycles, which is why the order below is the caller's job.
+ * or cancelled and dequeued, before the call returns). io_uring gives the same guarantee: it cancels
+ * every posted operation and reaps each one's final completion before releasing anything, even
+ * when another process still holds the ring. If that takes longer than one second, the loop keeps
+ * the memory it owns, and the ring, for the life of the process instead of freeing them; that
+ * includes a datagram receive buffer, which the operation's token reference keeps alive. Kept memory
+ * stays allocated from the context's KlAllocator, so an allocator torn down after the free defeats
+ * it. Each close that keeps memory this way keeps one ring descriptor plus that memory, with no limit
+ * across repeated closes. It keeps waiting, however long, for a posted receive into an attached
+ * stream's buffer. A fork()ed child that frees a loop it inherited retires nothing (the operations
+ * are the parent's): its teardown does not queue, submit, cancel or reap on the shared ring, and it
+ * closes its copy of the ring and frees its own memory. Running an inherited loop from a child is
+ * unsupported. Driving it does nothing, so a confirmed-detachment close begun there (a KlDatagram's,
+ * say) never reaches its close callback. Once teardown has begun (kl_event_ctx_teardown_begin, which
+ * this free and kl_http_server_free call first), every submission from the child is refused,
+ * including one from a callback the teardown runs. What the free cannot do
+ * is finish those objects' lifecycles, which is why the order below is the caller's job.
  *
  * ORDER, the caller's side of the contract:
  *   1. Release every object built on this context first, each through its own close/free. For an
@@ -142,8 +156,45 @@ int  kl_event_ctx_init_ex(KlEventCtx *ctx, KlAllocator *alloc,
  *
  * KlAsyncOp is different only because kl_http_server_free cancels every suspended op (on_cancel runs)
  * before it frees the server's own loop.
+ *
+ * Begins teardown itself (kl_event_ctx_teardown_begin) before releasing anything.
  */
 void kl_event_ctx_free(KlEventCtx *ctx);
+
+/**
+ * @brief Mark the start of teardown on @p ctx: the loop decides whether this process owns it.
+ *
+ * Call it once the context itself is being torn down, before releasing the objects built on it and
+ * ahead of any callback that teardown runs: not while the loop is meant to keep running.
+ * kl_http_server_free and kl_event_ctx_free call it first themselves. An embedder that tears down
+ * its own objects on a context one by one calls it before the first of them.
+ *
+ * What it does depends on the engine; readiness engines, IOCP and pollcomp do nothing. On io_uring:
+ *   - In the process that owns the loop: nothing queued is dropped. A request queued but not yet
+ *     handed to the kernel (a server's last response, say) is still submitted by the next drain, as
+ *     are requests posted after this call. But teardown never flushes the queue on its own, except
+ *     in the accept shutdown, which submits the queue only after it has neutered its queued accepts:
+ *     once this call has run, a post or a watcher removal that finds the submission queue full fails
+ *     or is deferred instead of submitting it, because the queue may hold requests whose descriptors
+ *     the teardown has since closed. kl_event_ctx_free calls this again before it removes its
+ *     watchers; what is still queued when the loop closes is never submitted.
+ *   - In a child created with fork() (no exec), which shares the parent's ring: the loop compares
+ *     the calling process with its owner, once, and refuses every later submission. A post, a
+ *     cancel or a drain fails as an ordinary error, including one made from a callback the
+ *     teardown runs (an on_cancel that writes). Without this, such a post would land in the ring
+ *     the child shares with the parent and could run in the parent. The shared queue is left as it
+ *     is.
+ *
+ * Remaining gap: a child that frees objects one by one without calling this first, and posts from
+ * one of their callbacks before any teardown entry point of the loop has run, still reaches the
+ * shared ring. kl_thread_pool_free does not call it (the pool may be freed while its loop runs on);
+ * a thread pool cannot be freed in a forked child anyway, whose worker threads did not survive the
+ * fork. Running an inherited loop from a child is unsupported in any case.
+ *
+ * Idempotent: calling it again, or freeing the context afterwards, is safe. NULL, or a context whose
+ * loop is already closed: does nothing. Thread: the loop thread, like every other teardown call.
+ */
+void kl_event_ctx_teardown_begin(KlEventCtx *ctx);
 
 /* ── Watcher API (operates on KlEventCtx, not KlHttpServer) ──────────── */
 

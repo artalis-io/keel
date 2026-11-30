@@ -173,6 +173,69 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ### Fixed
 
+- **Closing an io_uring loop no longer lets the kernel use memory Keel has released.**
+  `kl_event_ctx_free`, and so `kl_http_server_free`, closed the ring without cancelling its posted
+  operations and then freed every operation's storage: send copies, sockaddr and msghdr storage, the
+  registered send buffers. The server then freed the connection read buffers that posted receives
+  write into. The kernel cancels poll-armed requests when the ring closes, but two gaps remained. A
+  request already running on an io-wq worker (a splice always; a receive or send after an async-poll
+  failure or many poll retries) is cancelled only later, asynchronously. And while anything else
+  holds the ring (a child forked without exec, a dup, a passed descriptor), nothing is cancelled at
+  all. With a forked holder, a client received megabytes of freed memory sent from a released send
+  copy, and a posted receive wrote into a released buffer.
+  - The close now cancels every outstanding request by its user_data and reaps until each has
+    posted its final completion (one without `IORING_CQE_F_MORE`). The completions are recorded,
+    never dispatched. Only then are the storage, the registered buffers (unregistered first) and the
+    ring released.
+  - It handles a cancel that loses the race to a normal completion, lost or failed cancels (posted
+    again every 100 ms), a full or partially accepted submission queue, refused submissions and
+    EINTR. Waits are 20 ms slices.
+  - Retirement normally takes microseconds. If it is not complete after one second, the close keeps
+    the memory the backend owns, and the ring, for the life of the process instead of freeing them.
+    A posted stream receive targets the owner's buffer, which the backend cannot keep, so the close
+    waits for it however long that takes.
+  - An accept that beats its cancel has its descriptor closed.
+  - Before cancelling, SQEs the kernel has not consumed yet become NOPs that keep their user_data.
+    Their descriptors may have been closed and reused by unrelated connections since the op was
+    posted, so submitting them would send or receive on the wrong connection. Such an op retires
+    on the NOP's result, which is never read as its own: an accept that was neutered this way is
+    not taken to have accepted descriptor 0, which would have closed the process's fd 0.
+  - Successful cancels skip their CQE where the kernel supports it (5.17+). A CQE the kernel
+    drops after an overflow (-EBADR) leaves its op unretired, so it is kept or, for a stream
+    receive, waited for. After a drop every later drain fails, so the server's accept shutdown
+    never waits for a lost accept completion.
+  - A fork()ed child that frees a loop it inherited retires nothing: the ring's operations and
+    completions are the parent's. The paths its teardown reaches check the owner pid and leave the
+    shared ring alone: watch add, mod and del, cancels, the accept shutdown (which reports that it
+    cannot force, so `kl_http_server_free` skips its accept reap), the drain and the close. The
+    child closes its copy of the ring and frees its own memory. This was already broken on main:
+    a child's `kl_http_server_free` cancelled the parent's accept and reaped its completion, so
+    the parent's listener stalled. Running an inherited loop from a child is unsupported.
+  - New `kl_event_ctx_teardown_begin(KlEventCtx *)` (`<keel/event_ctx.h>`): marks the start of a
+    context's teardown, before any callback it runs. `kl_http_server_free` and `kl_event_ctx_free`
+    call it first. On io_uring:
+    - In the owning process, nothing queued is dropped: a request queued before the call (a
+      server's last response) is still submitted by the next drain, as are requests posted after
+      it. Teardown never flushes the queue on its own, except in the accept shutdown, which submits
+      it only after neutering its queued accepts: a post or a watcher delete that finds
+      the SQ full fails or is deferred instead. Before, such a flush (a watcher delete in
+      `kl_event_ctx_free`) could submit a request against a descriptor closed and reused since it
+      was queued. What is still queued when the loop closes is never submitted.
+    - In a fork()ed child, the loop compares the process with its owner once and refuses every
+      later submission (one load in the SQE path, no syscall), so a child's `on_cancel` that
+      writes, sends a datagram or connects fails as an ordinary error. Before, such a post was
+      written into the SQ slot the child shares with the parent and could run in the parent.
+    - Other engines do nothing. Remaining gap: an embedder that frees its own objects in a child
+      without calling it first.
+  - Kept memory stays allocated from the context's `KlAllocator`, so an allocator torn down after
+    the free defeats it. Each close that keeps memory keeps one ring descriptor plus that memory,
+    with no limit across repeated closes.
+  - A send that the kernel retries during that wait, after its peer has gone, raises SIGPIPE on the
+    thread that submitted it. That can happen after a server has restored the disposition it ran
+    under. When that thread is the closing thread (Keel's model), SIGPIPE is blocked there for the
+    wait and the one raised is consumed. The disposition is never changed. A close on another
+    thread is not covered.
+  - The `kl_http_server_free` and `kl_event_ctx_free` docs now state the guarantee.
 - **A slow reader now gets the whole tail of a finished HTTP/2 session on a completion loop.** On
   io_uring, IOCP and pollcomp a session can be done while up to about 1 MiB of its last output
   (plus the send in flight) is still on the connection's output queue. The lingering half-close's

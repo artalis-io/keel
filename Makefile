@@ -563,7 +563,7 @@ examples: $(EXAMPLES)
 # Discovery is recursive over the protocol test dirs (one family level deep, no `**`
 # needed; make-3.81-safe). Tests follow the ownership of the impl they exercise
 # (docs/archive/freezes/protocols_restructure_freeze.md §9).
-TEST_SRC = $(filter-out tests/test_iocp_engine.c tests/test_unix_socket_node_win.c tests/test_ctrl_handler_win.c tests/test_iouring_sqe_fail.c, $(wildcard tests/test_*.c tests/protocols/*/test_*.c))
+TEST_SRC = $(filter-out tests/test_iocp_engine.c tests/test_unix_socket_node_win.c tests/test_ctrl_handler_win.c tests/test_iouring_sqe_fail.c tests/test_iouring_retire.c, $(wildcard tests/test_*.c tests/protocols/*/test_*.c))
 ifeq ($(BACKEND),iocp)
   TEST_SRC += tests/test_iocp_engine.c
 endif
@@ -614,6 +614,13 @@ tests/%: tests/%.c $(KEEL_LIB) $(TEST_COMPAT_OBJ)
 tests/test_iouring_sqe_fail: tests/test_iouring_sqe_fail.c $(KEEL_LIB) $(TEST_COMPAT_OBJ)
 	$(CC) $(CFLAGS) -DKEEL_IOURING_TEST_HOOKS -c -o tests/event_iouring_hooked.o src/event_iouring.c
 	$(CC) $(CFLAGS) -Wno-pedantic -Wno-sign-compare -Wno-unused-result -Itests -Ivendor -Isrc -Isrc/protocols/http -Isrc/protocols/http2 -Isrc/protocols/websocket -o $@ $< tests/event_iouring_hooked.o $(TEST_COMPAT_OBJ) $(LD_SEP) $(LD_KEEL) $(LDFLAGS)
+
+# io_uring loop-close retirement (excluded from the default wildcard; enrolled in IOURING_TEST_SUITES).
+# Links its own -DKEEL_IOURING_TEST_HOOKS copy of the backend, as test_iouring_sqe_fail does, for the
+# retirement perturbations (lost cancels, injected EINTR, refused submissions) and its record.
+tests/test_iouring_retire: tests/test_iouring_retire.c $(KEEL_LIB) $(TEST_COMPAT_OBJ)
+	$(CC) $(CFLAGS) -DKEEL_IOURING_TEST_HOOKS -c -o tests/event_iouring_hooked_retire.o src/event_iouring.c
+	$(CC) $(CFLAGS) -Wno-pedantic -Wno-sign-compare -Wno-unused-result -Itests -Ivendor -Isrc -Isrc/protocols/http -Isrc/protocols/http2 -Isrc/protocols/websocket -o $@ $< tests/event_iouring_hooked_retire.o $(TEST_COMPAT_OBJ) $(LD_SEP) $(LD_KEEL) $(LDFLAGS)
 
 # A failed start restores the signal handlers it installed. Links a -DKEEL_HTTP_SERVER_TEST_HOOKS
 # copy of the server ahead of libkeel.a (as test_iouring_sqe_fail does the io_uring backend), whose
@@ -1108,7 +1115,7 @@ IOURING_TEST_SUITES = allocator alpn anon_pipe async cloexec completion_output h
                           http_client_pool http_client_alloc_sizes http_client_backpressure http_client_eof http_client_proxy http_client_stream http_connection http_cors \
                           http_integration http_multipart_stream http_overflow http_redirect http_request \
                           http_response http_router http_server_integration http_server_stats http_split_request http_sse http_suspend_hangup http_tls \
-                          iouring_sqe_fail peer_addr peer_cert proxy_protocol read_flow_control reject_drain \
+                          iouring_retire iouring_sqe_fail peer_addr peer_cert proxy_protocol read_flow_control reject_drain \
                           resolver_cache sockaddr stream_single_shot stream_transport thread_pool timeout timer tls \
                           tls_integration udp_cmsg unix_socket url version wakeup websocket websocket_client \
                           websocket_overflow websocket_client_peer websocket_split_frames

@@ -22,6 +22,7 @@
 #include "event_caps.h"
 #include "allocator_validate.h"   /* kl_allocator_ops_valid: valid-allocator gate */
 #include "completion_io.h"   /* kl_comp_run: the generic completion tick */
+#include "completion.h"      /* kl_comp_teardown_begin_raw */
 #include "watcher_internal.h"   /* kl_watcher_add_detached: completion connect */
 
 /* ── Tagged pointer helpers ────────────────────────────────────────── */
@@ -80,6 +81,12 @@ int kl_event_ctx_init(KlEventCtx *ctx, KlAllocator *alloc) {
     return kl_event_ctx_init_ex(ctx, alloc, NULL);
 }
 
+void kl_event_ctx_teardown_begin(KlEventCtx *ctx) {
+    if (!ctx || !ctx->loop._backend) return;
+    if (kl_event_caps(&ctx->loop) & KL_EVENT_CAP_COMPLETION)
+        kl_comp_teardown_begin_raw(ctx);
+}
+
 void kl_event_ctx_free(KlEventCtx *ctx) {
     if (!ctx) return;
     /* Freeing a ctx DURING batch dispatch is a CALLER BUG; captured events on the live
@@ -92,6 +99,7 @@ void kl_event_ctx_free(KlEventCtx *ctx) {
 #endif
     if (ctx->dispatch_depth != 0)
         return;
+    kl_event_ctx_teardown_begin(ctx);   /* idempotent: a free that began it already is unaffected */
 
     if (ctx->timers)
         kl_free(ctx->alloc, ctx->timers,
