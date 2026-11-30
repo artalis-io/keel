@@ -589,6 +589,9 @@ int  kl_http_server_run(KlHttpServer *s);
  *
  * kl_http_server_run returns once nothing is active or `drain_timeout_ms` has
  * passed; kl_http_server_free then cancels what remains (on_cancel once each).
+ * When the drain deadline expires or a second stop forces the run loop to
+ * return, remaining connections and suspended operations are not automatically
+ * released. The caller must invoke kl_http_server_free() to complete teardown.
  * A server is run once per kl_http_server_init: after a drain its listener is
  * gone. A stop requested before kl_http_server_run starts (a signal during
  * startup) is honoured: that run returns 0 at once, without listening.

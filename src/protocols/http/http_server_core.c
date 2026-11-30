@@ -836,8 +836,9 @@ void kl_http_server_sweep_conn_timeouts(KlHttpServer *s, uint64_t now, int compl
          *     (h2h->finish): the client's frames that cross it are discarded, so the output already
          *     admitted (the GOAWAY, the end of a response) is not reset away;
          *   - a failed session (its transport broke): closed now, nothing can be delivered.
-         * A forced end (the drain deadline, a second stop, kl_http_server_free) releases whatever is
-         * left, lingering or not, and delivery is not guaranteed then. */
+         * The drain deadline and a second stop only end the run; they release nothing. Whatever is
+         * left, lingering or not, is released by kl_http_server_free, and delivery is not guaranteed
+         * then. */
         if (tc->state == KL_HTTP_CONN_HTTP2) {
             /* A completion connection already being released (comp_closing: its posted ops are
              * cancelled, the last completion releases it) keeps its state until then: it is not

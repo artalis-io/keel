@@ -163,6 +163,10 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   start never publishes a port (so a poller also watches the run's result). A nonzero value says only that startup got that far, not that the
   server still accepts after a stop. Reading the `bound_port` field directly from another thread is
   still a data race.
+- **`kl_http_server_stop` documents what a forced end of the run leaves.** When the drain deadline
+  expires or a second stop forces `kl_http_server_run` to return, remaining connections and suspended
+  operations are not released then; `kl_http_server_free()` completes the teardown. The behaviour is
+  unchanged; an internal comment that said the drain deadline released them is corrected.
 
 ### Fixed
 
