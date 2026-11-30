@@ -291,6 +291,22 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   before. Code that called either writer while its own op was pending must move the call into
   `on_resume`. `async.h` and `http_request.h` document the restriction.
 
+- **The UEFI provider keeps its firmware-owned resources and its process-global state with their
+  one owner.** Three defects in `integrations/platform/uefi/`, each found on the mock-firmware
+  harness:
+  - A listener that closed after an Accept had completed but before `accept()` picked up the
+    connection leaked that connection's child handle: the teardown retired the token but neither
+    adopted nor destroyed the child. It now destroys it, as a failed adoption already did.
+  - A second `kl_event_ctx_init_ex` over the EFI event provider while a loop was live, or the free
+    of such a second ctx, cleared the live loop's posted operations, which then never reached a
+    terminal, so its closes and requests hung. One loop may be live at a time: a second init now
+    fails with `KL_ERR_EVENT_INIT` and leaves the live loop untouched, and only the live loop's
+    close clears the state. A new loop may start once the live one is freed.
+  - `listen()` re-initialised the single Accept-token pool even when firmware could still own it:
+    a token a failed listener teardown had quarantined (its retirement never confirmed) was
+    overwritten and re-submitted, and so was a live listener's posted pool when a second socket
+    listened. `listen()` now fails (`EFI_ACCESS_DENIED`) while a listener is live and, after a
+    quarantine, for the rest of the boot.
 - **A slow reader now gets the whole tail of a finished HTTP/2 session on a completion loop.** On
   io_uring, IOCP and pollcomp a session can be done while up to about 1 MiB of its last output
   (plus the send in flight) is still on the connection's output queue. The lingering half-close's

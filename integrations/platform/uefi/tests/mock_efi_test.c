@@ -316,8 +316,20 @@ static EFI_STATUS EFIAPI m_LocateProtocol(EFI_GUID *g, VOID *reg, VOID **iface) 
 static EFI_STATUS EFIAPI m_tcp_CreateChild(EFI_SERVICE_BINDING_PROTOCOL *This, EFI_HANDLE *ch) {
     (void)This; FW(); *ch = (EFI_HANDLE)&g_tcp_child_obj; return EFI_SUCCESS;
 }
+/* Every TCP4 child handle passed to DestroyChild, in order (the accept-adoption tests check that
+ * a particular handed-over child was destroyed exactly once). */
+#define MAX_DESTROYED 32
+static EFI_HANDLE g_tcp_destroyed[MAX_DESTROYED];
+static int        g_tcp_ndestroyed;
+static int tcp_destroyed_count(EFI_HANDLE ch) {
+    int n = 0;
+    for (int i = 0; i < g_tcp_ndestroyed; i++) if (g_tcp_destroyed[i] == ch) n++;
+    return n;
+}
 static EFI_STATUS EFIAPI m_tcp_DestroyChild(EFI_SERVICE_BINDING_PROTOCOL *This, EFI_HANDLE ch) {
-    (void)This; (void)ch; FW(); g_destroy_child_calls++; return EFI_SUCCESS;
+    (void)This; FW(); g_destroy_child_calls++;
+    if (g_tcp_ndestroyed < MAX_DESTROYED) g_tcp_destroyed[g_tcp_ndestroyed++] = ch;
+    return EFI_SUCCESS;
 }
 static EFI_STATUS EFIAPI m_udp_CreateChild(EFI_SERVICE_BINDING_PROTOCOL *This, EFI_HANDLE *ch) {
     (void)This; FW(); *ch = (EFI_HANDLE)&g_udp_child_obj; return EFI_SUCCESS;
@@ -643,6 +655,7 @@ static void mock_init(void) {
 static void reset_counters(void) {
     g_tcp_cancel_calls = g_tcp_cancel_all_calls = g_udp_cancel_calls = g_udp_cancel_all_calls = 0;
     g_destroy_child_calls = g_close_proto_calls = g_free_pool_calls = 0;
+    g_tcp_ndestroyed = 0;
     g_configure_null_calls = g_recycle_signals = g_firmware_calls = 0;
     g_cancel_signals = 1; g_tcp_poll_calls = 0; g_tcp_rx_datalen_override = 0;
     g_udp_transmit_mode = g_udp_receive_mode = TOK_COMPLETE_OK;
@@ -3237,6 +3250,162 @@ static void t_udp_after_ebs_refuses(void) {
     kl_uefi_udp_close(fd);
 }
 
+/* ══════════════════════════════════════════════════════════════════════════════════
+ * Ownership of firmware-handed resources and of the provider's process-global state.
+ * ══════════════════════════════════════════════════════════════════════════════════ */
+
+/* Every child the firmware hands over through a completed Accept is adopted or destroyed exactly
+ * once. A listener that closes after an Accept completed but before accept() picked the child up
+ * owns that child: nothing else references it, so the teardown destroys it. */
+static void t_accept_listener_close_destroys_unharvested_child(void) {
+    T_CASE("accept: listener close destroys a completed, unharvested Accept's child exactly once");
+    reset_counters();
+    g_cancel_signals = 1; g_tcp_close_mode = TOK_COMPLETE_OK;
+    const KlSocketProvider *p = fresh_provider();
+    KlSockAddr ba; mk_addr(&ba);
+    KlSocketHandle lfd = p->ops->socket(p->context, 2, 1, 0);
+    CHECK(p->ops->bind(p->context, lfd, &ba) == 0, "bind ok");
+    CHECK(p->ops->listen(p->context, lfd, 2) == 0, "listen ok");
+    CHECK(kl_uefi_socket_accept_arm(lfd, 2) == 2, "2 Accept tokens armed");
+    CHECK(mock_deliver_connection() == 1, "one connection completed an Accept token");
+    EFI_HANDLE child = (EFI_HANDLE)&g_accept_child_objs[0];
+    p->ops->close(p->context, lfd);           /* the child was never accept()ed */
+    CHECK(tcp_destroyed_count(child) == 1, "the handed-over child is destroyed exactly once");
+    CHECK(tcp_destroyed_count((EFI_HANDLE)&g_tcp_child_obj) == 1, "the listener's own child destroyed");
+    CHECK(outstanding_count() == 0, "no Accept token outstanding after the close");
+}
+
+/* The Accept-token pool is one per process. A second listen() while a listener owns it would
+ * re-initialise tokens the firmware still holds (posted Accepts), so it is refused, and the live
+ * listener keeps its pool. */
+static void t_listen_refused_while_listener_live(void) {
+    T_CASE("accept: a second listen() while a listener owns the Accept pool is refused");
+    reset_counters();
+    g_cancel_signals = 1; g_tcp_close_mode = TOK_COMPLETE_OK; g_tcp_receive_mode = TOK_COMPLETE_OK;
+    const KlSocketProvider *p = fresh_provider();
+    KlSockAddr ba; mk_addr(&ba);
+    KlSocketHandle l1 = p->ops->socket(p->context, 2, 1, 0);
+    CHECK(p->ops->bind(p->context, l1, &ba) == 0, "bind 1 ok");
+    CHECK(p->ops->listen(p->context, l1, 2) == 0, "listen 1 ok");
+    CHECK(kl_uefi_socket_accept_arm(l1, 2) == 2, "listener 1 armed 2 Accept tokens");
+    EFI_EVENT ev0 = g_accept_toks[0]->CompletionToken.Event;
+
+    KlSockAddr other; uint8_t ip[4] = { 10, 0, 2, 2 }; kl_sockaddr_from_ipv4(&other, ip, 8080);
+    KlSocketHandle l2 = p->ops->socket(p->context, 2, 1, 0);
+    CHECK(p->ops->bind(p->context, l2, &other) == 0, "bind 2 (another port) ok");
+    CHECK(p->ops->listen(p->context, l2, 2) == -1, "listen 2 refused while listener 1 is live");
+    CHECK(g_accept_toks[0]->CompletionToken.Event == ev0, "listener 1's posted Accept token untouched");
+
+    CHECK(mock_deliver_connection() == 1, "a connection completes one of listener 1's tokens");
+    KlSockAddr peer;
+    KlSocketHandle a = p->ops->accept(p->context, l1, &peer);
+    CHECK(kl_handle_valid(a), "listener 1 still accepts it");
+    if (kl_handle_valid(a)) p->ops->close(p->context, a);
+    p->ops->close(p->context, l2);
+    p->ops->close(p->context, l1);
+    CHECK(outstanding_count() == 0, "no token outstanding after both closes");
+}
+
+/* Storage whose retirement was never established is never reused or re-submitted. This runs right
+ * after t_accept_cancel_fail_quarantine and inherits its quarantined Accept pool (no
+ * reset_counters, so the mock still records those tokens and their events): a later listen() on
+ * any port is refused, and no quarantined token is re-initialised or re-armed. */
+static void t_listen_refused_while_accept_quarantined(void) {
+    T_CASE("accept: listen() is refused while an Accept token is quarantined");
+    int n = g_accept_tok_count;
+    EFI_EVENT evs[MAX_ACCEPT_TOKS];
+    for (int i = 0; i < n; i++) evs[i] = g_accept_toks[i]->CompletionToken.Event;
+    CHECK(n == 4 && outstanding_count() >= 4,
+          "precondition: the previous case left 4 Accept tokens quarantined (firmware-owned)");
+    g_cancel_signals = 1;
+    const KlSocketProvider *p = fresh_provider();
+
+    KlSockAddr same; mk_addr(&same);
+    KlSockAddr other; uint8_t ip[4] = { 10, 0, 2, 2 }; kl_sockaddr_from_ipv4(&other, ip, 8080);
+    KlSocketHandle l2 = p->ops->socket(p->context, 2, 1, 0);
+    CHECK(p->ops->bind(p->context, l2, &other) == 0, "bind (another port) ok");
+    CHECK(p->ops->listen(p->context, l2, 4) == -1, "listen on another port refused");
+    CHECK(kl_uefi_socket_accept_arm(l2, 4) == 0, "nothing armed on the refused listener");
+    KlSocketHandle l3 = p->ops->socket(p->context, 2, 1, 0);
+    CHECK(p->ops->bind(p->context, l3, &same) == 0, "bind (the same port) ok");
+    CHECK(p->ops->listen(p->context, l3, 4) == -1, "listen on the same port refused");
+    CHECK(kl_uefi_socket_accept_arm(l3, 4) == 0, "nothing armed on the refused listener");
+
+    int overwritten = 0;
+    for (int i = 0; i < n; i++)
+        if (g_accept_toks[i]->CompletionToken.Event != evs[i]) overwritten++;
+    CHECK(overwritten == 0, "no quarantined Accept token was re-initialised");
+    p->ops->close(p->context, l3);
+    p->ops->close(p->context, l2);
+}
+
+/* Only the owning event loop initialises or tears down the process-global op state. A second
+ * kl_event_ctx_init_ex while a loop is live fails cleanly, and the live loop's posted op still
+ * reaches its terminal. Once the owner is freed, a new loop initialises. */
+static void t_event_second_loop_init_refused(void) {
+    T_CASE("event: a second loop's init is refused while one is live; the first keeps its ops");
+    reset_counters();
+    g_tcp_receive_mode = TOK_HANG; g_tcp_close_mode = TOK_COMPLETE_OK;
+    kl_uefi_event_provider_reset();
+    const KlEventProvider *ep = kl_uefi_event_provider(&g_bs, (EFI_HANDLE)0x1);
+    KlEventCtx a, b, c;
+    memset(&a, 0, sizeof a); memset(&b, 0, sizeof b); memset(&c, 0, sizeof c);
+    CHECK(kl_event_ctx_init_ex(&a, &g_ta, ep) == 0, "loop A init");
+    const KlSocketProvider *p = fresh_provider();
+    KlSocketHandle fd = p->ops->socket(p->context, 2, 1, 0);
+    KlStream st; memset(&st, 0, sizeof st); st.fd = fd;
+    char rbuf[64];
+    CHECK(COMP(ep)->post_recv(&st, rbuf, sizeof rbuf) == 0, "A: post_recv queued");
+
+    int binit = kl_event_ctx_init_ex(&b, &g_ta, ep);
+    CHECK(binit == -1, "loop B init refused while A is live");
+    CHECK(b.last_error == KL_ERR_EVENT_INIT, "B reports KL_ERR_EVENT_INIT");
+    if (binit == 0) kl_event_ctx_free(&b);
+
+    COMP(ep)->cancel(&a, fd);
+    KlCompletionEvent evs[8];
+    int failed = 0;
+    int dn = COMP(ep)->drain(&a, evs, 8, 0);
+    CHECK(io_events(evs, dn, KL_COMP_READ, &st, &failed) == 1 && failed == 1,
+          "A's cancelled recv still yields its one failed READ");
+    p->ops->close(p->context, fd);
+    kl_event_ctx_free(&a);
+
+    CHECK(kl_event_ctx_init_ex(&c, &g_ta, ep) == 0, "after A is freed, a new loop initialises");
+    kl_event_ctx_free(&c);
+    kl_uefi_event_provider_reset();
+}
+
+/* The teardown half: a close that is not the live loop's (here a second ctx freed after its init
+ * was refused) leaves the live loop's posted op in place. */
+static void t_event_non_owner_close_keeps_ops(void) {
+    T_CASE("event: freeing a second loop leaves the live loop's posted ops in place");
+    reset_counters();
+    g_tcp_receive_mode = TOK_HANG; g_tcp_close_mode = TOK_COMPLETE_OK;
+    kl_uefi_event_provider_reset();
+    const KlEventProvider *ep = kl_uefi_event_provider(&g_bs, (EFI_HANDLE)0x1);
+    KlEventCtx a, b;
+    memset(&a, 0, sizeof a); memset(&b, 0, sizeof b);
+    CHECK(kl_event_ctx_init_ex(&a, &g_ta, ep) == 0, "loop A init");
+    (void)kl_event_ctx_init_ex(&b, &g_ta, ep);   /* refused, or (unguarded) a second live loop */
+    const KlSocketProvider *p = fresh_provider();
+    KlSocketHandle fd = p->ops->socket(p->context, 2, 1, 0);
+    KlStream st; memset(&st, 0, sizeof st); st.fd = fd;
+    char rbuf[64];
+    CHECK(COMP(ep)->post_recv(&st, rbuf, sizeof rbuf) == 0, "A: post_recv queued");
+    kl_event_ctx_free(&b);                       /* B torn down while A still runs */
+
+    COMP(ep)->cancel(&a, fd);
+    KlCompletionEvent evs[8];
+    int failed = 0;
+    int dn = COMP(ep)->drain(&a, evs, 8, 0);
+    CHECK(io_events(evs, dn, KL_COMP_READ, &st, &failed) == 1 && failed == 1,
+          "A's cancelled recv still yields its one failed READ after B's free");
+    p->ops->close(p->context, fd);
+    kl_event_ctx_free(&a);
+    kl_uefi_event_provider_reset();
+}
+
 int main(void) {
     printf("=== mock-EFI failure-path harness (F7b) ===\n");
     mock_init();
@@ -3315,7 +3484,12 @@ int main(void) {
     t_io_reap_processing_send_aborts_before_drain();
     t_io_close_completed_send_is_graceful();
     t_io_send_progress_advances();
+    t_accept_listener_close_destroys_unharvested_child();
+    t_listen_refused_while_listener_live();
+    t_event_second_loop_init_refused();
+    t_event_non_owner_close_keeps_ops();
     t_accept_cancel_fail_quarantine();   /* intentional permanent slot leak */
+    t_listen_refused_while_accept_quarantined();   /* inherits the quarantined Accept pool above */
     t_io_dead_conn_ops_complete();       /* intentional permanent slot leak */
 
     printf(g_fail ? "\nmock-EFI harness: FAIL\n" : "\nmock-EFI harness: PASS\n");

@@ -51,6 +51,10 @@
  * they must outlive the event ctx (i.e. until ExitBootServices). Single-instance
  * (mirrors the socket provider): a second call before kl_uefi_event_provider_reset()
  * returns the same provider.
+ *
+ * The provider's op state is process-global, so ONE event ctx may be live over it at a
+ * time: a second kl_event_ctx_init_ex() while one is live fails (KL_ERR_EVENT_INIT) and
+ * leaves the live loop untouched. Once that ctx is freed, a new one may be initialised.
  */
 const KlEventProvider *kl_uefi_event_provider(EFI_BOOT_SERVICES *bs, EFI_HANDLE image);
 
