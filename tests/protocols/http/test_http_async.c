@@ -21,6 +21,9 @@
 #include "kl_atomic.h"
 #include <keel/timer.h>
 #include <stdlib.h>
+#include "mock_tls.h"           /* an identity KlTls (callback_identity: a bad record) */
+#include "event_caps.h"         /* kl_event_caps: whether the server runs a completion loop */
+#include <keel/wakeup.h>
 
 /* ── Helpers ─────────────────────────────────────────────────────── */
 
@@ -2690,6 +2693,619 @@ UTEST(async_identity, e2e_a_job_outliving_a_deadline_resume_cannot_resume_the_ne
     EXPECT_GE(took, (uint64_t)700);                            /* not resumed early by the job */
     EXPECT_EQ(tp_job_rc, -1);                                  /* the stale token was refused */
     EXPECT_EQ(tp_job_conn_null, 1);
+}
+
+/* ── Callback identity and frame-deferred body reads ─────────────────────────────────────────────
+ *
+ * kl_http_request_resume_body from inside a frame that is driving the connection (the dispatch with
+ * its middleware, factory, handler and the body bytes it feeds from read_buf; a body read's on_data;
+ * kl_async_complete's on_resume) does not post the receive there: read_buf may still be being
+ * parsed, and a post that fails would release the slot under the frame. The resume stays in effect
+ * and the frame posts it as it ends. The frame_resume cases check, for every frame kind, that the
+ * body is then read in full, that nothing was posted inside the callback, and that exactly one
+ * receive is posted once the frame is over (the client sends the rest of the body only after that
+ * check). The submission cases make that one post fail (the server allocator refuses the next
+ * allocation once, armed inside the callback) and check the slot is released once, at the frame's
+ * end; on IOCP a client reset makes the post fail with no injection.
+ *
+ * The callback_identity cases keep the guards behind it honest: a slot released inside on_resume or a
+ * handler (white-box: the release itself, as a failed post or a close did there), with the slot left
+ * free and with a new connection taking it inside the callback, must be released once and its new
+ * owner left alone. A readiness loop posts nothing and releases nothing inside these callbacks; there
+ * the cases check that the body is read and the pool stays whole. */
+
+static KlHttpServer ci_srv;
+static KlPlatThread ci_tid;
+static int ci_fail_next;             /* loop thread: refuse the next allocation */
+static int ci_fail_hits;             /* allocations refused */
+static int ci_is_comp;               /* the server ran a completion loop */
+static int ci_is_iocp;               /* ... and it was IOCP (Windows completion) */
+
+static void *ci_malloc(void *ctx, size_t n) {
+    (void)ctx;
+    if (ci_fail_next) { ci_fail_next = 0; ci_fail_hits++; return NULL; }
+    KlAllocator d = kl_allocator_default();
+    return d.malloc(d.ctx, n);
+}
+static void *ci_realloc(void *ctx, void *p, size_t o, size_t n) {
+    (void)ctx;
+    if (ci_fail_next) { ci_fail_next = 0; ci_fail_hits++; return NULL; }
+    KlAllocator d = kl_allocator_default();
+    return d.realloc(d.ctx, p, o, n);
+}
+static void ci_free(void *ctx, void *p, size_t n) {
+    (void)ctx;
+    KlAllocator d = kl_allocator_default();
+    d.free(d.ctx, p, n);
+}
+
+/* The free list holds exactly the slots not in use, each once (a double release puts one slot on
+ * it twice: a cycle, and active_count goes negative). */
+static int ci_pool_consistent(const KlHttpConnPool *pool) {
+    if (pool->active_count < 0 || pool->active_count > pool->capacity) return 0;
+    unsigned char seen[64] = {0};
+    if (pool->capacity > (int)sizeof seen) return 0;
+    int n = 0;
+    for (const KlHttpConn *c = pool->free_list; c; c = c->next_free) {
+        if (c->pool_slot >= (uint32_t)pool->capacity || seen[c->pool_slot]) return 0;
+        seen[c->pool_slot] = 1;
+        n++;
+    }
+    return n == pool->capacity - pool->active_count;
+}
+
+/* The identity TLS, failing on a 0xFF byte as a real engine fails on a record it cannot
+ * authenticate (not at EOF: a failure). Completion mode reads stop just before it. */
+static kl_ssize_t ci_bad_read(KlTls *self, KlSocketHandle fd, void *buf, size_t len) {
+    MockTls *m = (MockTls *)self;
+    if (m->comp_mode && m->in_pos < m->in_len) {
+        if (m->in[m->in_pos] == 0xFF) return -1;
+        for (size_t i = m->in_pos; i < m->in_len; i++)
+            if (m->in[i] == 0xFF) { if (len > i - m->in_pos) len = i - m->in_pos; break; }
+    }
+    return mock_tls_read(self, fd, buf, len);
+}
+static KlTls *ci_tls_create(KlTlsCtx *ctx, KlAllocator *alloc) {
+    KlTls *t = mock_tls_create(ctx, alloc);
+    if (t) t->read = ci_bad_read;
+    return t;
+}
+
+/* ── The frame kinds ── */
+enum {
+    CI_FK_HANDLER = 1,     /* the streaming handler's own frame (the dispatch) */
+    CI_FK_MIDDLEWARE,      /* pre-body middleware (the dispatch) */
+    CI_FK_FACTORY,         /* the body-reader factory (the dispatch) */
+    CI_FK_LEFTOVER,        /* on_data fed the bytes that came with the headers (the dispatch) */
+    CI_FK_INGEST,          /* on_data fed by a later receive (the body drive) */
+    CI_FK_LEFTOVER_DONE,   /* on_complete, the whole body read with the headers (the dispatch) */
+    CI_FK_LEFTOVER_ERROR,  /* on_error, a bad chunk read with the headers (the dispatch) */
+    CI_FK_RESUME_TIMER,    /* on_resume, kl_async_complete from a timer */
+    CI_FK_RESUME_WATCHER,  /* on_resume, kl_async_complete from a watcher callback */
+    CI_FK_RESUME_POOL,     /* on_resume, kl_async_complete from a thread-pool done_fn */
+    CI_FK_RESUME_NESTED,   /* on_resume, kl_async_complete inside the handler that suspended */
+    CI_FK_WINDOW_RESUME,   /* white-box: on_resume releases the slot */
+    CI_FK_WINDOW_STREAM,   /* white-box: the streaming handler releases the slot */
+    CI_FK_WINDOW_PLAIN,    /* white-box: a plain handler releases the slot */
+    CI_FK_CD5              /* on_resume resumes; the TLS drive meets a record it cannot read */
+};
+
+static int ci_mode;
+static int ci_fail_in_frame;         /* arm the allocator inside the frame, after the resume */
+static int ci_reuse;                 /* white-box windows: take the slot again inside the callback */
+static KlHttpRequest *ci_req;
+static KlHttpConn *ci_conn;
+static unsigned ci_gen;              /* the slot's release generation, taken in the frame */
+static int ci_resumed;               /* resume_body ran inside the frame */
+static int ci_posted_inside = -1;    /* comp_recv_posted right after the resume, inside the frame */
+static int ci_released_inside = -1;  /* the slot was released inside the frame */
+static int ci_end_ops = -1, ci_end_posted = -1, ci_end_gen_delta = -1;
+static int ci_pool_ok_loop = -1;
+static int ci_checked;               /* atomic: the after-frame check ran */
+static char ci_body[64];
+static size_t ci_body_len;
+static KlAsyncOp ci_op;
+static KlAsyncToken ci_tok;
+static KlWakeup ci_wake;
+static int ci_wake_open;
+static KlThreadPool *ci_pool;
+
+/* White-box reuse: a new connection takes the slot just released (the free list's head), with
+ * sentinels the late code of the old frame would change. */
+static KlHttpConn *ci_forced;
+static unsigned ci_forced_gen;
+static uint64_t ci_forced_active;    /* a past last_active_ms, recent enough for the idle sweep */
+static int ci_reused_same, ci_reuse_intact = -1;
+static void ci_take_slot(const KlHttpConn *old) {
+    ci_forced = kl_http_conn_acquire(&ci_srv.pool, KL_INVALID_SOCKET);
+    ci_reused_same = ci_forced == old;
+    if (!ci_forced) return;
+    ci_forced_active = kl_monotonic_ms() - 1000u;
+    ci_forced->last_active_ms = ci_forced_active;
+    ci_forced->req.keep_alive = 1;
+    ci_forced_gen = ci_forced->comp_gen;
+}
+
+/* After the frame, on the loop: what it posted, whether it released the slot, the pool. */
+static void ci_after_frame(void *ud) {
+    (void)ud;
+    if (ci_forced) {
+        ci_reuse_intact = ci_forced->state == KL_HTTP_CONN_READING &&
+                          ci_forced->last_active_ms == ci_forced_active &&
+                          ci_forced->req.keep_alive == 1 &&
+                          ci_forced->comp_gen == ci_forced_gen && ci_forced->comp_ops == 0 &&
+                          !ci_forced->comp_recv_posted && !ci_forced->comp_closing;
+        if (ci_reuse_intact) kl_http_conn_release(&ci_srv.pool, ci_forced);
+        ci_forced = NULL;
+    } else if (ci_conn) {
+        ci_end_ops = ci_conn->comp_ops;
+        ci_end_posted = ci_conn->comp_recv_posted;
+        ci_end_gen_delta = (int)(ci_conn->comp_gen - ci_gen);
+    }
+    ci_pool_ok_loop = ci_pool_consistent(&ci_srv.pool);
+    kl_atomic_store_int(&ci_checked, 1);
+}
+
+/* The resume under test, inside a frame: pause first (unless the frame paused already), then resume.
+ * Records whether anything was posted (or released) inside the frame, and checks after it. */
+static void ci_resume_here(KlHttpRequest *req) {
+    KlHttpConn *c = kl_http_request_conn(req);
+    ci_conn = c;
+    ci_gen = c->comp_gen;
+    (void)kl_timer_add(kl_http_server_event_ctx(&ci_srv), 0, ci_after_frame, NULL);
+    kl_http_request_pause_body(req);
+    /* Armed before the resume: the next allocation is the receive's op, wherever it is posted (inside
+     * the frame, a post there failing released the slot under it). */
+    if (ci_fail_in_frame) ci_fail_next = 1;
+    kl_http_request_resume_body(req);
+    ci_resumed = 1;
+    ci_posted_inside = c->comp_recv_posted;
+    ci_released_inside = c->comp_gen != ci_gen;
+}
+
+/* A white-box window: the slot is released inside the callback (as a failed post did), and with
+ * ci_reuse a new connection takes it at once. */
+static void ci_release_here(KlHttpConn *c) {
+    ci_conn = NULL;
+    ci_gen = c->comp_gen;
+    if (!ci_is_comp && ci_mode != CI_FK_WINDOW_RESUME) {
+        /* A readiness dispatch has no such window (nothing releases inside its handlers) and acts on
+         * the state the handler leaves: not exercised there. */
+        ci_released_inside = -2;
+        (void)kl_timer_add(kl_http_server_event_ctx(&ci_srv), 0, ci_after_frame, NULL);
+        return;
+    }
+    kl_http_server_conn_release(&ci_srv, c);
+    ci_released_inside = c->comp_gen != ci_gen;
+    if (ci_reuse) ci_take_slot(c);
+    (void)kl_timer_add(kl_http_server_event_ctx(&ci_srv), 0, ci_after_frame, NULL);
+}
+
+typedef struct { KlHttpBodyReader base; KlAllocator *a; KlHttpRequest *req; int calls; } CiReader;
+static int ci_r_data(KlHttpBodyReader *r, const char *d, size_t n) {
+    CiReader *x = (CiReader *)r;
+    if (n > sizeof ci_body - ci_body_len) return -1;
+    memcpy(ci_body + ci_body_len, d, n);
+    ci_body_len += n;
+    if (++x->calls == 1 && (ci_mode == CI_FK_LEFTOVER || ci_mode == CI_FK_INGEST)) ci_resume_here(x->req);
+    return 0;
+}
+static void ci_r_complete(KlHttpBodyReader *r) {
+    CiReader *x = (CiReader *)r;
+    if (ci_mode == CI_FK_LEFTOVER_DONE) ci_resume_here(x->req);   /* nothing left to read */
+    char out[sizeof ci_body + 2];
+    out[0] = '[';
+    memcpy(out + 1, ci_body, ci_body_len);
+    out[ci_body_len + 1] = ']';
+    KlHttpResponse *res = kl_http_conn_response(kl_http_request_conn(x->req));
+    kl_http_response_status(res, 200);
+    (void)kl_http_response_body_copy(res, out, ci_body_len + 2);
+    kl_http_request_send_response(x->req);
+}
+static void ci_r_error(KlHttpBodyReader *r) {
+    CiReader *x = (CiReader *)r;
+    if (ci_mode == CI_FK_LEFTOVER_ERROR) ci_resume_here(x->req);  /* the body has failed */
+}
+static void ci_r_destroy(KlHttpBodyReader *r) { CiReader *x = (CiReader *)r; kl_free(x->a, x, sizeof *x); }
+static KlHttpBodyReader *ci_factory(KlAllocator *a, const KlHttpRequest *req, void *ud) {
+    (void)ud;
+    CiReader *x = kl_malloc(a, sizeof *x);
+    if (!x) return NULL;
+    memset(x, 0, sizeof *x);
+    x->a = a;
+    x->req = (KlHttpRequest *)req;
+    x->base.on_data = ci_r_data;
+    x->base.on_complete = ci_r_complete;
+    x->base.on_error = ci_r_error;
+    x->base.destroy = ci_r_destroy;
+    if (ci_mode == CI_FK_FACTORY) {
+        /* Await first, so the resume passes the state check and meets the frame refusal (with no
+         * await the state check refuses before it: the resume then only lifts the pause). */
+        kl_http_request_await_body(x->req);
+        ci_resume_here(x->req);
+    }
+    return &x->base;
+}
+
+static int ci_middleware(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)res; (void)ud;
+    if (ci_mode == CI_FK_MIDDLEWARE) {
+        kl_http_request_await_body(req);   /* as in the factory: reach the frame refusal */
+        ci_resume_here(req);
+    }
+    return 0;
+}
+
+static void ci_on_resume(KlAsyncOp *op, void *ud) {
+    (void)op; (void)ud;
+    KlHttpConn *c = kl_http_request_conn(ci_req);
+    if (ci_mode == CI_FK_WINDOW_RESUME) { ci_release_here(c); return; }
+    kl_http_request_await_body(ci_req);
+    if (ci_mode == CI_FK_CD5) {          /* paused at the dispatch: resume only */
+        ci_conn = c;
+        ci_gen = c->comp_gen;
+        kl_http_request_resume_body(ci_req);
+        ci_resumed = 1;
+        ci_posted_inside = c->comp_recv_posted;
+        ci_released_inside = c->comp_gen != ci_gen;
+        (void)kl_timer_add(kl_http_server_event_ctx(&ci_srv), 0, ci_after_frame, NULL);
+        return;
+    }
+    ci_resume_here(ci_req);
+}
+static void ci_complete(void) { (void)kl_async_complete(&ci_srv, ci_tok); }
+static void ci_complete_timer(void *ud) { (void)ud; ci_complete(); }
+static void ci_on_wake(KlSocketHandle fd, KlEventMask ready, void *ud) {
+    (void)fd; (void)ready; (void)ud;
+    kl_wakeup_drain(&ci_wake);
+    kl_watcher_del(kl_http_server_event_ctx(&ci_srv), ci_wake.rd);
+    ci_complete();
+}
+static void ci_work(void *ud) { (void)ud; }
+static void ci_done(void *ud) { (void)ud; ci_complete(); }
+
+static void ci_handler(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)res; (void)ud;
+    ci_req = req;
+    KlHttpConn *c = kl_http_request_conn(req);
+    switch (ci_mode) {
+    case CI_FK_HANDLER:
+        kl_http_request_await_body(req);
+        ci_resume_here(req);
+        return;
+    case CI_FK_WINDOW_STREAM:
+        ci_release_here(c);
+        return;
+    case CI_FK_RESUME_TIMER: case CI_FK_RESUME_WATCHER: case CI_FK_RESUME_POOL:
+    case CI_FK_RESUME_NESTED: case CI_FK_WINDOW_RESUME: case CI_FK_CD5:
+        memset(&ci_op, 0, sizeof ci_op);
+        ci_op.on_resume = ci_on_resume;
+        kl_http_request_pause_body(req);
+        if (kl_async_suspend(&ci_srv, c, &ci_op, &ci_tok) < 0) return;
+        if (ci_mode == CI_FK_RESUME_WATCHER) {
+            if (kl_wakeup_open(&ci_wake) == 0) {
+                ci_wake_open = 1;
+                (void)kl_watcher_add(kl_http_server_event_ctx(&ci_srv), ci_wake.rd, KL_EVENT_READ,
+                                     ci_on_wake, NULL);
+                kl_wakeup_signal(&ci_wake);
+            }
+        } else if (ci_mode == CI_FK_RESUME_POOL) {
+            KlWorkItem it = { .work_fn = ci_work, .done_fn = ci_done, .user_data = NULL };
+            (void)kl_thread_pool_submit(ci_pool, &it);
+        } else if (ci_mode == CI_FK_RESUME_NESTED) {
+            ci_complete();                /* on_resume runs inside this frame */
+        } else {
+            (void)kl_timer_add(kl_http_server_event_ctx(&ci_srv), 20, ci_complete_timer, NULL);
+        }
+        return;
+    default:                              /* park: on_data feeds the body */
+        kl_http_request_await_body(req);
+        return;
+    }
+}
+static void ci_plain_handler(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)ud;
+    if (ci_mode == CI_FK_WINDOW_PLAIN) { ci_release_here(kl_http_request_conn(req)); return; }
+    kl_http_response_json(res, 200, "{}", 2);
+}
+
+static void ci_thread(void *a) { (void)a; kl_http_server_run(&ci_srv); }
+
+typedef struct {
+    int ok_init;          /* the server started */
+    int pool_ok;          /* the pool was whole after the stop */
+    char resp[512];       /* what the client read */
+    int closed;           /* the client saw the connection end */
+} CiResult;
+
+/* One request: `head` at once, `mid` 100 ms later (if any), then, once the after-frame check ran,
+ * `rest` (if any); read the answer. `reset`: abort the connection (SO_LINGER 0) right after `head`. */
+static void ci_run(int mode, int tls, int fail, int reuse, const char *head, const char *mid,
+                   const char *rest, int reset, CiResult *r) {
+    memset(r, 0, sizeof *r);
+    ci_mode = mode;
+    ci_fail_in_frame = fail;
+    ci_reuse = reuse;
+    ci_req = NULL; ci_conn = NULL; ci_forced = NULL;
+    ci_resumed = 0; ci_posted_inside = -1; ci_released_inside = -1;
+    ci_end_ops = ci_end_posted = ci_end_gen_delta = -1;
+    ci_pool_ok_loop = -1; ci_reused_same = 0; ci_reuse_intact = -1;
+    ci_body_len = 0; ci_fail_next = 0; ci_fail_hits = 0; ci_wake_open = 0;
+    kl_atomic_store_int(&ci_checked, 0);
+    KlAllocator fa = { ci_malloc, ci_realloc, ci_free, NULL };
+    KlTlsConfig tc = { .ctx = NULL, .factory = ci_tls_create };
+    KlHttpServerConfig cfg = { .port = 0, .max_connections = 2, .alloc = &fa, .tls = tls ? &tc : NULL };
+    if (kl_http_server_init(&ci_srv, &cfg) < 0) return;
+    r->ok_init = 1;
+    (void)kl_http_server_route_streaming_async(&ci_srv, "POST", "/fk", ci_handler, NULL, ci_factory);
+    (void)kl_http_server_route(&ci_srv, "GET", "/plain", ci_plain_handler, NULL, NULL);
+    (void)kl_http_server_use(&ci_srv, "POST", "/fk", ci_middleware, NULL);
+    KlThreadPoolConfig pc = { .num_workers = 1, .queue_capacity = 4 };
+    ci_pool = mode == CI_FK_RESUME_POOL ? kl_thread_pool_create(kl_http_server_event_ctx(&ci_srv), &pc)
+                                        : NULL;
+    ci_is_comp = (kl_event_caps(&ci_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
+#ifdef _WIN32
+    ci_is_iocp = ci_is_comp;
+#else
+    ci_is_iocp = 0;
+#endif
+    kl_plat_thread_create(&ci_tid, ci_thread, NULL);
+    for (int i = 0; i < 200 && kl_http_server_bound_port(&ci_srv) == 0; i++) kl_test_sleep_ms(10);
+    int fd = connect_to(kl_http_server_bound_port(&ci_srv));
+    if (fd >= 0) {
+        (void)kl_test_sockwrite(fd, head, strlen(head));
+        if (reset) {
+            struct linger lg = { 1, 0 };
+            (void)setsockopt(fd, SOL_SOCKET, SO_LINGER, (const char *)&lg, sizeof lg);
+            kl_test_closesock(fd);
+            fd = -1;
+        }
+    }
+    if (fd >= 0 && mid) {
+        kl_test_sleep_ms(100);
+        (void)kl_test_sockwrite(fd, mid, strlen(mid));
+    }
+    for (int i = 0; i < 300 && !kl_atomic_load_int(&ci_checked); i++) kl_test_sleep_ms(10);
+    if (fd >= 0 && rest) (void)kl_test_sockwrite(fd, rest, strlen(rest));
+    if (fd >= 0) (void)read_for(fd, r->resp, sizeof r->resp, rest ? 1500 : 300, &r->closed);
+    kl_test_sleep_ms(30);                  /* let the loop finish the tick it was in */
+    kl_http_server_stop(&ci_srv);
+    kl_plat_thread_join(&ci_tid);
+    if (fd >= 0) kl_test_closesock(fd);
+    if (ci_pool) { kl_thread_pool_free(ci_pool); ci_pool = NULL; }
+    if (ci_wake_open) { kl_wakeup_close(&ci_wake); ci_wake_open = 0; }
+    r->pool_ok = ci_pool_consistent(&ci_srv.pool);
+    if (r->pool_ok) kl_http_server_free(&ci_srv);   /* freeing walks a corrupt pool forever */
+}
+
+#define CI_HEAD "POST /fk HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n"
+
+/* A resume inside the frame: the body is read in full, nothing was posted inside the frame, and one
+ * receive was posted once it ended. */
+static void ci_expect_resumed(int *utest_result, const CiResult *r) {
+    ASSERT_EQ(r->ok_init, 1);
+    ASSERT_EQ(r->pool_ok, 1);
+    EXPECT_EQ(kl_atomic_load_int(&ci_checked), 1);
+    EXPECT_EQ(ci_resumed, 1);
+    EXPECT_EQ(ci_posted_inside, 0);         /* read_buf not handed over inside the frame */
+    EXPECT_EQ(ci_released_inside, 0);
+    EXPECT_EQ(ci_pool_ok_loop, 1);
+    EXPECT_TRUE(strstr(r->resp, "[helloworld]") != NULL);   /* the body, whole and in order */
+    if (ci_is_comp) {
+        EXPECT_EQ(ci_end_posted, 1);        /* the resume was not lost ... */
+        EXPECT_EQ(ci_end_ops, 1);           /* ... and it was posted once */
+        EXPECT_EQ(ci_end_gen_delta, 0);
+    }
+}
+#define CI_EXPECT_RESUMED(r) ci_expect_resumed(utest_result, (r))
+
+/* A post that fails as the frame ends: released once, there; the client gets no answer. */
+static void ci_expect_failed_post(int *utest_result, const CiResult *r) {
+    ASSERT_EQ(r->ok_init, 1);
+    ASSERT_EQ(r->pool_ok, 1);
+    EXPECT_EQ(kl_atomic_load_int(&ci_checked), 1);
+    EXPECT_EQ(ci_resumed, 1);
+    EXPECT_EQ(ci_posted_inside, 0);
+    EXPECT_EQ(ci_released_inside, 0);       /* not under the frame */
+    EXPECT_EQ(ci_pool_ok_loop, 1);
+    if (ci_is_comp) {
+        EXPECT_EQ(ci_fail_hits, 1);
+        EXPECT_EQ(ci_end_gen_delta, 1);     /* released once, at the frame's end */
+        EXPECT_EQ(ci_end_ops, 0);
+        EXPECT_TRUE(strstr(r->resp, "HTTP/1.1") == NULL);
+    }
+}
+#define CI_EXPECT_FAILED_POST(r) ci_expect_failed_post(utest_result, (r))
+
+/* A white-box window: released once; a new owner of the slot left alone. */
+static void ci_expect_window(int *utest_result, const CiResult *r, int reuse) {
+    ASSERT_EQ(r->ok_init, 1);
+    if (ci_released_inside == -2) UTEST_SKIP("completion loops only");
+    EXPECT_EQ(r->pool_ok, 1);
+    EXPECT_EQ(kl_atomic_load_int(&ci_checked), 1);
+    EXPECT_EQ(ci_released_inside, 1);
+    EXPECT_EQ(ci_pool_ok_loop, 1);
+    if (reuse) {
+        EXPECT_EQ(ci_reused_same, 1);
+        EXPECT_EQ(ci_reuse_intact, 1);
+    }
+}
+#define CI_EXPECT_WINDOW(r, reuse) ci_expect_window(utest_result, (r), (reuse))
+
+UTEST(frame_resume, in_the_streaming_handler) {
+    CiResult r;
+    ci_run(CI_FK_HANDLER, 0, 0, 0, CI_HEAD, NULL, "helloworld", 0, &r);
+    CI_EXPECT_RESUMED(&r);
+}
+UTEST(frame_resume, in_pre_body_middleware) {
+    CiResult r;
+    ci_run(CI_FK_MIDDLEWARE, 0, 0, 0, CI_HEAD, NULL, "helloworld", 0, &r);
+    CI_EXPECT_RESUMED(&r);
+}
+UTEST(frame_resume, in_the_body_reader_factory) {
+    CiResult r;
+    ci_run(CI_FK_FACTORY, 0, 0, 0, CI_HEAD, NULL, "helloworld", 0, &r);
+    CI_EXPECT_RESUMED(&r);
+}
+UTEST(frame_resume, in_on_data_fed_from_the_bytes_read_with_the_headers) {
+    CiResult r;
+    ci_run(CI_FK_LEFTOVER, 0, 0, 0, CI_HEAD "hello", NULL, "world", 0, &r);
+    CI_EXPECT_RESUMED(&r);
+}
+/* An intent-survives check, not a window for the frame refusal: the body drive's own guard
+ * (comp_in_body_drive) refuses the post first, with or without it. */
+UTEST(frame_resume, in_on_data_fed_from_a_later_receive) {
+    CiResult r;
+    ci_run(CI_FK_INGEST, 0, 0, 0, CI_HEAD, "hello", "world", 0, &r);
+    CI_EXPECT_RESUMED(&r);
+}
+UTEST(frame_resume, in_on_complete_of_a_body_read_with_the_headers_posts_nothing) {
+    CiResult r;   /* nothing is left to read: the answer goes out, no receive is posted for a body */
+    ci_run(CI_FK_LEFTOVER_DONE, 0, 0, 0, CI_HEAD "helloworld", NULL, NULL, 0, &r);
+    ASSERT_EQ(r.ok_init, 1);
+    ASSERT_EQ(r.pool_ok, 1);
+    EXPECT_EQ(ci_resumed, 1);
+    EXPECT_EQ(ci_posted_inside, 0);
+    EXPECT_EQ(ci_released_inside, 0);
+    EXPECT_EQ(ci_pool_ok_loop, 1);
+    EXPECT_TRUE(strstr(r.resp, "[helloworld]") != NULL);
+}
+UTEST(frame_resume, in_on_error_of_a_bad_chunk_read_with_the_headers_posts_nothing) {
+    CiResult r;   /* the body failed: the rejection goes out, no receive is posted inside on_error */
+    ci_run(CI_FK_LEFTOVER_ERROR, 0, 0, 0,
+           "POST /fk HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", NULL, NULL, 0,
+           &r);
+    ASSERT_EQ(r.ok_init, 1);
+    ASSERT_EQ(r.pool_ok, 1);
+    EXPECT_EQ(ci_resumed, 1);
+    EXPECT_EQ(ci_posted_inside, 0);
+    EXPECT_EQ(ci_released_inside, 0);
+    EXPECT_EQ(ci_pool_ok_loop, 1);
+    EXPECT_TRUE(strstr(r.resp, "HTTP/1.1 4") != NULL);
+}
+UTEST(frame_resume, in_on_resume_completed_from_a_timer) {
+    CiResult r;
+    ci_run(CI_FK_RESUME_TIMER, 0, 0, 0, CI_HEAD, NULL, "helloworld", 0, &r);
+    CI_EXPECT_RESUMED(&r);
+}
+UTEST(frame_resume, in_on_resume_completed_from_a_watcher) {
+    CiResult r;
+    ci_run(CI_FK_RESUME_WATCHER, 0, 0, 0, CI_HEAD, NULL, "helloworld", 0, &r);
+    CI_EXPECT_RESUMED(&r);
+}
+UTEST(frame_resume, in_on_resume_completed_from_a_thread_pool_done_fn) {
+    CiResult r;
+    ci_run(CI_FK_RESUME_POOL, 0, 0, 0, CI_HEAD, NULL, "helloworld", 0, &r);
+    CI_EXPECT_RESUMED(&r);
+}
+UTEST(frame_resume, in_on_resume_completed_inside_the_handler) {
+    CiResult r;
+    ci_run(CI_FK_RESUME_NESTED, 0, 0, 0, CI_HEAD, NULL, "helloworld", 0, &r);
+    CI_EXPECT_RESUMED(&r);
+}
+/* The TLS cases of the dispatch and the leftover feed are intent-survives checks: without the frame
+ * refusal they would still pass, the TLS drive already running (the dispatch runs inside it), so the
+ * drive a resume starts there only asks it to drive again. The later receive's is refused by
+ * comp_in_body_drive first, as in plaintext. The on_resume one is a window for the refusal. */
+UTEST(frame_resume, tls_in_the_streaming_handler) {
+    CiResult r;
+    ci_run(CI_FK_HANDLER, 1, 0, 0, CI_HEAD, NULL, "helloworld", 0, &r);
+    CI_EXPECT_RESUMED(&r);
+}
+UTEST(frame_resume, tls_in_on_data_fed_from_the_bytes_read_with_the_headers) {
+    CiResult r;
+    ci_run(CI_FK_LEFTOVER, 1, 0, 0, CI_HEAD "hello", NULL, "world", 0, &r);
+    CI_EXPECT_RESUMED(&r);
+}
+UTEST(frame_resume, tls_in_on_data_fed_from_a_later_receive) {
+    CiResult r;
+    ci_run(CI_FK_INGEST, 1, 0, 0, CI_HEAD, "hello", "world", 0, &r);
+    CI_EXPECT_RESUMED(&r);
+}
+UTEST(frame_resume, tls_in_on_resume_completed_from_a_timer) {
+    CiResult r;
+    ci_run(CI_FK_RESUME_TIMER, 1, 0, 0, CI_HEAD, NULL, "helloworld", 0, &r);
+    CI_EXPECT_RESUMED(&r);
+}
+
+UTEST(frame_resume, a_failed_post_after_the_handler_releases_once) {
+    CiResult r;
+    ci_run(CI_FK_HANDLER, 0, 1, 0, CI_HEAD, NULL, NULL, 0, &r);
+    CI_EXPECT_FAILED_POST(&r);
+}
+UTEST(frame_resume, a_failed_post_after_the_leftover_feed_releases_once) {
+    CiResult r;   /* was: released inside on_data, mid-parse; llhttp then crashed */
+    ci_run(CI_FK_LEFTOVER, 0, 1, 0, CI_HEAD "hello", NULL, NULL, 0, &r);
+    CI_EXPECT_FAILED_POST(&r);
+}
+UTEST(frame_resume, a_failed_post_after_on_resume_releases_once) {
+    CiResult r;
+    ci_run(CI_FK_RESUME_TIMER, 0, 1, 0, CI_HEAD, NULL, NULL, 0, &r);
+    CI_EXPECT_FAILED_POST(&r);
+}
+UTEST(frame_resume, iocp_a_client_reset_behind_the_leftover_feed_releases_once) {
+    /* IOCP only: a receive posted on a socket the client already reset fails at once (WSARecv),
+     * with no injection. Elsewhere a reset is only reported by the receive's completion. */
+    CiResult r;
+    ci_run(CI_FK_LEFTOVER, 0, 0, 0, CI_HEAD "hello", NULL, NULL, 1, &r);
+    ASSERT_EQ(r.ok_init, 1);
+    EXPECT_EQ(r.pool_ok, 1);
+    if (!ci_is_iocp) UTEST_SKIP("IOCP only");
+    printf("iocp reset: resumed in on_data=%d, released after the frame=%d\n", ci_resumed,
+           ci_end_gen_delta == 1);
+    if (ci_resumed) {                     /* the reset can also beat the first receive */
+        EXPECT_EQ(ci_posted_inside, 0);
+        EXPECT_EQ(ci_released_inside, 0);
+        EXPECT_EQ(ci_pool_ok_loop, 1);
+        /* The resume was not lost: after the frame the receive was posted, and either failed at
+         * once (the reset: released exactly once, there) or is still posted (the reset came later). */
+        EXPECT_TRUE((ci_end_gen_delta == 1 && ci_end_ops == 0) ||
+                    (ci_end_gen_delta == 0 && ci_end_posted == 1 && ci_end_ops == 1));
+    }
+}
+
+UTEST(callback_identity, a_bad_record_met_by_a_resume_in_on_resume_releases_once_after_it) {
+    /* C-D5: the drive the resume asks for now runs after on_resume, and its failure releases the
+     * slot once, there (before, inside on_resume, and kl_async_complete released it again). */
+    CiResult r;
+    static const char rq[] = CI_HEAD "\xFF";
+    ci_run(CI_FK_CD5, 1, 0, 0, rq, NULL, NULL, 0, &r);
+    ASSERT_EQ(r.ok_init, 1);
+    ASSERT_EQ(r.pool_ok, 1);
+    EXPECT_EQ(ci_pool_ok_loop, 1);
+    EXPECT_EQ(ci_released_inside, 0);
+    EXPECT_EQ(ci_posted_inside, 0);
+    if (ci_is_comp) EXPECT_EQ(ci_end_gen_delta, 1);
+}
+UTEST(callback_identity, a_slot_released_in_on_resume_is_released_once) {
+    CiResult r;
+    ci_run(CI_FK_WINDOW_RESUME, 0, 0, 0, CI_HEAD, NULL, NULL, 0, &r);
+    CI_EXPECT_WINDOW(&r, 0);
+}
+UTEST(callback_identity, a_slot_released_and_reused_in_on_resume_is_left_to_its_new_connection) {
+    CiResult r;
+    ci_run(CI_FK_WINDOW_RESUME, 0, 0, 1, CI_HEAD, NULL, NULL, 0, &r);
+    CI_EXPECT_WINDOW(&r, 1);
+}
+UTEST(callback_identity, a_slot_released_in_a_streaming_handler_is_released_once) {
+    CiResult r;
+    ci_run(CI_FK_WINDOW_STREAM, 0, 0, 0, CI_HEAD, NULL, NULL, 0, &r);
+    CI_EXPECT_WINDOW(&r, 0);
+}
+UTEST(callback_identity, a_slot_released_and_reused_in_a_streaming_handler_is_left_alone) {
+    CiResult r;
+    ci_run(CI_FK_WINDOW_STREAM, 0, 0, 1, CI_HEAD, NULL, NULL, 0, &r);
+    CI_EXPECT_WINDOW(&r, 1);
+}
+UTEST(callback_identity, a_slot_released_in_a_handler_is_released_once) {
+    CiResult r;
+    ci_run(CI_FK_WINDOW_PLAIN, 0, 0, 0, "GET /plain HTTP/1.1\r\nHost: x\r\n\r\n", NULL, NULL, 0, &r);
+    CI_EXPECT_WINDOW(&r, 0);
+}
+UTEST(callback_identity, a_slot_released_and_reused_in_a_handler_is_left_alone) {
+    CiResult r;
+    ci_run(CI_FK_WINDOW_PLAIN, 0, 0, 1, "GET /plain HTTP/1.1\r\nHost: x\r\n\r\n", NULL, NULL, 0, &r);
+    CI_EXPECT_WINDOW(&r, 1);
 }
 
 UTEST_MAIN();

@@ -173,6 +173,36 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ### Fixed
 
+- **A connection ended inside an `on_resume` or a handler is released once, and its slot is left to
+  whoever holds it next.** On io_uring, IOCP and pollcomp, a body read that the application re-posts
+  (`kl_http_request_resume_body`) can end the connection on the spot: with TLS when the drive it
+  starts meets a record the engine cannot read, and in plaintext when the receive cannot be posted
+  (no memory for it, or, on IOCP, a socket the client already reset). When that ran inside
+  `kl_async_complete`'s `on_resume`, `kl_async_complete` then acted on the connection's CLOSED state
+  and released the slot a second time: the pool's free list held the slot twice, the active count
+  went to -1, and the next two connections were given the same slot, the second overwriting the
+  first's socket and request state. The same happened when a handler did it in its own frame (pause, await and
+  resume the body), the dispatch acting on CLOSED afterwards. Every place that resumes after such a
+  callback now first checks the slot's release generation, which every release bumps (whether or
+  not a new connection has taken the slot since), and touches nothing if it changed:
+  `kl_async_complete` after `on_resume`, the completion driver after a dispatch, and the dispatch
+  after a handler. Readiness loops never release a connection inside these callbacks and are
+  unchanged.
+- **`kl_http_request_resume_body` called inside a frame that drives the connection posts the
+  receive when that frame ends, not inside it.** On io_uring, IOCP and pollcomp, a resume from a
+  body reader's `on_data` while the server was still feeding it the body bytes that came with the
+  headers posted the receive into the buffer those bytes were being parsed from (on IOCP the kernel
+  can write into it at once), and a post that failed released the connection in the middle of the
+  parse, which then crashed. On IOCP a client could cause that with no fault at all: the request
+  head and part of the body, then a reset. A resume inside the handler, middleware, the body-reader
+  factory, `on_data` or `on_resume` could likewise free the request, the response and the reader
+  under the application. Inside such a frame the resume now only clears the pause; the frame posts
+  the one receive (or drives TLS) as it ends: the dispatch, a body read's `on_data`, and
+  `kl_async_complete` after `on_resume`. The body is read exactly as before. A resume from outside
+  any frame (a timer, a watcher, a thread-pool `done_fn` on a paused, not suspended, body) still
+  posts at once, and a post that fails there (or a TLS read failure in the drive it starts) still
+  ends the connection before the call returns: the request must not be used after it then
+  (documented on `kl_http_request_resume_body`).
 - **Closing an io_uring loop no longer lets the kernel use memory Keel has released.**
   `kl_event_ctx_free`, and so `kl_http_server_free`, closed the ring without cancelling its posted
   operations and then freed every operation's storage: send copies, sockaddr and msghdr storage, the

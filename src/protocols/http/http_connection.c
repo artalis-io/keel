@@ -544,9 +544,14 @@ static KlHttpConnState conn_process(KlHttpConn *c) {
     c->state = KL_HTTP_CONN_PROCESSING;
 
     if (c->route_result == 200 && c->route) {
+        const unsigned gen = c->comp_gen;
         c->dispatch_depth++;
         c->route->handler(&c->req, &c->res, c->route->user_data);
         c->dispatch_depth--;
+        /* Released inside it (see conn_invoke_streaming_handler): the slot is no longer this
+         * connection's. cppcheck cannot see the release through the callback. */
+        /* cppcheck-suppress knownConditionTrueFalse */
+        if (c->comp_gen != gen) return KL_HTTP_CONN_CLOSED;
     } else if (c->route_result == 405) {
         kl_http_response_error(&c->res, 405, "Method Not Allowed");
     } else {
@@ -609,9 +614,17 @@ static KlHttpConnState conn_invoke_streaming_handler(KlHttpConn *c) {
         return c->state;
     }
     c->state = KL_HTTP_CONN_PROCESSING;
+    const unsigned gen = c->comp_gen;
     c->dispatch_depth++;
     c->route->handler(&c->req, &c->res, c->route->user_data);
     c->dispatch_depth--;
+    /* The handler may have ended the connection: on a completion loop a body read it re-posts
+     * (kl_http_request_resume_body) can fail and release the slot inside it, and a new connection
+     * may hold the slot again by now. Then nothing here may read or set its state: CLOSED tells the
+     * caller, which checks the slot's release generation (comp_gen) itself before touching it.
+     * cppcheck cannot see the release through the callback. */
+    /* cppcheck-suppress knownConditionTrueFalse */
+    if (c->comp_gen != gen) return KL_HTTP_CONN_CLOSED;
 
     /* Yields keep the conn alive without transitioning to SENDING. */
     if (c->state == KL_HTTP_CONN_SUSPENDED) return KL_HTTP_CONN_SUSPENDED;
@@ -932,7 +945,11 @@ static KlHttpConnState conn_dispatch_request_body(KlHttpConn *c, KlHttpRouter *r
              * request's deadline (a reused slot holds the previous request's of both). */
             if (c->req.chunked) kl_http1_chunked_init(&c->chunked_dec);
             c->body_start_ms = kl_monotonic_ms();
+            const unsigned gen = c->comp_gen;
             KlHttpConnState s = conn_invoke_streaming_handler(c);
+            /* Released inside the handler (and maybe reused): not this connection's any more. */
+            /* cppcheck-suppress knownConditionTrueFalse */
+            if (c->comp_gen != gen) return s;
             if (s == KL_HTTP_CONN_SUSPENDED) {
                 /* Suspended before any body byte reached the reader. Keep the bytes read with the
                  * headers at the front of read_buf (the head was copied out above), so a resume

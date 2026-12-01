@@ -848,9 +848,18 @@ static int comp_try_reading(struct KlHttpServer *s, KlHttpConn *c) {
     }
     if (pr == KL_HTTP1_PARSE_ERROR) { kl_comp_close(s, c); return 0; }
 
+    /* The dispatch runs the application (middleware, the handler, the body reader), which may end
+     * the connection: a body read the handler re-posts (kl_http_request_resume_body) can fail and
+     * release the slot inside it, and a new connection may hold the slot again by the time it
+     * returns. Act on its state only if the slot is still this connection's and not being released;
+     * otherwise the release already did everything (acting on CLOSED released it a second time). */
+    const unsigned gen = c->comp_gen;
     KlHttpConnState st = (pr == KL_HTTP1_PARSE_HEADERS_OK)
         ? kl_http_conn_dispatch_request(c, &s->router, rest, rest_len)
         : kl_http_conn_dispatch_request(c, &s->router, NULL, 0);
+    /* The callback may release c (comp_gen bumped), which cppcheck cannot see through it. */
+    /* cppcheck-suppress knownConditionTrueFalse */
+    if (c->comp_gen != gen || c->comp_closing) return 0;
     comp_after_state(s, c, st);
     return 0;
 }
@@ -1635,6 +1644,17 @@ void kl_http_comp_post_read(struct KlHttpConn *c) {
      * kl_http_comp_resume feeds them, then posts the receive (or drives TLS) itself. */
     if (c->state != KL_HTTP_CONN_READING_BODY || c->comp_recv_posted || c->comp_in_body_drive ||
         c->body_kept)
+        return;
+    /* Nor from inside a frame that is driving this connection (dispatch_depth > 0: the dispatch with
+     * its middleware, factory, handler and the body bytes it feeds from read_buf; a body read's
+     * on_data; kl_async_complete's on_resume). Posting there handed read_buf to the backend while
+     * that frame may still be parsing it, and a post that failed released the slot under the frame
+     * (and under the application, whose request and response it freed). The resume stays in effect
+     * (read_paused is clear): every such frame ends by acting on the connection's state, and for a
+     * body read that is comp_start_body_read, which posts the receive (or drives TLS) then: the
+     * dispatch and the body drives through comp_after_state, kl_async_complete through
+     * kl_http_comp_resume, and a frame nested in another leaves it to the outermost. */
+    if (c->dispatch_depth > 0)
         return;
     /* Nothing in read_buf is waiting for the body core (kept bytes returned above, everything else
      * was fed when it arrived), so the body window starts empty: the receive lands at read_buf[0],
