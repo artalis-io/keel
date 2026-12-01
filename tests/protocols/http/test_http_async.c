@@ -2717,6 +2717,8 @@ static int g_st_rc1, g_st_rc2;           /* the writers' return values (-9: not 
 static int g_st_free_len, g_st_cyclic, g_st_active, g_st_occupied, g_st_slot_state;
 static int g_st_then_close;               /* the slot closes once its queued output is out */
 static int g_st_comp_closing;             /* its release waits for posted ops (completion) */
+static int g_st_ops, g_st_recv;           /* its posted ops; its posted receive */
+static long long g_st_age;                /* ms since its last activity */
 
 enum { ST_NONE, ST_STALE, ST_CHECK };
 enum { ST_SEND_RESPONSE, ST_AWAIT_BODY, ST_PAUSE_AWAIT_RESUME, ST_BOTH };
@@ -2763,6 +2765,9 @@ static void st_on_loop(KlHttpServer *srv, void *ud) {
         g_st_slot_state = (int)g_st_conn->state;
         g_st_then_close = g_st_conn->comp_tlsq_then_close;
         g_st_comp_closing = g_st_conn->comp_closing;
+        g_st_ops = (int)g_st_conn->comp_ops;
+        g_st_recv = (int)g_st_conn->comp_recv_posted;
+        g_st_age = (long long)(kl_monotonic_ms() - g_st_conn->last_active_ms);
     }
     g_st_action = ST_NONE;
 }
@@ -2974,7 +2979,10 @@ UTEST(async, a_stale_await_body_on_a_draining_connection_is_refused) {
  * half-closes without reading it. pollcomp enters that window. io_uring ends the connection the other
  * way, a release deferred until its posted send completes (comp_closing: the state and the request
  * pointer are kept); a stale call there may move the state, which is harmless, because the last
- * completion releases the slot whatever its state. Either way the slot is released exactly once. */
+ * completion releases the slot whatever its state. On io_uring only, a cancel may retire the send at
+ * once, and the slot is already released by the time of the stale call: the pool must prove it
+ * (nothing active, the whole free list), and the call must be refused. Every way, released exactly
+ * once. Elsewhere an early release is a failure: it would mean the queued output was dropped. */
 static char g_st_big[65536];
 static void st_big_then_await(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
     (void)ud;
@@ -3009,6 +3017,7 @@ UTEST(async, a_stale_call_while_closing_after_output_is_refused) {
     int p = -1, closing_state = -1, closing_then_close = -1, closing_deferred = -1;
     int state_after = -1, rc1 = -9, rc2 = -9;
     int free_len = -1, cyclic = -1, active = -1, slot_state = -1;
+    int closing_free = -1, closing_active = -1, closing_cyclic = -1;
     int fd = port > 0 ? connect_to(port) : -1;
     if (fd >= 0) {
         const char *rq = "POST /big HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n";
@@ -3024,6 +3033,7 @@ UTEST(async, a_stale_call_while_closing_after_output_is_refused) {
         closing_state = g_st_slot_state;
         closing_then_close = g_st_then_close;
         closing_deferred = g_st_comp_closing;
+        closing_free = g_st_free_len; closing_active = g_st_active; closing_cyclic = g_st_cyclic;
         g_st_writer = ST_BOTH;
         p |= st_probe_do(ST_STALE);
         state_after = g_st_state_after;
@@ -3038,14 +3048,33 @@ UTEST(async, a_stale_call_while_closing_after_output_is_refused) {
         p |= st_probe_do(ST_CHECK);
         free_len = g_st_free_len; cyclic = g_st_cyclic; active = g_st_active;
         slot_state = g_st_slot_state;
+        if (active != 0 || free_len != 4) {                /* failing: late, or never released? */
+            fprintf(stderr, "closing window: state=%d then_close=%d deferred=%d; at 2 s: active=%d "
+                    "free=%d occupied=%d state=%d then_close=%d deferred=%d ops=%d recv=%d age=%lld "
+                    "client_open=%d\n", closing_state, closing_then_close, closing_deferred, active,
+                    free_len, g_st_occupied, slot_state, g_st_then_close, g_st_comp_closing,
+                    g_st_ops, g_st_recv, g_st_age, fd >= 0);
+            kl_test_sleep_ms(4000);                        /* no probe: a probe's wake runs the sweep */
+            int dp = st_probe_do(ST_CHECK);
+            fprintf(stderr, "closing window: 4 s later: probe=%d active=%d free=%d deferred=%d ops=%d "
+                    "age=%lld\n", dp, g_st_active, g_st_free_len, g_st_comp_closing, g_st_ops, g_st_age);
+        }
         if (fd >= 0) kl_test_closesock(fd);
     }
     st_stop();
     ASSERT_TRUE(fd >= 0 || fd == -2);
     ASSERT_EQ(p, 0);
     const int in_window = closing_state == (int)KL_HTTP_CONN_CLOSED && closing_then_close == 1;
-    ASSERT_TRUE(in_window || closing_deferred == 1);       /* one of the two closing windows */
-    if (in_window) {
+#if defined(KEEL_TEST_BACKEND_IOURING)
+    const int released = closing_state == (int)KL_HTTP_CONN_CLOSED && closing_then_close == 0 &&
+                         closing_deferred == 0 && closing_active == 0 && closing_free == 4 &&
+                         closing_cyclic == 0;
+#else
+    const int released = 0;
+    (void)closing_free; (void)closing_active; (void)closing_cyclic;
+#endif
+    ASSERT_TRUE(in_window || closing_deferred == 1 || released);
+    if (in_window || released) {
         EXPECT_EQ(state_after, (int)KL_HTTP_CONN_CLOSED);  /* was (guard accepting CLOSED): moved */
         EXPECT_EQ(rc1, -1);                                /* refused: CLOSED */
         EXPECT_EQ(rc2, -1);
