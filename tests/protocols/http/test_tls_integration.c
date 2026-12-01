@@ -1236,11 +1236,15 @@ UTEST(tls_integration, a_cut_body_resumed_from_on_error_ends_once) {
  * The engine fails mid-body: its read (a record it cannot decrypt; a completion loop sees it in the
  * TLS drive, a readiness loop in the body read), or, in the feed variant, its feed_input only (a
  * completion loop sees that when the next ciphertext arrives, in comp_on_read; a readiness loop
- * never feeds, and the body is then cut by the client's close). Either way the connection is committed to
+ * never feeds, and the body is then cut by the client's close). In the third variant the read
+ * fails too once feed_input has refused, and on_error awaits, pauses and resumes the body: the
+ * cut mark (body_cut) keeps that resume from reading again. Either way the connection is committed to
  * closing before the reader's on_error, so a streaming handler's kl_async_suspend from it is refused
  * (-1) and no on_cancel follows; the reader gets one on_error and one destroy. */
 static int g_ts_fail;          /* loop thread only: the engine fails from now on */
-static int g_ts_fail_feed;     /* the feed variant: feed_input fails as well */
+static int g_ts_fail_feed;     /* 1: only feed_input fails; 2: feed_input fails, then the read
+                                * fails too, and on_error asks for more body */
+static int g_ts_feed_failed;   /* feed_input has refused input */
 static int g_ts_errors, g_ts_destroys, g_ts_completes, g_ts_suspend_rc, g_ts_cancel, g_ts_resume;
 static const KlHttpRequest *g_ts_req;
 static KlHttpServer ts_srv;
@@ -1248,11 +1252,14 @@ static KlAsyncOp g_ts_op;
 static KlAsyncToken g_ts_tok;
 
 static kl_ssize_t ts_read(KlTls *self, KlSocketHandle fd, void *buf, size_t len) {
-    if (g_ts_fail && !g_ts_fail_feed) return -1;
+    if (g_ts_fail && (!g_ts_fail_feed || (g_ts_fail_feed == 2 && g_ts_feed_failed))) return -1;
     return mock_tls_read(self, fd, buf, len);
 }
 static int ts_feed(KlTls *self, const void *cipher, size_t len) {
-    if (g_ts_fail && g_ts_fail_feed && len > 0) return -1;
+    if (g_ts_fail && g_ts_fail_feed && len > 0) {
+        g_ts_feed_failed = 1;
+        return -1;
+    }
     return mock_tls_feed_input(self, cipher, len);
 }
 static KlTls *ts_tls_create(KlTlsCtx *ctx, KlAllocator *alloc) {
@@ -1278,6 +1285,15 @@ static void ts_on_error(KlHttpBodyReader *self) {
     g_ts_op.on_cancel = ts_op_cancel;
     g_ts_op.on_resume = ts_op_resume;
     g_ts_suspend_rc = kl_async_suspend(&ts_srv, kl_http_request_conn(g_ts_req), &g_ts_op, &g_ts_tok);
+    if (g_ts_fail_feed == 2) {
+        /* A handler resumed from here that asks for more body. resume_body acts only on a paused
+         * body, hence the pause. Without the cut mark, the resume drives the engine on a
+         * completion loop (kl_http_comp_post_read -> comp_tls_drive), its read fails, and a nested
+         * cut delivers a second on_error and releases the slot under this one. */
+        kl_http_request_await_body(g_ts_req);
+        kl_http_request_pause_body(g_ts_req);
+        kl_http_request_resume_body(g_ts_req);
+    }
 }
 static void ts_destroy(KlHttpBodyReader *self) { (void)self; g_ts_destroys++; }
 static KlHttpBodyReader g_ts_reader;
@@ -1296,6 +1312,7 @@ static void ts_handle_await(KlHttpRequest *req, KlHttpResponse *res, void *ctx) 
 static void ts_case(int *utest_result, int fail_feed) {
     g_ts_fail = 0;
     g_ts_fail_feed = fail_feed;
+    g_ts_feed_failed = 0;
     g_ts_errors = g_ts_destroys = g_ts_completes = g_ts_cancel = g_ts_resume = 0;
     g_ts_suspend_rc = 99;
     g_ts_req = NULL;
@@ -1335,5 +1352,6 @@ static void ts_case(int *utest_result, int fail_feed) {
 
 UTEST(tls_integration, a_cut_body_read_failure_refuses_suspend_from_on_error) { ts_case(utest_result, 0); }
 UTEST(tls_integration, a_cut_body_feed_failure_refuses_suspend_from_on_error) { ts_case(utest_result, 1); }
+UTEST(tls_integration, a_cut_body_cannot_read_on_from_on_error) { ts_case(utest_result, 2); }
 
 UTEST_MAIN();
