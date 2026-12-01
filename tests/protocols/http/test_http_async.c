@@ -3264,6 +3264,8 @@ UTEST(async, request_writers_return_whether_they_were_accepted) {
         KL_HTTP_CONN_WEBSOCKET, KL_HTTP_CONN_HTTP2, KL_HTTP_CONN_SUSPENDED,
         KL_HTTP_CONN_DRAINING, KL_HTTP_CONN_CLOSED,
     };
+    _Static_assert(sizeof all / sizeof all[0] == (size_t)KL_HTTP_CONN_CLOSED + 1,
+                   "every KlHttpConnState is listed: add a new state here");
     KlHttpRequest req;
     memset(&req, 0, sizeof req);
     memset(&g_rv_conn, 0, sizeof g_rv_conn);
