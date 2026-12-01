@@ -6,6 +6,7 @@
 #include <string.h>
 #include "platform_thread.h"   /* Keel PAL threads: portable to MSVC */
 #include "../../../src/event_caps.h"   /* kl_event_caps: is the server a completion loop? */
+#include "../../../src/protocols/http/http_conn_internal.h"   /* white-box: the pool's free list */
 #include <errno.h>
 
 /* The passthrough TLS mock (identity, no crypto) now lives in tests/mock_tls.h and implements
@@ -1130,6 +1131,104 @@ UTEST(tls_integration, a_slow_handshake_within_the_deadline_is_served) {
     hdl_stop(&tid);
     EXPECT_TRUE(ok);
     EXPECT_TRUE(strstr(buf, "200 OK") != NULL);
+}
+
+/* ── A body cut short ends its reader once, even when on_error resumes the body ─────────────
+ * The client half-closes mid-body. The reader's on_error resumes the body (pause, then resume),
+ * and by then the engine fails its next read (a record it cannot decrypt). On a completion loop the
+ * resume would drive the engine at once (kl_http_comp_post_read -> comp_tls_drive), inside on_error,
+ * outside any running drive: the failed read would cut the body a second time (a second on_error)
+ * and release the slot, and the end of input that called on_error would then release it again.
+ * The body is marked cut before on_error (kl_http_conn_body_cut) and a cut body takes no more
+ * reads (kl_http_comp_post_read): one on_error, one destroy, the slot released once. */
+static int g_tc_fail_reads;   /* loop thread only: the engine fails every read from now on */
+static int g_tc_errors, g_tc_destroys, g_tc_completes, g_tc_after_destroy;
+static const KlHttpRequest *g_tc_req;
+
+static kl_ssize_t tc_failing_read(KlTls *self, KlSocketHandle fd, void *buf, size_t len) {
+    if (g_tc_fail_reads) return -1;              /* a bad record: an error, not the peer's end */
+    return mock_tls_read(self, fd, buf, len);
+}
+static KlTls *tc_tls_create(KlTlsCtx *ctx, KlAllocator *alloc) {
+    KlTls *t = mock_tls_create(ctx, alloc);
+    if (t) t->read = tc_failing_read;
+    return t;
+}
+static int tc_on_data(KlHttpBodyReader *self, const char *d, size_t n) {
+    (void)self; (void)d; (void)n;
+    if (g_tc_destroys) g_tc_after_destroy++;
+    return 0;
+}
+static void tc_on_complete(KlHttpBodyReader *self) {
+    (void)self;
+    if (g_tc_destroys) g_tc_after_destroy++;
+    g_tc_completes++;
+}
+static void tc_on_error(KlHttpBodyReader *self) {
+    (void)self;
+    if (g_tc_destroys) g_tc_after_destroy++;
+    g_tc_errors++;
+    g_tc_fail_reads = 1;
+    kl_http_request_pause_body(g_tc_req);
+    kl_http_request_resume_body(g_tc_req);       /* would drive the engine again */
+}
+static void tc_destroy(KlHttpBodyReader *self) {
+    (void)self;
+    if (g_tc_destroys) g_tc_after_destroy++;
+    g_tc_destroys++;
+}
+static KlHttpBodyReader g_tc_reader;
+static KlHttpBodyReader *tc_factory(KlAllocator *a, const KlHttpRequest *req, void *ud) {
+    (void)a; (void)ud;
+    g_tc_req = req;
+    g_tc_reader = (KlHttpBodyReader){ .on_data = tc_on_data, .on_complete = tc_on_complete,
+                                      .on_error = tc_on_error, .destroy = tc_destroy };
+    return &g_tc_reader;
+}
+
+static KlHttpServer tc_srv;
+
+UTEST(tls_integration, a_cut_body_resumed_from_on_error_ends_once) {
+    g_tc_fail_reads = g_tc_errors = g_tc_destroys = g_tc_completes = g_tc_after_destroy = 0;
+    g_tc_req = NULL;
+    KlTlsConfig tls_cfg = { .ctx = NULL, .factory = tc_tls_create };
+    KlHttpServerConfig cfg = { .port = 0, .tls = &tls_cfg, .max_connections = 4 };
+    ASSERT_EQ(0, kl_http_server_init(&tc_srv, &cfg));
+    kl_http_server_route(&tc_srv, "POST", "/up", handle_hello, NULL, tc_factory);
+    KlPlatThread tid;
+    kl_plat_thread_create(&tid, server_thread_fn, &tc_srv);
+    wait_for_bind(&tc_srv);
+
+    int fd = connect_to(kl_http_server_bound_port(&tc_srv));
+    ASSERT_GE(fd, 0);
+    const char *rq = "POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\n0123456789";
+    (void)kl_test_sockwrite(fd, rq, strlen(rq));
+    kl_test_sleep_ms(100);                       /* the head and the first body bytes are read */
+#if defined(_WIN32)
+    (void)shutdown((SOCKET)fd, SD_SEND);
+#else
+    (void)shutdown(fd, SHUT_WR);
+#endif
+    char buf[256];
+    (void)read_response(fd, buf, sizeof buf, 1000);   /* until the server closes */
+    kl_test_closesock(fd);
+    kl_test_sleep_ms(100);
+
+    kl_http_server_stop(&tc_srv);
+    kl_plat_thread_join(&tid);
+    /* The pool, read after the loop thread is gone: no slot active, and the free list holds every
+     * slot exactly once (a slot released twice is pushed twice: a cycle, or more than capacity). */
+    int active = tc_srv.pool.active_count, cap = tc_srv.pool.capacity, listed = 0;
+    for (KlHttpConn *f = tc_srv.pool.free_list; f && listed <= 2 * cap; f = f->next_free) listed++;
+    kl_http_server_free(&tc_srv);
+    printf("  errors %d destroys %d completes %d after_destroy %d; pool active %d listed %d of %d\n",
+           g_tc_errors, g_tc_destroys, g_tc_completes, g_tc_after_destroy, active, listed, cap);
+    EXPECT_EQ(1, g_tc_errors);
+    EXPECT_EQ(1, g_tc_destroys);
+    EXPECT_EQ(0, g_tc_completes);
+    EXPECT_EQ(0, g_tc_after_destroy);
+    EXPECT_EQ(0, active);
+    EXPECT_EQ(cap, listed);
 }
 
 UTEST_MAIN();
