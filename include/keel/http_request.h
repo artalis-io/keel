@@ -141,9 +141,10 @@ static inline KlHttpConn *kl_http_request_conn(const KlHttpRequest *req) {
  *    boundary.
  *  - A client hang-up while paused, readiness loops with KL_EVENT_CAP_HANGUP (epoll, kqueue, Linux
  *    poll): the paused connection is watched without reading. A reset ends the body at once: the
- *    connection is committed to its close first, then on_error is a notification (nothing more is
- *    read; kl_async_suspend, kl_http_request_await_body and kl_http_request_send_response are
- *    refused from it; the request and the reader stay valid until it returns). A FIN does not end
+ *    connection is committed to its close first, then the body is cut and on_error is a
+ *    notification (nothing more is read; kl_async_suspend, kl_http_request_await_body and
+ *    kl_http_request_send_response return -1 from it, and the response is unbound from the wire;
+ *    the request and the reader stay valid until it returns). A FIN does not end
  *    it (a client may send its whole body and half-close): the resume reads the rest and the EOF.
  *    Exception: a body paused while its connection is also suspended (kl_async_suspend) follows the
  *    suspension's policy, KlHttpServerConfig.suspended_hangup: the default CANCEL ends the request on

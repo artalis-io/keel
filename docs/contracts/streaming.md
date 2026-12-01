@@ -327,10 +327,11 @@ chunks. `on_data` returns `0` to continue or `-1` to **abort** (→ 413 / connec
   Exception: a paused body whose connection is also suspended (`kl_async_suspend`) follows the
   suspension's policy, `KlHttpServerConfig.suspended_hangup`: the default `CANCEL` ends the request
   on a FIN; `RESET_ONLY` keeps it.
-  The reset's `on_error` comes after the close is committed (`kl_http_conn_body_hangup`): it is a
-  notification only; `kl_async_suspend`, `kl_http_request_await_body` and
-  `kl_http_request_send_response` are refused from it, and the request, the reader and the response
-  stay valid until it returns. See "Paused body: accepted limitations and the deadline bound" below.
+  The reset's `on_error` comes after the close is committed (`kl_http_conn_body_hangup`, then
+  `kl_http_conn_body_cut`): it is a notification only; `kl_async_suspend`,
+  `kl_http_request_await_body` and `kl_http_request_send_response` return -1 from it, the response is
+  unbound from the wire (`kl_http_response_send` returns -1), and the request, the reader and the
+  response stay valid until it returns. See "Paused body: accepted limitations and the deadline bound" below.
 - *resume*: `kl_http_request_resume_body(req)`: re-enable reading. Idempotent (a no-op unless a pause is
   in effect). Readiness re-arms READ; completion posts a fresh recv (`kl_http_comp_post_read`).
 - *abort*: `on_data` → -1.
