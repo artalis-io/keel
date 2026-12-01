@@ -11,6 +11,7 @@
 #include "net_compat.h"
 #include "mock_tls.h"
 #include "platform_thread.h"
+#include "server_stats_probe.h"   /* kl_http_server_stats of a running server, from this thread */
 #include "../../../src/event_caps.h"
 #include <string.h>
 #include <stdio.h>
@@ -22,6 +23,7 @@
 
 static KlHttpServer g_srv;
 static KlPlatThread g_tid;
+static KlTestStatsProbe g_probe;
 
 /* What the reader saw. Written on the server thread, read after it was joined. */
 static int g_datas, g_errors, g_destroys, g_completes, g_after_error, g_handled;
@@ -125,6 +127,7 @@ static int bt_start(int tls) {
     if (kl_http_server_init(&g_srv, &cfg) < 0) return -1;
     kl_http_server_route(&g_srv, "POST", "/plain", h_plain, NULL, bt_factory);
     kl_http_server_route_streaming_async(&g_srv, "POST", "/await", h_await, NULL, bt_factory);
+    if (kl_test_stats_probe_init(&g_probe, &g_srv) != 0) return -1;
     kl_plat_thread_create(&g_tid, server_thread_fn, &g_srv);
     for (int i = 0; i < 300 && kl_http_server_bound_port(&g_srv) == 0; i++) kl_test_sleep_ms(10);
     return kl_http_server_bound_port(&g_srv);
@@ -133,6 +136,7 @@ static int bt_start(int tls) {
 static void bt_stop(void) {
     kl_http_server_stop(&g_srv);
     kl_plat_thread_join(&g_tid);
+    kl_test_stats_probe_free(&g_probe);
     kl_http_server_free(&g_srv);
 }
 
@@ -242,9 +246,10 @@ UTEST(body_timeout, tls_on_error_cannot_answer_await_resume_or_suspend) {
 }
 UTEST(body_timeout, tls_on_error_cannot_read_on) { bt_deadline_case(utest_result, 1, "/await", 3); }
 
-/* The body read paused (on_data asked for it) when the deadline passes: one on_error, one destroy.
- * A readiness loop answers 408; a completion loop has nothing posted to carry one and closes, as it
- * always did. on_error resuming the body changes neither. */
+/* The body read paused (on_data asked for it) when the deadline passes: one on_error, one destroy,
+ * and the 408 on every loop (a completion loop has no receive posted then: the 408 is queued and
+ * sent all the same, and the drain posts its own receive). on_error resuming the body changes
+ * neither. */
 static void bt_paused_case(int *utest_result, int tls) {
     g_mode = 2;
     g_pause = 1;
@@ -269,8 +274,9 @@ static void bt_paused_case(int *utest_result, int tls) {
     printf("  [%s%s paused] got %zu \"%.20s\" datas=%d errors=%d destroys=%d completes=%d after_error=%d\n",
            completion ? "completion" : "readiness", tls ? " tls" : "", got, buf, g_datas, g_errors,
            g_destroys, g_completes, g_after_error);
-    if (!completion) EXPECT_EQ(0, strncmp(buf, "HTTP/1.1 408", 12));
-    else EXPECT_TRUE(got == 0 || strncmp(buf, "HTTP/1.1 408", 12) == 0);
+    (void)completion;
+    EXPECT_EQ(0, strncmp(buf, "HTTP/1.1 408", 12));
+    EXPECT_TRUE(strstr(buf + 12, "HTTP/1.1") == NULL);
     EXPECT_EQ(1, g_errors);
     EXPECT_EQ(1, g_destroys);
     EXPECT_EQ(0, g_completes);
@@ -281,6 +287,50 @@ static void bt_paused_case(int *utest_result, int tls) {
 
 UTEST(body_timeout, paused_body) { bt_paused_case(utest_result, 0); }
 UTEST(body_timeout, tls_paused_body) { bt_paused_case(utest_result, 1); }
+
+/* The body read paused when the deadline passes, and the client then neither reads nor closes: the
+ * connection is still ended within the drain's bound (the slot is released), the 408 having been
+ * attempted. Read only afterwards: it was delivered (it fits the socket buffers). */
+static void bt_paused_silent_case(int *utest_result, int tls) {
+    g_mode = 0;
+    g_pause = 1;
+    int port = bt_start(tls);
+    ASSERT_GT(port, 0);
+    KlSocketHandle fd = bt_connect(port);
+    ASSERT_TRUE(kl_handle_valid(fd));
+    const char *head = "POST /plain HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n";
+    bt_send(fd, head, strlen(head));
+    kl_test_sleep_ms(50);
+    bt_send(fd, "0123456789", 10);
+    /* The deadline (BT_TIMEOUT_MS), then the drain's (reject_drain_timeout_ms, 500 by default) and
+     * its linger (read_timeout_ms): well inside 3 s. */
+    int released_ms = -1;
+    KlHttpServerStats st;
+    for (int waited = 0; waited < 6000; waited += 50) {
+        if (kl_test_stats_probe_get(&g_probe, &st) == 0 && st.active_connections == 0) {
+            released_ms = waited;
+            break;
+        }
+        kl_test_sleep_ms(50);
+    }
+    char buf[4096];
+    size_t got = bt_read_all(fd, buf, sizeof buf, 300);
+    kl_test_closesock(fd);
+    int completion = bt_completion();
+    bt_stop();
+    g_pause = 0;
+    printf("  [%s%s paused, silent client] released after %d ms; got %zu \"%.20s\" errors=%d destroys=%d\n",
+           completion ? "completion" : "readiness", tls ? " tls" : "", released_ms, got, buf,
+           g_errors, g_destroys);
+    EXPECT_GE(released_ms, BT_TIMEOUT_MS - 100);
+    EXPECT_LT(released_ms, 3000);
+    EXPECT_EQ(0, strncmp(buf, "HTTP/1.1 408", 12));
+    EXPECT_EQ(1, g_errors);
+    EXPECT_EQ(1, g_destroys);
+}
+
+UTEST(body_timeout, paused_body_client_never_reads) { bt_paused_silent_case(utest_result, 0); }
+UTEST(body_timeout, tls_paused_body_client_never_reads) { bt_paused_silent_case(utest_result, 1); }
 
 UTEST_STATE();
 int main(int argc, const char *const argv[]) {

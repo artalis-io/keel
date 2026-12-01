@@ -231,6 +231,12 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   have no effect, `kl_http_request_resume_body` reads nothing, and the response can no longer be
   sent or streamed (on a completion loop a stream begun there used to follow the 408 onto the
   wire). The 408 is what the client gets, and the deadline stays a hard bound.
+- **A completion loop now answers 408 to a body that was paused when its deadline passed.** On
+  io_uring, IOCP and pollcomp a body read paused by `kl_http_request_pause_body` (so with no receive
+  posted) was closed at its deadline with no 408, while a readiness loop sent one. The 408 is now
+  committed and sent there too, and the drain posts its own receive. Delivery is attempted, not
+  guaranteed: a client that never reads is still released within the drain's bound
+  (`reject_drain_timeout_ms`), and posted operations still retire through their own completions.
 
 - **Closing an io_uring loop no longer lets the kernel use memory Keel has released.**
   `kl_event_ctx_free`, and so `kl_http_server_free`, closed the ring without cancelling its posted

@@ -931,14 +931,13 @@ void kl_http_server_sweep_conn_timeouts(KlHttpServer *s, uint64_t now, int compl
              * outcome (discarded), never in the reader. Not on a slot already being released
              * (comp_closing): it ends with its destroy alone, and no user code runs there. */
             const int body_cut = tc->state == KL_HTTP_CONN_READING_BODY && !tc->comp_closing;
-            /* Completion, body read paused: nothing is posted, so there is no op to cancel and no
-             * completion would ever release the slot (or carry a 408 out). Release it now. */
-            if (completion_loop && tc->state == KL_HTTP_CONN_READING_BODY && !tc->comp_recv_posted) {
-                tc->state = KL_HTTP_CONN_CLOSED;          /* committed: the close */
-                if (body_cut) kl_http_conn_body_cut(tc);
-                kl_http_server_conn_release(s, tc);
-                continue;
-            }
+            /* Completion, body read paused: no receive is posted. The 408 is committed and sent below
+             * as on any other loop (its send is posted, so a completion carries it out), and the
+             * drain posts its own receive. A slot already being released is left to its last
+             * completion. */
+            const int paused_body = completion_loop && tc->state == KL_HTTP_CONN_READING_BODY &&
+                                    !tc->comp_recv_posted;
+            if (paused_body && tc->comp_closing) continue;
             /* Best-effort 408 (skip for TLS handshake, no HTTP framing yet). */
             if (tc->state == KL_HTTP_CONN_READING ||
                 tc->state == KL_HTTP_CONN_READING_BODY) {
@@ -976,7 +975,13 @@ void kl_http_server_sweep_conn_timeouts(KlHttpServer *s, uint64_t now, int compl
                     continue;
                 }
                 if (completion_loop && tc->comp_driven) {
-                    kl_http_comp_tls_finish(s, tc, rs == KL_HTTP_CONN_DRAINING);
+                    /* A paused body had no receive posted: the drain's own (kl_http_comp_linger), so
+                     * the client's further bytes are discarded and its end of input seen, as when
+                     * the body's receive was posted. The drain's deadline bounds it either way. */
+                    if (paused_body && rs == KL_HTTP_CONN_DRAINING)
+                        kl_http_comp_linger(s, tc);
+                    else
+                        kl_http_comp_tls_finish(s, tc, rs == KL_HTTP_CONN_DRAINING);
                     continue;
                 }
                 if (rs == KL_HTTP_CONN_DRAINING) {
