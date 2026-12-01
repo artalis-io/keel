@@ -1346,20 +1346,30 @@ static int kl_http2_server_idle_hook(KlHttpConn *c, uint64_t now, uint64_t timeo
            now - h2c->quiet_since_ms > timeout;
 }
 
-/* A request that did not end in time: its reader hears the body was cut short, and the stream is
- * answered 408 (a session such as the nghttp2 adapter then resets the half-closed stream, RFC 9113
- * 8.1) and released with what it buffered. If the answer cannot be submitted, the stream is reset. */
+/* A request that did not end in time. The stream's outcome is committed first: it is answered 408
+ * (a session such as the nghttp2 adapter then resets the half-closed stream, RFC 9113 8.1), or
+ * reset if the answer cannot be built or submitted, and its response is sealed and unbound from
+ * the stream's sink, so nothing can begin, write, end or send an answer on it any more. Only then
+ * does its reader hear, once, that the body was cut short: the request, the reader and the
+ * response are still valid in on_error, and nothing done there reaches the client. The stream is
+ * released after it, with what it buffered. The outcome is this stream's alone: no other stream
+ * of the connection is touched. */
 static void h2_request_timeout(KlHttp2ServerConn *h2c, KlHttp2ServerStream *s) {
-    if (s->body_reader && !s->body_done) {
-        s->body_done = 1;
-        s->body_reader->on_error(s->body_reader);
-    }
+    KlHttpBodyReader *br = (s->body_reader && !s->body_done) ? s->body_reader : NULL;
+    s->body_done = 1;                          /* one on_error, and none from another path */
+    s->answered = 1;                           /* terminal: nothing of its request runs any more */
     uint32_t id = s->stream_id;
     int rc = kl_http_response_error(&s->res, 408, "Request Timeout");
     if (rc == 0) rc = h2_submit_response(h2c, s);
-    h2_stream_destroy(h2c, s);
     if (rc < 0 && h2c->session->reset_stream)
         (void)h2c->session->reset_stream(h2c->session, id, 8u /* CANCEL */);
+    /* The seal: kl_http_response_begin_stream refuses (stream_ended), and with no sink and no wire
+     * so do the stream writes, kl_http_response_end_stream and kl_http_response_send. */
+    s->res.stream_ended = 1;
+    s->res.stream_sink = NULL;
+    s->res.stream_sink_ctx = NULL;
+    if (br) br->on_error(br);
+    h2_stream_destroy(h2c, s);
 }
 
 /* The request deadline, at stream granularity: every stream whose request is still arriving (its

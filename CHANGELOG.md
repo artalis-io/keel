@@ -341,10 +341,15 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   connection with no stream open, and HTTP/2 had no body deadline (256 such sockets fill the default
   pool; at the defaults one connection could hold about 128 MiB of request bodies). Each stream's
   request now has the HTTP/1.1 body deadline: `body_timeout_ms` from its complete head to its
-  END_STREAM, absolute. A request still arriving then is answered 408 on its own stream, its reader
-  gets `on_error` and its buffers are released; the connection and its other streams are untouched,
-  and a stream whose streamed response began is the application's. The sweep walks a connection's
-  streams only once its oldest unfinished request is due.
+  END_STREAM, absolute. A request still arriving then is answered 408 on its own stream (reset with
+  CANCEL if no answer can be built), and only then does its reader get its one `on_error`, with the
+  request, the reader and the response still valid; its buffers are released after it. The stream's
+  response is sealed before that call, so nothing the reader does there reaches the client:
+  `kl_http_response_begin_stream`, its writes, `kl_http_response_end_stream` and
+  `kl_http_response_send` return -1, and headers or a body set on it do not join the 408. The
+  connection and its other streams are untouched, and a stream whose streamed response began is the
+  application's. The sweep walks a connection's streams only once its oldest unfinished request is
+  due.
 - **PINGs alone no longer keep an idle HTTP/2 connection open.** The idle timeout counted any byte
   read or written as activity, so a connection with no stream open stayed open for as long as its
   client sent PINGs (or SETTINGS, or WINDOW_UPDATE), including after its requests timed out. A new

@@ -24,6 +24,16 @@ typedef struct KlHttpRequest KlHttpRequest;
  * zero-initialize and recompile per major version. All four ops (on_data,
  * on_complete, on_error, destroy) are required; core calls each. New ops are
  * appended after destroy.
+ *
+ * HTTP/2 request deadline (body_timeout_ms from a stream's head to its
+ * END_STREAM): the stream's outcome is committed first (its 408 submitted, or
+ * the stream reset when no answer can be built), then on_error is called once,
+ * as a notification, and destroy follows. The request, the reader and the
+ * stream's response stay valid during it, but the response is sealed:
+ * kl_http_response_begin_stream, the stream writes, kl_http_response_end_stream
+ * and kl_http_response_send return -1, and nothing set on it reaches the
+ * client. The outcome is that stream's only: the connection's other streams
+ * go on.
  */
 typedef struct KlHttpBodyReader KlHttpBodyReader;
 
