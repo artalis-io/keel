@@ -13,6 +13,8 @@
 #include "../../../src/protocols/http/http_conn_internal.h"
 #include <keel/keel.h>
 #include "net_compat.h"
+#include <keel/wakeup.h>
+#include "socket.h"          /* kl_sock_recv_peek: body bytes still waiting on the socket */
 #include "atomic_flags.h"    /* reader state set on the loop, checked by the test thread */
 #include "platform_thread.h"   /* Keel PAL threads: portable to MSVC */
 #include <stdlib.h>
@@ -322,6 +324,173 @@ UTEST(read_flow_control, resume_after_early_answer_keeps_sending) {
 UTEST(read_flow_control, pause_after_early_answer_keeps_sending) {
     ASSERT_EQ((size_t)RFC_BIG, rfc_early_answer_run(2, RFC_PORT + 3));
     ASSERT_EQ(1, g_ea_fired);
+}
+
+/* A pause from an earlier event in the same batch. The loop is held busy (a watcher sleeps) while a
+ * second watcher's wakeup and the rest of the body both become ready, so the next wait captures the
+ * two together, the watcher first: it was ready first (epoll, kqueue) and registered before the
+ * connection (poll, Windows select()). The watcher pauses the body; the connection's READ, captured
+ * before the pause, is dispatched after it. On a readiness loop that READ must read nothing: the
+ * pause dropped READ interest, and the resume re-arms it, so the bytes are read then. On a completion
+ * loop a receive already completed may deliver its chunk (http_request.h, pause semantics); there the
+ * body must only arrive whole. Mode 1 resumes at once, in the same callback: the captured READ reads. */
+static KlWakeup       g_sb_block, g_sb_pause;
+static KlHttpRequest *g_sb_req;
+static int            g_sb_mode;        /* 0 = stay paused until a timer resumes, 1 = resume at once */
+static int            g_sb_blocking, g_sb_fired, g_sb_order_ok, g_sb_completion;
+
+static int sb_on_data(KlHttpBodyReader *self, const char *data, size_t len) {
+    (void)self; (void)data;
+    kl_test_atomic_add(&g_total, (int)len);
+    return 0;
+}
+static KlHttpBodyReader *sb_factory(KlAllocator *alloc, const KlHttpRequest *req, void *ud) {
+    KlHttpBodyReader *r = rfc_factory(alloc, req, ud);
+    if (r) r->on_data = sb_on_data;
+    g_sb_req = (KlHttpRequest *)req;
+    return r;
+}
+static void sb_resume(void *ud) {
+    (void)ud;
+    T_STORE(g_resumed, 1);
+    kl_http_request_resume_body(g_sb_req);
+}
+static void sb_block_watch(KlSocketHandle fd, KlEventMask ready, void *ud) {
+    (void)fd; (void)ready; (void)ud;
+    kl_wakeup_drain(&g_sb_block);
+    T_STORE(g_sb_blocking, 1);
+    rfc_nap(300);   /* the loop is busy: the pause wakeup and the body bytes both become ready */
+}
+static void sb_pause_watch(KlSocketHandle fd, KlEventMask ready, void *ud) {
+    (void)fd; (void)ready; (void)ud;
+    kl_wakeup_drain(&g_sb_pause);
+    KlHttpConn *c = kl_http_request_conn(g_sb_req);
+    T_STORE(g_sb_completion, c->comp_driven);
+    if (!c->comp_driven) {
+        /* The precondition: the body is being read, not paused, and its bytes are waiting unread. */
+        uint8_t b;
+        int waiting = kl_sock_recv_peek(g_srv.ev.sockets, c->stream.fd, &b, 1) > 0;
+        T_STORE(g_sb_order_ok, c->state == KL_HTTP_CONN_READING_BODY && !c->stream.read_paused &&
+                               waiting && kl_test_atomic_add(&g_total, 0) == RFC_HALF);
+    }
+    kl_http_request_pause_body(g_sb_req);
+    if (g_sb_mode == 1) kl_http_request_resume_body(g_sb_req);
+    else                kl_timer_add(c->stream.ctx, 300, sb_resume, NULL);
+    T_STORE(g_sb_fired, 1);
+}
+
+static int rfc_wait_flag(int *flag, int ms) {
+    for (int i = 0; i < ms / 5 && !T_LOAD(*flag); i++) rfc_nap(5);
+    return T_LOAD(*flag);
+}
+
+static int rfc_read_200(int fd) {
+    char buf[512]; size_t got = 0;
+    buf[0] = 0;
+    while (got < sizeof(buf) - 1) {
+        if (kl_test_poll1(fd, 0, 2000) <= 0) break;
+        long n = kl_test_sockread(fd, buf + got, sizeof(buf) - 1 - got);
+        if (n <= 0) break;
+        got += (size_t)n; buf[got] = 0;
+        if (strstr(buf, "200 OK")) return 1;
+    }
+    return 0;
+}
+
+typedef struct {
+    int setup, order_ok, completion, while_paused, completed_while_paused, ok, total, completed, resumed;
+} SbResult;
+
+static SbResult rfc_same_batch_run(int mode, int port) {
+    SbResult r;
+    memset(&r, 0, sizeof r);
+    g_total = g_calls = g_calls_at_pause = g_resumed = g_completed = 0;   /* before the server thread */
+    g_sb_mode = mode;
+    g_sb_blocking = g_sb_fired = g_sb_order_ok = g_sb_completion = 0;
+    g_sb_req = NULL;
+    KlHttpServerConfig cfg = { .port = port, .bind_addr = "127.0.0.1" };
+    if (kl_http_server_init(&g_srv, &cfg) != 0) return r;
+    kl_http_server_route(&g_srv, "POST", "/p", rfc_handler, NULL, sb_factory);
+    KlEventCtx *ev = kl_http_server_event_ctx(&g_srv);
+    if (kl_wakeup_open(&g_sb_block) != 0) { kl_http_server_free(&g_srv); return r; }
+    if (kl_wakeup_open(&g_sb_pause) != 0) {
+        kl_wakeup_close(&g_sb_block); kl_http_server_free(&g_srv); return r;
+    }
+    /* Registered before the connection exists. */
+    int wok = kl_watcher_add(ev, g_sb_block.rd, KL_EVENT_READ, sb_block_watch, NULL) == 0 &&
+              kl_watcher_add(ev, g_sb_pause.rd, KL_EVENT_READ, sb_pause_watch, NULL) == 0;
+    KlPlatThread tid;
+    if (wok && kl_plat_thread_create(&tid, rfc_srv_thread, NULL) == 0) {
+        for (int i = 0; i < 200 && kl_http_server_bound_port(&g_srv) == 0; i++) rfc_nap(5);
+        int fd = rfc_connect(kl_http_server_bound_port(&g_srv));
+        if (fd >= 0) {
+            char hdr[128];
+            int hn = snprintf(hdr, sizeof(hdr),
+                              "POST /p HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n"
+                              "Connection: close\r\n\r\n", RFC_TOTAL);
+            static char half[RFC_HALF];
+            memset(half, 'A', sizeof(half));
+            (void)kl_test_sockwrite(fd, hdr, (size_t)hn);
+            (void)kl_test_sockwrite(fd, half, RFC_HALF);
+            for (int i = 0; i < 400 && kl_test_atomic_add(&g_total, 0) < RFC_HALF; i++) rfc_nap(5);
+            if (kl_test_atomic_add(&g_total, 0) == RFC_HALF) {
+                kl_wakeup_signal(&g_sb_block);            /* hold the loop busy */
+                if (rfc_wait_flag(&g_sb_blocking, 2000)) {
+                    r.setup = 1;
+                    kl_wakeup_signal(&g_sb_pause);        /* ready first */
+                    memset(half, 'B', sizeof(half));
+                    (void)kl_test_sockwrite(fd, half, RFC_HALF);   /* then the rest of the body */
+                    if (rfc_wait_flag(&g_sb_fired, 3000)) {
+                        rfc_nap(100);                     /* the timer resumes at 300 ms */
+                        r.while_paused = kl_test_atomic_add(&g_total, 0);
+                        r.completed_while_paused = T_LOAD(g_completed);
+                    }
+                }
+            }
+            r.ok = rfc_read_200(fd);
+            kl_test_closesock(fd);
+        }
+        kl_http_server_stop(&g_srv);
+        kl_plat_thread_join(&tid);
+    }
+    r.order_ok = T_LOAD(g_sb_order_ok);
+    r.completion = T_LOAD(g_sb_completion);
+    r.total = kl_test_atomic_add(&g_total, 0);
+    r.completed = T_LOAD(g_completed);
+    r.resumed = T_LOAD(g_resumed);
+    kl_watcher_del(ev, g_sb_block.rd);
+    kl_watcher_del(ev, g_sb_pause.rd);
+    kl_http_server_free(&g_srv);
+    kl_wakeup_close(&g_sb_block);
+    kl_wakeup_close(&g_sb_pause);
+    printf("  [same-batch pause mode %d] completion=%d order_ok=%d read while paused=%d "
+           "completed while paused=%d total=%d completed=%d\n", mode, r.completion, r.order_ok,
+           r.while_paused - RFC_HALF, r.completed_while_paused, r.total, r.completed);
+    return r;
+}
+
+UTEST(read_flow_control, pause_from_earlier_event_in_batch_reads_nothing) {
+    SbResult r = rfc_same_batch_run(0, RFC_PORT + 4);
+    ASSERT_EQ(1, r.setup);
+    if (!r.completion) {
+        ASSERT_EQ(1, r.order_ok);                 /* the batch was [pausing watcher, connection READ] */
+        EXPECT_EQ(RFC_HALF, r.while_paused);      /* nothing read while paused */
+        EXPECT_EQ(0, r.completed_while_paused);
+    }
+    EXPECT_EQ(1, r.ok);
+    EXPECT_EQ(RFC_TOTAL, r.total);                /* whole once resumed */
+    EXPECT_EQ(1, r.completed);
+}
+
+UTEST(read_flow_control, pause_then_resume_in_batch_still_reads) {
+    SbResult r = rfc_same_batch_run(1, RFC_PORT + 5);
+    ASSERT_EQ(1, r.setup);
+    if (!r.completion) ASSERT_EQ(1, r.order_ok);
+    EXPECT_EQ(RFC_TOTAL, r.while_paused);         /* the captured READ read the rest at once */
+    EXPECT_EQ(1, r.ok);
+    EXPECT_EQ(RFC_TOTAL, r.total);
+    EXPECT_EQ(1, r.completed);
+    EXPECT_EQ(0, r.resumed);                      /* no timer: the resume was in the same callback */
 }
 
 UTEST_MAIN();
