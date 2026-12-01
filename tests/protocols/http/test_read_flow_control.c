@@ -19,7 +19,6 @@
 #include <string.h>
 #include <time.h>
 
-#define RFC_PORT 18466
 #define RFC_HALF 4096                 /* each half > one TCP segment, forces multi-read */
 #define RFC_TOTAL (RFC_HALF * 2)
 
@@ -92,6 +91,21 @@ static void rfc_handler(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
 static KlHttpServer g_srv;
 static void rfc_srv_thread(void *a) { (void)a; kl_http_server_run(&g_srv); return; }
 
+/* Every server of this suite is set up here, on a port the OS assigns. A server's TCP listener sets
+ * SO_REUSEPORT, so two copies of the suite on one host would silently share a fixed port, and a client
+ * could reach the other copy's server. A test takes the port from rfc_bound_port. */
+static int rfc_init(KlHttpServer *s, KlHttpServerConfig cfg) {
+    cfg.port = 0;
+    cfg.bind_addr = "127.0.0.1";
+    return kl_http_server_init(s, &cfg);
+}
+
+/* The running server's port, or <= 0 when it did not publish one in time (the caller fails). */
+static int rfc_bound_port(const KlHttpServer *s) {
+    for (int i = 0; i < 200 && kl_http_server_bound_port(s) == 0; i++) rfc_nap(5);
+    return kl_http_server_bound_port(s);
+}
+
 static int rfc_connect(int port) {
     int fd = (int)socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
@@ -107,16 +121,15 @@ static int rfc_connect(int port) {
 UTEST(read_flow_control, pause_midbody_then_resume) {
     g_total = g_calls = g_calls_at_pause = g_resumed = g_completed = 0;   /* before the server thread */
 
-    KlHttpServerConfig cfg = { .port = RFC_PORT, .bind_addr = "127.0.0.1" };
-    ASSERT_EQ(0, kl_http_server_init(&g_srv, &cfg));
+    ASSERT_EQ(0, rfc_init(&g_srv, (KlHttpServerConfig){ 0 }));
     kl_http_server_route(&g_srv, "POST", "/p", rfc_handler, NULL, rfc_factory);
 
     KlPlatThread tid;
     ASSERT_EQ(0, kl_plat_thread_create(&tid, rfc_srv_thread, NULL));
-    for (int i = 0; i < 200 && kl_http_server_bound_port(&g_srv) == 0; i++) rfc_nap(5);
-    ASSERT_TRUE(kl_http_server_bound_port(&g_srv) > 0);
+    int port = rfc_bound_port(&g_srv);
+    ASSERT_GT(port, 0);
 
-    int fd = rfc_connect(kl_http_server_bound_port(&g_srv));
+    int fd = rfc_connect(port);
     ASSERT_TRUE(fd >= 0);
 
     char hdr[128];
@@ -159,6 +172,76 @@ UTEST(read_flow_control, pause_midbody_then_resume) {
     kl_http_server_free(&g_srv);
 }
 
+/* Two copies of the suite on one host. Two servers alive at once, both set up by rfc_init, stand for
+ * the two copies: the kernel treats listeners of one process and of two alike. Each answers with its
+ * identity, and each port's clients must reach that port's server. Sharing a port is visible at once,
+ * whichever listener the kernel hands a connection to: the two servers report the same port. */
+#define RFC_WHO_CONNS 8
+static KlHttpServer g_srv_b;
+static void rfc_srv_b_thread(void *a) { (void)a; kl_http_server_run(&g_srv_b); }
+
+static void rfc_who_handler(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)req;
+    kl_http_response_json(res, 200, ud, strlen(ud));
+}
+
+/* How many of RFC_WHO_CONNS connections to the port were answered with this identity. */
+static int rfc_who(int port, const char *identity) {
+    static const char req[] = "GET /who HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    int own = 0;
+    for (int i = 0; i < RFC_WHO_CONNS; i++) {
+        int fd = port > 0 ? rfc_connect(port) : -1;
+        if (fd < 0) continue;
+        char buf[512]; size_t got = 0;
+        (void)kl_test_sockwrite(fd, req, sizeof(req) - 1);
+        while (got < sizeof(buf) - 1 && kl_test_poll1(fd, 0, 2000) > 0) {
+            long n = kl_test_sockread(fd, buf + got, sizeof(buf) - 1 - got);
+            if (n <= 0) break;
+            got += (size_t)n;
+        }
+        buf[got] = 0;
+        own += strstr(buf, "200 OK") != NULL && strstr(buf, identity) != NULL;
+        kl_test_closesock(fd);
+    }
+    return own;
+}
+
+UTEST(read_flow_control, two_copies_cannot_reach_each_others_server) {
+    static char who_a[] = "{\"who\":\"copy-a\"}", who_b[] = "{\"who\":\"copy-b\"}";
+    ASSERT_EQ(0, rfc_init(&g_srv, (KlHttpServerConfig){ 0 }));
+    int b_init = rfc_init(&g_srv_b, (KlHttpServerConfig){ 0 });
+    if (b_init != 0) kl_http_server_free(&g_srv);
+    ASSERT_EQ(0, b_init);
+    kl_http_server_route(&g_srv, "GET", "/who", rfc_who_handler, who_a, NULL);
+    kl_http_server_route(&g_srv_b, "GET", "/who", rfc_who_handler, who_b, NULL);
+
+    KlPlatThread ta, tb;
+    int a_up = kl_plat_thread_create(&ta, rfc_srv_thread, NULL) == 0;
+    int b_up = kl_plat_thread_create(&tb, rfc_srv_b_thread, NULL) == 0;
+    int port_a = a_up ? rfc_bound_port(&g_srv) : -1;
+    int port_b = b_up ? rfc_bound_port(&g_srv_b) : -1;
+    int own_a = 0, own_b = 0;
+    if (port_a > 0 && port_b > 0) {
+        own_a = rfc_who(port_a, who_a);
+        own_b = rfc_who(port_b, who_b);
+    }
+    int asked_a = g_srv.config.port, asked_b = g_srv_b.config.port;
+    if (a_up) { kl_http_server_stop(&g_srv); kl_plat_thread_join(&ta); }
+    if (b_up) { kl_http_server_stop(&g_srv_b); kl_plat_thread_join(&tb); }
+    kl_http_server_free(&g_srv);
+    kl_http_server_free(&g_srv_b);
+
+    EXPECT_GT(port_a, 0);
+    EXPECT_GT(port_b, 0);
+    EXPECT_NE(port_a, port_b);
+    EXPECT_EQ(RFC_WHO_CONNS, own_a);
+    EXPECT_EQ(RFC_WHO_CONNS, own_b);
+    /* Distinct ports within one copy are not enough (a counter from a fixed base gives both copies the
+     * same ones): the OS must have chosen each. */
+    EXPECT_EQ(0, asked_a);
+    EXPECT_EQ(0, asked_b);
+}
+
 /* A body reader that pauses on the first chunk and NEVER resumes. */
 static int rfc_pause_forever_on_data(KlHttpBodyReader *self, const char *data, size_t len) {
     (void)data;
@@ -186,16 +269,15 @@ static KlHttpBodyReader *rfc_pause_forever_factory(KlAllocator *alloc, const KlH
 UTEST(read_flow_control, shutdown_while_paused) {
     g_total = g_calls = g_calls_at_pause = g_resumed = g_completed = 0;   /* before the server thread */
 
-    KlHttpServerConfig cfg = { .port = RFC_PORT + 1, .bind_addr = "127.0.0.1" };
-    ASSERT_EQ(0, kl_http_server_init(&g_srv, &cfg));
+    ASSERT_EQ(0, rfc_init(&g_srv, (KlHttpServerConfig){ 0 }));
     kl_http_server_route(&g_srv, "POST", "/p", rfc_handler, NULL, rfc_pause_forever_factory);
 
     KlPlatThread tid;
     ASSERT_EQ(0, kl_plat_thread_create(&tid, rfc_srv_thread, NULL));
-    for (int i = 0; i < 200 && kl_http_server_bound_port(&g_srv) == 0; i++) rfc_nap(5);
-    ASSERT_TRUE(kl_http_server_bound_port(&g_srv) > 0);
+    int port = rfc_bound_port(&g_srv);
+    ASSERT_GT(port, 0);
 
-    int fd = rfc_connect(kl_http_server_bound_port(&g_srv));
+    int fd = rfc_connect(port);
     ASSERT_TRUE(fd >= 0);
     char hdr[128];
     int hn = snprintf(hdr, sizeof(hdr),
@@ -266,19 +348,18 @@ static void rfc_ea_handler(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
 }
 
 /* Returns the number of answer body bytes the client received. */
-static size_t rfc_early_answer_run(int mode, int port) {
+static size_t rfc_early_answer_run(int mode) {
     g_ea_mode = mode; g_ea_fired = 0;
     if (!g_big) { g_big = malloc(RFC_BIG); if (!g_big) return 0; memset(g_big, 'a', RFC_BIG); }
-    KlHttpServerConfig cfg = { .port = port, .bind_addr = "127.0.0.1",
-                               .read_timeout_ms = 1000, .body_timeout_ms = 60000,
+    KlHttpServerConfig cfg = { .read_timeout_ms = 1000, .body_timeout_ms = 60000,
                                .header_timeout_ms = -1 };
-    if (kl_http_server_init(&g_srv, &cfg) != 0) return 0;
+    if (rfc_init(&g_srv, cfg) != 0) return 0;
     kl_http_server_route_streaming_async(&g_srv, "POST", "/up", rfc_ea_handler, NULL, rfc_ea_factory);
     KlPlatThread tid;
     if (kl_plat_thread_create(&tid, rfc_srv_thread, NULL) != 0) { kl_http_server_free(&g_srv); return 0; }
-    for (int i = 0; i < 200 && g_srv.bound_port == 0; i++) rfc_nap(5);
     size_t body = 0;
-    int fd = rfc_connect(g_srv.bound_port);
+    int port = rfc_bound_port(&g_srv);
+    int fd = port > 0 ? rfc_connect(port) : -1;   /* no port published: 0 bytes, the caller fails */
     if (fd >= 0) {
         const char *hdr = "POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: 1000000\r\n\r\n";
         (void)kl_test_sockwrite(fd, hdr, strlen(hdr));
@@ -315,12 +396,12 @@ static size_t rfc_early_answer_run(int mode, int port) {
 }
 
 UTEST(read_flow_control, resume_after_early_answer_keeps_sending) {
-    ASSERT_EQ((size_t)RFC_BIG, rfc_early_answer_run(1, RFC_PORT + 2));
+    ASSERT_EQ((size_t)RFC_BIG, rfc_early_answer_run(1));
     ASSERT_EQ(1, g_ea_fired);
 }
 
 UTEST(read_flow_control, pause_after_early_answer_keeps_sending) {
-    ASSERT_EQ((size_t)RFC_BIG, rfc_early_answer_run(2, RFC_PORT + 3));
+    ASSERT_EQ((size_t)RFC_BIG, rfc_early_answer_run(2));
     ASSERT_EQ(1, g_ea_fired);
 }
 
