@@ -159,6 +159,7 @@ static void conn_request_body_reset(KlHttpConn *c) {
     c->drain_framing_usable  = 0;
     c->drain_unframed        = 0;
     c->body_kept             = 0;   /* kept body bytes belong to the request that read them */
+    c->body_cut              = 0;   /* so does a cut */
     c->stream.read_paused    = 0;   /* a pause belongs to the request that asked for it */
 }
 
@@ -1363,11 +1364,7 @@ read_more_body: ;
         if (nr == 0 && c->tls)
             return c->state;   /* TLS WANT_READ: part of a record arrived; wait for the rest */
         if (nr <= 0) {
-            if (c->req.body_reader) {
-                c->dispatch_depth++;            /* on_error may end an async op: closed below */
-                c->req.body_reader->on_error(c->req.body_reader);
-                c->dispatch_depth--;
-            }
+            (void)kl_http_conn_body_cut(c);     /* end of input, a reset, a failed read */
             c->state = KL_HTTP_CONN_CLOSED;
             return c->state;
         }
@@ -2091,6 +2088,18 @@ void kl_http_conn_stray_input(KlHttpConn *c, size_t n) {
     }
     conn_note_overrun(c, c->stream.read_buf + (c->stream.read_len - n), n);
     c->stream.read_len = 0;
+}
+
+KlHttpConnState kl_http_conn_body_cut(KlHttpConn *c) {
+    if (c->state != KL_HTTP_CONN_READING_BODY || !c->req.body_reader || c->body_cut) return c->state;
+    c->body_cut = 1;                     /* before the callback: a nested cut delivers nothing */
+    c->dispatch_depth++;                 /* on_error may end an async op: the caller drives on */
+    c->req.body_reader->on_error(c->req.body_reader);
+    c->dispatch_depth--;
+    /* The on_error chain resumed a streaming handler parked on the body, and it answered, suspended
+     * or closed: the body is unread, so the connection cannot be kept, as on a body error. */
+    if (c->state != KL_HTTP_CONN_READING_BODY) conn_end_keepalive(c);
+    return c->state;
 }
 
 KlHttpConnState kl_http_conn_resume_body(KlHttpConn *c) {

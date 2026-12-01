@@ -977,7 +977,12 @@ static void comp_tls_drive_once(struct KlHttpServer *s, KlHttpConn *c) {
             if (kl_http_conn_body_read_stopped(c)) return;
             if (c->comp_recv_posted) return;           /* one receive at a time */
             kl_ssize_t p = c->tls->read(c->tls, c->stream.fd, c->stream.read_buf, c->stream.read_cap);
-            if (p < 0) { kl_comp_tls_read_failed(s, c); return; }   /* its close_notify, or a failure */
+            if (p < 0) {                               /* its close_notify, or a failure */
+                (void)kl_http_conn_body_cut(c);        /* the body ends short: on_error, as on readiness */
+                c->state = KL_HTTP_CONN_CLOSED;
+                kl_comp_tls_read_failed(s, c);
+                return;
+            }
             if (p == 0) {                              /* WANT_READ: need the network */
                 if (kl_comp_post_recv(c) < 0) kl_comp_close(s, c);
                 return;
@@ -1261,6 +1266,13 @@ static void comp_on_read(struct KlHttpServer *s, const KlCompletionEvent *ev) {
         return;
     }
     if (!ev->ok || ev->bytes == 0) {                           /* peer closed */
+        /* A body cut short by the client's end of input or reset (pollcomp reports the end as a
+         * success with no bytes, io_uring and IOCP as a failure): its reader ends with on_error, as
+         * on a readiness loop, then the connection closes (the destroy follows at release). */
+        if (c->state == KL_HTTP_CONN_READING_BODY) {
+            (void)kl_http_conn_body_cut(c);
+            c->state = KL_HTTP_CONN_CLOSED;
+        }
         /* A half-close (EOF) while a final response is still queued (a TLS 408 or 413): send it
          * first. An error closes now. */
         if (ev->ok && !comp_tlsq_idle(c)) { kl_comp_close_after_output(s, c); return; }
@@ -1639,7 +1651,7 @@ void kl_http_comp_post_read(struct KlHttpConn *c) {
      * behind them and the body core would take them twice, and a TLS drive would read over them.
      * kl_http_comp_resume feeds them, then posts the receive (or drives TLS) itself. */
     if (c->state != KL_HTTP_CONN_READING_BODY || c->comp_recv_posted || c->comp_in_body_drive ||
-        c->body_kept)
+        c->body_kept || c->body_cut)   /* a cut body (a resume from its on_error) reads no more */
         return;
     /* Not inside a frame that drives the connection (its handler, a body callback, an op's
      * on_resume): that frame posts the receive, or drives TLS, once it returns. A drive from here

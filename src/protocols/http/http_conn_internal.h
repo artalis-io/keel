@@ -141,6 +141,8 @@ struct KlHttpConn {
     uint64_t drain_discarded;      /* bytes the drain and the answer's discard read and dropped */
     int      comp_recv_posted;          /* completion: a recv is posted (a paused body read has none) */
     int      comp_in_body_drive;        /* completion: the body core is consuming read_buf right now */
+    int      body_cut;                  /* this request's body was cut short: its reader had its one
+                                         * on_error (kl_http_conn_body_cut); no more body is read */
     int      drain_framing_usable;     /* DRAINING: the chunked decoder can still report completion;
                                         * cleared on decoder error, after which only the bounds apply */
     int      drain_unframed;           /* the rejection came before the head was parsed (431, a 408
@@ -357,6 +359,16 @@ static inline int kl_http_conn_body_read_stopped(const KlHttpConn *c) {
 static inline int kl_http_conn_in_driving_frame(const KlHttpConn *c) {
     return c->dispatch_depth > 0;
 }
+
+/* The request body was cut short (the client's end of input or reset, a failed read) while it was
+ * being read: end the body reader with its one on_error. Its destroy follows at release, and
+ * nothing else reaches it; the caller closes the connection. The body is marked cut (body_cut)
+ * before the callback, so a second call for the same body (a resume from inside on_error that
+ * reaches a read again) delivers nothing, and no further receive is posted for it
+ * (kl_http_comp_post_read). The on_error chain may resume a streaming handler parked on the body;
+ * keep-alive is then ended if it changed the state. Returns the state after it. Any other entry
+ * state (no reader, or a body already cut) is returned unchanged, with no callback. */
+KlHttpConnState kl_http_conn_body_cut(KlHttpConn *c);
 
 /* A suspended connection resumed (kl_async_complete) into READING_BODY: refresh its idle clock and
  * feed the body bytes kept across the suspend (body_kept) to the body core before either axis reads
