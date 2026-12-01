@@ -140,6 +140,8 @@ struct KlHttpConn {
     int      answer_linger_stopped;
     uint64_t drain_discarded;      /* bytes the drain and the answer's discard read and dropped */
     int      comp_recv_posted;          /* completion: a recv is posted (a paused body read has none) */
+    int      body_peer_fin;             /* readiness: a paused body's hang-up watch reported the peer's
+                                         * FIN; it is not watched again (kl_http_conn_body_interest) */
     int      comp_in_body_drive;        /* completion: the body core is consuming read_buf right now */
     int      body_cut;                  /* this request's body was cut short: its reader had its one
                                          * on_error (kl_http_conn_body_cut); no more body is read */
@@ -345,6 +347,18 @@ void kl_http_conn_body_cut(KlHttpConn *c);
  * or posts. Returns the next state; READING_BODY means read on. Any other entry state is returned
  * unchanged. */
 KlHttpConnState kl_http_conn_resume_body(KlHttpConn *c);
+
+/* Readiness, READING_BODY: the interest to register. READ while the body is read. While it is paused
+ * (kl_http_request_pause_body) never READ: the hang-up alone where the loop can watch it
+ * (`can_hangup`: KL_EVENT_CAP_HANGUP), until a FIN has been seen (body_peer_fin), then nothing. */
+KlEventMask kl_http_conn_body_interest(const KlHttpConn *c, int can_hangup);
+
+/* Readiness, READING_BODY: the hang-up watch of a paused body reported. Reads nothing. A reset or
+ * another transport failure (KL_EVENT_ERROR) ends the body: on_error, then CLOSED. A FIN alone does
+ * not: the client may have sent its whole body and half-closed, so the body stays paused with no
+ * further watch (body_peer_fin), and once resumed reads the rest and the EOF as an unpaused body
+ * would. */
+KlHttpConnState kl_http_conn_body_hangup(KlHttpConn *c, KlEventMask ready);
 
 /* Readiness: 1 if `st` (just returned by a dispatch or a resume) leaves a TLS connection reading a
  * body whose engine already holds decrypted input (pending() > 0). The socket will not report

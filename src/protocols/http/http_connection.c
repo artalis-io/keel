@@ -161,6 +161,7 @@ static void conn_request_body_reset(KlHttpConn *c) {
     c->body_kept             = 0;   /* kept body bytes belong to the request that read them */
     c->body_cut              = 0;   /* so does a cut */
     c->stream.read_paused    = 0;   /* a pause belongs to the request that asked for it */
+    c->body_peer_fin         = 0;
 }
 
 KlHttpConn *kl_http_conn_acquire(KlHttpConnPool *pool, KlSocketHandle fd) {
@@ -1732,6 +1733,29 @@ int kl_http_conn_comp_note_progress(KlHttpConn *c, uint64_t now_ms) {
     if (c->comp_tlsq_then_shutwr)              /* a drain's output still queued: not out yet */
         kl_http_conn_drain_restart(c, now_ms);
     return 1;
+}
+
+KlEventMask kl_http_conn_body_interest(const KlHttpConn *c, int can_hangup) {
+    if (!c->stream.read_paused) return KL_EVENT_READ;
+    /* Paused: no READ (the body is not consumed, and a level-triggered READ would spin on the unread
+     * bytes). The hang-up watch reports a FIN or a reset without reading; after a FIN it is dropped,
+     * since a level-triggered backend reports the FIN on every wait. */
+    return (can_hangup && !c->body_peer_fin) ? KL_EVENT_HANGUP : (KlEventMask)0;
+}
+
+KlHttpConnState kl_http_conn_body_hangup(KlHttpConn *c, KlEventMask ready) {
+    if (c->state != KL_HTTP_CONN_READING_BODY) return c->state;
+    if (!(ready & KL_EVENT_ERROR)) {
+        c->body_peer_fin = 1;          /* a FIN: the body goes on (the caller re-registers) */
+        return c->state;
+    }
+    if (c->req.body_reader) {
+        c->dispatch_depth++;            /* on_error may end an async op: closed below */
+        c->req.body_reader->on_error(c->req.body_reader);
+        c->dispatch_depth--;
+    }
+    c->state = KL_HTTP_CONN_CLOSED;
+    return c->state;
 }
 
 KlEventMask kl_http_conn_drain_interest(const KlHttpConn *c, int can_hangup) {

@@ -117,6 +117,12 @@ void kl_http_conn_request_write(KlHttpConn *c);
  * close_notify a full socket refused needs WRITE, or it waits for the deadline. */
 KlEventMask kl_http_server_drain_mask(const KlHttpServer *s, const KlHttpConn *c);
 
+/* Readiness: the interest of a connection in READING_BODY (kl_http_conn_body_interest on this
+ * loop's capabilities): READ, or for a paused body the hang-up watch where the loop has one. Every
+ * readiness path that leaves a connection READING_BODY registers it with this mask (the dispatch's
+ * transition, kl_http_request_pause_body, an async resume). */
+KlEventMask kl_http_server_body_mask(const KlHttpServer *s, const KlHttpConn *c);
+
 /* The HTTP/2 settle pass, once per loop iteration before the wait (both event models): flush
  * HTTP/2 output written outside its connection's events. The check, run after everything else
  * that precedes the wait: 1 = output became due since, and the wait must not block. */

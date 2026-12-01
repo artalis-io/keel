@@ -320,7 +320,11 @@ chunks. `on_data` returns `0` to continue or `-1` to **abort** (→ 413 / connec
   (a watcher/timer/thread-pool completion when a downstream sink drains). Readiness drops READ
   interest immediately; completion stops posting the next recv; the one already-submitted recv may
   still deliver ≤1 more chunk (bounded). A paused conn holds no unbounded buffer: unread bytes stay
-  in the kernel socket buffer, and the parser retains only its partial frame.
+  in the kernel socket buffer, and the parser retains only its partial frame. On a readiness loop
+  with `KL_EVENT_CAP_HANGUP` (epoll, kqueue, Linux poll) the paused conn watches the hang-up instead
+  of READ: a client reset ends the body at once with `on_error`, nothing more read; a FIN does not
+  end it (the resume reads the rest of the body and the EOF). Elsewhere neither is noticed until the
+  resume or the timeout.
 - *resume*: `kl_http_request_resume_body(req)`: re-enable reading. Idempotent (a no-op unless a pause is
   in effect). Readiness re-arms READ; completion posts a fresh recv (`kl_http_comp_post_read`).
 - *abort*: `on_data` → -1.

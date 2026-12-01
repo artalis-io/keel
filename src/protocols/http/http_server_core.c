@@ -1101,8 +1101,10 @@ void kl_http_request_pause_body(const KlHttpRequest *req) {
     if (!c || c->stream.read_paused) return;                 /* idempotent */
     c->stream.read_paused = 1;
     if (c->state != KL_HTTP_CONN_READING_BODY) return;       /* applied when the body is read */
-    if (!(kl_event_caps(&c->stream.ctx->loop) & KL_EVENT_CAP_COMPLETION))
-        (void)kl_event_mod(&c->stream.ctx->loop, c->stream.fd, 0, &c->stream);   /* readiness: stop READ now */
+    const unsigned caps = kl_event_caps(&c->stream.ctx->loop);
+    if (!(caps & KL_EVENT_CAP_COMPLETION))   /* readiness: stop READ now, watch only the hang-up */
+        (void)kl_event_mod(&c->stream.ctx->loop, c->stream.fd,
+                           kl_http_conn_body_interest(c, (caps & KL_EVENT_CAP_HANGUP) != 0), &c->stream);
     /* completion: comp_start_body_read skips the next recv; the in-flight recv may
      * deliver <=1 more chunk before the pause takes hold (bounded). */
 }
@@ -1135,6 +1137,10 @@ size_t kl_http_conn_write_window(const KlHttpConn *c, size_t len) {
 
 int kl_http_conn_out_would_block(const KlHttpConn *c, size_t add) {
     return c->comp_driven && (kl_comp_ws_queue_full(c, add) || kl_comp_http2_queue_full(c, add));
+}
+
+KlEventMask kl_http_server_body_mask(const KlHttpServer *s, const KlHttpConn *c) {
+    return kl_http_conn_body_interest(c, (kl_event_caps(&s->ev.loop) & KL_EVENT_CAP_HANGUP) != 0);
 }
 
 KlEventMask kl_http_server_drain_mask(const KlHttpServer *s, const KlHttpConn *c) {

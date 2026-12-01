@@ -788,6 +788,11 @@ rearm_listen:
 
             /* Sending the streamed answer to a rejected request: the readable side is the rest of
              * its body, read and discarded within the drain's bounds, never parsed. */
+            /* A paused body's hang-up watch: a reset ends the body, a FIN is noted; nothing is read. */
+            if (c->state == KL_HTTP_CONN_READING_BODY && (events[i].ready & KL_EVENT_HANGUP)) {
+                new_state = kl_http_conn_body_hangup(c, events[i].ready);
+                goto transition;
+            }
             if (c->state == KL_HTTP_CONN_SENDING && c->reject_discard) {
                 if (events[i].ready & (KL_EVENT_READ | KL_EVENT_HANGUP | KL_EVENT_ERROR))
                     new_state = kl_http_conn_discard_step(c, kl_monotonic_ms());
@@ -857,11 +862,12 @@ transition:
             case KL_HTTP_CONN_READING:
             case KL_HTTP_CONN_READING_BODY:
             case KL_HTTP_CONN_PROXY_HEADER: {
-                /* Read-side flow control: a paused body consumer keeps READ interest OFF (0)
-                 * so the level-triggered loop stops delivering body bytes; kl_http_request_resume_body
-                 * re-arms READ. Only READING_BODY pauses. */
-                KlEventMask rm = (new_state == KL_HTTP_CONN_READING_BODY && c->stream.read_paused)
-                                     ? 0 : KL_EVENT_READ;
+                /* Read-side flow control: a paused body consumer keeps READ interest OFF so the
+                 * level-triggered loop stops delivering body bytes (it watches only the hang-up,
+                 * where the loop can); kl_http_request_resume_body re-arms READ. Only READING_BODY
+                 * pauses. */
+                KlEventMask rm = new_state == KL_HTTP_CONN_READING_BODY
+                                     ? kl_http_server_body_mask(s, c) : KL_EVENT_READ;
                 if (kl_event_mod(&s->ev.loop, c->stream.fd, rm, &c->stream) < 0) {
                     kl_event_del(&s->ev.loop, c->stream.fd);
                     kl_http_server_conn_release(s,c);
