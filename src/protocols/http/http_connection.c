@@ -348,6 +348,9 @@ void kl_http_conn_release(KlHttpConnPool *pool, KlHttpConn *c) {
     c->async_op = NULL;
     c->state = KL_HTTP_CONN_CLOSED;
     c->route = NULL;
+    /* The request ends with its slot: a pointer kept past it names no connection now, so the request
+     * API refuses it instead of acting on a slot that is back on the free list. */
+    c->req._server_ctx = NULL;
     c->next_free = pool->free_list;
     pool->free_list = c;
     pool->active_count--;

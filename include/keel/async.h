@@ -88,6 +88,15 @@ typedef struct KlAsyncToken {
  * A suspended connection is exempt from idle timeouts, so a deadline is the only bound on work that
  * may never finish.
  *
+ * **The op owns the request while pending.** No other call advances the request's lifecycle while a
+ * suspension of its connection is pending: kl_http_request_await_body and
+ * kl_http_request_send_response are refused (they return -1 and change nothing), and kl_http_request_pause_body /
+ * kl_http_request_resume_body only record the flag, with no I/O on the connection (the body is not
+ * read). A response may still be built on kl_http_conn_response() (a done_fn does that before it
+ * completes). kl_async_complete() returns the connection to its handler state before on_resume, so
+ * on_resume may await the body or send, and the recorded pause applies there. Each guarantee above
+ * (no early end, exactly one terminal callback, a resume that runs and is answered) relies on this.
+ *
  * **Initialisation.** Zero-initialise an op before its first suspension (`= {0}`, a designated
  * initializer, calloc or memset), then set the public fields. The fields marked internal are KEEL's
  * from then on: never write them, and never re-initialise an op while a suspension of it is pending.
