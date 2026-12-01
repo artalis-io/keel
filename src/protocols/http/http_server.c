@@ -715,9 +715,11 @@ rearm_listen:
             if (c->comp_gen != event_gen[i]) continue;
             /* A body an earlier event in this batch paused: its READ was captured while the body was
              * read, and taking it now would read into a paused body. The pause dropped READ interest
-             * and the resume re-arms it, when the loop reports the unread bytes again (level-triggered,
-             * or kqueue re-evaluating the filter on EV_ENABLE). A report captured while already
-             * paused (a hang-up or error some loops deliver without interest) is handled as before. */
+             * and the resume re-arms it; the unread bytes are still on the socket and are reported
+             * again: edge-triggered epoll re-checks readiness on EPOLL_CTL_MOD, kqueue re-evaluates
+             * the filter on EV_ADD|EV_ENABLE, and poll and select are level-triggered. A report
+             * captured while already paused (a hang-up or error some loops deliver without interest)
+             * is handled as before. */
             if (c->state == KL_HTTP_CONN_READING_BODY && c->stream.read_paused && !event_paused[i])
                 continue;
             KlHttpConnState new_state = c->state;
