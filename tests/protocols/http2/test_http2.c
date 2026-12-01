@@ -2630,6 +2630,274 @@ UTEST(h2, request_deadline_spares_a_stream_the_application_holds) {
     ASSERT_EQ(destroyed, 0);                         /* and the connection is not idle */
 }
 
+/* ── The request deadline commits a stream's outcome before its reader hears of it ───────────────
+ * A timed-out stream is answered first (its 408 submitted, or the stream reset when no answer can
+ * be built), its response sealed, and only then does the reader get its one on_error, with the
+ * request, the reader and the response still valid. Nothing the reader does there reaches the
+ * client: no streamed answer begins, nothing is written or ended, nothing it builds joins the 408.
+ * The terminal belongs to that stream alone: the connection's other streams go on. The reader
+ * reaches its response as an application does, through pre-body middleware (req->ctx). */
+
+enum { DL_ON_ERROR_BUILD = 1, DL_ON_ERROR_STREAM = 2 };
+
+typedef struct {
+    KlHttpBodyReader base;
+    const KlHttpRequest *req;
+    int mode;
+    int errors, completes, destroys;
+    /* Seen from inside on_error. */
+    int submits_then, stream_submits_then, resets_then, live_then, path_ok;
+    int begin_rc, write_rc, end_rc, send_rc, on_close_rc, build_rc;
+    int closes;
+} DlReader;
+
+static DlReader g_dl;
+static KlHttpConn *g_dl_conn;
+static MockH2Session *g_dl_mock;
+
+static int dl_stash_res(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)ud;
+    req->ctx = res;                                  /* the handler's (and the reader's) response */
+    return 0;
+}
+
+static void dl_close(void *ctx, int completed) {
+    (void)ctx; (void)completed;
+    g_dl.closes++;
+}
+
+static int dl_on_data(KlHttpBodyReader *self, const char *data, size_t len) {
+    (void)self; (void)data; (void)len;
+    return 0;
+}
+static void dl_on_complete(KlHttpBodyReader *self) { ((DlReader *)self)->completes++; }
+static void dl_destroy(KlHttpBodyReader *self) { ((DlReader *)self)->destroys++; }
+
+static void dl_on_error(KlHttpBodyReader *self) {
+    DlReader *r = (DlReader *)self;
+    r->errors++;
+    r->submits_then = g_dl_mock->submit_count;
+    r->stream_submits_then = g_dl_mock->stream_submit_count;
+    r->resets_then = g_dl_mock->reset_count;
+    r->live_then = h2_stream_live(g_dl_conn, 1);
+    r->path_ok = r->req->path_len == 3 && memcmp(r->req->path, "/up", 3) == 0;
+    KlHttpResponse *res = r->req->ctx;
+    if (r->mode == DL_ON_ERROR_BUILD) {
+        r->build_rc = kl_http_response_header(res, "x-leak", "1");
+        if (kl_http_response_json(res, 200, "{}", 2) < 0) r->build_rc = -1;
+        return;
+    }
+    KlHttpResponseWriteFn w = NULL;
+    void *wc = NULL;
+    r->begin_rc = kl_http_response_begin_stream(res, 200, &w, &wc);
+    r->on_close_rc = kl_http_response_stream_on_close(res, dl_close, NULL);
+    r->write_rc = w ? w(wc, "late", 4)
+                    : (kl_http_response_stream_try_write(res, "late", 4) == KL_HTTP_STREAM_ACCEPTED ? 0 : -1);
+    r->end_rc = kl_http_response_end_stream(res);
+    r->send_rc = kl_http_response_send(res);
+}
+
+static KlHttpBodyReader *dl_factory(KlAllocator *alloc, const KlHttpRequest *req, void *ud) {
+    (void)alloc; (void)ud;
+    int mode = g_dl.mode;
+    memset(&g_dl, 0, sizeof g_dl);
+    g_dl.mode = mode;
+    g_dl.req = req;
+    g_dl.begin_rc = g_dl.write_rc = g_dl.end_rc = g_dl.send_rc = g_dl.on_close_rc = 99;
+    g_dl.base.on_data = dl_on_data;
+    g_dl.base.on_complete = dl_on_complete;
+    g_dl.base.on_error = dl_on_error;
+    g_dl.base.destroy = dl_destroy;
+    return &g_dl.base;
+}
+
+/* An allocator whose realloc can be made to fail: the 408 then cannot be built. */
+static int g_dl_fail_realloc;
+static void *dl_malloc(void *ctx, size_t n) { (void)ctx; return malloc(n); }
+static void *dl_realloc(void *ctx, void *p, size_t old, size_t n) {
+    (void)ctx; (void)old;
+    return g_dl_fail_realloc ? NULL : realloc(p, n);
+}
+static void dl_free(void *ctx, void *p, size_t n) { (void)ctx; (void)n; free(p); }
+static KlAllocator g_dl_alloc = { dl_malloc, dl_realloc, dl_free, NULL };
+
+/* Fills the response's header block to its capacity, so the 408's Content-Type needs to grow it. */
+static int dl_fill_headers(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)ud;
+    req->ctx = res;
+    char v[1024];
+    size_t room = res->hdr_cap - res->hdr_len;       /* "x-fill: " + value + "\r\n" fills it */
+    if (room < 11 || room - 10 >= sizeof v) return 0;
+    memset(v, 'a', room - 10);
+    v[room - 10] = '\0';
+    (void)kl_http_response_header(res, "x-fill", v);
+    return 0;
+}
+
+#define DL_SETUP(mode_, mw_)                                                                      \
+    test_setup();                                                                                 \
+    MockH2Session mock;                                                                           \
+    mock_init(&mock);                                                                             \
+    mock.with_activity = 1;                                                                       \
+    mock.with_stream = 1;                                                                         \
+    g_mock_session = &mock;                                                                       \
+    g_dl_mock = &mock;                                                                            \
+    memset(&g_dl, 0, sizeof g_dl);                                                                \
+    g_dl.mode = (mode_);                                                                          \
+    kl_http_router_use(&test_router, "*", "/up", (mw_), NULL);                                    \
+    kl_http_router_add(&test_router, "POST", "/up", test_handler, NULL, dl_factory);              \
+    int pfd[2];                                                                                   \
+    ASSERT_EQ(kl_test_socketpair(pfd), 0);                                                        \
+    int comp = 0;                                                                                 \
+    KlHttpConn *c = h2_sweep_setup_ex(pfd, &comp, 1000, 300);                                     \
+    ASSERT_TRUE(c != NULL);                                                                       \
+    ASSERT_EQ(h2_deadline_arm(c, pfd[1], comp), 0);                                               \
+    g_dl_conn = c
+
+static int dl_header_count(const MockH2Session *m, const char *name) {
+    int n = 0;
+    for (int i = 0; i < m->last_num_headers && i < 16; i++)
+        if (strcmp(m->last_hdr_names[i], name) == 0) n++;
+    return n;
+}
+
+/* The 408 is on its way before on_error runs, and what on_error builds on the response does not
+ * join it. Was: on_error ran first, its status, Content-Type and headers went out in the 408. */
+UTEST(h2, request_deadline_commits_the_408_before_on_error) {
+    DL_SETUP(DL_ON_ERROR_BUILD, dl_stash_res);
+    KlHttp2ServerStream *st = h2_open_up(&mock, c, 1);
+    ASSERT_TRUE(st != NULL);
+    uint64_t t = st->req_start_ms;
+    ASSERT_EQ(mock.callbacks.on_data(mock.cb_user_data, 1, "x", 1), 0);   /* the reader is made */
+
+    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 301, comp);
+    int submits = mock.submit_count, status = mock.last_status, sid = (int)mock.last_stream_id;
+    int ctypes = dl_header_count(&mock, "Content-Type"), leaks = dl_header_count(&mock, "x-leak");
+    int resets = mock.reset_count, live = h2_stream_live(c, 1);
+    DlReader r = g_dl;
+
+    H2_DEADLINE_TEARDOWN();
+    ASSERT_EQ(r.errors, 1);
+    ASSERT_EQ(r.submits_then, 1);                    /* committed first (was 0) */
+    ASSERT_EQ(r.live_then, 1);                       /* its objects still valid in on_error */
+    ASSERT_EQ(r.path_ok, 1);
+    ASSERT_EQ(r.completes, 0);
+    ASSERT_EQ(r.destroys, 1);
+    ASSERT_EQ(submits, 1);
+    ASSERT_EQ(status, 408);
+    ASSERT_EQ(sid, 1);
+    ASSERT_EQ(ctypes, 1);                            /* was 2: on_error's JSON type joined the 408 */
+    ASSERT_EQ(leaks, 0);                             /* was 1 */
+    ASSERT_EQ(resets, 0);
+    ASSERT_EQ(live, 0);
+}
+
+/* on_error cannot begin, write, end or send a response on the timed-out stream. Was: its begin
+ * submitted a 200 head, the 408 was then refused (the response had begun), and the stream was
+ * reset under the 200; the producer's close notification never came. */
+UTEST(h2, request_deadline_on_error_cannot_answer_the_stream) {
+    DL_SETUP(DL_ON_ERROR_STREAM, dl_stash_res);
+    KlHttp2ServerStream *st = h2_open_up(&mock, c, 1);
+    ASSERT_TRUE(st != NULL);
+    uint64_t t = st->req_start_ms;
+    ASSERT_EQ(mock.callbacks.on_data(mock.cb_user_data, 1, "x", 1), 0);
+
+    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 301, comp);
+    int submits = mock.submit_count, status = mock.last_status;
+    int stream_submits = mock.stream_submit_count, resets = mock.reset_count;
+    DlReader r = g_dl;
+
+    H2_DEADLINE_TEARDOWN();
+    ASSERT_EQ(r.errors, 1);
+    ASSERT_EQ(r.submits_then, 1);
+    ASSERT_EQ(r.live_then, 1);
+    ASSERT_EQ(r.begin_rc, -1);                       /* was 0: a 200 head went out */
+    ASSERT_EQ(r.on_close_rc, -1);
+    ASSERT_EQ(r.write_rc, -1);
+    ASSERT_EQ(r.end_rc, -1);
+    ASSERT_EQ(r.send_rc, -1);
+    ASSERT_EQ(r.closes, 0);
+    ASSERT_EQ(r.destroys, 1);
+    ASSERT_EQ(stream_submits, 0);                    /* was 1 */
+    ASSERT_EQ(submits, 1);                           /* the 408, only (was 0) */
+    ASSERT_EQ(status, 408);
+    ASSERT_EQ(resets, 0);                            /* was 1: CANCEL under the 200 */
+}
+
+/* No 408 can be built (the header block cannot grow): the stream is reset before on_error, and
+ * on_error still cannot begin an answer on it. Without the seal, its begin would submit a head on
+ * a stream already reset. */
+UTEST(h2, request_deadline_reset_stream_is_sealed_before_on_error) {
+    DL_SETUP(DL_ON_ERROR_STREAM, dl_fill_headers);
+    c->h2->alloc = &g_dl_alloc;                      /* the server's allocator, as the stream sees it */
+    KlHttp2ServerStream *st = h2_open_up(&mock, c, 1);
+    ASSERT_TRUE(st != NULL);
+    uint64_t t = st->req_start_ms;
+    ASSERT_EQ(mock.callbacks.on_data(mock.cb_user_data, 1, "x", 1), 0);
+    int full = st->res.hdr_len == st->res.hdr_cap;
+
+    g_dl_fail_realloc = 1;
+    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 301, comp);
+    g_dl_fail_realloc = 0;
+    int submits = mock.submit_count, stream_submits = mock.stream_submit_count;
+    int resets = mock.reset_count, code = (int)mock.last_reset_code, rid = (int)mock.last_reset_id;
+    DlReader r = g_dl;
+
+    H2_DEADLINE_TEARDOWN();
+    ASSERT_EQ(full, 1);
+    ASSERT_EQ(r.errors, 1);
+    ASSERT_EQ(r.resets_then, 1);                     /* committed first (was 0) */
+    ASSERT_EQ(r.begin_rc, -1);                       /* was 0 */
+    ASSERT_EQ(r.write_rc, -1);
+    ASSERT_EQ(r.end_rc, -1);
+    ASSERT_EQ(r.closes, 0);
+    ASSERT_EQ(r.destroys, 1);
+    ASSERT_EQ(stream_submits, 0);                    /* was 1 */
+    ASSERT_EQ(submits, 0);
+    ASSERT_EQ(resets, 1);
+    ASSERT_EQ(code, 8);                              /* CANCEL */
+    ASSERT_EQ(rid, 1);
+}
+
+/* The timed-out stream's terminal is its own: a second stream on the connection, opened later,
+ * is answered by its handler as usual after the first one's on_error tried to answer. */
+UTEST(h2, request_deadline_on_error_leaves_the_other_streams_alone) {
+    DL_SETUP(DL_ON_ERROR_STREAM, dl_stash_res);
+    KlHttp2ServerStream *a = h2_open_up(&mock, c, 1);
+    ASSERT_TRUE(a != NULL);
+    ASSERT_EQ(mock.callbacks.on_data(mock.cb_user_data, 1, "x", 1), 0);
+    KlHttp2ServerStream *b = h2_open_up(&mock, c, 3);
+    ASSERT_TRUE(b != NULL);
+    uint64_t t = a->req_start_ms;
+    b->req_start_ms = t + 200;
+
+    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 301, comp);
+    int status_a = mock.last_status, sid_a = (int)mock.last_stream_id;
+    int a_live = h2_stream_live(c, 1), b_live = h2_stream_live(c, 3);
+    int rc = mock.callbacks.on_stream_end(mock.cb_user_data, 3);
+    int status_b = mock.last_status, sid_b = (int)mock.last_stream_id, handled = handler_called;
+    int submits = mock.submit_count, stream_submits = mock.stream_submit_count;
+    int resets = mock.reset_count, destroyed = mock.destroy_count, failed = c->h2->failed;
+    DlReader r = g_dl;
+
+    H2_DEADLINE_TEARDOWN();
+    ASSERT_EQ(r.errors, 1);
+    ASSERT_EQ(r.begin_rc, -1);
+    ASSERT_EQ(status_a, 408);
+    ASSERT_EQ(sid_a, 1);
+    ASSERT_EQ(a_live, 0);
+    ASSERT_EQ(b_live, 1);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(status_b, 200);
+    ASSERT_EQ(sid_b, 3);
+    ASSERT_EQ(handled, 1);
+    ASSERT_EQ(submits, 2);
+    ASSERT_EQ(stream_submits, 0);
+    ASSERT_EQ(resets, 0);
+    ASSERT_EQ(destroyed, 0);
+    ASSERT_EQ(failed, 0);
+}
+
 /* With the session's stream_activity, a connection with no stream is idle once that count has not
  * moved for read_timeout_ms, however recently a byte was read (PINGs, SETTINGS, WINDOW_UPDATE);
  * a count that moves (a response's DATA going out) keeps it. */
