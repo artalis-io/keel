@@ -92,11 +92,13 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   - API: `int kl_http_request_await_body(const KlHttpRequest *)` and
     `int kl_http_request_send_response(const KlHttpRequest *)`. `kl_http_request_pause_body` and
     `kl_http_request_resume_body` stay `void`: they only record a flag outside the body phase.
-  - ABI: only the return type changed. A binary built against the old `void` prototype keeps
-    working against the new library: the `int` comes back in a caller-saved register the old
-    caller ignores (SysV x86-64, Win64, AArch64, i386 cdecl). Recompile to use the result. Source
-    that ignores the result still compiles; a function pointer of type
-    `void (*)(const KlHttpRequest *)` aimed at either needs the new type.
+  - ABI: the public function types changed (a 4.0 ABI change); rebuild against the new headers.
+    Only the return type differs, so on the calling conventions checked (SysV x86-64, Win64,
+    AArch64, i386 cdecl) a binary built against the old `void` prototype happens to keep working,
+    because the `int` comes back in a caller-saved register the old caller ignores. That is an
+    observation for those ABIs, not a compatibility guarantee. Source that ignores the result still
+    compiles; a function pointer of type `void (*)(const KlHttpRequest *)` aimed at either needs the
+    new type.
   - Migration: check the result where the call is not made from the handler, its body reader or
     its `on_resume`. On -1, fail whatever waits on the body or the send (no `on_data` follows a
     refused await), and leave the answer to the pending op's completion if there is one.
