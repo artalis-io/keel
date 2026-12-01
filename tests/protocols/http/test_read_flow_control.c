@@ -640,6 +640,52 @@ UTEST(read_flow_control, body_interest_rule) {
         c.body_peer_fin = 1;
         EXPECT_EQ(0, (int)kl_http_conn_body_interest(&c, hup));
     }
+    /* The derived quiet condition: no interest at all after a FIN, on a loop that watches. */
+    for (int hup = 0; hup <= 1; hup++)
+        for (int st = 0; st <= 1; st++)
+            for (int paused = 0; paused <= 1; paused++)
+                for (int fin = 0; fin <= 1; fin++) {
+                    c.state = st ? KL_HTTP_CONN_READING_BODY : KL_HTTP_CONN_SENDING;
+                    c.stream.read_paused = paused; c.body_peer_fin = fin;
+                    int want = hup && st && kl_http_conn_body_interest(&c, hup) == 0;
+                    EXPECT_EQ(want, kl_http_conn_body_quiet(&c, hup));
+                }
+}
+
+/* A FIN behind unread body bytes while paused, then a reset. After the FIN the body is registered
+ * with no interest; epoll and poll still report the reset (HUP/ERR, mapped to READ). Nothing may be
+ * read into the paused body: on those loops the reset ends it (on_error) without reading; where the
+ * reset is not reported after a FIN (kqueue, the loops without the watch) it ends at its deadline. */
+UTEST(read_flow_control, fin_then_reset_while_paused_reads_nothing) {
+    int fd = hp_start(3000, 0);
+    ASSERT_TRUE(fd >= 0);
+    int before = kl_test_atomic_add(&g_total, 0);
+    static char half[RFC_HALF];
+    memset(half, 'B', sizeof(half));
+    ASSERT_EQ((long)(RFC_HALF - 1), kl_test_sockwrite(fd, half, RFC_HALF - 1));
+    rfc_nap(100);
+    shutdown(fd, 1);
+    rfc_nap(300);
+    int read_fin = kl_test_atomic_add(&g_total, 0) - before;
+    uint64_t t0 = kl_monotonic_ms();
+    hp_reset(fd);
+    int d = hp_wait_destroyed(4500);
+    int read_rst = kl_test_atomic_add(&g_total, 0) - before;
+    int errs = kl_test_atomic_add(&g_hp_errors, 0);
+    long ms = d ? (long)(g_hp_destroy_ms - t0) : -1L;
+    printf("  [paused FIN then reset] watch=%d read after FIN %d, after reset %d, on_error %d, "
+           "destroy after %ld ms\n", g_hp_watch, read_fin, read_rst, errs, ms);
+    hp_stop();
+    EXPECT_EQ(0, read_fin);
+    EXPECT_EQ(0, read_rst);        /* nothing read into the paused body */
+    EXPECT_EQ(1, d);               /* ended once, by the deadline at the latest */
+    EXPECT_TRUE(errs <= 1);
+#if defined(__linux__)
+    if (g_hp_watch) {              /* epoll, Linux poll: the forced HUP/ERR ends it at once */
+        EXPECT_EQ(1, errs);
+        EXPECT_TRUE(ms >= 0 && ms < 1000);
+    }
+#endif
 }
 
 UTEST_MAIN();

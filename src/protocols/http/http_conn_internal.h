@@ -363,6 +363,13 @@ KlEventMask kl_http_conn_body_interest(const KlHttpConn *c, int can_hangup);
  * would. */
 KlHttpConnState kl_http_conn_body_hangup(KlHttpConn *c, KlEventMask ready);
 
+/* Readiness: 1 when the connection is registered with no interest at all because its body is paused
+ * after a FIN (`can_hangup`: KL_EVENT_CAP_HANGUP). Derived, not stored: every READING_BODY
+ * registration uses kl_http_conn_body_interest, which is 0 on such a loop exactly when the body is
+ * paused and body_peer_fin is set, and body_peer_fin is set only by a hang-up report, which only such
+ * a loop delivers. epoll and poll still report a reset (HUP/ERR) for that registration, as READ. */
+int kl_http_conn_body_quiet(const KlHttpConn *c, int can_hangup);
+
 /* Readiness: 1 if `st` (just returned by a dispatch or a resume) leaves a TLS connection reading a
  * body whose engine already holds decrypted input (pending() > 0). The socket will not report
  * those bytes, so the caller reads on (kl_http_conn_on_readable) instead of waiting for readiness.

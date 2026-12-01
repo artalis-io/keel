@@ -1756,6 +1756,11 @@ KlHttpConnState kl_http_conn_body_hangup(KlHttpConn *c, KlEventMask ready) {
     return KL_HTTP_CONN_CLOSED;
 }
 
+int kl_http_conn_body_quiet(const KlHttpConn *c, int can_hangup) {
+    return can_hangup && c->state == KL_HTTP_CONN_READING_BODY && c->stream.read_paused &&
+           c->body_peer_fin;
+}
+
 KlEventMask kl_http_conn_drain_interest(const KlHttpConn *c, int can_hangup) {
     /* Past the linger's cap it reads no more: only the hang-up is watched (where the loop can), else
      * nothing until the deadline. A close_notify still to finish needs writability. */
