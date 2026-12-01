@@ -1,5 +1,5 @@
 spec ServerTeardown.tla 3652507768-34026
-file src/protocols/http/http_server_core.c 2343144409-71634 model unchanged: the sweep releases a completion connection with no posted op; kl_http_server_free and its order unchanged, a slot still released once (conn_release refuses a closing one)
+file src/protocols/http/http_server_core.c 595855839-71870 model unchanged: one more refusal in kl_http_request_send_response; terminal callbacks of the free run outside every frame, so there it is refused and advances nothing; the free and its order are unchanged
 file src/protocols/http/completion_http_server.c 4091906512-99300 model unchanged: a receive landing outside READING and READING_BODY is accounted without posting anything; comp_ops counting, the deferred release and the quiesce are unchanged; a resume to READING posts at most the one receive
 file src/protocols/http/http_server.c 158113784-50242 model unchanged: a captured per-event flag and one close branch in the dispatch; the run, stop and drain claim protocol is unchanged
 file src/protocols/http/http_connection.c 2618333688-117725 model unchanged: reading and head preservation only; end_sessions, pool_free and the release are untouched

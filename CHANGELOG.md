@@ -193,6 +193,10 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ### Fixed
 
+- **`kl_http_request_send_response` is refused (-1, nothing changed) outside a frame that drives the
+  connection** (a timer, a watcher, a thread-pool `done_fn` before its completion, another
+  connection's frame). It selects the state such a frame acts on, so elsewhere it returned 0 and
+  nothing sent the response. To answer later, suspend and complete the op.
 - **A streaming route's body reader gets nothing after `on_complete` but its destroy.** When the reader
   of a `kl_http_server_route_streaming_async` or `_streaming` route completed its body without
   answering (the application answers later), the connection went on reading, and the reader could get

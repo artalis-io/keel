@@ -3342,7 +3342,11 @@ UTEST(async, request_writers_return_whether_they_were_accepted) {
         EXPECT_EQ(kl_http_request_await_body(&req), handling ? 0 : -1);
         EXPECT_EQ((int)g_rv_conn.state, handling ? (int)KL_HTTP_CONN_READING_BODY : (int)st);
         g_rv_conn.state = st;
+        EXPECT_EQ(kl_http_request_send_response(&req), -1);    /* no frame drives it */
+        EXPECT_EQ((int)g_rv_conn.state, (int)st);
+        g_rv_conn.dispatch_depth = 1;
         EXPECT_EQ(kl_http_request_send_response(&req), handling ? 0 : -1);
+        g_rv_conn.dispatch_depth = 0;
         EXPECT_EQ((int)g_rv_conn.state, handling ? (int)KL_HTTP_CONN_SENDING : (int)st);
     }
     req._server_ctx = NULL;                                /* a released request */

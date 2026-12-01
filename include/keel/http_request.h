@@ -207,6 +207,12 @@ int kl_http_request_await_body(const KlHttpRequest *req);
  * on_resume leaves, and on_resume may also call this. See kl_http_request_conn for when a request
  * pointer stops being valid.
  *
+ * Also refused outside a frame that drives this connection, since nothing there would send the
+ * response: in a timer, a watcher, a thread-pool done_fn other than through on_resume, or a frame of
+ * another connection. The frames are the route's handler, the body reader's callbacks, and an
+ * op's on_resume (a thread such a frame handed its execution context to included).
+ * To answer later, suspend (kl_async_suspend) in one of them and complete the op.
+ *
  * A refusal is recoverable: the response stays built, and the connection is answered by whatever owns
  * it then (the pending op's completion), or not at all if the request is over.
  *

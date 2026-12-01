@@ -1226,10 +1226,14 @@ int kl_http_request_await_body(const KlHttpRequest *req) {
  * synchronously (unlike kl_http_response_send); it only selects the state the dispatch inspects. This is
  * the public replacement for the direct conn->state = SENDING write the (now-opaque) KlHttpConn no longer
  * permits. Outside a streaming-async handler it has no useful effect, and on a connection that is not
- * handling a request (request_handling_conn) it does nothing and returns -1. */
+ * handling a request (request_handling_conn), or outside every frame that drives it, it does nothing
+ * and returns -1. */
 int kl_http_request_send_response(const KlHttpRequest *req) {
     KlHttpConn *c = request_handling_conn(req);
-    if (!c) return -1;                               /* refused before any write */
+    /* Refused before any write: nothing to act on, or no frame driving the connection on the stack
+     * (dispatch_depth). Only such a frame reads the state this selects; outside one nothing would
+     * send the response. */
+    if (!c || c->dispatch_depth == 0) return -1;
     c->state = KL_HTTP_CONN_SENDING;
     return 0;
 }
