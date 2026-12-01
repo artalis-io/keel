@@ -1198,10 +1198,11 @@ static KlHttpConn *request_handling_conn(const KlHttpRequest *req) {
  * produced a response, send it". This is the public replacement for the direct conn->state write the
  * (now-opaque) KlHttpConn no longer permits. No event-axis work here: it only selects the state the
  * dispatch inspects; the actual reads are driven by the existing READING_BODY machinery. */
-void kl_http_request_await_body(const KlHttpRequest *req) {
+int kl_http_request_await_body(const KlHttpRequest *req) {
     KlHttpConn *c = request_handling_conn(req);
-    if (!c) return;
+    if (!c) return -1;                               /* refused before any write */
     c->state = KL_HTTP_CONN_READING_BODY;
+    return 0;
 }
 
 /* Streaming-async completion: the send-side partner to kl_http_request_await_body. A streaming-async
@@ -1213,11 +1214,12 @@ void kl_http_request_await_body(const KlHttpRequest *req) {
  * synchronously (unlike kl_http_response_send); it only selects the state the dispatch inspects. This is
  * the public replacement for the direct conn->state = SENDING write the (now-opaque) KlHttpConn no longer
  * permits. Outside a streaming-async handler it has no useful effect, and on a connection that is not
- * handling a request (request_handling_conn) it does nothing. */
-void kl_http_request_send_response(const KlHttpRequest *req) {
+ * handling a request (request_handling_conn) it does nothing and returns -1. */
+int kl_http_request_send_response(const KlHttpRequest *req) {
     KlHttpConn *c = request_handling_conn(req);
-    if (!c) return;
+    if (!c) return -1;                               /* refused before any write */
     c->state = KL_HTTP_CONN_SENDING;
+    return 0;
 }
 
 /* ── Read-only load snapshot ──────────────────────────────────────────────── */

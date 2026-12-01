@@ -90,7 +90,7 @@ typedef struct KlAsyncToken {
  *
  * **The op owns the request while pending.** No other call advances the request's lifecycle while a
  * suspension of its connection is pending: kl_http_request_await_body and
- * kl_http_request_send_response are refused (no effect), and kl_http_request_pause_body /
+ * kl_http_request_send_response are refused (they return -1 and change nothing), and kl_http_request_pause_body /
  * kl_http_request_resume_body only record the flag, with no I/O on the connection (the body is not
  * read). A response may still be built on kl_http_conn_response() (a done_fn does that before it
  * completes). kl_async_complete() returns the connection to its handler state before on_resume, so

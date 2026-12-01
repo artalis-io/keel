@@ -390,6 +390,8 @@ static void handle_async_sync_reject(KlHttpRequest *req, KlHttpResponse *res,
  * send the second body chunk), instead of guessing with a fixed
  * usleep. Reset to 0 at the start of each test. */
 static int eer_handler_called = 0;   /* set on the loop, polled by the test: atomic */
+static int eer_await_rc = -9;        /* the handler's await_body / on_data's send_response: atomic */
+static int eer_send_rc = -9;
 
 typedef struct {
     KlHttpBodyReader  base;
@@ -411,7 +413,7 @@ static int  eer_on_data(KlHttpBodyReader *self, const char *data, size_t len) {
     kl_http_response_status(r->res, 200);
     kl_http_response_header(r->res, "Content-Type", "text/plain");
     kl_http_response_body_borrow(r->res, "early exit", 10);
-    kl_http_request_send_response(r->req);
+    T_STORE(eer_send_rc, kl_http_request_send_response(r->req));   /* accepted: READING_BODY */
     r->responded = 1;
     return 0;
 }
@@ -446,7 +448,7 @@ static void handle_early_exit(KlHttpRequest *req, KlHttpResponse *res, void *ctx
     if (!r) { kl_http_response_error(res, 500, "no reader"); return; }
     r->req  = req;
     r->res  = res;
-    kl_http_request_await_body(req);
+    T_STORE(eer_await_rc, kl_http_request_await_body(req));        /* accepted: PROCESSING */
     /* Signal the test thread that we've run; it polls this before
      * sending the second body chunk so the test isn't timing-fragile. */
     T_STORE(eer_handler_called, 1);
@@ -969,6 +971,8 @@ UTEST(integration, streaming_mid_stream_early_exit) {
 
     /* Reset the handler-ran flag so the poll below has clean state. */
     T_STORE(eer_handler_called, 0);
+    T_STORE(eer_await_rc, -9);
+    T_STORE(eer_send_rc, -9);
 
     char *hdr = kl_malloc(&alloc, hdr_cap);
     ASSERT_TRUE(hdr != NULL);
@@ -1013,6 +1017,8 @@ UTEST(integration, streaming_mid_stream_early_exit) {
 
     ASSERT_TRUE(strstr(buf, "200 OK") != NULL);
     ASSERT_TRUE(strstr(buf, "early exit") != NULL);
+    ASSERT_EQ(T_LOAD(eer_await_rc), 0);    /* the handler's await_body was accepted */
+    ASSERT_EQ(T_LOAD(eer_send_rc), 0);     /* on_data's send_response was accepted */
 
     kl_free(&alloc, hdr,    hdr_cap);
     kl_free(&alloc, chunk1, chunk1_len);

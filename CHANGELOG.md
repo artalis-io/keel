@@ -82,6 +82,22 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   sweep decides from the suspension's generation, so a callback that completed and
   started a new suspension on the same connection is left alone, and it never reads an op the
   callback may have freed.
+- **`kl_http_request_await_body` and `kl_http_request_send_response` return `int`, not `void`.**
+  They return 0 when the call took effect and -1 when it was refused, and a refusal changes nothing.
+  They refuse a request whose connection is no longer handling it (released, reading its next head,
+  draining after its final answer, upgraded to WebSocket or HTTP/2, closing) and, new in this
+  release, a connection whose async suspension is still pending (see Fixed). Both used to refuse
+  silently, so a caller could not tell that, for example, the body it parked a consumer on would
+  never be read.
+  - API: `int kl_http_request_await_body(const KlHttpRequest *)` and
+    `int kl_http_request_send_response(const KlHttpRequest *)`. `kl_http_request_pause_body` and
+    `kl_http_request_resume_body` stay `void`: they only record a flag outside the body phase.
+  - ABI: the return type changed, so recompile callers. Source that ignores the result still
+    compiles; a function pointer of type `void (*)(const KlHttpRequest *)` aimed at either needs
+    the new type.
+  - Migration: check the result where the call is not made from the handler, its body reader or
+    its `on_resume`. On -1, fail whatever waits on the body or the send (no `on_data` follows a
+    refused await), and leave the answer to the pending op's completion if there is one.
 
 ### Added
 
@@ -265,7 +281,7 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
     replaced the connection's hang-up watch with READ interest.
 
   The pending op now owns the request's lifecycle: both state writers refuse a suspended connection
-  (no effect), and `kl_http_request_pause_body` / `resume_body` only record their flag there, with no
+  (they return -1 and change nothing; see Breaking), and `kl_http_request_pause_body` / `resume_body` only record their flag there, with no
   I/O. `kl_async_complete` restores the handler state before `on_resume`, so awaiting the body or
   sending from `on_resume` (and building a response from a `done_fn` before completing) work as
   before. Code that called either writer while its own op was pending must move the call into

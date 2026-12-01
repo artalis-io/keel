@@ -108,7 +108,7 @@ typedef struct KlHttpConn KlHttpConn;
  *    this returns NULL, the request API refuses it (no effect) and the peer accessors fail;
  *  - while the connection is in no request phase (draining after its final answer, upgraded to
  *    WebSocket or HTTP/2, or closing), kl_http_request_await_body and kl_http_request_send_response
- *    refuse it;
+ *    refuse it (they return -1);
  *  - once the slot is handling a LATER request (the storage is per connection slot and is reused),
  *    the same pointer names that later request, and Keel cannot tell the two apart. Do not keep a
  *    request pointer past its request: drop it when the response is sent or the connection's
@@ -167,16 +167,22 @@ void kl_http_request_resume_body(const KlHttpRequest *req);
  * body-reading state; this selects the body-reading state itself. Outside a streaming handler it has no
  * useful effect.
  *
- * Refused (no effect) when the request no longer names a connection handling a request: its
- * connection was released, has moved on to its next request's head, is draining after its final
+ * Refused (returns -1, nothing changed) when the request no longer names a connection handling a
+ * request: its connection was released, has moved on to its next request's head, is draining after its final
  * answer, was upgraded, or is closing. See kl_http_request_conn for when a request pointer stops
  * being valid; a pointer kept until its slot handles a later request acts on that request.
  *
  * Also refused while a suspension of the connection is pending (kl_async_suspend, until its
  * on_resume or on_cancel is entered): the pending op owns the request's lifecycle. Await the body
  * from on_resume instead (kl_async_complete makes that legal), or before suspending.
+ *
+ * A refusal is recoverable and leaves the connection exactly as it was: a caller that parked a
+ * consumer on the body must not wait for it (no on_data follows) and should fail that wait instead.
+ *
+ * @param req The request (NULL is refused).
+ * @return 0 if the connection now awaits the body; -1 if the call was refused (see above).
  */
-void kl_http_request_await_body(const KlHttpRequest *req);
+int kl_http_request_await_body(const KlHttpRequest *req);
 
 /**
  * @brief Streaming-async handler: the response is complete, send it (the send-side partner to
@@ -194,14 +200,20 @@ void kl_http_request_await_body(const KlHttpRequest *req);
  * the send, handling partial writes / would-block by re-arming WRITE. Outside a streaming-async handler
  * it has no useful effect.
  *
- * Refused (no effect) under the same conditions as kl_http_request_await_body: a request whose
+ * Refused (returns -1, nothing changed) under the same conditions as kl_http_request_await_body: a request whose
  * connection was released, has moved on to its next request's head, is draining after its final
  * answer, was upgraded, or is closing, and while a suspension of its connection is pending. A
  * response built while an op is pending is sent by its completion: kl_async_complete sends what
  * on_resume leaves, and on_resume may also call this. See kl_http_request_conn for when a request
  * pointer stops being valid.
+ *
+ * A refusal is recoverable: the response stays built, and the connection is answered by whatever owns
+ * it then (the pending op's completion), or not at all if the request is over.
+ *
+ * @param req The request (NULL is refused).
+ * @return 0 if the connection now sends its response; -1 if the call was refused (see above).
  */
-void kl_http_request_send_response(const KlHttpRequest *req);
+int kl_http_request_send_response(const KlHttpRequest *req);
 
 /** @brief Find header by name (case-insensitive).
  *  @return Null-terminated value pointer, or NULL if not found. */
