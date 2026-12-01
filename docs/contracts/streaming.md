@@ -337,7 +337,9 @@ consumer is eventually timed out (backpressure/slowloris defense).
   → the connection is committed to closing, then `on_error` (a notification: from it a suspend, an
   await, a send or a resume is refused or does nothing), then teardown. A handler suspended at that
   moment gets `on_cancel` instead, and the reader only `destroy`.
-- **timeout**: idle/read deadline → teardown.
+- **timeout**: idle/read or body deadline → the connection is committed to its outcome (the 408,
+  then the bounded drain, or the close; an answer whose head was already out is finished instead),
+  then `on_error` (a notification, under the same refusals as a peer close), then teardown.
 
 The connection driver guarantees a single terminal path: the body reader gets `on_complete` XOR
 `on_error` (never both), then `destroy`. On teardown while paused, the conn releases through the

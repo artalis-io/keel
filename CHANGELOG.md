@@ -10,12 +10,17 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 - **A body reader's `on_error` for a cut body is a notification after the outcome is committed
   (4.0 behaviour change).** When the client's end of input, a TLS close_notify, a reset or a failed
   read cuts an HTTP/1.1 request body short, the connection is committed to closing first, then the
-  reader gets its one `on_error`. From that `on_error` (or a streaming handler it resumes):
+  reader gets its one `on_error`. A body cut by its deadline (`body_timeout_ms`, `read_timeout_ms`)
+  now gets an `on_error` too, where it got only `destroy` before (Fixed, below): its 408 is
+  committed first, and the same refusals apply. From that `on_error` (or a streaming handler it
+  resumes):
   - `kl_async_suspend` returns -1 and no `on_cancel` follows. Before, it returned 0 and the
     suspension was cancelled at release (`on_cancel`).
   - `kl_http_response_send` and `kl_http_response_begin_stream` on the request's response return
     -1 on every loop. Before, a readiness loop wrote that response to the half-closed client (a
-    completion loop already refused it).
+    completion loop already refused it). Only a new response is refused: when the answer's head was
+    already out before the deadline (a streamed response that began early), `on_error` may still
+    finish that response, and its chunks and `kl_http_response_end_stream` reach the client.
   - `kl_http_request_await_body` and `kl_http_request_send_response` are refused (return -1,
     nothing changed; the int return comes from the request-writer change below), and
     `kl_http_request_resume_body` reads nothing (the client saw no difference before either: the
@@ -228,9 +233,10 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   loop still had posted, which retires through its own completion as before. As for a body the
   client cuts (Breaking, above), nothing called from that `on_error` changes the outcome:
   `kl_async_suspend` is refused, `kl_http_request_await_body` and `kl_http_request_send_response`
-  have no effect, `kl_http_request_resume_body` reads nothing, and the response can no longer be
-  sent or streamed (on a completion loop a stream begun there used to follow the 408 onto the
-  wire). The 408 is what the client gets, and the deadline stays a hard bound.
+  are refused (-1), `kl_http_request_resume_body` reads nothing, and no new response can be sent or
+  streamed (an answer whose head was already out may still be finished from `on_error`; no 408
+  replaces it then). Otherwise the 408 is what the client gets, and the deadline stays a hard
+  bound.
 - **A completion loop now answers 408 to a body that was paused when its deadline passed.** On
   io_uring, IOCP and pollcomp a body read paused by `kl_http_request_pause_body` (so with no receive
   posted) was closed at its deadline with no 408, while a readiness loop sent one. The 408 is now
