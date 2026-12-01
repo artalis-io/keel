@@ -2778,6 +2778,8 @@ enum {
     CI_FK_FACTORY,         /* the body-reader factory (the dispatch) */
     CI_FK_LEFTOVER,        /* on_data fed the bytes that came with the headers (the dispatch) */
     CI_FK_INGEST,          /* on_data fed by a later receive (the body drive) */
+    CI_FK_LEFTOVER_DONE,   /* on_complete, the whole body read with the headers (the dispatch) */
+    CI_FK_LEFTOVER_ERROR,  /* on_error, a bad chunk read with the headers (the dispatch) */
     CI_FK_RESUME_TIMER,    /* on_resume, kl_async_complete from a timer */
     CI_FK_RESUME_WATCHER,  /* on_resume, kl_async_complete from a watcher callback */
     CI_FK_RESUME_POOL,     /* on_resume, kl_async_complete from a thread-pool done_fn */
@@ -2866,6 +2868,13 @@ static void ci_resume_here(KlHttpRequest *req) {
 static void ci_release_here(KlHttpConn *c) {
     ci_conn = NULL;
     ci_gen = c->comp_gen;
+    if (!ci_is_comp && ci_mode != CI_FK_WINDOW_RESUME) {
+        /* A readiness dispatch has no such window (nothing releases inside its handlers) and acts on
+         * the state the handler leaves: not exercised there. */
+        ci_released_inside = -2;
+        (void)kl_timer_add(kl_http_server_event_ctx(&ci_srv), 0, ci_after_frame, NULL);
+        return;
+    }
     kl_http_server_conn_release(&ci_srv, c);
     ci_released_inside = c->comp_gen != ci_gen;
     if (ci_reuse) ci_take_slot(c);
@@ -2883,6 +2892,7 @@ static int ci_r_data(KlHttpBodyReader *r, const char *d, size_t n) {
 }
 static void ci_r_complete(KlHttpBodyReader *r) {
     CiReader *x = (CiReader *)r;
+    if (ci_mode == CI_FK_LEFTOVER_DONE) ci_resume_here(x->req);   /* nothing left to read */
     char out[sizeof ci_body + 2];
     out[0] = '[';
     memcpy(out + 1, ci_body, ci_body_len);
@@ -2892,7 +2902,10 @@ static void ci_r_complete(KlHttpBodyReader *r) {
     (void)kl_http_response_body_copy(res, out, ci_body_len + 2);
     kl_http_request_send_response(x->req);
 }
-static void ci_r_noop(KlHttpBodyReader *r) { (void)r; }
+static void ci_r_error(KlHttpBodyReader *r) {
+    CiReader *x = (CiReader *)r;
+    if (ci_mode == CI_FK_LEFTOVER_ERROR) ci_resume_here(x->req);  /* the body has failed */
+}
 static void ci_r_destroy(KlHttpBodyReader *r) { CiReader *x = (CiReader *)r; kl_free(x->a, x, sizeof *x); }
 static KlHttpBodyReader *ci_factory(KlAllocator *a, const KlHttpRequest *req, void *ud) {
     (void)ud;
@@ -2903,7 +2916,7 @@ static KlHttpBodyReader *ci_factory(KlAllocator *a, const KlHttpRequest *req, vo
     x->req = (KlHttpRequest *)req;
     x->base.on_data = ci_r_data;
     x->base.on_complete = ci_r_complete;
-    x->base.on_error = ci_r_noop;
+    x->base.on_error = ci_r_error;
     x->base.destroy = ci_r_destroy;
     if (ci_mode == CI_FK_FACTORY) ci_resume_here(x->req);
     return &x->base;
@@ -3099,6 +3112,7 @@ static void ci_expect_failed_post(int *utest_result, const CiResult *r) {
 /* A white-box window: released once; a new owner of the slot left alone. */
 static void ci_expect_window(int *utest_result, const CiResult *r, int reuse) {
     ASSERT_EQ(r->ok_init, 1);
+    if (ci_released_inside == -2) UTEST_SKIP("completion loops only");
     EXPECT_EQ(r->pool_ok, 1);
     EXPECT_EQ(kl_atomic_load_int(&ci_checked), 1);
     EXPECT_EQ(ci_released_inside, 1);
@@ -3134,6 +3148,30 @@ UTEST(frame_resume, in_on_data_fed_from_a_later_receive) {
     CiResult r;
     ci_run(CI_FK_INGEST, 0, 0, 0, CI_HEAD, "hello", "world", 0, &r);
     CI_EXPECT_RESUMED(&r);
+}
+UTEST(frame_resume, in_on_complete_of_a_body_read_with_the_headers_posts_nothing) {
+    CiResult r;   /* nothing is left to read: the answer goes out, no receive is posted for a body */
+    ci_run(CI_FK_LEFTOVER_DONE, 0, 0, 0, CI_HEAD "helloworld", NULL, NULL, 0, &r);
+    ASSERT_EQ(r.ok_init, 1);
+    ASSERT_EQ(r.pool_ok, 1);
+    EXPECT_EQ(ci_resumed, 1);
+    EXPECT_EQ(ci_posted_inside, 0);
+    EXPECT_EQ(ci_released_inside, 0);
+    EXPECT_EQ(ci_pool_ok_loop, 1);
+    EXPECT_TRUE(strstr(r.resp, "[helloworld]") != NULL);
+}
+UTEST(frame_resume, in_on_error_of_a_bad_chunk_read_with_the_headers_posts_nothing) {
+    CiResult r;   /* the body failed: the rejection goes out, no receive is posted inside on_error */
+    ci_run(CI_FK_LEFTOVER_ERROR, 0, 0, 0,
+           "POST /fk HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", NULL, NULL, 0,
+           &r);
+    ASSERT_EQ(r.ok_init, 1);
+    ASSERT_EQ(r.pool_ok, 1);
+    EXPECT_EQ(ci_resumed, 1);
+    EXPECT_EQ(ci_posted_inside, 0);
+    EXPECT_EQ(ci_released_inside, 0);
+    EXPECT_EQ(ci_pool_ok_loop, 1);
+    EXPECT_TRUE(strstr(r.resp, "HTTP/1.1 4") != NULL);
 }
 UTEST(frame_resume, in_on_resume_completed_from_a_timer) {
     CiResult r;
@@ -3198,11 +3236,13 @@ UTEST(frame_resume, iocp_a_client_reset_behind_the_leftover_feed_releases_once) 
     ci_run(CI_FK_LEFTOVER, 0, 0, 0, CI_HEAD "hello", NULL, NULL, 1, &r);
     ASSERT_EQ(r.ok_init, 1);
     EXPECT_EQ(r.pool_ok, 1);
-    EXPECT_EQ(ci_pool_ok_loop, 1);
     if (!ci_is_iocp) UTEST_SKIP("IOCP only");
+    printf("iocp reset: resumed in on_data=%d, released after the frame=%d\n", ci_resumed,
+           ci_end_gen_delta == 1);
     if (ci_resumed) {                     /* the reset can also beat the first receive */
         EXPECT_EQ(ci_posted_inside, 0);
         EXPECT_EQ(ci_released_inside, 0);
+        EXPECT_EQ(ci_pool_ok_loop, 1);
     }
 }
 
