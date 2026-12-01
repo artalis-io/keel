@@ -118,7 +118,7 @@ static void h2_streams_end(KlHttp2ServerConn *h2c, int cut) {
         if (!s->in_use) continue;
         if (s->streaming) s->res.stream_ended = 1;
         if (!cut) continue;
-        s->answered = 1;                       /* terminal: nothing of its request runs any more */
+        s->answered = 1;                       /* defensive: nothing observes it before destroy */
         s->res.stream_ended = 1;               /* the seal: begin refuses; with no sink and */
         s->res.stream_sink = NULL;             /* no wire, so do the writes, end, send and */
         s->res.stream_sink_ctx = NULL;         /* on_close */
@@ -129,6 +129,8 @@ static void h2_streams_end(KlHttp2ServerConn *h2c, int cut) {
     for (int i = 0; i < h2c->slots_hwm; i++) {
         KlHttp2ServerStream *s = &h2c->streams[i];
         if (!s->in_use || !s->cut_owed) continue;
+        /* Re-entry: cut_owed is cleared before the callback, h2_stream_destroy re-checks in_use,
+         * and no public call from on_error reaches h2_streams_end synchronously. */
         s->cut_owed = 0;
         s->body_reader->on_error(s->body_reader);
     }

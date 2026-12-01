@@ -204,11 +204,14 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   gets no `on_error`; its producer hears of the close as before.
   - The end is committed before the `on_error`: every stream of the connection is marked terminal
     and its response sealed. Beginning, writing, ending or sending a response from `on_error`, on
-    that stream or another of the connection, or registering a close callback there, returns -1
-    and changes nothing (no head, header or status reaches the response or the session). The request, the reader and the response stay valid
-    until `on_error` returns. A streamed response begun before the loss still hears exactly once
-    that it was cut short (`completed` 0), after the `on_error`, and `on_error` cannot replace that
-    notification.
+    that stream or another of the connection, or registering a close callback there, is refused
+    (-1, or `KL_HTTP_STREAM_CLOSED` from `kl_http_response_stream_try_write(v)` and
+    `kl_http_response_stream_admit`), and those calls change nothing in the response. Nothing
+    reaches the session or the client: `kl_http_response_status`, `_header` or `_json` called
+    there still change the response, which is destroyed unsent. The request, the reader and the
+    response stay valid until `on_error` returns. A streamed response begun before the loss still
+    hears exactly once that it was cut short (`completed` 0), after the `on_error`, and `on_error`
+    cannot replace that notification.
   - Unchanged: `kl_http_server_free` only destroys a reader still reading, as it does on HTTP/1.1.
 
 - **Closing an io_uring loop no longer lets the kernel use memory Keel has released.**

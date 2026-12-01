@@ -5816,7 +5816,8 @@ static int cut_on_data(KlHttpBodyReader *self, const char *d, size_t n) {
         KlHttpResponseWriteFn w = NULL;
         void *wc = NULL;
         g_adv_begin_rc = kl_http_response_begin_stream(g_adv_res, 200, &w, &wc);
-        if (g_adv_begin_rc == 0) g_adv_onclose_rc = kl_http_response_stream_on_close(g_adv_res, adv_close, NULL);
+        if (g_adv_begin_rc == 0)
+            g_adv_onclose_rc = kl_http_response_stream_on_close(g_adv_res, adv_close, NULL);
     }
     return 0;
 }

@@ -25,11 +25,14 @@ typedef struct KlHttpRequest KlHttpRequest;
  * failed send, a session error or end, the connection's close) delivers exactly one on_error, then
  * exactly one destroy: no on_complete, and nothing but the destroy after the on_error. This is the
  * same on every event loop. On the loss of the connection the end is committed first: every stream
- * of the connection is marked terminal and its response sealed, so in on_error, on this stream or
- * any other of the connection, kl_http_response_begin_stream, the stream writes,
- * kl_http_response_end_stream, kl_http_response_send and kl_http_response_stream_on_close all
- * return -1 without changing the response, and nothing reaches the client. The request, the reader and the response stay valid until on_error returns; a
- * streamed response already begun hears once that it was cut short, after the on_error. A body that
+ * of the connection is marked terminal and its response sealed. In on_error, on this stream or any
+ * other of the connection, kl_http_response_begin_stream, the stream writes, end_stream, send and
+ * stream_on_close are refused (-1; KL_HTTP_STREAM_CLOSED from kl_http_response_stream_try_write(v)
+ * and kl_http_response_stream_admit) and change nothing in the response; nothing reaches the
+ * session or the client. Calls that only build a response (kl_http_response_status, _header,
+ * _json) still change it, but it is destroyed unsent. The request, the reader and the response
+ * stay valid until on_error returns; a streamed response already begun hears once that it was cut
+ * short, after the on_error. A body that
  * completed (on_complete) never gets on_error. A reader still reading when the server itself is
  * freed (kl_http_server_free) is only destroyed.
  *
