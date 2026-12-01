@@ -9,7 +9,7 @@
  * POSIX. The deterministic check snapshots the open descriptors, creates a loop, a KlWakeup, a
  * KlThreadPool and a KlDatagram, and requires every NEW descriptor to carry FD_CLOEXEC. It is
  * generic, so a descriptor added to Keel later is covered without editing this test. Where fork/exec
- * is practical, a real exec'd shell also confirms it cannot open any of them.
+ * is practical, a real exec'd shell also confirms it does not hold any of them.
  *
  * Windows. The wakeup channel's socket handles must not be inheritable (HANDLE_FLAG_INHERIT clear).
  *
@@ -77,19 +77,33 @@ UTEST(cloexec, every_descriptor_keel_creates_is_close_on_exec) {
     ASSERT_EQ(leaking, 0);
 
 #if !defined(__COSMOPOLITAN__)
-    /* The real consequence: an exec'd child must not be able to use any of them. */
+    /* The real consequence: an exec'd child must not hold any of them.
+     *
+     * The probe asks whether /dev/fd/N exists in the child (a stat, no redirection). It must not
+     * probe with a redirection such as `(: <&$fd) 2>/dev/null`: bash (macOS /bin/sh) saves the fds a
+     * redirection replaces by duplicating them to fd 10 or above, so that probe finds the shell's own
+     * saved descriptor whenever one of Keel's fd numbers is 10. That happens as soon as the test
+     * inherits three descriptors (make's jobserver pipe under `make -j`).
+     *
+     * A control descriptor, deliberately inheritable and not Keel's, must be visible in the child,
+     * so a probe that cannot see descriptors at all fails instead of passing. */
+    int ctl[2];
+    ASSERT_EQ(pipe(ctl), 0);                                /* no O_CLOEXEC: survives the exec */
     char script[1024]; size_t off = 0;
-    off += (size_t)snprintf(script + off, sizeof script - off, "for fd in");
+    off += (size_t)snprintf(script + off, sizeof script - off,
+                            "[ -e /dev/fd/%d ] || exit 3; for fd in", ctl[0]);
     for (int i = 0; i < nlist; i++) off += (size_t)snprintf(script + off, sizeof script - off, " %d", list[i]);
     snprintf(script + off, sizeof script - off,
-             "; do if (: <&$fd) 2>/dev/null || (: >&$fd) 2>/dev/null; then exit 1; fi; done; exit 0");
+             "; do if [ -e /dev/fd/$fd ]; then exit 1; fi; done; exit 0");
     pid_t pid = fork();
-    ASSERT_GE((int)pid, 0);
     if (pid == 0) { execl("/bin/sh", "sh", "-c", script, (char *)NULL); _exit(2); }
+    close(ctl[0]);
+    close(ctl[1]);
+    ASSERT_GE((int)pid, 0);
     int status = 0;
     ASSERT_EQ((int)waitpid(pid, &status, 0), (int)pid);
     ASSERT_TRUE(WIFEXITED(status));
-    ASSERT_EQ(WEXITSTATUS(status), 0);                      /* 1 = the child could see one */
+    ASSERT_EQ(WEXITSTATUS(status), 0);   /* 1 = the child holds one of Keel's; 3 = probe is blind */
 #endif
 
     kl_datagram_close_begin(&dg);
