@@ -654,19 +654,24 @@ static void iou_retire_cancel_flags(const KlIouState *st, struct io_uring_sqe *s
  * is marked: a completion result is interpreted only as the operation that actually ran, so the
  * NOP's 0 is never read as the op's own (an accept "completing" with descriptor 0 would hand out,
  * and then close, the process's fd 0): a drained neutered op completes as cancelled. The loop close
- * neuters every descriptor request; the accept shutdown only the accepts. A neutered POLL_ADD
- * completes as a watch CQE with res 0, which raises no event (and only the close neuters one, where
- * the CQE just retires the watch). */
-static void iou_neuter_unconsumed(KlIouState *st, int accepts_only) {
+ * neuters every descriptor request; the accept shutdown only the accepts; a cancel (iou_comp_cancel,
+ * iou_comp_cancel_dgram) only the op it cancels (`only`), since its caller may close the descriptor
+ * before the next drain submits the queue. A neutered POLL_ADD completes as a watch CQE with res 0,
+ * which raises no event (and only the close neuters one, where the CQE just retires the watch). */
+static void iou_neuter_unconsumed(KlIouState *st, KlIouOp *only, int accepts_only) {
     struct io_uring_sq *sq = &st->ring.sq;
     unsigned head = io_uring_smp_load_acquire(sq->khead);
     for (unsigned i = head; i != sq->sqe_tail; i++) {
         struct io_uring_sqe *sqe = &sq->sqes[i & *sq->kring_mask];
         __u64 ud = sqe->user_data;
         KlIouOp *op = NULL;
-        if (ud != 0 && ud != LIBURING_UDATA_TIMEOUT)
+        if (only) {
+            if (ud != (__u64)(uintptr_t)only) continue;
+            op = only;
+        } else if (ud != 0 && ud != LIBURING_UDATA_TIMEOUT) {
             for (KlIouOp *o = st->ops; o; o = o->next)
                 if ((__u64)(uintptr_t)o == ud) { op = o; break; }
+        }
         if (accepts_only && !(op && op->type == IOU_ACCEPT)) continue;
         /* A cancel or a poll remove/update names a request by user_data, never a descriptor, and
          * retirement may depend on it: it stays. */
@@ -770,7 +775,7 @@ static int iou_retire_all(KlIouState *st) {
         *link = w->next;
         kl_free(st->alloc, w, sizeof(*w));
     }
-    iou_neuter_unconsumed(st, 0);
+    iou_neuter_unconsumed(st, NULL, 0);
     uint64_t start = iou_now_ms(), next_round = start;
     for (;;) {
         iou_retire_reap(st);                               /* includes CQEs already in the CQ */
@@ -1240,6 +1245,10 @@ static int iou_comp_cancel_dgram(struct KlEventCtx *ctx, KlCompLife *life, KlDgr
     for (KlIouOp *o = st->ops; o; o = o->next)
         if (o->life == life && o->type == want && !o->aborted) {
             o->aborted = 1;
+            /* Before any SQE is taken (iou_sqe may submit a full queue): a request of this op the
+             * kernel has not consumed must never run. It becomes a NOP and the op completes as
+             * cancelled; the cancel below then finds nothing, which is harmless. */
+            iou_neuter_unconsumed(st, o, 0);
             struct io_uring_sqe *sqe = iou_sqe(st);
             if (sqe) {
                 io_uring_prep_cancel(sqe, o, 0);
@@ -1311,6 +1320,12 @@ static void iou_comp_cancel(struct KlEventCtx *ctx, KlSocketHandle fd) {
     for (KlIouOp *o = st->ops; o; o = o->next)
         if (o->fd == fd && !o->aborted) {
             o->aborted = 1;
+            /* Before any SQE is taken (iou_sqe may submit a full queue): a caller may close `fd`
+             * right after this returns (the async client drops a racing connect so), and the next
+             * drain would then submit a still-queued request against whatever socket reuses the
+             * number. It becomes a NOP and the op completes as cancelled; the cancel below then
+             * finds nothing, which is harmless. */
+            iou_neuter_unconsumed(st, o, 0);
             struct io_uring_sqe *sqe = iou_sqe(st);
             if (sqe) {
                 io_uring_prep_cancel(sqe, o, 0);
@@ -1696,7 +1711,7 @@ static int iou_shutdown_accepts(struct KlEventCtx *ctx) {
     if (iou_forked_copy(st)) return -1;
     /* Before anything is flushed: an accept still queued would run against the listen descriptor the
      * server has already closed, whose number another listener may have taken. */
-    iou_neuter_unconsumed(st, 1);
+    iou_neuter_unconsumed(st, NULL, 1);
     for (KlIouOp *o = st->ops; o; o = o->next) {
         if (o->type != IOU_ACCEPT) continue;
         o->aborted = 1;
