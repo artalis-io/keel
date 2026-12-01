@@ -449,6 +449,18 @@ static kl_ssize_t h2_cb_read_body(void *ud, uint32_t stream_id, void *buf, size_
     return (kl_ssize_t)n;
 }
 
+/* Submit a stream's RST_STREAM now, once: with the code a pending reset asked for (reset_due:
+ * the producer's abort, CANCEL; a failed write, INTERNAL_ERROR), INTERNAL_ERROR otherwise. A stream
+ * already reset is not reset again. Its response fails from here on (stream_error). */
+static void h2_stream_reset_now(KlHttp2ServerConn *h2c, KlHttp2ServerStream *s) {
+    uint32_t code = (s->reset_due && s->reset_code) ? s->reset_code : 2u /* INTERNAL_ERROR */;
+    s->reset_due = 0;
+    s->res.stream_error = 1;
+    if (s->reset_sent) return;
+    s->reset_sent = 1;
+    (void)h2c->session->reset_stream(h2c->session, s->stream_id, code);
+}
+
 /* Reset the streams whose response failed (a write that could not be buffered), then send, then
  * fire the writable edge of every stream the session took bytes from. The edges run after the
  * session's send, outside it: a producer that writes from its edge only schedules the next flush. */
@@ -459,11 +471,7 @@ static int h2_flush_ex(KlHttp2ServerConn *h2c, int force) {
         KlHttp2ServerStream *s = &h2c->streams[i];
         if (!s->in_use) continue;
         if (s->resume_due && s->deferred && !s->reset_due) h2_stream_resume(h2c, s);
-        if (!s->reset_due) continue;
-        s->reset_due = 0;
-        s->res.stream_error = 1;
-        (void)h2c->session->reset_stream(h2c->session, s->stream_id,
-                                         s->reset_code ? s->reset_code : 2u /* INTERNAL_ERROR */);
+        if (s->reset_due) h2_stream_reset_now(h2c, s);
     }
     int rc = 0;
     h2c->out_refused = 0;
@@ -819,12 +827,13 @@ static void h2_stream_seal(KlHttp2ServerStream *s) {
 
 /* A body refused on its stream (over max_body_size, or its reader refused the data). The stream's
  * outcome is committed first: its 413 is submitted, or, when its response already began streaming,
- * the stream is reset (INTERNAL_ERROR). Its response is then sealed, and only then does its reader
- * hear, once, that the body was refused: the request, the reader and the response are still valid
- * in on_error, and nothing done there reaches the client or takes over the producer's close
- * notification. The stream is released after it (a streamed one when the session reports its
- * reset), then the output is flushed. The outcome is this stream's alone; a -1 (a 413 the session
- * refused) fails the session, as before. */
+ * the stream is reset, once (INTERNAL_ERROR, or the code of a reset already asked for, such as the
+ * producer's CANCEL). Its response is then sealed, and only then does its reader hear, once, that
+ * the body was refused: the request, the reader and the response are still valid in on_error, and
+ * nothing done there reaches the client or takes over the producer's close notification. The
+ * stream is released after it (a streamed one when the session reports its reset), then the output
+ * is flushed. The outcome is this stream's alone; a -1 (a 413 the session refused) fails the
+ * session, as before. */
 static int h2_refuse_body(KlHttp2ServerConn *h2c, KlHttp2ServerStream *s) {
     KlHttpBodyReader *br = (s->body_reader && !s->body_done) ? s->body_reader : NULL;
     s->body_done = 1;                          /* one on_error, and none from another path */
@@ -832,8 +841,7 @@ static int h2_refuse_body(KlHttp2ServerConn *h2c, KlHttp2ServerStream *s) {
     int begun = s->streaming;
     int rc = 0;
     if (begun) {
-        s->res.stream_error = 1;               /* as h2_flush_ex marks a reset it submits */
-        (void)h2c->session->reset_stream(h2c->session, s->stream_id, 2u /* INTERNAL_ERROR */);
+        h2_stream_reset_now(h2c, s);           /* a reset already asked for keeps its code */
     } else {
         (void)kl_http_response_error(&s->res, 413, "Payload Too Large");
         rc = h2_submit_response(h2c, s);

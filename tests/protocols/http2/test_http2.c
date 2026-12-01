@@ -99,6 +99,7 @@ typedef struct {
     int reset_count;
     uint32_t last_reset_id;
     uint32_t last_reset_code;
+    uint32_t first_reset_code;        /* the code of the first reset_stream */
 
     /* A live connection's output: once recv sees done_marker, flush writes out_total bytes of a
      * pattern through KEEL's send callback (as much as it takes each time), and the session is done
@@ -297,6 +298,7 @@ static int mock_resume_body(KlHttp2ServerSession *self, uint32_t stream_id) {
 static int mock_reset_stream(KlHttp2ServerSession *self, uint32_t stream_id, uint32_t code) {
     MockH2Session *m = (MockH2Session *)self;
     m->reset_count++;
+    if (m->reset_count == 1) m->first_reset_code = code;
     m->last_reset_id = stream_id;
     m->last_reset_code = code;
     return 0;
@@ -1307,6 +1309,7 @@ typedef struct {
     int mode;                         /* what on_error tries */
     int refuse;                       /* on_data refuses the data */
     int begin_in_data;                /* on_data begins a streamed response (a streaming route) */
+    int abort_then_refuse;            /* on_data's second call aborts that stream, then refuses */
     int errors, completes, destroys, datas;
     /* Seen from inside on_error. */
     int submits_then, stream_submits_then, resets_then, live_then, path_ok;
@@ -1355,6 +1358,10 @@ static int cf_on_data(KlHttpBodyReader *self, const char *data, size_t len) {
         if (kl_http_response_begin_stream(res, 200, &r->w, &r->wc) < 0) return -1;
         if (kl_http_response_stream_on_close(res, cf_close, NULL) < 0) return -1;
     }
+    if (r->abort_then_refuse && r->datas == 2) {
+        (void)kl_http_response_stream_abort(r->req->ctx);   /* the producer gives up (CANCEL) */
+        return r->abort_then_refuse == 1 ? -1 : 0;           /* 2: refuses later (r->refuse) */
+    }
     return r->refuse ? -1 : 0;
 }
 static void cf_on_complete(KlHttpBodyReader *self) { ((CfReader *)self)->completes++; }
@@ -1397,6 +1404,7 @@ static KlHttpBodyReader *cf_factory(KlAllocator *alloc, const KlHttpRequest *req
     g_cf.mode = keep.mode;
     g_cf.refuse = keep.refuse;
     g_cf.begin_in_data = keep.begin_in_data;
+    g_cf.abort_then_refuse = keep.abort_then_refuse;
     g_cf.req = req;
     g_cf.begin_rc = g_cf.write_rc = g_cf.end_rc = g_cf.send_rc = g_cf.on_close_rc = 99;
     g_cf.base.on_data = cf_on_data;
@@ -1560,6 +1568,71 @@ UTEST(h2, refused_body_on_a_begun_stream_resets_before_on_error) {
     ASSERT_EQ(closes, 1);                            /* the producer hears, once (was 0) */
     ASSERT_EQ(completed, 0);
     ASSERT_EQ(late, 0);                              /* was 1 */
+}
+
+/* A reader that aborts its own begun stream (CANCEL asked for) and then refuses the data: the
+ * stream is reset exactly once, with the producer's code, before on_error. Was, with the reset
+ * committed first: an INTERNAL_ERROR reset, then the producer's CANCEL as a second RST_STREAM. */
+UTEST(h2, refused_body_after_an_abort_resets_once_with_its_code) {
+    CF_SETUP(CF_ON_ERROR_STREAM, 0);
+    g_cf.begin_in_data = 1;
+    g_cf.abort_then_refuse = 1;
+    ASSERT_EQ(cf_open(&mock, 1), 0);
+    ASSERT_EQ(mock.callbacks.on_data(mock.cb_user_data, 1, "ab", 2), 0);   /* begins the stream */
+    int rc = mock.callbacks.on_data(mock.cb_user_data, 1, "cd", 2);        /* aborts, refuses */
+    int resets = mock.reset_count, first = (int)mock.first_reset_code;
+    int code = (int)mock.last_reset_code, rid = (int)mock.last_reset_id;
+    mock.callbacks.on_stream_reset(mock.cb_user_data, 1, 8);   /* the session reports the close */
+    int live = cf_live(1);
+    CfReader r = g_cf;
+    int closes = g_cf_closes, completed = g_cf_close_completed, late = g_cf_late_closes;
+
+    CF_TEARDOWN();
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(r.errors, 1);
+    ASSERT_EQ(r.resets_then, 1);                     /* committed before on_error */
+    ASSERT_EQ(resets, 1);                            /* was 2 */
+    ASSERT_EQ(first, 8);                             /* CANCEL (was INTERNAL_ERROR first) */
+    ASSERT_EQ(code, 8);
+    ASSERT_EQ(rid, 1);
+    ASSERT_EQ(r.destroys, 1);
+    ASSERT_EQ(live, 0);
+    ASSERT_EQ(closes, 1);
+    ASSERT_EQ(completed, 0);
+    ASSERT_EQ(late, 0);
+    ASSERT_EQ(g_cf.errors, 1);
+}
+
+/* The same once the abort's RST_STREAM went out (another stream's flush) before the refusal: the
+ * stream is not reset a second time. */
+UTEST(h2, refused_body_of_a_stream_already_reset_resets_no_more) {
+    CF_SETUP(CF_ON_ERROR_STREAM, 0);
+    g_cf.begin_in_data = 1;
+    g_cf.abort_then_refuse = 2;
+    ASSERT_EQ(cf_open(&mock, 1), 0);
+    ASSERT_EQ(mock.callbacks.on_request(mock.cb_user_data, 3, "GET", 3, "/other", 6, "x", 1,
+                                        NULL, NULL, NULL, NULL, 0), 0);
+    ASSERT_EQ(mock.callbacks.on_data(mock.cb_user_data, 1, "ab", 2), 0);   /* begins the stream */
+    ASSERT_EQ(mock.callbacks.on_data(mock.cb_user_data, 1, "cd", 2), 0);   /* aborts it */
+    ASSERT_EQ(mock.callbacks.on_stream_end(mock.cb_user_data, 3), 0);      /* a flush: CANCEL out */
+    int resets_sent = mock.reset_count, status3 = mock.last_status;
+    g_cf.refuse = 1;
+    int rc = mock.callbacks.on_data(mock.cb_user_data, 1, "ef", 2);        /* refused */
+    int resets = mock.reset_count, code = (int)mock.last_reset_code;
+    mock.callbacks.on_stream_reset(mock.cb_user_data, 1, 8);
+    CfReader r = g_cf;
+    int closes = g_cf_closes, late = g_cf_late_closes;
+
+    CF_TEARDOWN();
+    ASSERT_EQ(resets_sent, 1);
+    ASSERT_EQ(status3, 200);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(r.errors, 1);
+    ASSERT_EQ(resets, 1);                            /* was 2 (on main too) */
+    ASSERT_EQ(code, 8);
+    ASSERT_EQ(r.destroys, 1);
+    ASSERT_EQ(closes, 1);
+    ASSERT_EQ(late, 0);
 }
 
 /* The refused stream's terminal is its own: a second stream on the connection is answered by its

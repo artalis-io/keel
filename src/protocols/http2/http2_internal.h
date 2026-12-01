@@ -64,6 +64,7 @@ struct KlHttp2ServerStream {
     int progress_due;           /**< The session took bytes: fire the writable edge after the flush. */
     int reset_due;              /**< The stream failed: reset it (RST_STREAM) on the next flush. */
     uint32_t reset_code;        /**< The RST_STREAM error code for reset_due (0: INTERNAL_ERROR). */
+    int reset_sent;             /**< Its RST_STREAM was submitted: never a second one. */
     int resume_due;             /**< A resume_body failed: retry it on the next flush. */
     int answered;               /**< Answered before its request ended (pre-body middleware began a
                                      stream and short-circuited, or a refused body on a begun
