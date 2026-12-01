@@ -131,7 +131,13 @@ int kl_uefi_socket_connect_poll(KlSocketHandle fd, int *out_ok);
  * capacity (a connection Keel can't service waits in the TCP backlog, not in a firmware
  * child handle). accept() harvests a completed token WITHOUT re-arming; this is the only
  * re-arm path. Returns the resulting posted (armed-or-completed-unharvested) token count.
- * Idempotent. */
+ * Idempotent.
+ *
+ * The Accept-token pool is process-global, so ONE listener may be live at a time. listen()
+ * on that listener again returns 0 (idempotent); on any other socket it returns -1
+ * (io_status EFI_ACCESS_DENIED) until the listener closes. If a listener's teardown could not
+ * confirm an Accept token retired (firmware Cancel never signalled), that token is
+ * quarantined and every later listen() returns -1 (EFI_ACCESS_DENIED) until ExitBootServices. */
 int kl_uefi_socket_accept_arm(KlSocketHandle fd, int want);
 
 /* Handle-based stale-completion guard for the completion backend (which holds a

@@ -37,6 +37,12 @@ SRCS=( mock_efi_test.c ../socket_efi_tcp4.c ../socket_efi_udp4.c ../event_efi.c 
 
 echo "building mock_efi_test (host, ASan+UBSan) ..."
 "$CC" "${CFLAGS[@]}" "${SRCS[@]}" "$KEEL_ROOT/libkeel.a" -o mock_efi_test
+# The listener-quarantine case leaves state that outlives every provider reset (by design), so it
+# gets an executable, and so a process, of its own: the same TU with KL_MOCK_EFI_LISTENER_QUARANTINE,
+# whose main runs only that case (the other cases are then unreferenced statics).
+echo "building mock_efi_quarantine_test (host, ASan+UBSan) ..."
+"$CC" "${CFLAGS[@]}" -DKL_MOCK_EFI_LISTENER_QUARANTINE -Wno-unused-function \
+  "${SRCS[@]}" "$KEEL_ROOT/libkeel.a" -o mock_efi_quarantine_test
 
 # LSan (detect_leaks) is unsupported by Apple's ASan runtime on Darwin; it aborts before
 # running any test. Enable it on Linux (the container gate does the real leak check); disable
@@ -48,3 +54,4 @@ case "$(uname -s)" in
 esac
 echo "running (detect_leaks=$LEAKS) ..."
 ASAN_OPTIONS="detect_leaks=$LEAKS" ./mock_efi_test
+ASAN_OPTIONS="detect_leaks=$LEAKS" ./mock_efi_quarantine_test

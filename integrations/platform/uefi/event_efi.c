@@ -156,6 +156,9 @@ typedef struct {
     struct KlHttpServer   *server;
     KlSocketHandle     listen_fd;
     int                accept_primed;
+    /* The one live loop over this state (NULL when none). Only it may init or clear the ops above:
+     * a second loop's init would wipe the live loop's posted ops before they reach a terminal. */
+    const KlEventLoop *owner;
 } EfiLoop;
 
 static EfiLoop g_efi;
@@ -163,7 +166,8 @@ static EfiLoop g_efi;
 /* ── KlEventOps (readiness face: only tagged watchers register a relay) ────────── */
 
 static int el_init(KlEventLoop *loop) {
-    (void)loop;
+    if (g_efi.owner != NULL) return -1;   /* another loop is live: refuse, never wipe its ops */
+    g_efi.owner = loop;
     /* Preserve bs/image/created (set by kl_uefi_event_provider); clear per-run state.
      * No heap is owned (send iovecs are inline snapshots), so this just marks slots free. */
     for (int i = 0; i < KL_EFI_MAX_CONNECT_OPS; i++) g_efi.connect_ops[i].in_use = 0;
@@ -225,7 +229,8 @@ static int el_wait(KlEventLoop *loop, KlEvent *out, int max, int timeout_ms) {
  * latched server/listener. Prevents a stale KlHttpConn / watcher pointer from surviving into
  * a later run and closes the (former) leak window a pending send buffer could open. */
 static void el_close(KlEventLoop *loop) {
-    (void)loop;
+    if (g_efi.owner != loop) return;      /* not the live loop: it owns none of this state */
+    g_efi.owner = NULL;
     for (int i = 0; i < KL_EFI_MAX_CONNECT_OPS; i++) g_efi.connect_ops[i].in_use = 0;
     for (int i = 0; i < KL_EFI_MAX_WATCHES; i++)      g_efi.watches[i].in_use = 0;
     for (int i = 0; i < KL_EFI_MAX_IO_OPS; i++)       g_efi.io[i].in_use = 0;

@@ -27,7 +27,7 @@ run:
 # `find integrations/platform/uefi` free of build residue.
 UEFI_CLEAN_FILES = *.obj *.o *.so libkeel_freestanding*.a \
                    BOOTX64.EFI BOOTX64.lib BOOTAA64.EFI BOOTAA64.lib \
-                   esp*.img vars*.fd u4_ca_embed.h s6_cert_embed.h mock_efi_test
+                   esp*.img vars*.fd u4_ca_embed.h s6_cert_embed.h mock_efi_test mock_efi_quarantine_test
 UEFI_CLEAN_DIRS  = esp_s4_dir wwwroot u4_prod_cert mbedtls_obj *.dSYM
 clean:
 	rm -f  $(addprefix ./,$(UEFI_CLEAN_FILES)) $(addprefix tests/,$(UEFI_CLEAN_FILES))

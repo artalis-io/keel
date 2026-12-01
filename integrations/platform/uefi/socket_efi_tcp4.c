@@ -195,7 +195,8 @@ static KlUefiConn g_conns[KL_EFI_MAX_CONNS];
  * is armed via EFI_TCP4_PROTOCOL.Accept and, on completion, yields a NewChildHandle. The
  * pool storage is file-scope-stable so a firmware write into a hung Accept token after a
  * failed cancel lands in valid memory (the client's DNS-token lesson); a token that can't
- * be confirmed retired is quarantined (its event never CloseEvent'd, leaked to EBS). */
+ * be confirmed retired is quarantined (its event never CloseEvent'd, leaked to EBS), and
+ * listen() is then refused for the rest of the boot, as it is while a listener is live. */
 #define KL_EFI_ACCEPT_BACKLOG 4
 typedef struct {
     KlSocketHandle fd;                                  /* listener conn handle (0 = none) */
@@ -935,6 +936,13 @@ static int listener_teardown(KlUefiConn *lc) {
                 continue;
             }
             g_listener.posted[i] = 0;
+            /* A completed Accept that accept() never picked up handed this listener a child
+             * nothing else references or has opened: destroy it (as adopt_child's failure
+             * path does), so every handed-over child is adopted or destroyed exactly once. */
+            EFI_HANDLE child = g_listener.tok[i].NewChildHandle;
+            if (!EFI_ERROR(g_listener.tok[i].CompletionToken.Status) && child && lc->sb)
+                lc->sb->DestroyChild(lc->sb, child);
+            g_listener.tok[i].NewChildHandle = NULL;
         }
         if (g_listener.tok[i].CompletionToken.Event) {
             lc->bs->CloseEvent(g_listener.tok[i].CompletionToken.Event);
@@ -1189,6 +1197,16 @@ static int efi_sock_listen(void *cx, KlSocketHandle fd, int backlog) {
     KlUefiConn *c = conn_of(fd);
     if (!c || c->dead) return -1;
 
+    /* The Accept-token pool is process-global and re-initialised below. Refuse while any of it
+     * may still be firmware-owned: a live listener's pool (its posted Accepts), or a token a
+     * failed teardown quarantined (its retirement never established, so its storage is never
+     * reused or re-submitted). Checked before Configure, so a refused socket stays unconfigured. */
+    if (g_listener.fd == fd) { c->last_status = EFI_SUCCESS; return 0; }   /* already listening */
+    int pool_busy = (g_listener.fd != 0);
+    for (int i = 0; i < KL_EFI_ACCEPT_BACKLOG; i++)
+        if (g_listener.quarantined[i]) pool_busy = 1;
+    if (pool_busy) { c->last_status = EFI_ACCESS_DENIED; return -1; }
+
     EFI_TCP4_CONFIG_DATA *cfg = &c->config;
     { unsigned char *p = (unsigned char *)cfg; for (size_t i = 0; i < sizeof(*cfg); i++) p[i] = 0; }
     cfg->TimeToLive = 64;
@@ -1223,7 +1241,7 @@ static int efi_sock_listen(void *cx, KlSocketHandle fd, int backlog) {
         if (EFI_ERROR(st)) { c->last_status = st; break; }
         g_listener.n = i + 1;   /* event created; posted[i] stays 0 until accept_arm */
     }
-    if (g_listener.n == 0) { c->last_status = st; return -1; }
+    if (g_listener.n == 0) { g_listener.fd = 0; c->last_status = st; return -1; }
     return 0;
 }
 
@@ -1273,6 +1291,7 @@ static KlSocketHandle efi_sock_accept(void *cx, KlSocketHandle fd, KlSockAddr *p
                                      * event layer with the free-slot count: backpressure). */
         EFI_STATUS st = g_listener.tok[i].CompletionToken.Status;
         EFI_HANDLE child = g_listener.tok[i].NewChildHandle;
+        g_listener.tok[i].NewChildHandle = NULL;   /* harvested: adopt_child owns it from here */
         if (EFI_ERROR(st) || !child) {
             lc->last_status = st;
             continue;   /* failed accept: slot is now unposted; accept_arm re-arms it */
