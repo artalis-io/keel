@@ -583,8 +583,8 @@ int kl_async_complete(KlHttpServer *s, KlAsyncToken token) {
     case KL_HTTP_CONN_READING_BODY:
         /* The resume awaits (more of) the body: read on, as the main readiness transition does.
          * A paused body read (kl_http_request_pause_body) is registered with no interest, so the
-         * resume's kl_event_mod finds it. */
-        if (async_rearm(s, conn, conn->stream.read_paused ? 0 : KL_EVENT_READ) < 0)
+         * resume's kl_event_mod finds it; so is a body that is already complete. */
+        if (async_rearm(s, conn, kl_http_conn_body_read_stopped(conn) ? 0 : KL_EVENT_READ) < 0)
             async_release(s, conn);
         break;
     case KL_HTTP_CONN_SUSPENDED:

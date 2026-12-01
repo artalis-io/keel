@@ -193,6 +193,14 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ### Fixed
 
+- **A streaming route's body reader gets nothing after `on_complete` but its destroy.** When the reader
+  of a `kl_http_server_route_streaming_async` or `_streaming` route completed its body without
+  answering (the application answers later), the connection went on reading, and the reader could get
+  a second `on_complete`, or `on_error` and the client an error answer. Nothing more is read now until
+  the answer: a next request stays where it is and is then served, or, if it came in the read that
+  ended the body, the answer says `Connection: close`. The client's half-close no longer ends such a
+  request (it is answered); a client that vanished is noticed at the answer, at the deadline, or from
+  a hang-up report of epoll or poll (`kl_async_suspend` watches it, as before).
 - **Closing an io_uring loop no longer lets the kernel use memory Keel has released.**
   `kl_event_ctx_free`, and so `kl_http_server_free`, closed the ring without cancelling its posted
   operations and then freed every operation's storage: send copies, sockaddr and msghdr storage, the

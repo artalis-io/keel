@@ -167,7 +167,9 @@ static void comp_start_body_read(struct KlHttpServer *s, KlHttpConn *c) {
     if (kl_comp_tls_flush(c) < 0) { kl_comp_close(s, c); return; }
     if (c->comp_recv_posted) return;     /* one receive at a time: it lands at read_buf[0] */
     c->stream.read_len = 0;
-    if (c->stream.read_paused) return;   /* paused: resume re-posts via kl_http_comp_post_read */
+    if (kl_http_conn_body_read_stopped(c)) return;   /* paused: resume re-posts via
+                                                      * kl_http_comp_post_read; complete: its answer
+                                                      * drives on */
     /* TLS: body records that came with the headers may already be in the engine; read those first
      * (the drive posts the receive once the engine wants the network). */
     if (c->tls) { comp_tls_drive(s, c); return; }
@@ -969,9 +971,10 @@ static void comp_tls_drive_once(struct KlHttpServer *s, KlHttpConn *c) {
 
     if (c->state == KL_HTTP_CONN_READING_BODY) {
         for (;;) {
-            /* Paused (kl_http_request_pause_body): stop here, with no receive posted and any
-             * decrypted-but-unread records left in the engine; the resume drives them. */
-            if (c->stream.read_paused) return;
+            /* Paused (kl_http_request_pause_body), or complete with its answer pending: stop here,
+             * with no receive posted and any records the engine holds left in it; the resume, or the
+             * next request once the answer is out, drives them. */
+            if (kl_http_conn_body_read_stopped(c)) return;
             if (c->comp_recv_posted) return;           /* one receive at a time */
             kl_ssize_t p = c->tls->read(c->tls, c->stream.fd, c->stream.read_buf, c->stream.read_cap);
             if (p < 0) { kl_comp_tls_read_failed(s, c); return; }   /* its close_notify, or a failure */
@@ -984,7 +987,7 @@ static void comp_tls_drive_once(struct KlHttpServer *s, KlHttpConn *c) {
             KlHttpConnState st = kl_http_conn_ingest_body(c, c->stream.read_len);
             c->comp_in_body_drive = 0;
             if (st != KL_HTTP_CONN_READING_BODY) { comp_after_state(s, c, st); return; }
-            if (c->stream.read_paused) return;         /* paused by on_data: post nothing */
+            /* paused by on_data, or complete: the loop's head stops, posting nothing */
             /* Read again rather than ask pending(), which misses whole records still held as
              * ciphertext: the read decrypts the next one, or says WANT_READ (posting the recv). */
         }

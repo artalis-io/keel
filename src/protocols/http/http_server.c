@@ -859,8 +859,10 @@ transition:
             case KL_HTTP_CONN_PROXY_HEADER: {
                 /* Read-side flow control: a paused body consumer keeps READ interest OFF (0)
                  * so the level-triggered loop stops delivering body bytes; kl_http_request_resume_body
-                 * re-arms READ. Only READING_BODY pauses. */
-                KlEventMask rm = (new_state == KL_HTTP_CONN_READING_BODY && c->stream.read_paused)
+                 * re-arms READ. So does a complete body whose answer is pending, until the answer's
+                 * own transition. Only READING_BODY stops. */
+                KlEventMask rm = (new_state == KL_HTTP_CONN_READING_BODY &&
+                                  kl_http_conn_body_read_stopped(c))
                                      ? 0 : KL_EVENT_READ;
                 if (kl_event_mod(&s->ev.loop, c->stream.fd, rm, &c->stream) < 0) {
                     kl_event_del(&s->ev.loop, c->stream.fd);

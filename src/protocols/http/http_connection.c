@@ -1202,8 +1202,8 @@ KlHttp1ParseResult kl_http_conn_parse_headers(KlHttpConn *c, const char **rest, 
 int kl_http_conn_tls_body_pending(const KlHttpConn *c, KlHttpConnState st) {
     /* Paused or not: the pause takes hold at the record boundary (http_request.h), as in the body
      * read loop, which drains while pending() > 0 and then stops. */
-    return st == KL_HTTP_CONN_READING_BODY && c->state == KL_HTTP_CONN_READING_BODY && c->tls &&
-           c->tls->pending(c->tls) > 0;
+    return st == KL_HTTP_CONN_READING_BODY && c->state == KL_HTTP_CONN_READING_BODY &&
+           !c->request_body_complete && c->tls && c->tls->pending(c->tls) > 0;
 }
 
 void kl_http_conn_note_head_bytes(KlHttpConn *c, uint64_t now) {
@@ -1330,6 +1330,14 @@ read_more_headers: ;
         return c->state;
 
     } else if (c->state == KL_HTTP_CONN_READING_BODY) {
+        /* The body is complete and its answer pending: the connection is registered with no interest,
+         * so a report is only the hang-up or error epoll and poll deliver unasked (the client cannot
+         * be answered any more). Nothing is read: what is left is not this request's. Not an error of
+         * the body either: its reader had on_complete. */
+        if (c->request_body_complete) {
+            c->state = KL_HTTP_CONN_CLOSED;
+            return c->state;
+        }
         int body_drains = 0;
 read_more_body: ;
         /* Transport: sliding window read into the start of the buffer, then feed
@@ -1355,8 +1363,7 @@ read_more_body: ;
         KlHttpConnState bst = kl_http_conn_ingest_body(c, (size_t)nr);
         /* Drain the decrypted record even when on_data paused: the socket will not signal these bytes
          * again, so the pause takes hold at the record boundary (http_request.h, pause semantics). */
-        if (bst == KL_HTTP_CONN_READING_BODY && c->tls && c->tls->pending(c->tls) > 0
-            && ++body_drains < KL_TLS_DRAIN_MAX)
+        if (kl_http_conn_tls_body_pending(c, bst) && ++body_drains < KL_TLS_DRAIN_MAX)
             goto read_more_body;
         return bst;
     }
@@ -2066,6 +2073,15 @@ KlHttpConnState kl_http_conn_resume_body(KlHttpConn *c) {
 }
 
 static KlHttpConnState conn_ingest_body(KlHttpConn *c, size_t nread) {
+    /* Nothing after the body's end is this body's. Only a completion loop's receive that was already
+     * posted when the body completed gets here; what it brought is off the connection, so keep-alive
+     * ends, as when more than the body comes in the read that ends it. The answer that the request
+     * still waits for is sent, and says Connection: close unless its head is already out; what
+     * follows on the connection is then drained within the post-response bounds. */
+    if (c->request_body_complete) {
+        conn_note_overrun(c, c->stream.read_buf, nread);
+        return c->state;
+    }
     /* Account the bytes entering the body phase, so a drain that starts later (#278) knows where the
      * framing already is. For Content-Length this is the framing; for chunked the decoder below is,
      * and request_body_complete is set from ITS verdict, not from this tally. */

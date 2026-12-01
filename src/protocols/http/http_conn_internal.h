@@ -324,6 +324,15 @@ KlHttpConnState kl_http_conn_run_post_body(KlHttpConn *c, KlHttpRouter *router);
  * body reader. Returns the next state (KL_HTTP_CONN_READING_BODY = need more). */
 KlHttpConnState kl_http_conn_ingest_body(KlHttpConn *c, size_t nread);
 
+/* READING_BODY, but no input may be read for the body: it is paused (kl_http_request_pause_body), or
+ * it is complete and the connection only waits for the application's answer. What the client sends
+ * next is then not this request's: the pipelined request stays where it is (the socket, the TLS
+ * engine) until the answer is out, as it does while a connection is suspended. Readiness registers no
+ * interest, completion posts no receive, and the idle and body deadlines bound the wait on both. */
+static inline int kl_http_conn_body_read_stopped(const KlHttpConn *c) {
+    return c->stream.read_paused || c->request_body_complete;
+}
+
 /* A suspended connection resumed (kl_async_complete) into READING_BODY: refresh its idle clock and
  * feed the body bytes kept across the suspend (body_kept) to the body core before either axis reads
  * or posts. Returns the next state; READING_BODY means read on. Any other entry state is returned
