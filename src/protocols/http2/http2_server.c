@@ -922,16 +922,24 @@ static void h2_cb_on_stream_reset(void *ud, uint32_t stream_id,
     KlHttp2ServerStream *stream = h2_stream_find(h2c, stream_id);
     if (!stream) return;
 
+    int completed = stream->eof_sent && error_code == 0;
+
     /* A reader still taking the body hears it was cut short. One whose body completed does not: a
-     * streamed response outlives its request, and its close is not the body's error. */
-    if (stream->body_reader && !stream->body_done) {
-        stream->body_done = 1;
-        stream->body_reader->on_error(stream->body_reader);
+     * streamed response outlives its request, and its close is not the body's error. The stream's
+     * end is committed first: it is marked answered, its body done, and its response sealed, so in
+     * on_error (the request, the reader and the response still valid) nothing can begin, write, end
+     * or send an answer on the reset stream, nor take over a producer's close notification. */
+    KlHttpBodyReader *br = (stream->body_reader && !stream->body_done) ? stream->body_reader : NULL;
+    if (br) {
+        stream->body_done = 1;                 /* one on_error, and none from another path */
+        stream->answered = 1;
+        h2_stream_seal(stream);
+        br->on_error(br);
     }
 
     /* A streamed response's producer hears that it is over: completed when its ended body went out
      * and the stream closed without error. Only this stream: the others are untouched. */
-    h2_stream_closed(stream, stream->eof_sent && error_code == 0);
+    h2_stream_closed(stream, completed);
     h2_stream_destroy(h2c, stream);
 }
 

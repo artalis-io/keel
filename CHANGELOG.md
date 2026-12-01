@@ -330,6 +330,15 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   `kl_http_response_send` and `kl_http_response_stream_on_close` return -1 and change nothing, and
   nothing set on the response reaches the client. A producer's close notification is delivered
   once, as before. The connection's other streams are untouched.
+- **An HTTP/2 stream the client resets is over before its reader's `on_error`.** A RST_STREAM on a
+  stream whose body was still arriving called the reader's `on_error` with the stream still open
+  to its response: a `kl_http_response_begin_stream` there submitted a head for the reset stream,
+  its writes and end were accepted, and a `kl_http_response_stream_on_close` it made replaced a
+  streaming route's producer's, which then never heard of the reset. Now the stream is marked over
+  and its response sealed first: in `on_error` (the request, the reader and the response still
+  valid) those calls return -1 and change nothing. The reader gets one `on_error`, then the
+  producer's close notification (completed 0) runs once, then `destroy`. The connection's other
+  streams are untouched.
 - **An HTTP/2 header block trickled forever no longer holds its connection.** A client could start
   a request's header block (HEADERS without END_HEADERS) and send its CONTINUATION a byte at a time;
   on a connection with another stream held by the application (a streamed answer) nothing timed it

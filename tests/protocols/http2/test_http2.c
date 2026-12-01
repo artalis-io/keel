@@ -1291,10 +1291,10 @@ UTEST(h2, cb_on_stream_reset_cleanup) {
     test_teardown();
 }
 
-/* ── A refused body commits its stream's outcome before the reader hears of it ───────────────────
+/* ── A refused or reset body commits its stream's outcome before the reader hears of it ──────────
  * A body refused on its stream (over max_body_size, or its reader refusing the data) is answered
- * 413 (reset, when its response already began) before the reader's one on_error. The stream's
- * response is sealed by then: on_error cannot begin, write, end or send an answer, nor take over a
+ * 413 (reset, when its response already began), and a stream the client resets is marked over,
+ * before the reader's one on_error. The stream's response is sealed by then: on_error cannot begin, write, end or send an answer, nor take over a
  * producer's close notification, and a refused call changes nothing on it. The request, the reader
  * and the response stay valid in on_error, and the outcome is that stream's alone. The reader
  * reaches its response as an application does, through pre-body middleware (req->ctx). */
@@ -1591,6 +1591,100 @@ UTEST(h2, refused_body_leaves_the_other_streams_alone) {
     ASSERT_EQ(sid3, 3);
     ASSERT_EQ(handled, 1);
     ASSERT_EQ(submits, 2);
+    ASSERT_EQ(stream_submits, 0);
+    ASSERT_EQ(resets, 0);
+    ASSERT_EQ(failed, 0);
+    ASSERT_EQ(streams, 0);
+}
+
+/* The client resets a stream whose body is still arriving: the stream is over before on_error, which
+ * cannot begin, write, end or send a response on it. Was: its begin submitted a 201 head on the
+ * reset stream, its write and end were accepted, and the close notification it registered ran. */
+UTEST(h2, stream_reset_seals_the_stream_before_on_error) {
+    CF_SETUP(CF_ON_ERROR_STREAM, 0);
+    ASSERT_EQ(cf_open(&mock, 1), 0);
+    ASSERT_EQ(mock.callbacks.on_data(mock.cb_user_data, 1, "x", 1), 0);   /* the reader is made */
+    mock.callbacks.on_stream_reset(mock.cb_user_data, 1, 8);              /* CANCEL */
+    int submits = mock.submit_count, stream_submits = mock.stream_submit_count;
+    int resets = mock.reset_count, live = cf_live(1), failed = conn.h2->failed;
+    int late = g_cf_late_closes;
+    CfReader r = g_cf;
+
+    CF_TEARDOWN();
+    ASSERT_EQ(r.errors, 1);
+    ASSERT_EQ(r.live_then, 1);                       /* its objects still valid in on_error */
+    ASSERT_EQ(r.path_ok, 1);
+    ASSERT_EQ(r.completes, 0);
+    ASSERT_EQ(r.begin_rc, -1);                       /* was 0 */
+    ASSERT_EQ(r.status_after, r.status_before);      /* no partial change (was 201) */
+    ASSERT_EQ(r.mode_after, r.mode_before);
+    ASSERT_EQ(r.on_close_rc, -1);                    /* was 0 */
+    ASSERT_EQ(r.write_rc, -1);                       /* was 0 */
+    ASSERT_EQ(r.end_rc, -1);                         /* was 0 */
+    ASSERT_EQ(r.send_rc, -1);
+    ASSERT_EQ(r.destroys, 1);
+    ASSERT_EQ(stream_submits, 0);                    /* was 1: a head for a reset stream */
+    ASSERT_EQ(submits, 0);
+    ASSERT_EQ(resets, 0);                            /* the client's reset: none sent back */
+    ASSERT_EQ(live, 0);
+    ASSERT_EQ(failed, 0);
+    ASSERT_EQ(late, 0);                              /* was 1 */
+    ASSERT_EQ(g_cf.errors, 1);
+}
+
+/* A reset stream whose response began from its body: on_error cannot take over the producer's close
+ * notification, and the producer hears once, cut short. Was: on_error's on_close replaced it, so
+ * the producer never heard. */
+UTEST(h2, stream_reset_of_a_begun_stream_keeps_its_producers_notification) {
+    CF_SETUP(CF_ON_ERROR_STREAM, 0);
+    g_cf.begin_in_data = 1;
+    ASSERT_EQ(cf_open(&mock, 1), 0);
+    ASSERT_EQ(mock.callbacks.on_data(mock.cb_user_data, 1, "ab", 2), 0);   /* begins the stream */
+    mock.callbacks.on_stream_reset(mock.cb_user_data, 1, 8);
+    int live = cf_live(1), stream_submits = mock.stream_submit_count;
+    CfReader r = g_cf;
+    int closes = g_cf_closes, completed = g_cf_close_completed, late = g_cf_late_closes;
+
+    CF_TEARDOWN();
+    ASSERT_EQ(r.errors, 1);
+    ASSERT_EQ(r.on_close_rc, -1);                    /* was 0 */
+    ASSERT_EQ(r.write_rc, -1);                       /* was 0 */
+    ASSERT_EQ(r.end_rc, -1);                         /* was 0 */
+    ASSERT_EQ(r.begin_rc, -1);
+    ASSERT_EQ(r.destroys, 1);
+    ASSERT_EQ(stream_submits, 1);
+    ASSERT_EQ(live, 0);
+    ASSERT_EQ(closes, 1);                            /* was 0 */
+    ASSERT_EQ(completed, 0);
+    ASSERT_EQ(late, 0);                              /* was 1 */
+}
+
+/* The reset stream's terminal is its own: a second stream on the connection is answered by its
+ * handler as usual after the first one's on_error tried to answer. */
+UTEST(h2, stream_reset_leaves_the_other_streams_alone) {
+    CF_SETUP(CF_ON_ERROR_STREAM, 0);
+    ASSERT_EQ(cf_open(&mock, 1), 0);
+    ASSERT_EQ(mock.callbacks.on_request(mock.cb_user_data, 3, "GET", 3, "/other", 6, "x", 1,
+                                        NULL, NULL, NULL, NULL, 0), 0);
+    ASSERT_EQ(mock.callbacks.on_data(mock.cb_user_data, 1, "x", 1), 0);
+    mock.callbacks.on_stream_reset(mock.cb_user_data, 1, 8);
+    int live1 = cf_live(1), live3 = cf_live(3);
+    int rc3 = mock.callbacks.on_stream_end(mock.cb_user_data, 3);
+    int status3 = mock.last_status, sid3 = (int)mock.last_stream_id, handled = handler_called;
+    int submits = mock.submit_count, stream_submits = mock.stream_submit_count;
+    int resets = mock.reset_count, failed = conn.h2->failed, streams = conn.h2->num_streams;
+    CfReader r = g_cf;
+
+    CF_TEARDOWN();
+    ASSERT_EQ(r.errors, 1);
+    ASSERT_EQ(r.begin_rc, -1);
+    ASSERT_EQ(live1, 0);
+    ASSERT_EQ(live3, 1);
+    ASSERT_EQ(rc3, 0);
+    ASSERT_EQ(status3, 200);
+    ASSERT_EQ(sid3, 3);
+    ASSERT_EQ(handled, 1);
+    ASSERT_EQ(submits, 1);
     ASSERT_EQ(stream_submits, 0);
     ASSERT_EQ(resets, 0);
     ASSERT_EQ(failed, 0);
