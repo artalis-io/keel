@@ -352,6 +352,7 @@ static const KlEventOps hp_ops = {
 static const KlEventProvider hp_provider = { &hp_ops, "builtin-counting" };
 
 static void hp_resume(void *ud) { (void)ud; kl_http_request_resume_body(g_hp_req); }
+static void (*g_sb_arm_fn)(KlHttpRequest *req);   /* run once, at the first pause */
 
 static int hp_on_data(KlHttpBodyReader *self, const char *data, size_t len) {
     PauseReader *r = (PauseReader *)self;
@@ -362,6 +363,7 @@ static int hp_on_data(KlHttpBodyReader *self, const char *data, size_t len) {
         g_hp_req = r->req;
         T_STORE(g_calls_at_pause, 1);
         kl_http_request_pause_body(r->req);
+        if (g_sb_arm_fn) g_sb_arm_fn(r->req);
         int ms = T_LOAD(g_hp_resume_ms);
         if (ms > 0) kl_timer_add(kl_http_request_conn(r->req)->stream.ctx, (uint64_t)ms, hp_resume, NULL);
     }
@@ -687,5 +689,65 @@ UTEST(read_flow_control, fin_then_reset_while_paused_reads_nothing) {
     }
 #endif
 }
+
+/* A same-batch stale READ after a FIN (epoll and Linux poll, where the batch order below is what the
+ * loop reports). A paused body sees its FIN (no interest registered). A timer signals a watcher's
+ * wakeup, then resumes the body (READ registered; the body's data and EOF are readable), so the next
+ * wait reports the watcher and then the connection. The watcher pauses the body again (no interest
+ * again) before the connection's READ, genuine data, is dispatched: that READ must not be taken for a
+ * reset (the quiet condition is snapshotted at the wait, when the body was not paused). Elsewhere the
+ * order differs or the hang-up is not watched, and the case is not run. */
+#if defined(__linux__)
+#include <keel/wakeup.h>
+static KlWakeup g_sb_wk;
+static int g_sb_watcher_fired, g_sb_order_ok, g_sb_fin_seen;
+static void sb_watch(KlSocketHandle fd, KlEventMask ready, void *ud) {
+    (void)fd; (void)ready; (void)ud;
+    kl_wakeup_drain(&g_sb_wk);
+    kl_test_atomic_add(&g_sb_watcher_fired, 1);
+    if (kl_test_atomic_add(&g_hp_destroyed, 0)) return;   /* the request is gone: touch nothing */
+    KlHttpConn *c = kl_http_request_conn(g_hp_req);
+    kl_watcher_del(c->stream.ctx, g_sb_wk.rd);
+    /* The connection was resumed (READ registered) and is about to be dispatched in this batch. */
+    T_STORE(g_sb_order_ok, c->state == KL_HTTP_CONN_READING_BODY && !c->stream.read_paused);
+    if (T_LOAD(g_sb_order_ok)) kl_http_request_pause_body(g_hp_req);
+}
+static void sb_timer(void *ud) {
+    (void)ud;
+    if (kl_test_atomic_add(&g_hp_destroyed, 0)) return;
+    T_STORE(g_sb_fin_seen, kl_http_request_conn(g_hp_req)->body_peer_fin);
+    kl_wakeup_signal(&g_sb_wk);
+    kl_http_request_resume_body(g_hp_req);
+}
+static void sb_arm(KlHttpRequest *req) {
+    KlEventCtx *ctx = kl_http_request_conn(req)->stream.ctx;
+    (void)kl_watcher_add(ctx, g_sb_wk.rd, KL_EVENT_READ, sb_watch, NULL);
+    kl_timer_add(ctx, 600, sb_timer, NULL);
+}
+UTEST(read_flow_control, same_batch_repause_after_fin_is_not_a_reset) {
+    g_sb_watcher_fired = g_sb_order_ok = g_sb_fin_seen = 0;
+    ASSERT_EQ(0, kl_wakeup_open(&g_sb_wk));
+    g_sb_arm_fn = sb_arm;
+    int fd = hp_start(5000, 0);
+    g_sb_arm_fn = NULL;
+    ASSERT_TRUE(fd >= 0);
+    static char half[RFC_HALF];
+    memset(half, 'B', sizeof(half));
+    ASSERT_EQ((long)RFC_HALF, kl_test_sockwrite(fd, half, RFC_HALF));
+    shutdown(fd, 1);
+    rfc_nap(1100);   /* the FIN is noted; at 600 ms the timer resumes, the watcher re-pauses */
+    int errs = kl_test_atomic_add(&g_hp_errors, 0);
+    printf("  [same-batch re-pause] watch=%d fin_seen=%d watcher=%d order_ok=%d on_error %d\n",
+           g_hp_watch, T_LOAD(g_sb_fin_seen), kl_test_atomic_add(&g_sb_watcher_fired, 0),
+           T_LOAD(g_sb_order_ok), errs);
+    kl_test_closesock(fd);
+    hp_stop();
+    kl_wakeup_close(&g_sb_wk);
+    if (!g_hp_watch) return;
+    EXPECT_EQ(1, T_LOAD(g_sb_fin_seen));
+    EXPECT_EQ(1, T_LOAD(g_sb_order_ok));   /* the case was exercised: watcher first, then the READ */
+    EXPECT_EQ(0, errs);                    /* the genuine READ was not taken for a reset */
+}
+#endif
 
 UTEST_MAIN();
