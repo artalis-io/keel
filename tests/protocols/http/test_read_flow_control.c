@@ -44,6 +44,7 @@ typedef struct {
     KlAllocator *alloc;
     KlHttpRequest   *req;
     int          paused;
+    char         first[16];   /* the first body bytes, read back from on_error */
 } PauseReader;
 
 static void rfc_resume(void *ud) {
@@ -353,11 +354,11 @@ static const KlEventProvider hp_provider = { &hp_ops, "builtin-counting" };
 static void hp_resume(void *ud) { (void)ud; kl_http_request_resume_body(g_hp_req); }
 
 static int hp_on_data(KlHttpBodyReader *self, const char *data, size_t len) {
-    (void)data;
     PauseReader *r = (PauseReader *)self;
     kl_test_atomic_add(&g_total, (int)len);
     if (!r->paused) {
         r->paused = 1;
+        memcpy(r->first, data, len < sizeof r->first ? len : sizeof r->first);
         g_hp_req = r->req;
         T_STORE(g_calls_at_pause, 1);
         kl_http_request_pause_body(r->req);
@@ -366,8 +367,30 @@ static int hp_on_data(KlHttpBodyReader *self, const char *data, size_t len) {
     }
     return 0;
 }
+/* What on_error observed (the contract probe): the committed state, each refusal, and that the
+ * request and the reader's data were still readable. */
+static int g_hp_probe, g_hp_seen_closed, g_hp_suspend_refused, g_hp_await_refused,
+           g_hp_send_refused, g_hp_rawsend_refused, g_hp_req_readable, g_hp_reader_readable;
 static void hp_on_error(KlHttpBodyReader *self) {
-    (void)self;
+    PauseReader *r = (PauseReader *)self;
+    if (g_hp_probe) {
+        KlHttpConn *c = kl_http_request_conn(r->req);
+        T_STORE(g_hp_seen_closed, c->state == KL_HTTP_CONN_CLOSED);
+        static KlAsyncOp op;
+        KlAsyncToken tok;
+        memset(&op, 0, sizeof op);
+        T_STORE(g_hp_suspend_refused, kl_async_suspend(&g_srv, c, &op, &tok) < 0);
+        T_STORE(g_hp_await_refused,
+                kl_http_request_await_body(r->req) == -1 && c->state == KL_HTTP_CONN_CLOSED);
+        T_STORE(g_hp_send_refused,
+                kl_http_request_send_response(r->req) == -1 && c->state == KL_HTTP_CONN_CLOSED);
+        KlHttpResponse *res = kl_http_conn_response(c);
+        kl_http_response_status(res, 200);
+        T_STORE(g_hp_rawsend_refused, kl_http_response_send(res) == -1);
+        const char *host = kl_http_request_header(r->req, "Host");
+        T_STORE(g_hp_req_readable, host && strcmp(host, "x") == 0);
+        T_STORE(g_hp_reader_readable, memcmp(r->first, "AAAAAAAAAAAAAAAA", 16) == 0);
+    }
     g_hp_error_ms = kl_monotonic_ms();
     kl_test_atomic_add(&g_hp_errors, 1);
 }
@@ -494,6 +517,34 @@ UTEST(read_flow_control, reset_behind_unread_body_while_paused_ends_the_body) {
         ASSERT_TRUE(prompt);
         ASSERT_EQ(0, read_after);
     }
+}
+
+/* on_error from a paused body's reset is a notification after the close is committed: inside it
+ * the connection is already CLOSED, kl_async_suspend / kl_http_request_await_body /
+ * kl_http_request_send_response return -1 and change nothing, kl_http_response_send returns -1, and the request and the reader's data are still
+ * readable (ASan: no use after free). */
+UTEST(read_flow_control, reset_while_paused_on_error_sees_a_committed_close) {
+    g_hp_probe = 1;
+    g_hp_seen_closed = g_hp_suspend_refused = g_hp_await_refused = g_hp_send_refused = 0;
+    g_hp_rawsend_refused = 0;
+    g_hp_req_readable = g_hp_reader_readable = 0;
+    int fd = hp_start(3000, 0);
+    ASSERT_TRUE(fd >= 0);
+    hp_reset(fd);
+    int d = hp_wait_destroyed(4500);
+    g_hp_probe = 0;
+    hp_stop();
+    ASSERT_EQ(1, d);
+    if (!g_hp_watch) return;   /* no watch: the deadline ends it, without on_error */
+    ASSERT_EQ(1, kl_test_atomic_add(&g_hp_errors, 0));
+    EXPECT_EQ(1, T_LOAD(g_hp_seen_closed));
+    EXPECT_EQ(1, T_LOAD(g_hp_suspend_refused));
+    EXPECT_EQ(1, T_LOAD(g_hp_await_refused));
+    EXPECT_EQ(1, T_LOAD(g_hp_send_refused));
+    EXPECT_EQ(1, T_LOAD(g_hp_rawsend_refused));   /* the response is unbound from the wire */
+    EXPECT_EQ(1, T_LOAD(g_hp_req_readable));
+    EXPECT_EQ(1, T_LOAD(g_hp_reader_readable));
+    EXPECT_EQ(1, kl_test_atomic_add(&g_hp_destroyed, 0));   /* released once */
 }
 
 /* A FIN while paused (the whole body sent, then the client's half-close): the body is not ended

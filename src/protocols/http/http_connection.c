@@ -1749,13 +1749,11 @@ KlHttpConnState kl_http_conn_body_hangup(KlHttpConn *c, KlEventMask ready) {
         c->body_peer_fin = 1;          /* a FIN: the body goes on (the caller re-registers) */
         return c->state;
     }
-    if (c->req.body_reader) {
-        c->dispatch_depth++;            /* on_error may end an async op: closed below */
-        c->req.body_reader->on_error(c->req.body_reader);
-        c->dispatch_depth--;
-    }
+    /* A reset: the outcome is committed first, then the body is cut (its one on_error, a
+     * notification; the response unbound from the wire). The caller releases afterwards. */
     c->state = KL_HTTP_CONN_CLOSED;
-    return c->state;
+    kl_http_conn_body_cut(c);
+    return KL_HTTP_CONN_CLOSED;
 }
 
 KlEventMask kl_http_conn_drain_interest(const KlHttpConn *c, int can_hangup) {

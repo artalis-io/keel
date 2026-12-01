@@ -354,7 +354,10 @@ KlHttpConnState kl_http_conn_resume_body(KlHttpConn *c);
 KlEventMask kl_http_conn_body_interest(const KlHttpConn *c, int can_hangup);
 
 /* Readiness, READING_BODY: the hang-up watch of a paused body reported. Reads nothing. A reset or
- * another transport failure (KL_EVENT_ERROR) ends the body: on_error, then CLOSED. A FIN alone does
+ * another transport failure (KL_EVENT_ERROR) ends the body: the connection is committed to CLOSED
+ * first, then the body is cut (kl_http_conn_body_cut: its one on_error, a notification; nothing it
+ * calls changes the committed state, and the response cannot reach the wire); the caller releases
+ * the connection afterwards. A FIN alone does
  * not: the client may have sent its whole body and half-closed, so the body stays paused with no
  * further watch (body_peer_fin), and once resumed reads the rest and the EOF as an unpaused body
  * would. */
