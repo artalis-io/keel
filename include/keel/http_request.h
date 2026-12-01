@@ -142,7 +142,10 @@ static inline KlHttpConn *kl_http_request_conn(const KlHttpRequest *req) {
  *  - A conn that stays paused is NOT exempt from the idle-read timeout: an indefinitely paused
  *    consumer is eventually timed out (slowloris/backpressure defense).
  *  - Pausing before/outside KL_HTTP_CONN_READING_BODY is a no-op-safe state set; resume only re-arms
- *    when a pause is in effect.
+ *    when a pause is in effect, and only while the body is being read.
+ *  - While a suspension of the connection is pending (kl_async_suspend), both only record the flag:
+ *    no READ interest changes and no receive is posted (the connection carries only its hang-up
+ *    watch). kl_async_complete applies the flag when on_resume awaits the body.
  *  - A request pointer kept past its request (see kl_http_request_conn for when it stops being
  *    valid) is refused once its connection is released or has moved on to reading its next request.
  */
@@ -168,6 +171,10 @@ void kl_http_request_resume_body(const KlHttpRequest *req);
  * connection was released, has moved on to its next request's head, is draining after its final
  * answer, was upgraded, or is closing. See kl_http_request_conn for when a request pointer stops
  * being valid; a pointer kept until its slot handles a later request acts on that request.
+ *
+ * Also refused while a suspension of the connection is pending (kl_async_suspend, until its
+ * on_resume or on_cancel is entered): the pending op owns the request's lifecycle. Await the body
+ * from on_resume instead (kl_async_complete makes that legal), or before suspending.
  */
 void kl_http_request_await_body(const KlHttpRequest *req);
 
@@ -189,8 +196,10 @@ void kl_http_request_await_body(const KlHttpRequest *req);
  *
  * Refused (no effect) under the same conditions as kl_http_request_await_body: a request whose
  * connection was released, has moved on to its next request's head, is draining after its final
- * answer, was upgraded, or is closing. See kl_http_request_conn for when a request pointer stops
- * being valid.
+ * answer, was upgraded, or is closing, and while a suspension of its connection is pending. A
+ * response built while an op is pending is sent by its completion: kl_async_complete sends what
+ * on_resume leaves, and on_resume may also call this. See kl_http_request_conn for when a request
+ * pointer stops being valid.
  */
 void kl_http_request_send_response(const KlHttpRequest *req);
 

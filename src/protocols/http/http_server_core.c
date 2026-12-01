@@ -1093,8 +1093,9 @@ int kl_http_server_use_post(KlHttpServer *s, const char *method, const char *pat
  * Interest changes apply only while the body is being read. In every other state only the flag
  * changes: a suspended fd carries only the hang-up watch (async.c; kl_async_complete re-arms with
  * the flag on resume), a sending connection carries the WRITE interest its answer needs, and the
- * transition into READING_BODY applies a pause set before it. The completion re-post gates on the
- * same state itself. */
+ * transition into READING_BODY applies a pause set before it. A pending suspension keeps its
+ * connection SUSPENDED (the request API's state writers refuse it), so neither call does any I/O
+ * while one is pending, on either axis. */
 void kl_http_request_pause_body(const KlHttpRequest *req) {
     KlHttpConn *c = req ? kl_http_request_conn(req) : NULL;
     if (!c || c->stream.read_paused) return;                 /* idempotent */
@@ -1110,9 +1111,10 @@ void kl_http_request_resume_body(const KlHttpRequest *req) {
     KlHttpConn *c = req ? kl_http_request_conn(req) : NULL;
     if (!c || !c->stream.read_paused) return;                /* idempotent */
     c->stream.read_paused = 0;
+    if (c->state != KL_HTTP_CONN_READING_BODY) return;       /* applied when the body is read */
     if (kl_event_caps(&c->stream.ctx->loop) & KL_EVENT_CAP_COMPLETION)
         kl_http_comp_post_read(c);                    /* completion: re-post the body recv */
-    else if (c->state == KL_HTTP_CONN_READING_BODY)   /* elsewhere: applied when the body is read */
+    else
         (void)kl_event_mod(&c->stream.ctx->loop, c->stream.fd, KL_EVENT_READ, &c->stream);   /* readiness: re-arm READ */
 }
 
@@ -1154,8 +1156,13 @@ void kl_http_conn_request_write(KlHttpConn *c) {
  * still handling a request. A released request names no connection (kl_http_conn_release clears it,
  * and a kept-alive connection clears its request before reading the next head). Otherwise only the
  * states a request is handled in: its handler or a resume (PROCESSING), its body (READING_BODY), its
- * answer (SENDING, which a complete nested in a resume leaves before the resume asks for the body),
- * a suspension (SUSPENDED, resolved by its op). Every other state either precedes or follows request
+ * answer (SENDING, which a complete nested in a resume leaves before the resume asks for the body).
+ * A pending suspension (SUSPENDED) is refused: the op owns the lifecycle until its terminal callback,
+ * and kl_async_complete sets PROCESSING before on_resume, so the resume may await or send. Written
+ * while the op is pending, READING_BODY or SENDING put a parked connection under the idle sweep (which
+ * ended the suspension early), sent or replaced an answer behind the op, or read the body while
+ * pending and answered it, after which the op was cancelled instead of resumed. SUSPENDED with no op
+ * is a cancel's on_cancel, about to close. Every other state either precedes or follows request
  * handling: CLOSED, draining after its final answer (DRAINING), upgraded (WEBSOCKET, HTTP2), or
  * waiting for a head (the rest). A state written there would move a slot out of CLOSED, and the sweep
  * would release it a second time. A released slot is already refused by its cleared pointer; CLOSED
@@ -1171,8 +1178,8 @@ static KlHttpConn *request_handling_conn(const KlHttpRequest *req) {
     case KL_HTTP_CONN_PROCESSING:
     case KL_HTTP_CONN_READING_BODY:
     case KL_HTTP_CONN_SENDING:
-    case KL_HTTP_CONN_SUSPENDED:
         return c;
+    case KL_HTTP_CONN_SUSPENDED:
     case KL_HTTP_CONN_PROXY_HEADER:
     case KL_HTTP_CONN_TLS_HANDSHAKE:
     case KL_HTTP_CONN_READING:

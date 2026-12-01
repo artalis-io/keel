@@ -3043,4 +3043,192 @@ UTEST(async, a_stale_call_while_closing_after_output_is_refused) {
     EXPECT_EQ(active, 0);
 }
 
+/* ── A pending suspension excludes an independent request-lifecycle advance ──────────────────────
+ * While a suspension is pending, the request API's state writers are refused and a resume of the
+ * body read performs no I/O; kl_async_complete sets PROCESSING before on_resume, so the resume may
+ * still ask for the body or send. A timer that called kl_http_request_await_body or
+ * kl_http_request_send_response while the op was pending moved SUSPENDED to READING_BODY or SENDING
+ * with the op still pending: the idle sweep ended the suspension early (readiness answered 408,
+ * completion released it with no answer), an early send was lost (readiness) or replaced
+ * (completion), and an await followed by a resume read the body while pending and answered it from
+ * on_complete, after which the op was cancelled and on_resume never ran. */
+static KlHttpServer sg_srv;
+static KlPlatThread sg_tid;
+enum { SG_AWAIT, SG_SEND, SG_AWAIT_RESUME, SG_SEND_FROM_RESUME };
+static int sg_mode;
+static KlHttpRequest *sg_req;
+static KlAsyncOp sg_op;
+static KlAsyncToken sg_tok;
+static int sg_susp_rc, sg_susp_before, sg_susp_after, sg_state_after, sg_cancels, sg_resumes,
+           sg_complete_rc, sg_data_calls, sg_data_at_complete, sg_state_at_complete,
+           sg_resume_state, sg_t1_fired;
+static char sg_body[128];
+static size_t sg_len;
+
+static int sg_on_data(KlHttpBodyReader *self, const char *d, size_t n) {
+    (void)self;
+    sg_data_calls++;
+    if (n > sizeof sg_body - sg_len) return -1;
+    memcpy(sg_body + sg_len, d, n);
+    sg_len += n;
+    return 0;
+}
+static void sg_on_complete(KlHttpBodyReader *self) {
+    (void)self;
+    char out[sizeof sg_body + 2];
+    out[0] = '[';
+    memcpy(out + 1, sg_body, sg_len);
+    out[sg_len + 1] = ']';
+    KlHttpConn *c = kl_http_request_conn(sg_req);
+    if (!c) return;
+    KlHttpResponse *res = kl_http_conn_response(c);
+    kl_http_response_status(res, 200);
+    (void)kl_http_response_body_copy(res, out, sg_len + 2);
+    kl_http_request_send_response(sg_req);
+}
+static KlHttpBodyReader *sg_factory(KlAllocator *alloc, const KlHttpRequest *req, void *ud) {
+    (void)req; (void)ud;
+    OdReader *r = kl_malloc(alloc, sizeof *r);
+    if (!r) return NULL;
+    memset(r, 0, sizeof *r);
+    r->base.on_data = sg_on_data;
+    r->base.on_complete = sg_on_complete;
+    r->base.on_error = aw_noop;
+    r->base.destroy = aw_destroy;
+    r->alloc = alloc;
+    return &r->base;
+}
+static void sg_resume(KlAsyncOp *op, void *ud) {
+    (void)op; (void)ud;
+    sg_resumes++;
+    KlHttpConn *c = kl_http_request_conn(sg_req);
+    sg_resume_state = c ? (int)c->state : -1;
+    if (!c) return;
+    if (sg_mode == SG_SEND) return;                       /* the response the timer built goes out */
+    if (sg_mode == SG_SEND_FROM_RESUME) {
+        kl_http_response_json(kl_http_conn_response(c), 200, "{\"resumed\":1}", 13);
+        kl_http_request_send_response(sg_req);
+        return;
+    }
+    kl_http_request_await_body(sg_req);                   /* the resume reads the body */
+}
+static void sg_cancel(KlAsyncOp *op, void *ud) { (void)op; (void)ud; sg_cancels++; }
+static void sg_complete_timer(void *ud) {
+    (void)ud;
+    KlHttpConn *c = kl_async_conn(&sg_srv, sg_tok);
+    sg_state_at_complete = c ? (int)c->state : -1;
+    sg_data_at_complete = sg_data_calls;
+    sg_complete_rc = kl_async_complete(&sg_srv, sg_tok);
+}
+static void sg_pending_timer(void *ud) {                 /* same-request calls while suspended */
+    (void)ud;
+    KlHttpConn *c = kl_http_request_conn(sg_req);
+    if (!c) return;
+    sg_t1_fired = 1;
+    sg_susp_before = kl_async_suspended(&sg_srv, c);
+    if (sg_mode == SG_SEND) {
+        kl_http_response_json(kl_http_conn_response(c), 200, "{\"early\":1}", 11);
+        kl_http_request_send_response(sg_req);
+    } else if (sg_mode == SG_AWAIT) {
+        kl_http_request_await_body(sg_req);
+    } else if (sg_mode == SG_AWAIT_RESUME) {
+        kl_http_request_await_body(sg_req);
+        kl_http_request_resume_body(sg_req);
+    }
+    sg_state_after = (int)c->state;
+    sg_susp_after = kl_async_suspended(&sg_srv, c);
+}
+static void sg_handle(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)res; (void)ud;
+    sg_req = req;
+    sg_len = 0;
+    memset(&sg_op, 0, sizeof sg_op);
+    sg_op.on_resume = sg_resume;
+    sg_op.on_cancel = sg_cancel;
+    if (sg_mode == SG_AWAIT_RESUME) kl_http_request_pause_body(req);
+    sg_susp_rc = kl_async_suspend(&sg_srv, kl_http_request_conn(req), &sg_op, &sg_tok);
+    if (sg_susp_rc != 0) return;
+    (void)kl_timer_add(kl_http_server_event_ctx(&sg_srv), 50, sg_pending_timer, NULL);
+    (void)kl_timer_add(kl_http_server_event_ctx(&sg_srv), 800, sg_complete_timer, NULL);
+}
+static void sg_hello(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)req; (void)ud;
+    kl_http_response_json(res, 200, "{\"hi\":1}", 8);
+}
+static void sg_thread(void *a) { (void)a; kl_http_server_run(&sg_srv); }
+
+static void sg_case(int *utest_result, int mode, const char *want) {
+    sg_mode = mode;
+    sg_susp_rc = sg_susp_before = sg_susp_after = sg_state_after = -9;
+    sg_cancels = sg_resumes = sg_data_calls = sg_t1_fired = 0;
+    sg_complete_rc = sg_state_at_complete = sg_data_at_complete = sg_resume_state = -9;
+    /* An idle timeout well inside the suspension: a suspended connection is exempt from it. */
+    KlHttpServerConfig cfg = { .port = 0, .max_connections = 4, .read_timeout_ms = 300 };
+    ASSERT_EQ(0, kl_http_server_init(&sg_srv, &cfg));
+    kl_http_server_route_streaming_async(&sg_srv, "POST", "/sg", sg_handle, NULL, sg_factory);
+    kl_http_server_route(&sg_srv, "GET", "/hello", sg_hello, NULL, NULL);
+    kl_plat_thread_create(&sg_tid, sg_thread, NULL);
+    for (int i = 0; i < 200 && kl_http_server_bound_port(&sg_srv) == 0; i++) kl_test_sleep_ms(10);
+    int port = kl_http_server_bound_port(&sg_srv);
+    int fd = connect_to(port);
+    /* The paused case sends no body with the head; the others send its first bytes with it. */
+    const char *head = mode == SG_AWAIT_RESUME
+        ? "POST /sg HTTP/1.1\r\nHost: x\r\nContent-Length: 11\r\n\r\n"
+        : "POST /sg HTTP/1.1\r\nHost: x\r\nContent-Length: 11\r\n\r\nhello";
+    const char *rest = mode == SG_AWAIT_RESUME ? "hello world" : " world";
+    char buf[2048];
+    buf[0] = '\0';
+    if (fd >= 0) {
+        (void)kl_test_sockwrite(fd, head, strlen(head));
+        kl_test_sleep_ms(150);                          /* the timer runs inside this gap */
+        (void)kl_test_sockwrite(fd, rest, strlen(rest));
+        int closed = 0;
+        (void)read_for(fd, buf, sizeof buf, 1500, &closed);
+        kl_test_closesock(fd);
+    }
+    int served = 0;
+    int h = connect_to(port);
+    if (h >= 0) {
+        const char *rq = "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        (void)kl_test_sockwrite(h, rq, strlen(rq));
+        char b[512];
+        int cl = 0;
+        (void)read_for(h, b, sizeof b, 1000, &cl);
+        served = strstr(b, "{\"hi\":1}") != NULL;
+        kl_test_closesock(h);
+    }
+    kl_http_server_stop(&sg_srv);
+    kl_plat_thread_join(&sg_tid);
+    kl_http_server_free(&sg_srv);
+    ASSERT_TRUE(fd >= 0);
+    ASSERT_EQ(sg_susp_rc, 0);
+    ASSERT_EQ(sg_t1_fired, 1);
+    EXPECT_EQ(sg_susp_before, 1);
+    EXPECT_EQ(sg_state_after, (int)KL_HTTP_CONN_SUSPENDED);  /* was: READING_BODY / SENDING */
+    EXPECT_EQ(sg_susp_after, 1);                              /* still pending */
+    EXPECT_EQ(sg_state_at_complete, (int)KL_HTTP_CONN_SUSPENDED); /* was: ended early by the sweep */
+    EXPECT_EQ(sg_data_at_complete, 0);                        /* was: the body read while pending */
+    EXPECT_EQ(sg_complete_rc, 0);
+    EXPECT_EQ(sg_resumes, 1);                                 /* was: never, or cancelled */
+    EXPECT_EQ(sg_cancels, 0);                                 /* exactly one terminal */
+    EXPECT_EQ(sg_resume_state, (int)KL_HTTP_CONN_PROCESSING);
+    EXPECT_EQ(count_of(buf, "HTTP/1.1 "), 1);                 /* one answer */
+    EXPECT_TRUE(strstr(buf, "HTTP/1.1 200") != NULL);         /* was (readiness): 408 */
+    EXPECT_TRUE(strstr(buf, want) != NULL);                   /* the resume's answer */
+    EXPECT_EQ(served, 1);
+}
+
+UTEST(async, await_body_while_suspended_is_refused) {
+    sg_case(utest_result, SG_AWAIT, "[hello world]");
+}
+UTEST(async, send_response_while_suspended_is_refused) {
+    sg_case(utest_result, SG_SEND, "{\"early\":1}");
+}
+UTEST(async, await_and_resume_body_while_suspended_do_no_io) {
+    sg_case(utest_result, SG_AWAIT_RESUME, "[hello world]");
+}
+UTEST(async, send_response_from_on_resume_still_sends) {
+    sg_case(utest_result, SG_SEND_FROM_RESUME, "{\"resumed\":1}");
+}
+
 UTEST_MAIN();

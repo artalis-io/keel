@@ -247,11 +247,29 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   SENDING instead: the sweep cancelled its invalid descriptor on every tick and a graceful drain
   counted it as active until `drain_timeout_ms`. A released request now names no connection
   (`kl_http_request_conn` returns NULL, so the request API refuses it and the peer accessors fail),
-  and both state writers act only while the connection is handling a request (its handler, body,
-  answer or suspension), not while it is closing, draining after its final answer, upgraded, or
+  and both state writers act only while the connection is handling a request (its handler, body
+  or answer), not while it is suspended (see the next entry), closing, draining after its final answer, upgraded, or
   waiting for a head. `include/keel/http_request.h` now states when a request pointer stops being
   valid. A pointer kept until its slot serves a later request still names that request, which Keel
   cannot detect: do not keep a request pointer past its request.
+
+- **A pending async suspension can no longer be ended, answered or bypassed behind its op.** While a
+  suspension was pending, `kl_http_request_await_body` and `kl_http_request_send_response` (from a
+  timer or a watcher, say) moved the suspended connection to reading the body or sending, with the
+  op still pending, breaking `async.h`'s guarantees on every backend:
+  - `await_body`: the idle sweep ended the suspension early (readiness answered 408, completion
+    released the connection with no answer);
+  - `send_response`: the response was lost (readiness) or silently replaced (completion);
+  - `await_body` then `resume_body`: the body was read while pending and answered from the body
+    reader, and the op was then cancelled, so `on_resume` never ran. On readiness the resume also
+    replaced the connection's hang-up watch with READ interest.
+
+  The pending op now owns the request's lifecycle: both state writers refuse a suspended connection
+  (no effect), and `kl_http_request_pause_body` / `resume_body` only record their flag there, with no
+  I/O. `kl_async_complete` restores the handler state before `on_resume`, so awaiting the body or
+  sending from `on_resume` (and building a response from a `done_fn` before completing) work as
+  before. Code that called either writer while its own op was pending must move the call into
+  `on_resume`. `async.h` and `http_request.h` document the restriction.
 
 - **A slow reader now gets the whole tail of a finished HTTP/2 session on a completion loop.** On
   io_uring, IOCP and pollcomp a session can be done while up to about 1 MiB of its last output

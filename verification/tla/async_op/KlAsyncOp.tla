@@ -6,7 +6,7 @@
 \* Models:
 \*   src/protocols/http/async.c: kl_async_suspend async_retire async_pending_on async_lookup kl_async_complete kl_async_cancel async_cancel_conn async_cancel_close kl_async_cancel_detached kl_async_cancel_all kl_async_sweep_deadlines async_on_hangup kl_async_hup_sweep_run kl_async_hup_on_report kl_async_hup_on_probe kl_async_hup_observation
 \*   include/keel/async.h: KlAsyncToken KlAsyncOp _gen kl_async_suspend kl_async_complete kl_async_cancel kl_async_conn
-\*   src/protocols/http/http_server_core.c: kl_http_server_conn_release kl_http_server_free kl_async_cancel_all
+\*   src/protocols/http/http_server_core.c: kl_http_server_conn_release kl_http_server_free kl_async_cancel_all request_handling_conn kl_http_request_await_body kl_http_request_send_response kl_http_request_resume_body
 \*   src/protocols/http/http_connection.c: kl_http_conn_release comp_gen pool_slot
 \*   src/protocols/http/http_conn_internal.h: async_op async_gen pool_slot
 \* End of models.
@@ -16,7 +16,9 @@
 \* kl_async_sweep_deadlines firing on_deadline and its post-callback check; HupFire =
 \* async_on_hangup / kl_async_hup_sweep_run; ConnDeath = kl_http_server_conn_release of a suspended
 \* connection (kl_async_cancel_detached); ServerFree = kl_http_server_free (kl_async_cancel_all, then
-\* the pool); FreeOp = the caller releasing the op storage; Accept = kl_http_conn_acquire.
+\* the pool); FreeOp = the caller releasing the op storage; Accept = kl_http_conn_acquire;
+\* ForeignAdvance = kl_http_request_await_body / kl_http_request_send_response on a suspended
+\* connection from a frame that is not the op's (a timer, a watcher), past request_handling_conn.
 \*
 \* Synchronization: everything runs on the single loop thread; each action is one loop-thread
 \* callback, so actions are atomic. Worker threads only enqueue a done token; its done_fn is the
@@ -43,6 +45,7 @@ CONSTANTS Slots, MaxSusp, MaxGen, MaxRearm,
           SweepCancels,      \* the sweep cancels a suspension its on_deadline left unresolved
           SweepByIdentity,   \* ... judging "unresolved" by the suspension's generation, not the slot
           ReleaseCancelsOp,  \* conn_release cancels the suspended connection's op
+          WritersRefuseSuspended, \* the request API's state writers refuse a suspended connection
           \* Environment.
           WorkMayBeLost,     \* a worker may never post its done (for progress)
           DeadlineAlways     \* every suspension arms a deadline (for progress)
@@ -252,6 +255,20 @@ ConnDeath(i) ==
   /\ UNCHANGED <<opConn, opMem, cur, sSlot, sGen, resumed, deadlined, sent, swc, rearm, work, extra,
                  dl, hup, watched, freed>>
 
+(* A request-API state writer (kl_http_request_await_body / kl_http_request_send_response) called on
+ * a suspended connection from outside the op's terminal callback. Shipped: request_handling_conn
+ * refuses SUSPENDED, so the call changes nothing (no step), and kl_http_request_resume_body acts
+ * only in READING_BODY, so it does no I/O there either. Without the refusal the connection leaves
+ * SUSPENDED (reading the body, or sending) with its op still pending; "active" abstracts both. A
+ * writer called from on_resume runs after kl_async_complete retired the op and set PROCESSING: that
+ * is the resume's own effect (ResumeEff), not this action. *)
+ForeignAdvance(i) ==
+  /\ ~WritersRefuseSuspended
+  /\ ~freed /\ slot[i] = "susp"
+  /\ slot' = [slot EXCEPT ![i] = "active"]
+  /\ UNCHANGED <<sgen, slotOp, opTerm, opConn, listCnt, opMem, cur, sSlot, sGen, resumed, cancelled,
+                 deadlined, sent, swc, rearm, work, extra, dead, dl, hup, watched, freed, err>>
+
 ServerFree ==
   /\ ~freed
   /\ freed' = TRUE
@@ -272,7 +289,7 @@ FreeOp ==
                  deadlined, sent, swc, rearm, work, extra, dead, dl, hup, watched, freed, err>>
 
 Next ==
-  \/ \E i \in Slots : Accept(i) \/ Suspend(i) \/ ConnDeath(i)
+  \/ \E i \in Slots : Accept(i) \/ Suspend(i) \/ ConnDeath(i) \/ ForeignAdvance(i)
   \/ \E k \in SuspIds : DoneFn(k) \/ LoseWork(k) \/ ExtraTerminal(k) \/ LoseExtra(k)
   \/ Deadline \/ ClientHangup \/ HupFire \/ ServerFree \/ FreeOp
 
@@ -294,6 +311,9 @@ NoStaleResume            == "stale_resume" \notin err /\ "stale_cancel" \notin e
 NoUseAfterFree           == "use_after_free" \notin err /\ "server_use_after_free" \notin err
 ListSound                == listCnt <= 1
 NoOrphanSuspended        == \A i \in Slots : slot[i] = "susp" => (slotOp[i] /\ opConn = i /\ Pending)
+(* A pending suspension owns its connection's request lifecycle: until its terminal, nothing else
+ * moves the slot out of SUSPENDED (the converse of NoOrphanSuspended). *)
+PendingOwnsLifecycle     == (Pending /\ opConn # NONE) => slot[opConn] = "susp"
 (* The sweep cancels only a suspension whose own deadline fired. *)
 SweepCancelsOnlyItsOwn   == \A k \in SuspIds : swc[k] > 0 => deadlined[k] > 0
 

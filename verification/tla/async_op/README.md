@@ -43,6 +43,7 @@ pre-fix behaviour each:
 | `SweepCancels` | an unresolved deadline cancels its suspension | the sweep only fires `on_deadline` |
 | `SweepByIdentity` | "unresolved" means the same generation is still pending | "the slot is still suspended" |
 | `ReleaseCancelsOp` | a dying suspended connection cancels its op | released without a cancel |
+| `WritersRefuseSuspended` | `request_handling_conn` refuses SUSPENDED: `kl_http_request_await_body` / `kl_http_request_send_response` change nothing while an op is pending (`ForeignAdvance` takes no step), and `kl_http_request_resume_body` acts only in READING_BODY | the writers admit SUSPENDED: a timer's call moves the connection to reading the body or sending with its op pending |
 
 ## Properties
 
@@ -56,6 +57,7 @@ pre-fix behaviour each:
 | `NoUseAfterFree` | invariant | KEEL never reads freed op memory or a freed server |
 | `ListSound` | invariant | the op is linked in the active list at most once |
 | `NoOrphanSuspended` | invariant | a suspended slot is always the pending op's slot |
+| `PendingOwnsLifecycle` | invariant | the converse: while the op is pending its slot stays suspended; nothing but a terminal (or teardown) advances the request |
 | `SweepCancelsOnlyItsOwn` | invariant | the sweep cancels only a suspension whose own deadline fired |
 | `Progress` | temporal | every suspension reaches a terminal (or teardown), under the stated fairness, given every suspension has a deadline (`DeadlineAlways`) and finitely many re-arms (`MaxRearm`) |
 
@@ -70,6 +72,7 @@ pre-fix behaviour each:
 | `MC_Buggy_NoGuard` | `ExactlyOneTerminalAtMost` | no guard: a duplicate terminal acts twice | `async_identity.duplicate_terminals_are_rejected` |
 | `MC_Buggy_FreeInOnCancel` | `NoUseAfterFree` | the earlier op flag is read from freed op memory by a late terminal | `async_identity.tokens_are_rejected_after_teardown`, `async_deadline.on_deadline_*_and_frees_its_op` (ASan) |
 | `MC_Buggy_ReleaseSkipsCancel` | `NoAccessAfterRelease` | a dying connection is released without cancelling its op | (existing completion-loop tests) |
+| `MC_Buggy_ForeignAdvance` | `PendingOwnsLifecycle` | a request-API state writer moves a suspended connection out of SUSPENDED with its op pending (then the idle sweep ends it early, an answer goes out behind the op, or the body is read and answered while pending) | `async.await_body_while_suspended_is_refused`, `async.send_response_while_suspended_is_refused`, `async.await_and_resume_body_while_suspended_do_no_io`; `async.send_response_from_on_resume_still_sends` and `async.suspend_at_dispatch_then_await_body_reads_the_whole_body` keep the resume's own writers working |
 | `MC_Buggy_SweepBySlot` | `SweepCancelsOnlyItsOwn` | the sweep cancels the suspension the resume just started | `async_deadline.a_suspension_started_by_the_resume_is_not_cancelled` |
 | `MC_Buggy_Progress` | temporal `Progress` | an unresolved deadline leaves its suspension pending for good | `async_deadline.a_null_on_deadline_cancels`, `_that_resolves_nothing_cancels` |
 | `MC_Witness_*` | the named `W_*` | reachability: a refused terminal, a refusal while a later suspension of the same op is pending, a sweep cancel, a resuspension from the deadline's resume, op storage freed with work outstanding, a hang-up cancel, a FIN kept, a slot reused | |
@@ -109,6 +112,11 @@ Abstraction:
   plain route's body phase) are steps the model never takes. That is sound: refusal changes nothing.
   The refusals are unit-tested (`async_identity.only_a_connection_handling_a_request_can_be_suspended`,
   `async_identity.a_plain_routes_body_reader_cannot_suspend_and_no_response_is_doubled`).
+
+- The states an advanced connection goes through (reading the body, sending, the idle sweep). The
+  model has one abstraction, "active", and checks only that a pending op's slot never reaches it:
+  what an advanced connection then does to the op (an early end, a lost or replaced answer, a read
+  while pending) is the C tests' subject.
 
 - More than one op struct, so a pending op cannot be checked across two servers. The code refuses
   it through the op's own generation, and `async_identity.a_pending_op_is_refused_for_a_second_suspension`
