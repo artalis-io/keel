@@ -76,6 +76,7 @@ enum { R_PLAIN, R_RESUME_ON_ERROR, R_PAUSE_ON_DATA, R_SUSPEND_ON_ERROR, R_SEND_O
 static KlAsyncOp g_op;
 static KlAsyncToken g_tok;
 static int g_suspend_rc, g_send_rc, g_on_cancel, g_on_resume;
+static int g_send_resp_rc, g_await_rc;   /* kl_http_request_send_response / _await_body from on_error */
 static void op_cancel(KlAsyncOp *op, void *ud) { (void)op; (void)ud; g_on_cancel++; }
 static void op_resume(KlAsyncOp *op, void *ud) { (void)op; (void)ud; g_on_resume++; }
 static int g_mode;
@@ -119,12 +120,12 @@ static void cr_on_error(KlHttpBodyReader *self) {
     } else if (g_mode == R_SEND_ON_ERROR) {
         kl_http_response_json(res, 503, "{}", 2);
         g_send_rc = kl_http_response_send(res);
-        kl_http_request_send_response(g_req);
+        g_send_resp_rc = kl_http_request_send_response(g_req);
     } else if (g_mode == R_AWAIT_ON_ERROR) {
         /* A streaming handler resumed from here that answers, then asks for more body: neither may
          * put the cut connection back to reading (it would read the same end of input again). */
-        kl_http_request_send_response(g_req);
-        kl_http_request_await_body(g_req);
+        g_send_resp_rc = kl_http_request_send_response(g_req);
+        g_await_rc = kl_http_request_await_body(g_req);
         kl_http_request_resume_body(g_req);
     } else if (g_mode == R_STREAM_ON_ERROR) {
         KlHttpResponseWriteFn wfn;
@@ -175,7 +176,7 @@ static void handle_await(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
 static int server_start(void) {
     free(g_r.copy);
     memset(&g_r, 0, sizeof g_r);
-    g_suspend_rc = g_send_rc = 99;
+    g_suspend_rc = g_send_rc = g_send_resp_rc = g_await_rc = 99;
     g_on_cancel = g_on_resume = 0;
     g_handled = 0;
     g_req = NULL;
@@ -334,6 +335,9 @@ static void run_case(int *utest_result, const char *name, const char *head, cons
         EXPECT_EQ(0, g_on_cancel);     /* nothing was suspended, so nothing is cancelled */
         EXPECT_EQ(0, g_on_resume);
     }
+    if (mode == R_SEND_ON_ERROR || mode == R_AWAIT_ON_ERROR)
+        EXPECT_EQ(-1, g_send_resp_rc);   /* refused: the cut connection is committed to its end */
+    if (mode == R_AWAIT_ON_ERROR) EXPECT_EQ(-1, g_await_rc);
     if (mode == R_SEND_ON_ERROR || mode == R_STREAM_ON_ERROR) {
         EXPECT_EQ(-1, g_send_rc);      /* refused on every loop */
         EXPECT_EQ((size_t)0, g_got_len);   /* nothing of it reached the client */
