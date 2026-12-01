@@ -2719,6 +2719,7 @@ static int g_st_then_close;               /* the slot closes once its queued out
 static int g_st_comp_closing;             /* its release waits for posted ops (completion) */
 static int g_st_ops, g_st_recv;           /* its posted ops; its posted receive */
 static long long g_st_age;                /* ms since its last activity */
+static unsigned long long g_st_progress;  /* bytes its sends have moved */
 
 enum { ST_NONE, ST_STALE, ST_CHECK };
 enum { ST_SEND_RESPONSE, ST_AWAIT_BODY, ST_PAUSE_AWAIT_RESUME, ST_BOTH };
@@ -2767,6 +2768,7 @@ static void st_on_loop(KlHttpServer *srv, void *ud) {
         g_st_comp_closing = g_st_conn->comp_closing;
         g_st_ops = (int)g_st_conn->comp_ops;
         g_st_recv = (int)g_st_conn->comp_recv_posted;
+        g_st_progress = (unsigned long long)g_st_conn->stream.send_progress;
         g_st_age = (long long)(kl_monotonic_ms() - g_st_conn->last_active_ms);
     }
     g_st_action = ST_NONE;
@@ -2903,8 +2905,16 @@ static int st_early_on_data(KlHttpBodyReader *self, const char *d, size_t n) {
     return 0;
 }
 static void st_early_noop(KlHttpBodyReader *self) { (void)self; }
+static int g_st_destroyed;                /* atomic: the reader was destroyed, in its slot's release */
+static long long g_st_release_age;        /* ms from the slot's last activity to that release */
+static unsigned long long g_st_release_progress;   /* bytes its sends had moved by then */
 static void st_early_destroy(KlHttpBodyReader *self) {
     StEarly *r = (StEarly *)self;
+    if (g_st_conn) {
+        g_st_release_age = (long long)(kl_monotonic_ms() - g_st_conn->last_active_ms);
+        g_st_release_progress = (unsigned long long)g_st_conn->stream.send_progress;
+    }
+    kl_atomic_store_int(&g_st_destroyed, 1);
     kl_free(r->alloc, r, sizeof *r);
 }
 static KlHttpBodyReader *st_early_factory(KlAllocator *alloc, const KlHttpRequest *req, void *ud) {
@@ -3009,6 +3019,8 @@ UTEST(async, a_stale_call_while_closing_after_output_is_refused) {
                                          st_early_factory);
     g_st_req = NULL; g_st_conn = NULL; g_st_action = ST_NONE;
     g_st_state_after = -1; g_st_slot_state = -1; g_st_then_close = -1;
+    g_st_release_age = -1;
+    kl_atomic_store_int(&g_st_destroyed, 0);
     ASSERT_EQ(kl_test_stats_probe_init(&st_probe, &st_srv), 0);
     st_probe.on_loop = st_on_loop;
     kl_plat_thread_create(&st_tid, st_thread, NULL);
@@ -3018,6 +3030,9 @@ UTEST(async, a_stale_call_while_closing_after_output_is_refused) {
     int state_after = -1, rc1 = -9, rc2 = -9;
     int free_len = -1, cyclic = -1, active = -1, slot_state = -1;
     int closing_free = -1, closing_active = -1, closing_cyclic = -1;
+    int self_released = 0;
+    long long release_age = -1;
+    unsigned long long progress = 0, release_progress = 0;
     int fd = port > 0 ? connect_to(port) : -1;
     if (fd >= 0) {
         const char *rq = "POST /big HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n";
@@ -3033,6 +3048,7 @@ UTEST(async, a_stale_call_while_closing_after_output_is_refused) {
         closing_state = g_st_slot_state;
         closing_then_close = g_st_then_close;
         closing_deferred = g_st_comp_closing;
+        progress = g_st_progress;
         closing_free = g_st_free_len; closing_active = g_st_active; closing_cyclic = g_st_cyclic;
         g_st_writer = ST_BOTH;
         p |= st_probe_do(ST_STALE);
@@ -3044,12 +3060,23 @@ UTEST(async, a_stale_call_while_closing_after_output_is_refused) {
             kl_test_closesock(fd);
             fd = -2;
         }
-        kl_test_sleep_ms(2000);                            /* past the read timeout: released */
+        /* Past the read timeout: released, by the loop itself. No probe until then (a probe's wake
+         * runs the sweep). Output the kernel still takes after the close restarts the idle clock, so
+         * the release is timed from the slot's last activity (checked below), not from here; at
+         * least 2 s are waited, which also leaves time for a second release. */
+        for (int w = 0; w < 12000 && (w < 2000 || !kl_atomic_load_int(&g_st_destroyed)); w += 20)
+            kl_test_sleep_ms(20);
+        kl_test_sleep_ms(200);
+        self_released = kl_atomic_load_int(&g_st_destroyed);
+        if (self_released) {
+            release_age = g_st_release_age;
+            release_progress = g_st_release_progress;
+        }
         p |= st_probe_do(ST_CHECK);
         free_len = g_st_free_len; cyclic = g_st_cyclic; active = g_st_active;
         slot_state = g_st_slot_state;
         if (active != 0 || free_len != 4) {                /* failing: late, or never released? */
-            fprintf(stderr, "closing window: state=%d then_close=%d deferred=%d; at 2 s: active=%d "
+            fprintf(stderr, "closing window: state=%d then_close=%d deferred=%d; waited: active=%d "
                     "free=%d occupied=%d state=%d then_close=%d deferred=%d ops=%d recv=%d age=%lld "
                     "client_open=%d\n", closing_state, closing_then_close, closing_deferred, active,
                     free_len, g_st_occupied, slot_state, g_st_then_close, g_st_comp_closing,
@@ -3079,6 +3106,14 @@ UTEST(async, a_stale_call_while_closing_after_output_is_refused) {
         EXPECT_EQ(rc1, -1);                                /* refused: CLOSED */
         EXPECT_EQ(rc2, -1);
     }
+    EXPECT_EQ(self_released, 1);                           /* with no probe to wake the loop */
+    /* The timeout, one tick, scheduling. With no byte moved since the first look, that look and the
+     * stale call woke the loop, so the next tick falls early and the release is due sooner. */
+    const long long age_max = release_progress == progress ? 1800LL : 2800LL;
+    if (release_age >= age_max)
+        fprintf(stderr, "closing window: released at age %lld (limit %lld), bytes moved %llu then %llu\n",
+                release_age, age_max, progress, release_progress);
+    EXPECT_LT(release_age, age_max);
     EXPECT_EQ(slot_state, (int)KL_HTTP_CONN_CLOSED);
     EXPECT_EQ(cyclic, 0);                                  /* released once */
     EXPECT_EQ(free_len, 4);
