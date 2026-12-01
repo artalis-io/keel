@@ -156,6 +156,11 @@ void kl_http_request_await_body(const KlHttpRequest *req);
  * built on kl_http_conn_response() is ready". Call it (on the event-loop thread, from the handler or its
  * on_data resume) after producing the response, including an error response such as 413.
  *
+ * It must be called from a frame that drives the connection (the handler, a body reader's callback, an
+ * op's on_resume). Called from anywhere else (a timer, a watcher), nothing sends the answer: it may not
+ * go out, and the connection is released by the idle timeout. Answer from there with kl_async_suspend
+ * and kl_async_complete.
+ *
  * This transitions the connection to sending; it does NOT itself flush, unlike kl_http_response_send
  * (which operates on a KlHttpResponse and writes bytes to the fd). The existing write machinery performs
  * the send, handling partial writes / would-block by re-arming WRITE. Outside a streaming-async handler

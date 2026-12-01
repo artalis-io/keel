@@ -5,6 +5,40 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ## [Unreleased]
 
+## [3.6.1]
+
+Patch release. No public API or ABI change: a drop-in replacement for 3.6.0.
+
+### Fixed
+
+- **A streaming route's body reader gets nothing after `on_complete` but its destroy.** When the reader
+  of a `kl_http_server_route_streaming_async` or `_streaming` route completed its body without
+  answering (the application answers later), the connection went on reading, and the reader could get
+  a second `on_complete`, or `on_error` and the client an error answer. Nothing more is read now until
+  the answer: a next request stays where it is and is then served, or, if it came in the read that
+  ended the body, the answer says `Connection: close`. The same holds for a streaming request that
+  declares no body and whose handler awaits one.
+- On a completion loop, body bytes that arrive while a request is suspended are kept for the resume
+  that awaits the body, or for the drain; a request head is parsed only between requests.
+- On a completion loop, a connection that times out with no operation posted releases its slot.
+
+### Changed
+
+- **Waiting for that answer, a connection watches only what its loop reports unasked.** The client's
+  half-close no longer ends such a request: it is answered. A client that vanished is noticed at the
+  answer or at the deadline, and on epoll and poll also by their hang-up report; `kl_async_suspend`
+  watches the hang-up as its policy says, as before. A request never answered nor suspended still ends
+  at its deadline (`read_timeout_ms`, or `body_timeout_ms`) with a 408, on readiness and completion
+  loops alike; a suspended one is bounded only by its op's own deadline and the hang-up policy, and one
+  with no deadline has no bound while its client stays connected. `kl_http_request_send_response` must
+  be called from a frame that drives the connection (the handler, a body reader's callback, an op's
+  `on_resume`); elsewhere the answer may not be sent, and the idle timeout releases the slot. Input
+  still unread when the connection then ends (the 408, or an answer that says `Connection: close`) may
+  make the operating system reset it, and the client may not receive that last answer.
+- On a completion loop, `kl_http_request_resume_body` called from a body callback while the bytes read
+  with the request head are delivered no longer posts a receive itself: the driver posts it after the
+  delivery, as it already did for later reads.
+
 ## [3.6.0]
 
 Minor release that makes Keel's HTTP server usable as a streaming gateway. A streamed response, plain

@@ -247,6 +247,25 @@ chunks. `on_data` returns `0` to continue or `-1` to **abort** (→ 413 / connec
   in effect). Readiness re-arms READ; completion posts a fresh recv (`kl_http_comp_post_read`).
 - *abort*: `on_data` → -1.
 
+- *complete*: once `on_complete` ran, nothing the client sends next belongs to the request. A
+  streaming route that does not answer then leaves its connection waiting in the body phase, and no
+  more input is read (`kl_http_conn_body_read_stopped`): a readiness loop registers no interest, a
+  completion loop posts no receive. A pipelined request stays in the kernel or in the TLS engine and
+  is served after the answer on a kept-alive connection; bytes taken in the read that ended the body
+  end keep-alive ("Pipelined requests are not supported" above). A streaming request that declares
+  no body has nothing to read and waits the same way. The client's end of input is not looked at
+  either: it does not end the request, and the reader gets no `on_error`. The loops differ only in
+  what they report unasked: epoll and poll report a hang-up or an error, which closes the connection;
+  kqueue, Windows `select()` and the completion loops report nothing. The answer comes through
+  `kl_async_suspend` / `kl_async_complete` (`kl_http_request_send_response` works only in a frame that
+  drives the connection: elsewhere the answer may not be sent, and the idle timeout releases the
+  connection). While suspended, the request is bounded only by the op's
+  own deadline and the hang-up policy (`suspended_hangup`), and one with no deadline, whose client
+  stays connected, has no bound at all; while not, by the idle deadline
+  (`read_timeout_ms`, which is always set) and, for a body read past the head's own read,
+  `body_timeout_ms`, answered with a 408. A connection that ends with input unread may be reset by the
+  operating system.
+
 A conn that stays paused is **not** exempt from the idle-read timeout: an indefinitely paused
 consumer is eventually timed out (backpressure/slowloris defense).
 

@@ -399,6 +399,7 @@ int kl_http_server_run(KlHttpServer *s) {
      * acquired again by an accept in the same batch. An event whose connection's generation moved
      * belongs to a connection that no longer exists, so it is dropped instead of acting on the slot. */
     unsigned event_gen[KL_EVENTS_PER_TICK];
+    int event_unasked[KL_EVENTS_PER_TICK];
 
     /* A completion loop (IOCP) is driven by the completion tick, not the readiness
      * wait/dispatch below. Detected once from the backend's advertised event model
@@ -479,8 +480,11 @@ int kl_http_server_run(KlHttpServer *s) {
 
         for (int i = 0; i < n; i++) {
             uintptr_t u = (uintptr_t)events[i].udata;
-            event_gen[i] = (u && !(u & 1))   /* a connection's stream: not the listener, not a watcher */
-                               ? kl_http_conn_from_stream((KlStream *)events[i].udata)->comp_gen : 0;
+            /* a connection's stream: not the listener, not a watcher */
+            const KlHttpConn *ec = (u && !(u & 1))
+                               ? kl_http_conn_from_stream((KlStream *)events[i].udata) : NULL;
+            event_gen[i] = ec ? ec->comp_gen : 0;
+            event_unasked[i] = ec && kl_http_conn_awaits_answer(ec);
         }
 
         /* Dispatch async file I/O completions */
@@ -665,6 +669,16 @@ rearm_listen:
                 goto transition;
             }
 
+            /* The body is complete and its answer pending: nothing is read, what is left is not this
+             * request's. It was registered with no interest, so a report captured then is only the
+             * hang-up or error epoll and poll deliver unasked, and ends the connection (no on_error:
+             * the reader had on_complete). One captured before the body completed, by an earlier
+             * event of this batch, says nothing: wait on. */
+            if (kl_http_conn_awaits_answer(c)) {
+                new_state = event_unasked[i] ? KL_HTTP_CONN_CLOSED : KL_HTTP_CONN_READING_BODY;
+                goto transition;
+            }
+
             /* Sending the streamed answer to a rejected request: the readable side is the rest of
              * its body, read and discarded within the drain's bounds, never parsed. */
             if (c->state == KL_HTTP_CONN_SENDING && c->reject_discard) {
@@ -738,8 +752,10 @@ transition:
             case KL_HTTP_CONN_PROXY_HEADER: {
                 /* Read-side flow control: a paused body consumer keeps READ interest OFF (0)
                  * so the level-triggered loop stops delivering body bytes; kl_http_request_resume_body
-                 * re-arms READ. Only READING_BODY pauses. */
-                KlEventMask rm = (new_state == KL_HTTP_CONN_READING_BODY && c->stream.read_paused)
+                 * re-arms READ. So does a complete body whose answer is pending, until the answer's
+                 * own transition. Only READING_BODY stops. */
+                KlEventMask rm = (new_state == KL_HTTP_CONN_READING_BODY &&
+                                  kl_http_conn_body_read_stopped(c))
                                      ? 0 : KL_EVENT_READ;
                 if (kl_event_mod(&s->ev.loop, c->stream.fd, rm, &c->stream) < 0) {
                     kl_event_del(&s->ev.loop, c->stream.fd);

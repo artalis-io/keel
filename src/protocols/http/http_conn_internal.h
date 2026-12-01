@@ -301,8 +301,32 @@ KlHttpConnState kl_http_conn_dispatch_request(KlHttpConn *c, KlHttpRouter *route
 KlHttpConnState kl_http_conn_run_post_body(KlHttpConn *c, KlHttpRouter *router);
 
 /* Feed `nread` freshly-received request-body bytes (in read_buf[0..nread]) to the chunked decoder /
- * body reader. Returns the next state (KL_HTTP_CONN_READING_BODY = need more). */
+ * body reader. Returns the next state (KL_HTTP_CONN_READING_BODY = need more). The one place input is
+ * consumed as a body's: past the body's end nothing is (keep-alive ends instead), and outside
+ * READING_BODY the bytes wait for the resume that awaits the body, or for the drain (body_kept). */
 KlHttpConnState kl_http_conn_ingest_body(KlHttpConn *c, size_t nread);
+
+/* The current request's body has ended: its framing is complete, or none was declared (a streaming
+ * handler runs, and may await the body, without one). Derived rather than recorded in
+ * request_body_complete, which also ends a drain early. */
+static inline int kl_http_conn_body_complete(const KlHttpConn *c) {
+    return c->request_body_complete || (c->route && c->route->streaming_handler && !c->req.chunked &&
+                                        c->req.content_length == 0);
+}
+
+/* READING_BODY, but no input may be read for the body: it is paused (kl_http_request_pause_body), or
+ * it is complete and the connection only waits for the application's answer. What the client sends
+ * next is then not this request's: it stays where it is (the socket, the TLS engine) until the
+ * answer is out, as it does while a connection is suspended. Readiness registers no interest,
+ * completion posts no receive, and the idle and body deadlines bound the wait on both. */
+static inline int kl_http_conn_body_read_stopped(const KlHttpConn *c) {
+    return c->stream.read_paused || kl_http_conn_body_complete(c);
+}
+
+/* READING_BODY with nothing of the body left to come: waiting for the application's answer. */
+static inline int kl_http_conn_awaits_answer(const KlHttpConn *c) {
+    return c->state == KL_HTTP_CONN_READING_BODY && kl_http_conn_body_complete(c);
+}
 
 /* A suspended connection resumed (kl_async_complete) into READING_BODY: refresh its idle clock and
  * feed the body bytes kept across the suspend (body_kept) to the body core before either axis reads
