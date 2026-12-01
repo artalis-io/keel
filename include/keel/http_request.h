@@ -189,6 +189,10 @@ void kl_http_request_resume_body(const KlHttpRequest *req);
  * on_resume or on_cancel is entered): the pending op owns the request's lifecycle. Await the body
  * from on_resume instead (kl_async_complete makes that legal), or before suspending.
  *
+ * Also refused once the request's body was cut short (the client's end of input or reset, a failed
+ * read; see http_body_reader.h): from the body reader's on_error, or a handler it resumes, the
+ * connection is already committed to its end.
+ *
  * A refusal is recoverable and leaves the connection exactly as it was. If the connection was
  * already awaiting the body (a frame earlier selected it), the reads go on and on_data follows as
  * before; otherwise no on_data follows, and a caller that parked a consumer on the body must not
@@ -218,8 +222,10 @@ int kl_http_request_await_body(const KlHttpRequest *req);
  * Refused (returns -1, nothing changed) under the same conditions as kl_http_request_await_body, except
  * its refusal on a route that is not a streaming route, which applies to kl_http_request_await_body
  * only: a request whose connection was released, has moved on to its next request's head, is
- * draining after its final answer, was upgraded, or is closing, and while a suspension of its
- * connection is pending. A
+ * draining after its final answer, was upgraded, or is closing, while a suspension of its
+ * connection is pending, and once the request's body was cut short (from the body reader's
+ * on_error: the connection is committed to its end, even where an answer whose head is already out
+ * is still being sent). A
  * response built while an op is pending is sent by its completion: kl_async_complete sends what
  * on_resume leaves, and on_resume may also call this. See kl_http_request_conn for when a request
  * pointer stops being valid.

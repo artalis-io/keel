@@ -25,7 +25,17 @@ typedef struct KlHttpRequest KlHttpRequest;
  * An HTTP/1.1 request body that the client cuts short, by ending its input (a FIN, or a TLS
  * close_notify) or resetting the connection before the framing ends, delivers exactly one on_error,
  * then exactly one destroy: no on_complete, and nothing but the destroy after the on_error. This
- * is the same on every event loop, readiness and completion. A body cut by a deadline
+ * is the same on every event loop, readiness and completion.
+ *
+ * on_error for a cut body is a notification, delivered after the connection is committed to its
+ * end (closed for the client's end of input or a reset). Nothing called from it, or from a
+ * streaming handler it resumes, changes that: kl_async_suspend is refused (returns -1; there is no
+ * on_cancel, since nothing was suspended), kl_http_request_await_body and
+ * kl_http_request_send_response are refused (return -1, nothing changed),
+ * kl_http_request_resume_body reads nothing, and the
+ * request's response can no longer be sent or streamed (kl_http_response_send and
+ * kl_http_response_begin_stream return -1). The request, the reader and its data stay valid until
+ * on_error returns; destroy follows at release. A body cut by a deadline
  * (read_timeout_ms, body_timeout_ms) is answered 408 and its reader currently gets only destroy,
  * with no on_error, on every event loop. On HTTP/2, a stream reset or the request deadline ends a
  * body still arriving with on_error. A reader still reading when the server itself ends the
@@ -46,10 +56,11 @@ typedef struct KlHttpRequest KlHttpRequest;
  * client. The outcome is that stream's only: the connection's other streams
  * go on.
  *
- * Suspension (kl_async_suspend): only a streaming route's on_data may suspend the connection.
- * on_error and destroy must not: on_error runs because the connection is ending, and it is closed
- * right after, so a suspension started there is cancelled at once (on_cancel). On a plain route
- * on_data and on_complete must not either (see kl_async_suspend).
+ * Suspension (kl_async_suspend): only a streaming route's on_data may suspend the connection. On a
+ * plain route on_data and on_complete must not either (see kl_async_suspend), nor may destroy or
+ * on_error. For a body cut short (above), kl_async_suspend is refused from on_error: the
+ * connection is committed to its end before on_error runs, so the call returns -1 and no
+ * on_cancel follows.
  */
 typedef struct KlHttpBodyReader KlHttpBodyReader;
 

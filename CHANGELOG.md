@@ -59,6 +59,21 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 - **`kl_realloc` / `KlAllocator.realloc`: `new_size > 0` is a precondition (4.0).** Keel never
   resizes to zero, and no allocator has to handle it; what a zero size does is unspecified. A
   failed realloc to a positive size leaves the original allocation intact and owned by the caller.
+- **A body reader's `on_error` for a cut body is a notification after the outcome is committed
+  (4.0 behaviour change).** When the client's end of input, a TLS close_notify, a reset or a failed
+  read cuts an HTTP/1.1 request body short, the connection is committed to closing first, then the
+  reader gets its one `on_error`. From that `on_error` (or a streaming handler it resumes):
+  - `kl_async_suspend` returns -1 and no `on_cancel` follows. Before, it returned 0 and the
+    suspension was cancelled at release (`on_cancel`).
+  - `kl_http_response_send` and `kl_http_response_begin_stream` on the request's response return
+    -1 on every loop. Before, a readiness loop wrote that response to the half-closed client (a
+    completion loop already refused it).
+  - `kl_http_request_await_body` and `kl_http_request_send_response` are refused (return -1,
+    nothing changed; the int return comes from the request-writer change below), and
+    `kl_http_request_resume_body` reads nothing (the client saw no difference before either: the
+    connection closed).
+  - The request, the reader and its data stay valid until `on_error` returns; `destroy` follows at
+    release.
 
 - **Every async suspension has its own identity: `kl_async_complete` and `kl_async_cancel` take a
   token, not the op.** Before, the only exactly-once guard was a flag in the caller's `KlAsyncOp`,

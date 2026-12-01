@@ -21,6 +21,13 @@
  *                   (kl_http_request_pause_body / _resume_body): a resume from inside on_error
  *                   reads no more of a cut body, and on_error is not delivered again;
  *   - reset:        Content-Length body, part sent, then an abortive close (RST);
+ *   - fin/reset_suspend_in_on_error: a streaming-async handler's on_error tries to suspend: refused
+ *                   (-1), and no on_cancel follows, since nothing was suspended;
+ *   - fin_send/stream_in_on_error: on_error sends, or begins streaming, a response of its own on
+ *                   the request: refused (-1) on every loop, and nothing reaches the client.
+ * Every on_error also reads the request (method, path, a header) and the reader's copy of the body
+ * bytes it was fed: the connection is committed to closing, but none of that storage is reclaimed
+ * before on_error returns (an ASan build checks it).
  *   - timeout:      Content-Length body, part sent, the client stalls past body_timeout_ms: 408,
  *                   destroy only (no on_error);
  *   - timeout_paused: as timeout, with the body paused by the reader (kl_http_request_pause_body).
@@ -34,6 +41,7 @@
 #include "event_caps.h"
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 #if !defined(_WIN32)
 #include <signal.h>
 #endif
@@ -53,11 +61,20 @@ typedef struct {
     int created, datas, completes, errors, destroys;
     int after_error;      /* on_data or on_complete after on_error */
     int after_destroy;    /* any callback after destroy */
+    char *copy;           /* the body bytes fed so far, kept by the reader */
+    size_t copy_len;
+    int storage_ok;       /* on_error read the request and the copy, and they were intact */
 } CountReader;
 static CountReader g_r;
 
 /* How the reader behaves, per scenario. */
-enum { R_PLAIN, R_RESUME_ON_ERROR, R_PAUSE_ON_DATA };
+enum { R_PLAIN, R_RESUME_ON_ERROR, R_PAUSE_ON_DATA, R_SUSPEND_ON_ERROR, R_SEND_ON_ERROR,
+       R_STREAM_ON_ERROR };
+static KlAsyncOp g_op;
+static KlAsyncToken g_tok;
+static int g_suspend_rc, g_send_rc, g_on_cancel, g_on_resume;
+static void op_cancel(KlAsyncOp *op, void *ud) { (void)op; (void)ud; g_on_cancel++; }
+static void op_resume(KlAsyncOp *op, void *ud) { (void)op; (void)ud; g_on_resume++; }
 static int g_mode;
 static const KlHttpRequest *g_req;     /* the request the reader belongs to */
 
@@ -66,6 +83,12 @@ static int cr_on_data(KlHttpBodyReader *self, const char *data, size_t len) {
     if (g_r.destroys) g_r.after_destroy++;
     if (g_r.errors) g_r.after_error++;
     g_r.datas++;
+    char *grown = realloc(g_r.copy, g_r.copy_len + len);
+    if (grown) {
+        memcpy(grown + g_r.copy_len, data, len);
+        g_r.copy = grown;
+        g_r.copy_len += len;
+    }
     if (g_mode == R_PAUSE_ON_DATA) kl_http_request_pause_body(g_req);   /* the sink is full */
     return 0;
 }
@@ -79,6 +102,30 @@ static void cr_on_error(KlHttpBodyReader *self) {
     (void)self;
     if (g_r.destroys) g_r.after_destroy++;
     g_r.errors++;
+    /* The request and the reader's data are still there, whatever the connection is committed to. */
+    const char *host = kl_http_request_header(g_req, "Host");
+    g_r.storage_ok = host && strcmp(host, "x") == 0 && g_req->method_len == 4 &&
+                     memcmp(g_req->method, "POST", 4) == 0 && g_req->path_len > 1 &&
+                     g_r.copy_len >= 16 && memcmp(g_r.copy, "0123456789abcdef", 16) == 0;
+    KlHttpResponse *res = kl_http_conn_response(kl_http_request_conn(g_req));
+    if (g_mode == R_SUSPEND_ON_ERROR) {
+        memset(&g_op, 0, sizeof g_op);
+        g_op.on_cancel = op_cancel;
+        g_op.on_resume = op_resume;
+        g_suspend_rc = kl_async_suspend(&g_srv, kl_http_request_conn(g_req), &g_op, &g_tok);
+    } else if (g_mode == R_SEND_ON_ERROR) {
+        kl_http_response_json(res, 503, "{}", 2);
+        g_send_rc = kl_http_response_send(res);
+        kl_http_request_send_response(g_req);
+    } else if (g_mode == R_STREAM_ON_ERROR) {
+        KlHttpResponseWriteFn wfn;
+        void *wctx;
+        g_send_rc = kl_http_response_begin_stream(res, 503, &wfn, &wctx);
+        if (g_send_rc == 0) {
+            (void)wfn(wctx, "late", 4);
+            (void)kl_http_response_end_stream(res);
+        }
+    }
     /* A consumer that pauses and resumes from here: the resume must not read the cut body on. */
     if (g_mode == R_RESUME_ON_ERROR) {
         kl_http_request_pause_body(g_req);
@@ -89,6 +136,9 @@ static void cr_destroy(KlHttpBodyReader *self) {
     (void)self;
     if (g_r.destroys) g_r.after_destroy++;
     g_r.destroys++;
+    free(g_r.copy);
+    g_r.copy = NULL;
+    g_r.copy_len = 0;
 }
 static KlHttpBodyReader *count_reader(KlAllocator *alloc, const KlHttpRequest *req, void *ud) {
     (void)alloc; (void)ud;
@@ -114,7 +164,10 @@ static void handle_await(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
 }
 
 static int server_start(void) {
+    free(g_r.copy);
     memset(&g_r, 0, sizeof g_r);
+    g_suspend_rc = g_send_rc = 99;
+    g_on_cancel = g_on_resume = 0;
     g_handled = 0;
     g_req = NULL;
     KlHttpServerConfig cfg = { .port = 0, .max_connections = 4,
@@ -232,6 +285,8 @@ enum { END_FIN, END_RESET, END_STALL };
 static void run_case(int *utest_result, const char *name, const char *head, const char *part,
                      int how, int mode, int expect_errors, const char *expect_status) {
     g_mode = mode;
+    g_got_len = 0;
+    g_got[0] = '\0';
     int port = server_start();
     ASSERT_GT(port, 0);
     int fd = connect_to(port);
@@ -264,6 +319,16 @@ static void run_case(int *utest_result, const char *name, const char *head, cons
     EXPECT_EQ(0, g_r.after_error);
     EXPECT_EQ(0, g_r.after_destroy);
     EXPECT_EQ(0, g_handled);
+    if (expect_errors) EXPECT_EQ(1, g_r.storage_ok);
+    if (mode == R_SUSPEND_ON_ERROR) {
+        EXPECT_EQ(-1, g_suspend_rc);   /* refused: the connection is committed to closing */
+        EXPECT_EQ(0, g_on_cancel);     /* nothing was suspended, so nothing is cancelled */
+        EXPECT_EQ(0, g_on_resume);
+    }
+    if (mode == R_SEND_ON_ERROR || mode == R_STREAM_ON_ERROR) {
+        EXPECT_EQ(-1, g_send_rc);      /* refused on every loop */
+        EXPECT_EQ((size_t)0, g_got_len);   /* nothing of it reached the client */
+    }
     if (expect_status) {
         printf("  [%s] %s: received \"%.12s\"\n", loop_kind(), name, g_got);
         EXPECT_EQ(0, strncmp(g_got, expect_status, strlen(expect_status)));
@@ -296,6 +361,26 @@ UTEST(body_truncated, reset) {
 UTEST(body_truncated, fin_resume_in_on_error) {
     run_case(utest_result, "fin_resume", CL_HEAD("/plain"), "0123456789abcdef",
              END_FIN, R_RESUME_ON_ERROR, 1, NULL);
+}
+
+UTEST(body_truncated, fin_suspend_in_on_error) {
+    run_case(utest_result, "fin_suspend", CL_HEAD("/await"), "0123456789abcdef",
+             END_FIN, R_SUSPEND_ON_ERROR, 1, NULL);
+}
+
+UTEST(body_truncated, reset_suspend_in_on_error) {
+    run_case(utest_result, "reset_suspend", CL_HEAD("/await"), "0123456789abcdef",
+             END_RESET, R_SUSPEND_ON_ERROR, 1, NULL);
+}
+
+UTEST(body_truncated, fin_send_in_on_error) {
+    run_case(utest_result, "fin_send", CL_HEAD("/await"), "0123456789abcdef",
+             END_FIN, R_SEND_ON_ERROR, 1, NULL);
+}
+
+UTEST(body_truncated, fin_stream_in_on_error) {
+    run_case(utest_result, "fin_stream", CL_HEAD("/plain"), "0123456789abcdef",
+             END_FIN, R_STREAM_ON_ERROR, 1, NULL);
 }
 
 /* A deadline: 408, the reader destroyed without on_error (current behaviour, every loop). */
