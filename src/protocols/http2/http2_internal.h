@@ -70,6 +70,8 @@ struct KlHttp2ServerStream {
                                      stream): later DATA is ignored and no handler runs at its end. */
     int body_done;              /**< The body reader had its terminal call (on_complete, or its one
                                      on_error): nothing but its destroy follows. */
+    int cut_owed;               /**< The connection's end cut its body and sealed it: its reader's
+                                     one on_error is still to come (h2_streams_end). */
     uint64_t req_start_ms;      /**< When its head completed: the request (END_STREAM) must follow
                                      within body_timeout_ms, or the sweep answers it 408. */
     char *obuf;                 /**< Body bytes accepted and not yet pulled: [ooff, olen). */

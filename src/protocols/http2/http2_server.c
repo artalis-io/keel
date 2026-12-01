@@ -94,26 +94,42 @@ static void h2_stream_closed(KlHttp2ServerStream *stream, int completed) {
     kl_http_response_stream_closed(&stream->res, completed);
 }
 
-/* Release every stream (the connection is going away). Every streamed response is sealed before
- * any producer or reader hears of it, so one that touches another stream of this connection from
- * its callback finds it closed rather than half torn down.
+/* Release every stream (the connection is going away).
  *
  * cut: the connection was lost or ended (the client's FIN or reset, a failed send, a session error
- * or its end, the connection's close): a request body still arriving ends with its reader's one
- * on_error, as on a stream reset or the request deadline, then its destroy. body_done is set first,
- * so nothing reaches the reader after it but the destroy. Not cut: the server's own teardown
- * (kl_http_server_free), where a reader still reading is only destroyed, as on HTTP/1.1. */
+ * or its end, the connection's close). Each stream whose request body is still arriving has its end
+ * committed first, and so is every other stream of the connection's: each is marked terminal
+ * (answered; body_done for a body still arriving) and its response sealed (stream_ended) and
+ * unbound from the stream's sink, so kl_http_response_begin_stream, the stream writes,
+ * kl_http_response_end_stream, kl_http_response_send and kl_http_response_stream_on_close all
+ * refuse it before changing anything, and nothing more reaches the session for it. Every stream is
+ * sealed before any callback runs, so no callback can answer this stream or another. Only then
+ * does each reader of a body still arriving hear, once, that its body was cut short (on_error),
+ * with the request, the reader and the response still valid; then each streamed response's
+ * producer hears once that it was cut short (completed 0); then every stream is destroyed.
+ * body_done is set at the seal, so no other path gives the reader a second on_error.
+ *
+ * Not cut: the server's own teardown (kl_http_server_free), where a reader still reading is only
+ * destroyed, as on HTTP/1.1. Streamed responses are sealed (stream_ended) before any producer
+ * hears, as with a cut. */
 static void h2_streams_end(KlHttp2ServerConn *h2c, int cut) {
-    for (int i = 0; i < h2c->slots_hwm; i++)
-        if (h2c->streams[i].in_use && h2c->streams[i].streaming)
-            h2c->streams[i].res.stream_ended = 1;
-    for (int i = 0; cut && i < h2c->slots_hwm; i++) {
+    for (int i = 0; i < h2c->slots_hwm; i++) {
         KlHttp2ServerStream *s = &h2c->streams[i];
-        if (!s->in_use || !s->body_reader || s->body_done) continue;
-        /* Set before the callback against a re-entry from inside on_error (a stream reset or
-         * another release reported there). No path reaches one today: the destroy below follows
-         * in this same pass, so no test can observe this guard; it keeps on_error to one. */
-        s->body_done = 1;
+        if (!s->in_use) continue;
+        if (s->streaming) s->res.stream_ended = 1;
+        if (!cut) continue;
+        s->answered = 1;                       /* terminal: nothing of its request runs any more */
+        s->res.stream_ended = 1;               /* the seal: begin refuses; with no sink and */
+        s->res.stream_sink = NULL;             /* no wire, so do the writes, end, send and */
+        s->res.stream_sink_ctx = NULL;         /* on_close */
+        if (!s->body_reader || s->body_done) continue;
+        s->body_done = 1;                      /* on_complete or another on_error never */
+        s->cut_owed = 1;                       /* its reader's one on_error, below */
+    }
+    for (int i = 0; i < h2c->slots_hwm; i++) {
+        KlHttp2ServerStream *s = &h2c->streams[i];
+        if (!s->in_use || !s->cut_owed) continue;
+        s->cut_owed = 0;
         s->body_reader->on_error(s->body_reader);
     }
     for (int i = 0; i < h2c->slots_hwm; i++)

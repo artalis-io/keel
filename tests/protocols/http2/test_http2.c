@@ -15,6 +15,7 @@
 #include "atomic_flags.h"    /* the mock's recv_count, polled across threads by one test */
 #include "platform_thread.h"   /* Keel PAL threads: portable to MSVC */
 #include "http_internal.h"     /* kl_http_server_sweep_conn_timeouts, kl_http_server_settle_h2 */
+#include "http_response_internal.h"   /* kl_http_response_stream_write: a write with no begin */
 #include "event_caps.h"        /* kl_event_caps: is the server's loop a completion loop? */
 #include "kl_atomic.h"         /* a destroy count read from the test thread */
 #include <keel/clock.h>
@@ -138,6 +139,7 @@ typedef struct {
     int upload_sent;
     int fail_after_upload;
     int upload_whole;                 /* the body is 7 bytes, then END_STREAM: it completes */
+    int upload_sibling;               /* also a second request (stream 3, /other) still arriving */
 
     /* KEEL's callbacks (stored by factory) */
     KlHttp2ServerCallbacks callbacks;
@@ -182,6 +184,9 @@ static kl_ssize_t mock_recv(KlHttp2ServerSession *self, const void *data, size_t
                                     hn, hv, hnl, hvl, 1) == 0 &&
             m->callbacks.on_data(m->cb_user_data, 1, "partial", 7) == 0 && m->upload_whole)
             (void)m->callbacks.on_stream_end(m->cb_user_data, 1);
+        if (m->upload_sibling)
+            (void)m->callbacks.on_request(m->cb_user_data, 3, "POST", 4, "/other", 6, NULL, 0,
+                                          hn, hv, hnl, hvl, 1);
         if (m->fail_after_upload) { m->flush_return = -1; m->want_write_return = 1; }
     }
     if (m->recv_count == 0 && data) {
@@ -5763,11 +5768,18 @@ static CutReader g_cut;
 
 /* Variants of a scenario. settle: the session fails outside the connection's events (a timer's
  * flush, as a producer writing from a timer would), so the settle pass, not a release, ends the
- * streams. adv: the reader's on_error begins, writes and ends a streamed response on its own stream
- * (its response saved by pre-body middleware). */
-static int g_cut_settle, g_cut_adv;
+ * streams. adv: the reader's on_error tries to answer on its own stream (its response saved by
+ * pre-body middleware): begin, write, end, send and a close callback. producer: a streamed response
+ * begun from the first on_data, before the loss, with a close callback. */
+static int g_cut_settle, g_cut_adv, g_cut_producer;
 static KlHttpResponse *g_adv_res;
 static int g_adv_begin_rc, g_adv_closes, g_adv_completed;
+static int g_adv_write_rc, g_adv_end_rc, g_adv_send_rc, g_adv_onclose_rc, g_adv_late_rc;
+static int g_adv_unchanged;      /* nothing of the response or the session moved in on_error */
+static int g_adv_late_closes;    /* the close callback on_error tried to register ran */
+static int g_cut_sibling;        /* a second request, with no reader, still arriving on stream 3 */
+static KlHttpResponse *g_adv_res3;
+static int g_adv3_begin_rc, g_adv3_unchanged;
 
 /* A timer: every flush of the session fails from now on, and output is due outside the events. */
 static void cut_fail_outside(void *ud) {
@@ -5783,9 +5795,14 @@ static void adv_close(void *ctx, int completed) {
     g_adv_closes++;
     g_adv_completed = completed;
 }
+static void adv_close_late(void *ctx, int completed) {
+    (void)ctx; (void)completed;
+    g_adv_late_closes++;
+}
 static int adv_mw(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
-    (void)req; (void)ud;
-    g_adv_res = res;
+    (void)ud;
+    if (req->path_len == 6 && memcmp(req->path, "/other", 6) == 0) g_adv_res3 = res;
+    else g_adv_res = res;
     return 0;
 }
 
@@ -5795,6 +5812,12 @@ static int cut_on_data(KlHttpBodyReader *self, const char *d, size_t n) {
     if (g_cut.errors) g_cut.after_error++;
     if (g_cut.datas++ == 0 && g_cut_settle)
         (void)kl_timer_add(kl_http_server_event_ctx(&g_cut_srv), 20, cut_fail_outside, NULL);
+    if (g_cut.datas == 1 && g_cut_producer && g_adv_res) {
+        KlHttpResponseWriteFn w = NULL;
+        void *wc = NULL;
+        g_adv_begin_rc = kl_http_response_begin_stream(g_adv_res, 200, &w, &wc);
+        if (g_adv_begin_rc == 0) g_adv_onclose_rc = kl_http_response_stream_on_close(g_adv_res, adv_close, NULL);
+    }
     return 0;
 }
 static void cut_on_complete(KlHttpBodyReader *self) {
@@ -5810,14 +5833,31 @@ static void cut_on_error(KlHttpBodyReader *self) {
     const KlHttp2ServerConn *h2c = g_cut_mock.cb_user_data;
     g_cut.error_closing = h2c && h2c->conn->comp_closing;
     if (g_cut_adv && g_adv_res) {
+        KlHttpResponse *res = g_adv_res;
+        int submits = g_cut_mock.submit_count, ssubmits = g_cut_mock.stream_submit_count;
+        size_t hdr_len = res->hdr_len;
+        int status = res->status, sent = res->headers_sent, mode = (int)res->body_mode;
         KlHttpResponseWriteFn w = NULL;
         void *wc = NULL;
-        g_adv_begin_rc = kl_http_response_begin_stream(g_adv_res, 200, &w, &wc);
-        if (g_adv_begin_rc == 0) {
-            (void)kl_http_response_stream_on_close(g_adv_res, adv_close, NULL);
-            if (w) (void)w(wc, "late", 4);
-            (void)kl_http_response_end_stream(g_adv_res);
+        g_adv_begin_rc = kl_http_response_begin_stream(res, 200, &w, &wc);
+        g_adv_late_rc = kl_http_response_stream_on_close(res, adv_close_late, NULL);
+        g_adv_write_rc = w ? w(wc, "late", 4) : kl_http_response_stream_write(res, "late", 4);
+        g_adv_end_rc = kl_http_response_end_stream(res);
+        g_adv_send_rc = kl_http_response_send(res);
+        if (g_adv_res3) {                                  /* another stream of the connection */
+            KlHttpResponse *r3 = g_adv_res3;
+            size_t h3 = r3->hdr_len;
+            int st3 = r3->status, m3 = (int)r3->body_mode;
+            KlHttpResponseWriteFn w3 = NULL;
+            void *wc3 = NULL;
+            g_adv3_begin_rc = kl_http_response_begin_stream(r3, 200, &w3, &wc3);
+            g_adv3_unchanged = r3->hdr_len == h3 && r3->status == st3 && (int)r3->body_mode == m3 &&
+                               !r3->headers_sent;
         }
+        g_adv_unchanged = g_cut_mock.submit_count == submits &&
+                          g_cut_mock.stream_submit_count == ssubmits && res->hdr_len == hdr_len &&
+                          res->status == status && res->headers_sent == sent &&
+                          (int)res->body_mode == mode;
     }
 }
 static void cut_destroy(KlHttpBodyReader *self) {
@@ -5854,8 +5894,15 @@ static void cut_scenario(int how, int *created) {
     g_cut_mock.upload_marker = "UPLOAD";
     g_cut_mock.fail_after_upload = how == CUT_SEND_FAILS;
     g_cut_mock.upload_whole = how == CUT_AFTER_COMPLETE;
-    g_cut_mock.with_stream = how == CUT_AFTER_COMPLETE || g_cut_adv;
+    g_cut_mock.with_stream = how == CUT_AFTER_COMPLETE || g_cut_adv || g_cut_producer;
+    g_cut_mock.upload_sibling = g_cut_sibling;
+    g_adv_res3 = NULL;
+    g_adv3_begin_rc = 99;
+    g_adv3_unchanged = 0;
     g_adv_res = NULL;
+    g_adv_write_rc = g_adv_end_rc = g_adv_send_rc = g_adv_onclose_rc = g_adv_late_rc = 99;
+    g_adv_late_closes = 0;
+    g_adv_unchanged = 0;
     g_adv_begin_rc = 99;
     g_adv_closes = 0;
     g_adv_completed = -1;
@@ -5866,10 +5913,12 @@ static void cut_scenario(int how, int *created) {
     *created = 0;
     if (kl_http_server_init(&g_cut_srv, &cfg) != 0) { test_teardown(); return; }
     g_held_rc = -1;
-    if (g_cut_adv) (void)kl_http_server_use(&g_cut_srv, "*", "/*", adv_mw, NULL);
+    if (g_cut_adv || g_cut_producer) (void)kl_http_server_use(&g_cut_srv, "*", "/*", adv_mw, NULL);
     (void)kl_http_server_route(&g_cut_srv, "POST", "/up",
                                how == CUT_AFTER_COMPLETE ? held_stream_handler : test_handler,
                                NULL, cut_reader);
+    if (g_cut_sibling)
+        (void)kl_http_server_route(&g_cut_srv, "POST", "/other", test_handler, NULL, NULL);
     KlPlatThread t;
     kl_plat_thread_create(&t, cut_server_thread, NULL);
     for (int i = 0; i < 200 && g_cut_srv.bound_port == 0; i++) kl_test_sleep_ms(10);
@@ -5903,7 +5952,7 @@ static void cut_scenario(int how, int *created) {
     kl_http_server_free(&g_cut_srv);                       /* CUT_SERVER_FREE: the body is cut here */
     if (fd >= 0) kl_test_closesock(fd);
     test_teardown();
-    g_cut_settle = g_cut_adv = 0;
+    g_cut_settle = g_cut_adv = g_cut_producer = g_cut_sibling = 0;
 }
 
 #define CUT_ASSERT_ON_ERROR_THEN_DESTROY()                                                         \
@@ -5972,18 +6021,27 @@ UTEST(h2_cut, session_failure_outside_the_events_ends_the_reader_with_on_error) 
     ASSERT_EQ(g_cut.error_closing, 0);                     /* the settle pass, not the release */
 }
 
-/* An on_error that begins, writes and ends a streamed response on its own stream. A FIN cut has
- * sealed nothing of that stream yet (it was not streaming): the response begins, and its producer
- * hears once that it was cut short. A failed-send cut finds the session failed: the begin is
- * refused. Either way the reader's terminal calls are unchanged. */
-UTEST(h2_cut, on_error_that_answers_during_a_fin_cut_is_told_once_of_the_cut) {
+/* An on_error that tries to answer on its own stream. The cut committed the stream's end and sealed
+ * it before on_error: begin, write, end, send and a close callback are all refused, nothing reaches
+ * the session, and the response is left as it was (no head, no header, no status, no body mode).
+ * The request, the reader and the response are still valid there. */
+static void adv_assert_refused(int *utest_result) {
+    ASSERT_EQ(g_adv_begin_rc, -1);                         /* was 0 with on_error before the seal */
+    ASSERT_EQ(g_adv_late_rc, -1);
+    ASSERT_EQ(g_adv_late_closes, 0);
+    ASSERT_EQ(g_adv_write_rc, -1);
+    ASSERT_EQ(g_adv_end_rc, -1);
+    ASSERT_EQ(g_adv_send_rc, -1);
+    ASSERT_EQ(g_adv_unchanged, 1);
+    ASSERT_EQ(g_adv_closes, 0);
+}
+
+UTEST(h2_cut, on_error_that_answers_during_a_fin_cut_is_refused_without_change) {
     int created;
     g_cut_adv = 1;
     cut_scenario(CUT_FIN, &created);
     CUT_ASSERT_ON_ERROR_THEN_DESTROY();
-    ASSERT_EQ(g_adv_begin_rc, 0);
-    ASSERT_EQ(g_adv_closes, 1);
-    ASSERT_EQ(g_adv_completed, 0);
+    adv_assert_refused(utest_result);
 }
 
 UTEST(h2_cut, on_error_that_answers_during_a_failed_send_cut_is_refused) {
@@ -5991,8 +6049,52 @@ UTEST(h2_cut, on_error_that_answers_during_a_failed_send_cut_is_refused) {
     g_cut_adv = 1;
     cut_scenario(CUT_SEND_FAILS, &created);
     CUT_ASSERT_ON_ERROR_THEN_DESTROY();
-    ASSERT_EQ(g_adv_begin_rc, -1);
-    ASSERT_EQ(g_adv_closes, 0);
+    adv_assert_refused(utest_result);
+}
+
+/* A producer that began a streamed response before the loss (from the first on_data, the body still
+ * arriving) hears once that it was cut short (completed 0), after the reader's one on_error. An
+ * on_error that then tries to take that stream over (a new close callback, a write, an end, a send)
+ * is refused and leaves the producer's notification in place. */
+UTEST(h2_cut, a_producer_begun_before_the_loss_is_told_once) {
+    int created;
+    g_cut_producer = 1;
+    cut_scenario(CUT_FIN, &created);
+    CUT_ASSERT_ON_ERROR_THEN_DESTROY();
+    ASSERT_EQ(g_adv_begin_rc, 0);
+    ASSERT_EQ(g_adv_onclose_rc, 0);
+    ASSERT_EQ(g_adv_closes, 1);
+    ASSERT_EQ(g_adv_completed, 0);
+}
+
+UTEST(h2_cut, on_error_cannot_take_over_a_producers_stream) {
+    int created;
+    g_cut_producer = 1;
+    g_cut_adv = 1;
+    cut_scenario(CUT_FIN, &created);
+    CUT_ASSERT_ON_ERROR_THEN_DESTROY();
+    ASSERT_EQ(g_adv_onclose_rc, 0);                        /* the producer's, before the loss */
+    ASSERT_EQ(g_adv_late_rc, -1);                          /* on_error's: refused */
+    ASSERT_EQ(g_adv_write_rc, -1);
+    ASSERT_EQ(g_adv_end_rc, -1);
+    ASSERT_EQ(g_adv_send_rc, -1);
+    ASSERT_EQ(g_adv_unchanged, 1);
+    ASSERT_EQ(g_adv_late_closes, 0);
+    ASSERT_EQ(g_adv_closes, 1);                            /* the producer is told once */
+    ASSERT_EQ(g_adv_completed, 0);
+}
+
+/* The cut seals every stream of the connection before any on_error: one reader's on_error cannot
+ * begin an answer on another request still arriving (here one with no reader). */
+UTEST(h2_cut, on_error_cannot_answer_another_stream_of_the_cut_connection) {
+    int created;
+    g_cut_adv = 1;
+    g_cut_sibling = 1;
+    cut_scenario(CUT_FIN, &created);
+    CUT_ASSERT_ON_ERROR_THEN_DESTROY();
+    adv_assert_refused(utest_result);
+    ASSERT_EQ(g_adv3_begin_rc, -1);
+    ASSERT_EQ(g_adv3_unchanged, 1);
 }
 
 UTEST_MAIN();
