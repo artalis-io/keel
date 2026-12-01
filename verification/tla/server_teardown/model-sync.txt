@@ -5,6 +5,6 @@ file src/protocols/http/http_server.c 2908878670-49126 initial
 file src/protocols/http/http_connection.c 2814751896-115116 model unchanged: comment only: end_sessions says an HTTP/2 stream write is queued on either loop (SiblingWriteRefused / h2_sink_write), a posted send refused on completion
 file src/protocols/http/async.c 3582823058-35163 initial
 file src/protocols/websocket/http_server_ws.c 1248868430-37231 initial
-file src/protocols/http2/http2_server.c 4294691141-70280 initial
+file src/protocols/http2/http2_server.c 1311657599-72321 model unchanged: h2_refuse_body (the 413 / reader-refusal path of h2_cb_on_data, a loop-time event, never inside kl_http_server_free) commits the outcome and seals the stream response before the reader on_error. A begun (streaming) stream keeps its producer close notification: the seal clears the sink so on_error cannot replace it, and h2_stream_closed still delivers it once at the later StreamReset or at h2_streams_release_all (FCancel), so stNote stays exactly-once; the release_all seal-notify-destroy steps are unchanged
 file src/protocols/http/http_response.c 1443054656-57039 initial
 file src/event_ctx.c 261842252-18110 model unchanged: kl_event_ctx_free calls kl_event_ctx_teardown_begin after its dispatch-depth check and before it removes watchers; idempotent; FCtx's single step still covers the context free

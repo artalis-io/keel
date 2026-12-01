@@ -797,14 +797,54 @@ static int h2_cb_on_request(void *ud, uint32_t stream_id,
     return 0;
 }
 
-/* A request refused after its response began streaming (a body over the limit, a reader that
- * refused it): a 413 or 415 can no longer be sent, so the stream is reset instead (the producer
- * hears completed=0), and the rest of its request is ignored. */
+/* A request refused after its response began streaming, with no reader to tell (the route's reader
+ * factory refused the body): a 415 can no longer be sent, so the stream is reset instead (the
+ * producer hears completed=0), and the rest of its request is ignored. */
 static int h2_refuse_begun(KlHttp2ServerConn *h2c, KlHttp2ServerStream *stream) {
     stream->answered = 1;
     stream->reset_due = 1;
     (void)h2_flush(h2c);
     return 0;
+}
+
+/* Seal a stream's response once its outcome is committed: kl_http_response_begin_stream refuses
+ * (stream_ended) before it changes anything, and with no sink and no wire so do the stream writes,
+ * kl_http_response_end_stream, kl_http_response_send and kl_http_response_stream_on_close. A
+ * producer's close notification already registered stays: h2_stream_closed still delivers it. */
+static void h2_stream_seal(KlHttp2ServerStream *s) {
+    s->res.stream_ended = 1;
+    s->res.stream_sink = NULL;
+    s->res.stream_sink_ctx = NULL;
+}
+
+/* A body refused on its stream (over max_body_size, or its reader refused the data). The stream's
+ * outcome is committed first: its 413 is submitted, or, when its response already began streaming,
+ * the stream is reset (INTERNAL_ERROR). Its response is then sealed, and only then does its reader
+ * hear, once, that the body was refused: the request, the reader and the response are still valid
+ * in on_error, and nothing done there reaches the client or takes over the producer's close
+ * notification. The stream is released after it (a streamed one when the session reports its
+ * reset), then the output is flushed. The outcome is this stream's alone; a -1 (a 413 the session
+ * refused) fails the session, as before. */
+static int h2_refuse_body(KlHttp2ServerConn *h2c, KlHttp2ServerStream *s) {
+    KlHttpBodyReader *br = (s->body_reader && !s->body_done) ? s->body_reader : NULL;
+    s->body_done = 1;                          /* one on_error, and none from another path */
+    s->answered = 1;                           /* terminal: later DATA and its END_STREAM ignored */
+    int begun = s->streaming;
+    int rc = 0;
+    if (begun) {
+        s->res.stream_error = 1;               /* as h2_flush_ex marks a reset it submits */
+        (void)h2c->session->reset_stream(h2c->session, s->stream_id, 2u /* INTERNAL_ERROR */);
+    } else {
+        (void)kl_http_response_error(&s->res, 413, "Payload Too Large");
+        rc = h2_submit_response(h2c, s);
+    }
+    h2_stream_seal(s);
+    if (br) br->on_error(br);
+    /* Released before the flush, which may report the close of a stream whose END_STREAM it sends
+     * (h2_answer_and_release). A streamed stream lives until the session reports its reset. */
+    if (!begun) h2_stream_destroy(h2c, s);
+    (void)h2_flush(h2c);
+    return rc < 0 ? -1 : 0;
 }
 
 static int h2_cb_on_data(void *ud, uint32_t stream_id,
@@ -842,15 +882,7 @@ static int h2_cb_on_data(void *ud, uint32_t stream_id,
     if (!refuse && stream->body_reader &&
         stream->body_reader->on_data(stream->body_reader, data, len) < 0)
         refuse = 1;
-    if (refuse) {
-        if (stream->body_reader && !stream->body_done) {
-            stream->body_done = 1;
-            stream->body_reader->on_error(stream->body_reader);
-        }
-        if (stream->streaming) return h2_refuse_begun(h2c, stream);
-        kl_http_response_error(&stream->res, 413, "Payload Too Large");
-        return h2_answer_and_release(h2c, stream);
-    }
+    if (refuse) return h2_refuse_body(h2c, stream);
     return 0;
 }
 
