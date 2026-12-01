@@ -493,4 +493,106 @@ UTEST(read_flow_control, pause_then_resume_in_batch_still_reads) {
     EXPECT_EQ(0, r.resumed);                      /* no timer: the resume was in the same callback */
 }
 
+/* A reset while the body is paused, the pause in effect before the wait. The loop reports the reset
+ * of a registration with no interest on some loops (epoll and poll report HUP/ERR regardless); that
+ * report was captured while paused, so it is no stale READ and is dispatched: the read finds the
+ * reset and the body ends with on_error at once, with nothing read into it. A dispatch that dropped
+ * every report for a paused body would lose it: on edge-triggered epoll the body would wait for its
+ * deadline, and level-triggered poll would report it on every wait (a spin). Elsewhere (kqueue,
+ * Windows select(), whose disabled registration reports nothing) the body ends at its deadline.
+ * Counted with a wrapper around the built-in readiness backend; a completion build runs its own. */
+#include "event_builtin.h"
+#include "event_caps.h"      /* kl_event_caps: a completion build runs its own backend */
+static int g_rr_events, g_rr_errors, g_rr_destroyed;
+static uint64_t g_rr_error_ms;
+static int rr_wait(KlEventLoop *l, KlEvent *ev, int max, int timeout_ms) {
+    int n = kl_event_wait_builtin(l, ev, max, timeout_ms);
+    if (n > 0) kl_test_atomic_add(&g_rr_events, n);
+    return n;
+}
+static const KlEventOps rr_ops = {
+    kl_event_init_builtin, kl_event_add_builtin, kl_event_mod_builtin, kl_event_del_builtin,
+    rr_wait, kl_event_close_builtin, kl_event_caps_builtin, kl_event_native_provider_builtin, NULL,
+};
+static const KlEventProvider rr_provider = { &rr_ops, "builtin-counting" };
+static void rr_on_error(KlHttpBodyReader *self) {
+    (void)self;
+    g_rr_error_ms = kl_monotonic_ms();
+    kl_test_atomic_add(&g_rr_errors, 1);
+}
+static void rr_destroy(KlHttpBodyReader *self) {
+    kl_test_atomic_add(&g_rr_destroyed, 1);
+    rfc_destroy(self);
+}
+static KlHttpBodyReader *rr_factory(KlAllocator *alloc, const KlHttpRequest *req, void *ud) {
+    KlHttpBodyReader *r = rfc_pause_forever_factory(alloc, req, ud);
+    if (r) { r->on_error = rr_on_error; r->destroy = rr_destroy; }
+    return r;
+}
+
+UTEST(read_flow_control, reset_while_paused_ends_promptly_without_spin) {
+    g_total = g_calls = g_calls_at_pause = g_resumed = g_completed = 0;   /* before the server thread */
+    g_rr_events = g_rr_errors = g_rr_destroyed = 0;
+    g_rr_error_ms = 0;
+    KlHttpServerConfig cfg = { .port = 0, .bind_addr = "127.0.0.1",
+                               .read_timeout_ms = 3000, .body_timeout_ms = 3000 };
+    KlEventLoop l;
+    memset(&l, 0, sizeof l);
+    KlAllocator a = kl_allocator_default();
+    l.alloc = &a;
+    unsigned caps = 0;
+    if (kl_event_init(&l) == 0) { caps = kl_event_caps(&l); kl_event_close(&l); }
+    const int completion = (caps & KL_EVENT_CAP_COMPLETION) != 0;
+    if (!completion) cfg.event_provider = &rr_provider;
+    ASSERT_EQ(0, kl_http_server_init(&g_srv, &cfg));
+    kl_http_server_route(&g_srv, "POST", "/p", rfc_handler, NULL, rr_factory);
+    KlPlatThread tid;
+    ASSERT_EQ(0, kl_plat_thread_create(&tid, rfc_srv_thread, NULL));
+    for (int i = 0; i < 200 && kl_http_server_bound_port(&g_srv) == 0; i++) rfc_nap(5);
+    int fd = rfc_connect(kl_http_server_bound_port(&g_srv));
+    ASSERT_TRUE(fd >= 0);
+    char hdr[128];
+    int hn = snprintf(hdr, sizeof(hdr),
+                      "POST /p HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n", RFC_TOTAL);
+    ASSERT_EQ((long)hn, kl_test_sockwrite(fd, hdr, (size_t)hn));
+    static char half[RFC_HALF];
+    memset(half, 'A', sizeof(half));
+    ASSERT_EQ((long)RFC_HALF, kl_test_sockwrite(fd, half, RFC_HALF));
+    for (int i = 0; i < 200 && T_LOAD(g_calls_at_pause) == 0; i++) rfc_nap(5);
+    rfc_nap(100);                                    /* paused, and the loop waits */
+    ASSERT_TRUE(T_LOAD(g_calls_at_pause) >= 1);
+    int before = kl_test_atomic_add(&g_total, 0);
+
+    struct linger lg;
+    lg.l_onoff = 1;
+    lg.l_linger = 0;
+    (void)setsockopt(fd, SOL_SOCKET, SO_LINGER, (const char *)&lg, sizeof lg);
+    uint64_t t0 = kl_monotonic_ms();
+    long e0 = (long)kl_test_atomic_add(&g_rr_events, 0);
+    kl_test_closesock(fd);                           /* the reset */
+    rfc_nap(1000);
+    long events = (long)kl_test_atomic_add(&g_rr_events, 0) - e0;
+    int errs = kl_test_atomic_add(&g_rr_errors, 0);
+    long ms = errs ? (long)(g_rr_error_ms - t0) : -1L;
+    for (int i = 0; i < 500 && kl_test_atomic_add(&g_rr_destroyed, 0) == 0; i++) rfc_nap(10);
+    int destroyed = kl_test_atomic_add(&g_rr_destroyed, 0);
+    int read_after = kl_test_atomic_add(&g_total, 0) - before;
+    printf("  [reset while paused] completion=%d on_error %d after %ld ms, events over 1 s %ld, "
+           "destroyed %d, read after pause %d\n", completion, errs, ms, events, destroyed, read_after);
+    kl_http_server_stop(&g_srv);
+    kl_plat_thread_join(&tid);
+    kl_http_server_free(&g_srv);
+
+    EXPECT_EQ(1, destroyed);                         /* ended, by its deadline at the latest */
+    EXPECT_TRUE(errs <= 1);
+    EXPECT_EQ(0, read_after);                        /* nothing read into the paused body */
+    if (!completion) EXPECT_TRUE(events < 50);       /* no spin */
+#if defined(__linux__)
+    if (!completion) {                               /* epoll, Linux poll: the reset is reported */
+        EXPECT_EQ(1, errs);
+        EXPECT_TRUE(ms >= 0 && ms < 1000);
+    }
+#endif
+}
+
 UTEST_MAIN();
