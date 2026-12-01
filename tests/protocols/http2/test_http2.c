@@ -131,6 +131,14 @@ typedef struct {
     int with_hblock;
     uint64_t hblock;
 
+    /* upload_marker: once recv sees it, the session reports a POST on stream 1 with a declared
+     * 100-byte body and the first 7 bytes of it (HEADERS plus a partial DATA). fail_after_upload:
+     * every flush from then on fails, as one does once the client's reset makes the send fail. */
+    const char *upload_marker;
+    int upload_sent;
+    int fail_after_upload;
+    int upload_whole;                 /* the body is 7 bytes, then END_STREAM: it completes */
+
     /* KEEL's callbacks (stored by factory) */
     KlHttp2ServerCallbacks callbacks;
     void *cb_user_data;
@@ -138,13 +146,17 @@ typedef struct {
 
 static unsigned char live_pattern(size_t i) { return (unsigned char)(i % 251u); }
 
-static int mock_has_marker(const MockH2Session *m, const void *data, size_t len) {
-    if (!m->done_marker || !data) return 0;
-    size_t ml = strlen(m->done_marker);
+
+static int memmem_simple(const void *data, size_t len, const char *needle) {
+    size_t nl = strlen(needle);
     const char *d = data;
-    for (size_t i = 0; ml && i + ml <= len; i++)
-        if (memcmp(d + i, m->done_marker, ml) == 0) return 1;
+    for (size_t i = 0; nl && i + nl <= len; i++)
+        if (memcmp(d + i, needle, nl) == 0) return 1;
     return 0;
+}
+
+static int mock_has_marker(const MockH2Session *m, const void *data, size_t len) {
+    return m->done_marker && data && memmem_simple(data, len, m->done_marker);
 }
 
 static kl_ssize_t mock_recv(KlHttp2ServerSession *self, const void *data, size_t len) {
@@ -158,6 +170,19 @@ static kl_ssize_t mock_recv(KlHttp2ServerSession *self, const void *data, size_t
             (void)setsockopt(h2c->conn->stream.fd, SOL_SOCKET, SO_SNDBUF,
                              (const char *)&m->pin_sndbuf, sizeof m->pin_sndbuf);
         }
+    }
+    if (m->upload_marker && !m->upload_sent && data &&
+        memmem_simple(data, len, m->upload_marker)) {
+        static const char *hn[] = {"content-length"};
+        const char *hv[] = {m->upload_whole ? "7" : "100"};
+        static const size_t hnl[] = {14};
+        const size_t hvl[] = {m->upload_whole ? 1u : 3u};
+        m->upload_sent = 1;
+        if (m->callbacks.on_request(m->cb_user_data, 1, "POST", 4, "/up", 3, NULL, 0,
+                                    hn, hv, hnl, hvl, 1) == 0 &&
+            m->callbacks.on_data(m->cb_user_data, 1, "partial", 7) == 0 && m->upload_whole)
+            (void)m->callbacks.on_stream_end(m->cb_user_data, 1);
+        if (m->fail_after_upload) { m->flush_return = -1; m->want_write_return = 1; }
     }
     if (m->recv_count == 0 && data) {
         m->first_recv_len = len < sizeof(m->first_recv) ? len : sizeof(m->first_recv);
@@ -5707,6 +5732,185 @@ UTEST(h2, server_free_notifies_producers_while_the_loop_is_alive) {
     ASSERT_FALSE(watchers_left);
     ASSERT_EQ(-1, g_td_suspend_rc);                        /* every connection is closing */
     ASSERT_EQ(0, g_td_on_cancel);
+}
+
+/* ═══════════════════════════════════════════════════════════════════
+ * A request body cut short by the loss of the connection
+ *
+ * A body still arriving on a stream when the connection is lost (the client's FIN, its reset, a
+ * send that fails) ends its reader the way a stream reset or the request deadline does: exactly one
+ * on_error, then exactly one destroy, never on_complete, nothing after the on_error but the
+ * destroy. The exception is the server's own teardown (kl_http_server_free): a reader still
+ * reading then is only destroyed, as an HTTP/1.1 reader is. A real server loop, the session a mock
+ * that reports HEADERS and a partial DATA once the client's request bytes arrive.
+ * ═══════════════════════════════════════════════════════════════════ */
+
+static KlHttpServer g_cut_srv;
+static MockH2Session g_cut_mock;
+static void cut_server_thread(void *arg) { (void)arg; kl_http_server_run(&g_cut_srv); }
+
+/* Written on the loop thread; `created` and `destroys` are polled by the test thread, the rest is
+ * read after the server thread was joined. */
+typedef struct {
+    KlHttpBodyReader base;
+    int created, destroys;
+    int datas, completes, errors;
+    int after_error;      /* on_data or on_complete after on_error */
+    int after_destroy;    /* any callback after destroy */
+} CutReader;
+static CutReader g_cut;
+
+static int cut_on_data(KlHttpBodyReader *self, const char *d, size_t n) {
+    (void)self; (void)d; (void)n;
+    if (kl_atomic_load_int(&g_cut.destroys)) g_cut.after_destroy++;
+    if (g_cut.errors) g_cut.after_error++;
+    g_cut.datas++;
+    return 0;
+}
+static void cut_on_complete(KlHttpBodyReader *self) {
+    (void)self;
+    if (kl_atomic_load_int(&g_cut.destroys)) g_cut.after_destroy++;
+    if (g_cut.errors) g_cut.after_error++;
+    g_cut.completes++;
+}
+static void cut_on_error(KlHttpBodyReader *self) {
+    (void)self;
+    if (kl_atomic_load_int(&g_cut.destroys)) g_cut.after_destroy++;
+    g_cut.errors++;
+}
+static void cut_destroy(KlHttpBodyReader *self) {
+    (void)self;
+    if (kl_atomic_load_int(&g_cut.destroys)) g_cut.after_destroy++;
+    kl_atomic_store_int(&g_cut.destroys, kl_atomic_load_int(&g_cut.destroys) + 1);
+}
+static KlHttpBodyReader *cut_reader(KlAllocator *alloc, const KlHttpRequest *req, void *ud) {
+    (void)alloc; (void)req; (void)ud;
+    g_cut.base = (KlHttpBodyReader){ .on_data = cut_on_data, .on_complete = cut_on_complete,
+                                     .on_error = cut_on_error, .destroy = cut_destroy };
+    kl_atomic_store_int(&g_cut.created, kl_atomic_load_int(&g_cut.created) + 1);
+    return &g_cut.base;
+}
+
+static int cut_wait(int *counter, int want, int max_ms) {
+    for (int waited = 0; waited < max_ms; waited += 5) {
+        if (kl_atomic_load_int(counter) >= want) return 1;
+        kl_test_sleep_ms(5);
+    }
+    return kl_atomic_load_int(counter) >= want;
+}
+
+enum { CUT_FIN, CUT_RESET, CUT_SEND_FAILS, CUT_SERVER_FREE,
+       CUT_AFTER_COMPLETE };   /* the body completed, its streamed answer still going: then a FIN */
+
+/* Run one scenario; the reader's counts are left in g_cut. *created: the reader was made (the
+ * scenario really cut a body still arriving). */
+static void cut_scenario(int how, int *created) {
+    test_setup();
+    memset(&g_cut, 0, sizeof g_cut);
+    mock_init(&g_cut_mock);
+    g_cut_mock.upload_marker = "UPLOAD";
+    g_cut_mock.fail_after_upload = how == CUT_SEND_FAILS;
+    g_cut_mock.upload_whole = how == CUT_AFTER_COMPLETE;
+    g_cut_mock.with_stream = how == CUT_AFTER_COMPLETE;
+    g_mock_session = &g_cut_mock;
+    kl_atomic_store_int(&g_mock_destroys, 0);
+    KlHttpServerConfig cfg = { .port = 0, .bind_addr = "127.0.0.1", .h2 = &test_h2_cfg,
+                               .max_connections = 4 };
+    *created = 0;
+    if (kl_http_server_init(&g_cut_srv, &cfg) != 0) { test_teardown(); return; }
+    g_held_rc = -1;
+    (void)kl_http_server_route(&g_cut_srv, "POST", "/up",
+                               how == CUT_AFTER_COMPLETE ? held_stream_handler : test_handler,
+                               NULL, cut_reader);
+    KlPlatThread t;
+    kl_plat_thread_create(&t, cut_server_thread, NULL);
+    for (int i = 0; i < 200 && g_cut_srv.bound_port == 0; i++) kl_test_sleep_ms(10);
+
+    int fd = (int)socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)g_cut_srv.bound_port);
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    if (fd >= 0 && connect(fd, (struct sockaddr *)&addr, sizeof addr) == 0) {
+        (void)kl_test_sockwrite(fd, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24);
+        kl_test_sleep_ms(50);                              /* the upgrade first, then the request */
+        (void)kl_test_sockwrite(fd, "UPLOAD", 6);
+        *created = cut_wait(&g_cut.created, 1, 3000);
+        if (how == CUT_FIN || how == CUT_AFTER_COMPLETE) {
+            shutdown(fd, T_SHUT_WR);
+        } else if (how == CUT_RESET) {
+            struct linger lg;
+            lg.l_onoff = 1;
+            lg.l_linger = 0;
+            (void)setsockopt(fd, SOL_SOCKET, SO_LINGER, (const char *)&lg, sizeof lg);
+            kl_test_closesock(fd);
+            fd = -1;
+        }
+        if (how != CUT_SERVER_FREE)                        /* the loss releases the connection */
+            (void)cut_wait(&g_mock_destroys, 1, 3000);
+    }
+    kl_http_server_stop(&g_cut_srv);
+    kl_plat_thread_join(&t);
+    kl_http_server_free(&g_cut_srv);                       /* CUT_SERVER_FREE: the body is cut here */
+    if (fd >= 0) kl_test_closesock(fd);
+    test_teardown();
+}
+
+#define CUT_ASSERT_ON_ERROR_THEN_DESTROY()                                                         \
+    do {                                                                                           \
+        ASSERT_TRUE(created);                                                                      \
+        ASSERT_EQ(g_cut.datas, 1);                         /* the partial DATA */                  \
+        ASSERT_EQ(g_cut.errors, 1);                        /* was 0: only the destroy */           \
+        ASSERT_EQ(g_cut.completes, 0);                                                             \
+        ASSERT_EQ(kl_atomic_load_int(&g_cut.destroys), 1);                                         \
+        ASSERT_EQ(g_cut.after_error, 0);                                                           \
+        ASSERT_EQ(g_cut.after_destroy, 0);                                                         \
+        ASSERT_EQ(handler_called, 0);                                                              \
+    } while (0)
+
+UTEST(h2_cut, client_fin_mid_body_ends_the_reader_with_on_error) {
+    int created;
+    cut_scenario(CUT_FIN, &created);
+    CUT_ASSERT_ON_ERROR_THEN_DESTROY();
+}
+
+UTEST(h2_cut, client_reset_mid_body_ends_the_reader_with_on_error) {
+    int created;
+    cut_scenario(CUT_RESET, &created);
+    CUT_ASSERT_ON_ERROR_THEN_DESTROY();
+}
+
+UTEST(h2_cut, failed_send_mid_body_ends_the_reader_with_on_error) {
+    int created;
+    cut_scenario(CUT_SEND_FAILS, &created);
+    CUT_ASSERT_ON_ERROR_THEN_DESTROY();
+}
+
+/* The documented exception: the server's own teardown only destroys a reader still reading. */
+UTEST(h2_cut, server_free_mid_body_only_destroys_the_reader) {
+    int created;
+    cut_scenario(CUT_SERVER_FREE, &created);
+    ASSERT_TRUE(created);
+    ASSERT_EQ(g_cut.datas, 1);
+    ASSERT_EQ(g_cut.errors, 0);
+    ASSERT_EQ(g_cut.completes, 0);
+    ASSERT_EQ(kl_atomic_load_int(&g_cut.destroys), 1);
+    ASSERT_EQ(g_cut.after_destroy, 0);
+}
+
+/* A body that completed has had its terminal call: a connection lost while its streamed answer is
+ * still going tells the producer (the close notification), never the reader. */
+UTEST(h2_cut, connection_loss_after_the_body_completed_gives_no_on_error) {
+    int created;
+    cut_scenario(CUT_AFTER_COMPLETE, &created);
+    ASSERT_TRUE(created);
+    ASSERT_EQ(g_held_rc, 0);                               /* the streamed answer was begun */
+    ASSERT_EQ(g_cut.datas, 1);
+    ASSERT_EQ(g_cut.completes, 1);
+    ASSERT_EQ(g_cut.errors, 0);                            /* no on_error after on_complete */
+    ASSERT_EQ(kl_atomic_load_int(&g_cut.destroys), 1);
+    ASSERT_EQ(g_cut.after_destroy, 0);
 }
 
 UTEST_MAIN();

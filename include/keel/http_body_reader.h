@@ -20,6 +20,13 @@ typedef struct KlHttpRequest KlHttpRequest;
  * multiple socket reads.  Handlers should access body data exclusively
  * through the body reader, not through KlHttpRequest header fields.
  *
+ * HTTP/2: a request body still arriving when its stream or its connection ends early (the client's
+ * RST_STREAM, the request deadline, or the loss of the connection: the client's FIN or reset, a
+ * failed send, a session error or end, the connection's close) delivers exactly one on_error, then
+ * exactly one destroy: no on_complete, and nothing but the destroy after the on_error. This is the
+ * same on every event loop. A body that completed (on_complete) never gets on_error. A reader still
+ * reading when the server itself is freed (kl_http_server_free) is only destroyed.
+ *
  * Append-only vtable (see docs/contracts/compatibility.md): implementers
  * zero-initialize and recompile per major version. All four ops (on_data,
  * on_complete, on_error, destroy) are required; core calls each. New ops are

@@ -95,12 +95,24 @@ static void h2_stream_closed(KlHttp2ServerStream *stream, int completed) {
 }
 
 /* Release every stream (the connection is going away). Every streamed response is sealed before
- * any producer hears of it, so a producer that touches another stream of this connection from its
- * notification finds it closed rather than half torn down. */
-static void h2_streams_release_all(KlHttp2ServerConn *h2c) {
+ * any producer or reader hears of it, so one that touches another stream of this connection from
+ * its callback finds it closed rather than half torn down.
+ *
+ * cut: the connection was lost or ended (the client's FIN or reset, a failed send, a session error
+ * or its end, the connection's close): a request body still arriving ends with its reader's one
+ * on_error, as on a stream reset or the request deadline, then its destroy. body_done is set first,
+ * so nothing reaches the reader after it but the destroy. Not cut: the server's own teardown
+ * (kl_http_server_free), where a reader still reading is only destroyed, as on HTTP/1.1. */
+static void h2_streams_end(KlHttp2ServerConn *h2c, int cut) {
     for (int i = 0; i < h2c->slots_hwm; i++)
         if (h2c->streams[i].in_use && h2c->streams[i].streaming)
             h2c->streams[i].res.stream_ended = 1;
+    for (int i = 0; cut && i < h2c->slots_hwm; i++) {
+        KlHttp2ServerStream *s = &h2c->streams[i];
+        if (!s->in_use || !s->body_reader || s->body_done) continue;
+        s->body_done = 1;
+        s->body_reader->on_error(s->body_reader);
+    }
     for (int i = 0; i < h2c->slots_hwm; i++)
         if (h2c->streams[i].in_use)
             h2_stream_closed(&h2c->streams[i], 0);
@@ -108,6 +120,8 @@ static void h2_streams_release_all(KlHttp2ServerConn *h2c) {
         if (h2c->streams[i].in_use)
             h2_stream_destroy(h2c, &h2c->streams[i]);
 }
+
+static void h2_streams_release_all(KlHttp2ServerConn *h2c) { h2_streams_end(h2c, 1); }
 
 /* ═══════════════════════════════════════════════════════════════════
  * Response header extraction
@@ -1292,6 +1306,13 @@ void kl_http2_server_cleanup(KlHttpConn *c) {
     c->h2 = NULL;
 }
 
+/* The server's own teardown (kl_http_conn_pool_end_sessions): as kl_http2_server_cleanup, but a
+ * request body still arriving is only destroyed, its reader told nothing (http_body_reader.h). */
+static void kl_http2_server_teardown_hook(KlHttpConn *c) {
+    if (c->h2) h2_streams_end(c->h2, 0);
+    kl_http2_server_cleanup(c);
+}
+
 /* ── HTTP/2 server upgrade seam registration (http_proto_hooks.h) ─────────────────
  * The shared server core reaches HTTP/2 only through this table; installing it
  * both wires the core and forces server_h2.o out of the static archive. */
@@ -1464,6 +1485,7 @@ static const KlHttp2ServerHooks kl_http2_server_hooks_table = {
     .on_writable     = kl_http2_server_on_writable,
     .want_write      = kl_http2_server_want_write_hook,
     .cleanup         = kl_http2_server_cleanup,
+    .teardown        = kl_http2_server_teardown_hook,
     .drain_shutdown  = kl_http2_server_drain_shutdown,
     .idle            = kl_http2_server_idle_hook,
     .done            = kl_http2_server_done_hook,

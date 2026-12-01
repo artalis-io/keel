@@ -68,7 +68,8 @@ struct KlHttp2ServerStream {
     int answered;               /**< Answered before its request ended (pre-body middleware began a
                                      stream and short-circuited, or a refused body on a begun
                                      stream): later DATA is ignored and no handler runs at its end. */
-    int body_done;              /**< The body reader got on_complete: it never gets on_error after. */
+    int body_done;              /**< The body reader had its terminal call (on_complete, or its one
+                                     on_error): nothing but its destroy follows. */
     uint64_t req_start_ms;      /**< When its head completed: the request (END_STREAM) must follow
                                      within body_timeout_ms, or the sweep answers it 408. */
     char *obuf;                 /**< Body bytes accepted and not yet pulled: [ooff, olen). */

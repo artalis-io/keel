@@ -12,7 +12,7 @@
 \*   src/protocols/http/http_connection.c: kl_http_conn_pool_end_sessions kl_http_conn_pool_free kl_http_conn_release comp_closing
 \*   src/protocols/http/async.c: kl_async_suspend comp_closing kl_async_cancel_all async_cancel_conn async_cancel_close async_lookup on_cancel kl_async_complete kl_async_cancel
 \*   src/protocols/websocket/http_server_ws.c: kl_ws_server_cleanup ws_handle_close close_received close_sent on_close
-\*   src/protocols/http2/http2_server.c: kl_http2_server_cleanup h2_streams_release_all h2_stream_closed h2_cb_on_stream_reset h2_sink_write h2_schedule_flush streaming stream_ended
+\*   src/protocols/http2/http2_server.c: kl_http2_server_cleanup kl_http2_server_teardown_hook h2_streams_end h2_streams_release_all h2_stream_closed h2_cb_on_stream_reset h2_sink_write h2_schedule_flush streaming stream_ended
 \*   src/protocols/http/http_response.c: kl_http_response_stream_closed stream_close_fn
 \*   src/event_ctx.c: kl_event_ctx_free dispatch_depth kl_event_close
 \* End of models.
@@ -46,7 +46,8 @@
 \*   raw completions, KL_COMP_ACCEPT goes to the listener, every other kind is dropped
 \*   undispatched); FMark (kl_http_conn_pool_end_sessions marks every slot comp_closing);
 \*   SessWs / SessSeal / SessNotify / SessDestroy (per slot: kl_ws_server_cleanup, then
-\*   kl_http2_server_cleanup's h2_streams_release_all: seal, notify, destroy); FWake (stop wakeup
+\*   kl_http2_server_teardown_hook's h2_streams_end without a cut: seal, notify, destroy; a request
+\*   body reader still reading is only destroyed, no callback); FWake (stop wakeup
 \*   closed); FCtx (kl_event_ctx_free: timers and watchers dropped undelivered, a completion loop's
 \*   posted operations reclaimed undispatched); FPool (kl_http_conn_pool_free: its own end_sessions
 \*   call, then the slots' buffers freed). CbBody = what a terminal callback does in its one step.
@@ -150,7 +151,10 @@ Posted(i) == Model = "C" /\ ~reclaimed /\
              (ph[i] = "closing" \/ (ph[i] = "open" /\ (outQ[i] \/ ~inFin[i])))
 LoopErr == IF ctxAlive THEN {} ELSE {"loop_after_free"}
 
-(* The release cleanup of slot i during the run (kl_http_conn_release's hooks). *)
+(* The release cleanup of slot i during the run (kl_http_conn_release's hooks). The HTTP/2 one
+ * (h2_streams_release_all) also gives a request body still arriving its reader's on_error, after
+ * the seal and before the notifications; that is a callback with the loop alive, during the run,
+ * which no property here reads, so the step abstracts it with the rest of the release. *)
 CleanupWs(i) ==
   /\ wsClosed' = IF wsSess[i] /\ (~wsRecv[i] \/ BugWsIgnoresCloseReceived)
                    THEN [wsClosed EXCEPT ![i] = @ + 1] ELSE wsClosed
@@ -369,7 +373,7 @@ SessWs ==
                ELSE wsSess
   /\ UNCHANGED <<runV, ph, outQ, inFin, wsRecv, h2V, h1V, loopV, sc, snap>>
 
-(* h2_streams_release_all, first loop: every streamed response is sealed before any producer hears. *)
+(* h2_streams_end, first loop: every streamed response is sealed before any producer hears. *)
 SessSeal ==
   LET i == sc IN
   /\ pc = "f_sess" /\ cb = NoCb /\ sst = "seal" /\ sst' = "notify"

@@ -65,6 +65,9 @@ typedef struct KlHttp2ServerHooks {
     int  (*on_writable)(KlHttpConn *c);
     int  (*want_write)(const KlHttpConn *c);              /* readiness: arm WRITE interest? */
     void (*cleanup)(KlHttpConn *c);                       /* per-connection teardown */
+    /* The server's own teardown (kl_http_conn_pool_end_sessions): cleanup, except that a request
+     * body still arriving gets no on_error (its reader is only destroyed). NULL: cleanup. */
+    void (*teardown)(KlHttpConn *c);
     void (*drain_shutdown)(KlHttpConn *c);                /* graceful-drain GOAWAY */
     /* Idle for longer than timeout: no stream open and no stream activity (see
      * KlHttp2ServerSession::stream_activity; without it, no output pending and no byte moved). */
