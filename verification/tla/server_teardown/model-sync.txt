@@ -5,6 +5,6 @@ file src/protocols/http/http_server.c 2908878670-49126 initial
 file src/protocols/http/http_connection.c 2814751896-115116 model unchanged: comment only: end_sessions says an HTTP/2 stream write is queued on either loop (SiblingWriteRefused / h2_sink_write), a posted send refused on completion
 file src/protocols/http/async.c 3582823058-35163 initial
 file src/protocols/websocket/http_server_ws.c 1248868430-37231 initial
-file src/protocols/http2/http2_server.c 4294691141-70280 initial
+file src/protocols/http2/http2_server.c 3520994436-73233 model unchanged: h2_stream_reset_now: a stream is reset at most once (reset_sent), with the code a pending reset asked for. This changes only the RST frames queued for one stream; the producer close notification still comes once from h2_stream_closed at StreamReset or FCancel (stNote exactly-once), and the release_all seal-notify-destroy steps are unchanged
 file src/protocols/http/http_response.c 1443054656-57039 initial
 file src/event_ctx.c 261842252-18110 model unchanged: kl_event_ctx_free calls kl_event_ctx_teardown_begin after its dispatch-depth check and before it removes watchers; idempotent; FCtx's single step still covers the context free

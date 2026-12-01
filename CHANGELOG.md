@@ -316,6 +316,32 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   whole on `select()`, epoll and io_uring; 400 KB/s was served whole everywhere). How long a
   loopback socket stays full for a slow reader also depends on the platform's TCP: on macOS the
   40 KB/s reader was cut on kqueue too. A session without the op keeps the older rule.
+- **An HTTP/2 body refused on its stream is answered 413 before its reader's `on_error`.** A body
+  over `max_body_size`, or one its reader refused (`on_data` returning -1), called the reader's
+  `on_error` first and built the 413 after it. A response begun from `on_error` then took the
+  stream: the client saw that head and a RST_STREAM (INTERNAL_ERROR) instead of the 413, and headers
+  or a body set there went out inside the 413. On a streaming route whose answer had already begun,
+  `on_error`'s writes and end were accepted for a stream about to be reset, and its
+  `kl_http_response_stream_on_close` replaced the producer's, which then never heard of the reset.
+  Now the stream's outcome is committed first: its 413 is submitted (or, once its answer began, the
+  stream is reset, once, with the code its producer's abort asked for if it did), its response is
+  sealed, and only then does the reader get its one `on_error`, with the request, the reader and
+  the response still valid. There `kl_http_response_begin_stream`, the stream writes,
+  `kl_http_response_end_stream`, `kl_http_response_send` and `kl_http_response_stream_on_close`
+  return -1 and change nothing, and nothing set on the response reaches the client. A producer's
+  close notification is delivered once, as before. The connection's other streams are untouched.
+  - A stream is never reset twice: a refused body on a stream whose RST_STREAM had already gone
+    out (a producer's `kl_http_response_stream_abort`, flushed before the refusal) sent a second
+    one. Streams now get fewer RST_STREAM frames, never more.
+- **An HTTP/2 stream the client resets is over before its reader's `on_error`.** A RST_STREAM on a
+  stream whose body was still arriving called the reader's `on_error` with the stream still open
+  to its response: a `kl_http_response_begin_stream` there submitted a head for the reset stream,
+  its writes and end were accepted, and a `kl_http_response_stream_on_close` it made replaced a
+  streaming route's producer's, which then never heard of the reset. Now the stream is marked over
+  and its response sealed first: in `on_error` (the request, the reader and the response still
+  valid) those calls return -1 and change nothing. The reader gets one `on_error`, then the
+  producer's close notification (completed 0) runs once, then `destroy`. The connection's other
+  streams are untouched.
 - **An HTTP/2 header block trickled forever no longer holds its connection.** A client could start
   a request's header block (HEADERS without END_HEADERS) and send its CONTINUATION a byte at a time;
   on a connection with another stream held by the application (a streamed answer) nothing timed it
