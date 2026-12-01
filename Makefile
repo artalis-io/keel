@@ -639,6 +639,16 @@ tests/test_ctrl_handler_win$(EXE): tests/test_ctrl_handler_win.c src/protocols/h
 	$(CC) $(CFLAGS) -DKEEL_HTTP_SERVER_PLAT_TEST_HOOKS -Isrc -Isrc/protocols/http -Isrc/protocols/http2 -c $(OBJ_OUT)$(CTRL_HOOKED_OBJ) src/protocols/http/http_server_plat_win.c
 	$(CC) $(CFLAGS) $(CC_FORCE_INC)win_prelude.h $(CC_TEST_RELAX) -Itests -Ivendor -Isrc -Isrc/protocols/http -Isrc/protocols/http2 -Isrc/protocols/websocket $(TEST_OBJ_TMP) $(EXE_OUT)$@ $< $(LD_SEP) $(CTRL_HOOKED_OBJ) $(TEST_COMPAT_OBJ) $(LD_KEEL) $(LDFLAGS)
 
+# The IOCP engine suite (BACKEND=iocp only). Links a -DKEEL_IOCP_TEST_HOOKS copy of the IOCP backend
+# ahead of libkeel.a (as smoke_iocp does): its hooks lower the per-call send cap and TransmitFile
+# chunk, so a send completes part-way on a small buffer, and report a send op's kernel state, so the
+# cancel-versus-partial-send interleavings are placed exactly.
+IOCP_ENGINE_HOOKED_OBJ = $(OBJDIR)/tests/event_iocp_engine_hooked.o
+tests/test_iocp_engine$(EXE): tests/test_iocp_engine.c src/event_iocp.c $(KEEL_LIB) $(TEST_COMPAT_OBJ)
+	@mkdir -p $(OBJDIR)/tests
+	$(CC) $(CFLAGS) -DKEEL_IOCP_TEST_HOOKS -c $(OBJ_OUT)$(IOCP_ENGINE_HOOKED_OBJ) src/event_iocp.c
+	$(CC) $(CFLAGS) $(CC_FORCE_INC)win_prelude.h $(CC_TEST_RELAX) -Itests -Ivendor -Isrc -Isrc/protocols/http -Isrc/protocols/http2 -Isrc/protocols/websocket $(TEST_OBJ_TMP) $(EXE_OUT)$@ $< $(LD_SEP) $(IOCP_ENGINE_HOOKED_OBJ) $(TEST_COMPAT_OBJ) $(LD_KEEL) $(LDFLAGS)
+
 # The SIGTERM/SIGINT handler cannot stop a server its caller has freed (POSIX only: never in the
 # Windows suite lists). Links a -DKEEL_HTTP_SERVER_PLAT_TEST_HOOKS copy of http_server_plat_posix.c
 # ahead of libkeel.a (as test_server_start_fail does the server), which exposes the handler and a

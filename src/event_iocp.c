@@ -187,6 +187,13 @@ typedef struct KlIocpOp {
     HANDLE             op_handle;
     DWORD              pipe_err;
     int                pipe_cancelled;   /* cancel requested: finish, never re-issue */
+    /* WRITE/SENDFILE: iocp_comp_cancel ran while this op was registered. A completion that
+     * succeeded part-way (its packet may already have been queued when the cancel came, so
+     * CancelIoEx found nothing to abort) then ends the op as a failed write instead of re-posting the
+     * rest: a re-post issued after the cancel would be reached by no cancel, and to a client that
+     * stopped reading it would never complete. Kept on the op, not keyed by the socket value: the op
+     * record is this send's own identity for its whole life (a re-post reuses it). */
+    int                send_cancelled;
     int                dg_cancelled;     /* DGRAM_RECV: cancel requested; an ICMP report then
                                           * completes the op instead of re-issuing it */
     int                dg_requeued;      /* DGRAM_RECV: no receive is outstanding; the op queued its
@@ -768,6 +775,21 @@ static int iocp_op_owned(const KlIocpState *st, const KlIocpOp *op) {
     return op->owner == (const void *)st && op->owner_gen == st->gen;
 }
 
+/* The longest single WSASend (KL_IOCP_SEND_MAX). A test build of this file (-DKEEL_IOCP_TEST_HOOKS,
+ * linked only into the IOCP test binaries) may lower it with kl_iocp_test_set_send_cap, so a send
+ * longer than the cap completes in part and the partial-send re-post runs on a small buffer. */
+#ifdef KEEL_IOCP_TEST_HOOKS
+static size_t g_iocp_test_send_cap;   /* 0 = KL_IOCP_SEND_MAX */
+void kl_iocp_test_set_send_cap(size_t cap);
+void kl_iocp_test_set_send_cap(size_t cap) { g_iocp_test_send_cap = cap; }
+#endif
+static size_t iocp_send_cap(void) {
+#ifdef KEEL_IOCP_TEST_HOOKS
+    if (g_iocp_test_send_cap > 0 && g_iocp_test_send_cap < KL_IOCP_SEND_MAX) return g_iocp_test_send_cap;
+#endif
+    return KL_IOCP_SEND_MAX;
+}
+
 static void iocp_op_free(KlIocpOp *op) {
     if (op->g_link) {                          /* unlink from the global registry (if registered) */
         *op->g_link = op->g_next;
@@ -831,7 +853,8 @@ static int iocp_comp_post_send(KlStream *stream, const KlIoVec *iov, int iovcnt,
         off += iov[i].len;
     }
 
-    WSABUF buf = { (ULONG)(total > KL_IOCP_SEND_MAX ? KL_IOCP_SEND_MAX : total), op->sendbuf };
+    const size_t cap = iocp_send_cap();
+    WSABUF buf = { (ULONG)(total > cap ? cap : total), op->sendbuf };
     DWORD sent = 0;
     int rc = WSASend((SOCKET)stream->fd, &buf, 1, &sent, 0, &op->ov, NULL);
     if (rc == SOCKET_ERROR && WSAGetLastError() != WSA_IO_PENDING) {
@@ -889,15 +912,23 @@ static void iocp_accept_untrack(KlIocpState *st, const KlIocpOp *op) {
 }
 
 /* TransmitFile's per-call byte cap: the documented ~2 GiB maximum. A test build of this file
- * (-DKEEL_IOCP_TEST_HOOKS, linked only into the IOCP smoke) may lower it through the
- * KEEL_IOCP_TF_CHUNK environment variable to exercise the chunked (offset-advancing) path on a
- * small file without a >2 GiB fixture; the library itself never reads the environment here. Read
- * + cached once (single-threaded loop; same value across servers in a process). */
+ * (-DKEEL_IOCP_TEST_HOOKS, linked only into the IOCP smoke and the engine suite) may lower it
+ * through kl_iocp_test_set_tf_chunk or the KEEL_IOCP_TF_CHUNK environment variable to exercise the
+ * chunked (offset-advancing) path on a small file without a >2 GiB fixture; the library itself
+ * never reads the environment here. The variable is read + cached once (single-threaded loop; same
+ * value across servers in a process). */
+#ifdef KEEL_IOCP_TEST_HOOKS
+static unsigned long g_iocp_test_tf_chunk;   /* 0 = the environment / KL_IOCP_TRANSMITFILE_MAX */
+void kl_iocp_test_set_tf_chunk(unsigned long chunk);
+void kl_iocp_test_set_tf_chunk(unsigned long chunk) { g_iocp_test_tf_chunk = chunk; }
+#endif
 static DWORD iocp_tf_chunk_cap(void) {
 #ifndef KEEL_IOCP_TEST_HOOKS
     return (DWORD)KL_IOCP_TRANSMITFILE_MAX;
 #else
     static long cap = 0;
+    if (g_iocp_test_tf_chunk > 0 && g_iocp_test_tf_chunk <= KL_IOCP_TRANSMITFILE_MAX)
+        return (DWORD)g_iocp_test_tf_chunk;
     if (cap == 0) {
         const char *e = getenv("KEEL_IOCP_TF_CHUNK");
         long v = e ? strtol(e, NULL, 10) : 0;
@@ -1427,10 +1458,26 @@ static int iocp_comp_prime_accepts(struct KlEventCtx *ctx, KlSocketHandle listen
     return KL_IOCP_ACCEPT_BACKLOG;   /* window; the listener posts the AcceptEx ops */
 }
 
-/* Cancel outstanding overlapped ops on `fd` (idle-timeout sweep). CancelIoEx aborts the
- * pending WSARecv/WSASend; each aborted op still completes via GetQueuedCompletionStatus
+/* Cancel outstanding overlapped ops on `fd` (idle-timeout sweep, release). CancelIoEx aborts the
+ * pending WSARecv/WSASend/TransmitFile; each aborted op still completes via GetQueuedCompletionStatus
  * with an error, so the driver releases the connection through its normal completion path
  * (no dangling op, no double release).
+ *
+ * A send can be between kernel I/Os when the cancel comes: its last WSASend or TransmitFile chunk
+ * succeeded part-way and that packet is queued, not yet drained, so CancelIoEx finds nothing to
+ * abort. Every WRITE/SENDFILE op registered on `fd` is therefore marked (send_cancelled), and the
+ * drain ends a marked op that is not complete as a failed write instead of re-posting its rest. So
+ * one cancel ends every send in every interleaving: a pending one is aborted, a queued partial one
+ * is not re-posted, and a re-post already issued is pending, so the CancelIoEx below aborts it.
+ * The mark lives on the op, which is that send's identity until its terminal completion frees it.
+ * `fd` only selects the ops at the moment of the cancel: an op is marked when both the socket it was
+ * posted on and its stream's socket are `fd`. The caller still holds the socket open then, so no
+ * other socket can have that value, and no op from an earlier socket of that value is still
+ * registered: the HTTP driver closes a connection's socket only once its posted ops have all
+ * completed (comp_ops / comp_closing). Were that broken, such an op was ended by its socket's close,
+ * and the mark would only keep it from being re-posted. A per-op generation carried through the
+ * cancel would make the backend independent of that rule, but needs a seam change (the cancel names
+ * only a socket), which nothing needs today.
  *
  * The NULL OVERLAPPED cancels ALL outstanding I/O the loop thread issued on `fd`, which is
  * exactly what we want when tearing a connection down (recv and, if any, an in-flight send).
@@ -1444,8 +1491,57 @@ static void iocp_comp_cancel(struct KlEventCtx *ctx, KlSocketHandle fd) {
      * socket right after this, so the completion must not dispatch against freed memory. */
     for (KlIocpConnect *tr = st->connects; tr; tr = tr->next)
         if (tr->fd == (SOCKET)fd) tr->op->watcher_removed = 1;
+    for (KlIocpOp *o = st->ops; o; o = o->g_next)
+        if ((o->type == KL_IOCP_WRITE || o->type == KL_IOCP_SENDFILE) && o->op_sock == (SOCKET)fd &&
+            o->stream && o->stream->fd == fd)   /* posted on this socket, for the stream that owns it */
+            o->send_cancelled = 1;   /* a part-way completion ends the send: never re-posted */
     CancelIoEx((HANDLE)(uintptr_t)fd, NULL);
 }
+
+#ifdef KEEL_IOCP_TEST_HOOKS
+/* Test seams, so a test can place a cancel exactly between kernel events of a send.
+ * kl_iocp_test_send_registered: 1 while a send op posted on `stream` is registered (in the kernel,
+ * or its packet not yet drained), 0 once the drain retired it.
+ * kl_iocp_test_send_queued: waits up to `timeout_ms` for the completion packet of that send to be on
+ * the port, and returns 1 with it (and every packet dequeued on the way) queued again, in order,
+ * for the drain; 0 if none arrived. The packet carries its bytes, and the send's status is already
+ * in its OVERLAPPED, so the drain sees exactly what it would have. The kernel I/O is complete then,
+ * so a cancel issued next finds nothing to abort: the interleaving a cancel racing a part-way
+ * completion produces. */
+int kl_iocp_test_send_registered(struct KlEventCtx *ctx, const KlStream *stream);
+int kl_iocp_test_send_registered(struct KlEventCtx *ctx, const KlStream *stream) {
+    const KlIocpState *st = ctx->loop._backend;
+    for (const KlIocpOp *o = st->ops; o; o = o->g_next)
+        if ((o->type == KL_IOCP_WRITE || o->type == KL_IOCP_SENDFILE) && o->stream == stream)
+            return 1;
+    return 0;
+}
+int kl_iocp_test_send_queued(struct KlEventCtx *ctx, const KlStream *stream, int timeout_ms);
+int kl_iocp_test_send_queued(struct KlEventCtx *ctx, const KlStream *stream, int timeout_ms) {
+    KlIocpState *st = ctx->loop._backend;
+    OVERLAPPED_ENTRY held[64];
+    ULONG nheld = 0;
+    int found = 0;
+    const ULONGLONG until = GetTickCount64() + (ULONGLONG)(timeout_ms > 0 ? timeout_ms : 0);
+    while (!found && nheld < 64) {
+        const ULONGLONG now = GetTickCount64();
+        ULONG got = 0;
+        if (now >= until ||
+            !GetQueuedCompletionStatusEx(st->port, &held[nheld], 1, &got, (DWORD)(until - now), FALSE) ||
+            got == 0)
+            break;
+        const KlIocpOp *op = CONTAINING_RECORD(held[nheld].lpOverlapped, KlIocpOp, ov);
+        nheld++;
+        if (iocp_op_owned(st, op) && (op->type == KL_IOCP_WRITE || op->type == KL_IOCP_SENDFILE) &&
+            op->stream == stream)
+            found = 1;
+    }
+    for (ULONG i = 0; i < nheld; i++)
+        (void)PostQueuedCompletionStatus(st->port, held[i].dwNumberOfBytesTransferred,
+                                         held[i].lpCompletionKey, held[i].lpOverlapped);
+    return found;
+}
+#endif
 
 /* Source (peer) of a completed datagram receive: WSARecvMsg fills umsg.namelen, WSARecvFrom fills
  * src_len. Filled by the kernel even for a ZERO-BYTE datagram, so parse it independent of byte count. */
@@ -1578,13 +1674,17 @@ static int iocp_comp_drain(struct KlEventCtx *ctx, KlCompletionEvent *out, int m
              * that may already be closed). A failed or cancelled send (CancelIoEx at close completes
              * ABORTED, possibly having moved some bytes) is never re-posted: re-posting it to a client
              * that stopped reading left an op that never completed, and the closing connection's slot
-             * with it. */
-            int failed = op->ov.Internal != 0;
+             * with it. Nor is one cancelled after this part of it succeeded (send_cancelled): its
+             * packet was queued when the cancel came, so the cancel aborted nothing, and a re-post
+             * would be reached by none. Short of its total, it ends as a failed write. */
+            int failed = op->ov.Internal != 0 ||
+                         (op->send_cancelled && op->send_done < op->send_total);
             if (!failed && bytes > 0 && op->send_done < op->send_total) {
                 /* Partial send: re-post the remainder; do NOT surface an event
                  * until the whole response is out (the driver sees full writes). */
                 size_t rest = op->send_total - op->send_done;
-                WSABUF buf = { (ULONG)(rest > KL_IOCP_SEND_MAX ? KL_IOCP_SEND_MAX : rest),
+                const size_t cap = iocp_send_cap();
+                WSABUF buf = { (ULONG)(rest > cap ? cap : rest),
                                op->sendbuf + op->send_done };
                 DWORD sent = 0;
                 int rc = WSASend((SOCKET)op->stream->fd, &buf, 1, &sent, 0, &op->ov, NULL);
@@ -1779,6 +1879,9 @@ static int iocp_comp_drain(struct KlEventCtx *ctx, KlCompletionEvent *out, int m
             op->stream->send_progress += (uint64_t)bytes;   /* a long send that moves is not idle */
             if (st->quiescing) { iocp_op_free(op); continue; }   /* teardown: no re-post */
             if (short_chunk) bytes = 0;
+            /* Cancelled with file left to send (send_cancelled; see iocp_comp_cancel): the next
+             * chunk is not posted, and the write ends failed. */
+            if (op->send_cancelled && op->file_done < op->file_total) bytes = 0;
             if (bytes > 0 && op->file_done < op->file_total) {
                 /* More file to send: re-post the next offset-advancing chunk (file-only);
                  * do NOT surface until the whole head+file is out (the driver sees full
