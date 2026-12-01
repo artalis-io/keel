@@ -32,6 +32,11 @@ static int g_mode;                 /* 0 notify only, 1 try everything, 2 resume 
                                     * 3 ask for more body (await + resume), 4 send a response of
                                     * its own, 5 stream one */
 static int g_suspend_rc;
+static int g_writer_rc;            /* OR of the writers' returns (send_response, await_body): -1 if
+                                    * every call was refused, as the cut requires */
+static KlHttpResponseWriteFn g_dwfn;   /* the full-duplex answer's stream writer */
+static void *g_dwctx;
+static int g_late_rc, g_end_rc;
 static const KlHttpRequest *g_req;
 static KlHttpResponse *g_res;
 static KlAsyncOp g_op;
@@ -60,15 +65,15 @@ static void bt_on_error(KlHttpBodyReader *self) {
          * outcome the deadline committed to. */
         if (g_res) {
             kl_http_response_json(g_res, 503, "{\"late\":1}", 10);
-            kl_http_request_send_response(g_req);
+            g_writer_rc |= kl_http_request_send_response(g_req);
         }
-        kl_http_request_await_body(g_req);
+        g_writer_rc |= kl_http_request_await_body(g_req);
         kl_http_request_resume_body(g_req);
         memset(&g_op, 0, sizeof g_op);
         g_op.on_resume = bt_op_resume;
         g_op.on_cancel = bt_op_cancel;
         g_suspend_rc = kl_async_suspend(&g_srv, kl_http_request_conn(g_req), &g_op, &g_tok);
-        kl_http_request_await_body(g_req);
+        g_writer_rc |= kl_http_request_await_body(g_req);
     } else if (g_mode == 2) {
         kl_http_request_resume_body(g_req);
     } else if (g_mode == 4) {
@@ -87,8 +92,17 @@ static void bt_on_error(KlHttpBodyReader *self) {
     } else if (g_mode == 3) {
         /* A handler resumed from here that wants the rest of the body: the client does send more,
          * and none of it may reach this reader. */
-        kl_http_request_await_body(g_req);
+        g_writer_rc |= kl_http_request_await_body(g_req);
         kl_http_request_resume_body(g_req);
+    } else if (g_mode == 7) {
+        /* The full-duplex answer's head went out before the deadline (SENDING): the connection is
+         * finishing that answer, which request_handling_conn alone would still let the writers act
+         * on. The cut refuses them; the answer itself may still be finished from here. */
+        g_writer_rc |= kl_http_request_send_response(g_req);
+        g_writer_rc |= kl_http_request_await_body(g_req);
+        kl_http_request_resume_body(g_req);
+        g_late_rc = g_dwfn ? g_dwfn(g_dwctx, "late", 4) : 99;
+        g_end_rc = kl_http_response_end_stream(kl_http_conn_response(kl_http_request_conn(g_req)));
     }
 }
 static void bt_destroy(KlHttpBodyReader *self) { (void)self; g_destroys++; }
@@ -113,11 +127,24 @@ static void h_await(KlHttpRequest *q, KlHttpResponse *r, void *c) {
     kl_http_request_await_body(q);
 }
 
+/* Begins a streamed answer (its head and a first chunk go out now), then reads the body on. */
+static void h_duplex(KlHttpRequest *q, KlHttpResponse *r, void *c) {
+    (void)c;
+    g_handled++;
+    g_res = r;
+    if (kl_http_response_begin_stream(r, 200, &g_dwfn, &g_dwctx) == 0) (void)g_dwfn(g_dwctx, "part", 4);
+    (void)kl_http_request_await_body(q);
+}
+
 static void server_thread_fn(void *arg) { kl_http_server_run((KlHttpServer *)arg); }
 
 static int bt_start(int tls) {
     g_datas = g_errors = g_destroys = g_completes = g_after_error = g_handled = 0;
     g_suspend_rc = 99;
+    g_writer_rc = 0;
+    g_dwfn = NULL;
+    g_dwctx = NULL;
+    g_late_rc = g_end_rc = 99;
     g_req = NULL;
     g_res = NULL;
     static KlTlsConfig tls_cfg = { .ctx = NULL, .factory = mock_tls_create };
@@ -127,6 +154,7 @@ static int bt_start(int tls) {
     if (kl_http_server_init(&g_srv, &cfg) < 0) return -1;
     kl_http_server_route(&g_srv, "POST", "/plain", h_plain, NULL, bt_factory);
     kl_http_server_route_streaming_async(&g_srv, "POST", "/await", h_await, NULL, bt_factory);
+    kl_http_server_route_streaming_async(&g_srv, "POST", "/duplex", h_duplex, NULL, bt_factory);
     if (kl_test_stats_probe_init(&g_probe, &g_srv) != 0) return -1;
     kl_plat_thread_create(&g_tid, server_thread_fn, &g_srv);
     for (int i = 0; i < 300 && kl_http_server_bound_port(&g_srv) == 0; i++) kl_test_sleep_ms(10);
@@ -228,6 +256,7 @@ static void bt_deadline_case(int *utest_result, int tls, const char *path, int m
     EXPECT_EQ(0, g_after_error);
     EXPECT_EQ(0, strcmp(path, "/await") == 0 ? g_handled - 1 : g_handled);
     if (mode == 1 || mode == 4 || mode == 5) EXPECT_EQ(-1, g_suspend_rc);   /* refused */
+    if (mode == 1 || mode == 3) EXPECT_EQ(-1, g_writer_rc);   /* every writer call refused */
 }
 
 UTEST(body_timeout, plain_route) { bt_deadline_case(utest_result, 0, "/plain", 0); }
@@ -331,6 +360,46 @@ static void bt_paused_silent_case(int *utest_result, int tls) {
 
 UTEST(body_timeout, paused_body_client_never_reads) { bt_paused_silent_case(utest_result, 0); }
 UTEST(body_timeout, tls_paused_body_client_never_reads) { bt_paused_silent_case(utest_result, 1); }
+
+/* A full-duplex streaming answer whose head was out before the deadline (SENDING). No 408 can
+ * follow it: the connection finishes that answer. From on_error the request writers are refused
+ * (only the cut refuses them here: the connection is SENDING, which request_handling_conn
+ * accepts), while the answer itself may still be finished: its chunk and terminator reach the
+ * client. */
+static void bt_duplex_case(int *utest_result, int tls) {
+    g_mode = 7;
+    g_pause = 0;
+    int port = bt_start(tls);
+    ASSERT_GT(port, 0);
+    KlSocketHandle fd = bt_connect(port);
+    ASSERT_TRUE(kl_handle_valid(fd));
+    const char *head = "POST /duplex HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n";
+    bt_send(fd, head, strlen(head));
+    kl_test_sleep_ms(50);
+    bt_send(fd, "0123456789", 10);
+    char buf[4096];
+    /* Wait well past the deadline and a sweep tick: the server ends the answer, then the drain. */
+    size_t got = bt_read_all(fd, buf, sizeof buf, 2500);
+    kl_test_closesock(fd);
+    kl_test_sleep_ms(100);
+    int completion = bt_completion();
+    bt_stop();
+    printf("  [%s%s duplex] got %zu errors=%d destroys=%d writers=%d late=%d end=%d\n",
+           completion ? "completion" : "readiness", tls ? " tls" : "", got, g_errors, g_destroys,
+           g_writer_rc, g_late_rc, g_end_rc);
+    EXPECT_EQ(0, strncmp(buf, "HTTP/1.1 200", 12));
+    EXPECT_TRUE(strstr(buf, "408") == NULL);     /* no 408 after an answer already begun */
+    EXPECT_TRUE(strstr(buf, "late") != NULL);    /* on_error finished the answer it had begun */
+    EXPECT_TRUE(strstr(buf, "\r\n0\r\n\r\n") != NULL);   /* ... with its terminating chunk */
+    EXPECT_EQ(-1, g_writer_rc);                  /* send_response / await_body refused */
+    EXPECT_EQ(0, g_end_rc);
+    EXPECT_EQ(1, g_errors);
+    EXPECT_EQ(1, g_destroys);
+    EXPECT_EQ(0, g_after_error);
+}
+
+UTEST(body_timeout, sending_answer_finished_from_on_error) { bt_duplex_case(utest_result, 0); }
+UTEST(body_timeout, tls_sending_answer_finished_from_on_error) { bt_duplex_case(utest_result, 1); }
 
 UTEST_STATE();
 int main(int argc, const char *const argv[]) {
