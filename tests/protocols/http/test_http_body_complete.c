@@ -54,6 +54,7 @@ typedef struct {
     int handler, next_handler;                 /* runs of the two routes */
     int suspend_rc, complete_rc;
     int ok200, r1, r2, n408, close_hdr, eof;
+    int head_copied;                           /* the request no longer points into the read buffer */
     int request_ok;                            /* the request still reads as it was sent */
     int cpu_ms;
     int kept;                                  /* body bytes kept across the suspension */
@@ -128,6 +129,8 @@ static void answer_timer(void *ud) {
     g_r.request_ok = g_req->path_len == 3 && memcmp(g_req->path, "/up", 4) == 0 &&
                      kl_http_request_header(g_req, "Host") &&
                      strcmp(kl_http_request_header(g_req, "Host"), "x") == 0;
+    g_r.head_copied = g_req->path < g_conn->stream.read_buf ||
+                      g_req->path >= g_conn->stream.read_buf + g_conn->stream.read_cap;
     g_r.recv_before = g_conn->comp_recv_posted;
     if (g_r.destroys == 0) {                   /* not if the connection already ended */
         if (g_c->answer != A_SUSPEND && !(g_c->answer == A_AWAIT_AGAIN && !g_awaited)) suspend_now();
@@ -591,6 +594,7 @@ UTEST(http_body_complete, request_valid_until_answered) {
                 Result r = run_case(c);
                 CHECK_READER(r, c);
                 EXPECT_EQ(1, r.request_ok);
+                EXPECT_EQ(1, r.head_copied);
                 EXPECT_EQ(1, r.r1);
             }
 }
