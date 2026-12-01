@@ -200,7 +200,9 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   the one receive (or drives TLS) as it ends: the dispatch, a body read's `on_data`, and
   `kl_async_complete` after `on_resume`. The body is read exactly as before. A resume from outside
   any frame (a timer, a watcher, a thread-pool `done_fn` on a paused, not suspended, body) still
-  posts at once.
+  posts at once, and a post that fails there (or a TLS read failure in the drive it starts) still
+  ends the connection before the call returns: the request must not be used after it then
+  (documented on `kl_http_request_resume_body`).
 - **Closing an io_uring loop no longer lets the kernel use memory Keel has released.**
   `kl_event_ctx_free`, and so `kl_http_server_free`, closed the ring without cancelling its posted
   operations and then freed every operation's storage: send copies, sockaddr and msghdr storage, the

@@ -115,7 +115,14 @@ static inline KlHttpConn *kl_http_request_conn(const KlHttpRequest *req) {
  *    about 16 KiB): the socket would not signal those bytes again, so a pause takes hold at the
  *    record boundary.
  *  - Completion: pause stops posting the next recv; the one already-submitted recv may still
- *    deliver a final chunk (bounded to ≤1 in flight); resume posts a fresh recv.
+ *    deliver a final chunk (bounded to ≤1 in flight); resume posts a fresh recv. Called inside a
+ *    frame that is driving the connection (a handler, middleware, the body-reader factory, the
+ *    reader's on_data / on_complete / on_error, an async op's on_resume), resume only lifts the
+ *    pause: the receive is posted (or, with TLS, the engine driven) when that frame ends, so it
+ *    never ends the connection there. Called outside any such frame (a timer, a watcher, a
+ *    thread-pool done_fn), it posts at once, and if that post fails (or, with TLS, the drive it
+ *    starts meets a read failure) the connection ends before it returns: the request, its response
+ *    and its body reader are then gone, so @p req must not be used after resume returns there.
  *  - Body bytes read with the headers and kept while a streaming-async handler that suspended at
  *    dispatch waited are delivered on a resume that awaits the body even if a pause is in effect:
  *    they are already off the connection, so the pause takes hold after them, as at a TLS record

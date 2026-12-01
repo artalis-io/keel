@@ -2918,13 +2918,21 @@ static KlHttpBodyReader *ci_factory(KlAllocator *a, const KlHttpRequest *req, vo
     x->base.on_complete = ci_r_complete;
     x->base.on_error = ci_r_error;
     x->base.destroy = ci_r_destroy;
-    if (ci_mode == CI_FK_FACTORY) ci_resume_here(x->req);
+    if (ci_mode == CI_FK_FACTORY) {
+        /* Await first, so the resume passes the state check and meets the frame refusal (with no
+         * await the state check refuses before it: the resume then only lifts the pause). */
+        kl_http_request_await_body(x->req);
+        ci_resume_here(x->req);
+    }
     return &x->base;
 }
 
 static int ci_middleware(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
     (void)res; (void)ud;
-    if (ci_mode == CI_FK_MIDDLEWARE) ci_resume_here(req);
+    if (ci_mode == CI_FK_MIDDLEWARE) {
+        kl_http_request_await_body(req);   /* as in the factory: reach the frame refusal */
+        ci_resume_here(req);
+    }
     return 0;
 }
 
@@ -3144,6 +3152,8 @@ UTEST(frame_resume, in_on_data_fed_from_the_bytes_read_with_the_headers) {
     ci_run(CI_FK_LEFTOVER, 0, 0, 0, CI_HEAD "hello", NULL, "world", 0, &r);
     CI_EXPECT_RESUMED(&r);
 }
+/* An intent-survives check, not a window for the frame refusal: the body drive's own guard
+ * (comp_in_body_drive) refuses the post first, with or without it. */
 UTEST(frame_resume, in_on_data_fed_from_a_later_receive) {
     CiResult r;
     ci_run(CI_FK_INGEST, 0, 0, 0, CI_HEAD, "hello", "world", 0, &r);
@@ -3193,6 +3203,10 @@ UTEST(frame_resume, in_on_resume_completed_inside_the_handler) {
     ci_run(CI_FK_RESUME_NESTED, 0, 0, 0, CI_HEAD, NULL, "helloworld", 0, &r);
     CI_EXPECT_RESUMED(&r);
 }
+/* The TLS cases of the dispatch and the leftover feed are intent-survives checks: without the frame
+ * refusal they would still pass, the TLS drive already running (the dispatch runs inside it), so the
+ * drive a resume starts there only asks it to drive again. The later receive's is refused by
+ * comp_in_body_drive first, as in plaintext. The on_resume one is a window for the refusal. */
 UTEST(frame_resume, tls_in_the_streaming_handler) {
     CiResult r;
     ci_run(CI_FK_HANDLER, 1, 0, 0, CI_HEAD, NULL, "helloworld", 0, &r);
@@ -3243,6 +3257,10 @@ UTEST(frame_resume, iocp_a_client_reset_behind_the_leftover_feed_releases_once) 
         EXPECT_EQ(ci_posted_inside, 0);
         EXPECT_EQ(ci_released_inside, 0);
         EXPECT_EQ(ci_pool_ok_loop, 1);
+        /* The resume was not lost: after the frame the receive was posted, and either failed at
+         * once (the reset: released exactly once, there) or is still posted (the reset came later). */
+        EXPECT_TRUE((ci_end_gen_delta == 1 && ci_end_ops == 0) ||
+                    (ci_end_gen_delta == 0 && ci_end_posted == 1 && ci_end_ops == 1));
     }
 }
 
