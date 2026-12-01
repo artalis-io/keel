@@ -322,15 +322,51 @@ chunks. `on_data` returns `0` to continue or `-1` to **abort** (→ 413 / connec
   still deliver ≤1 more chunk (bounded). A paused conn holds no unbounded buffer: unread bytes stay
   in the kernel socket buffer, and the parser retains only its partial frame. On a readiness loop
   with `KL_EVENT_CAP_HANGUP` (epoll, kqueue, Linux poll) the paused conn watches the hang-up instead
-  of READ: a client reset ends the body at once with `on_error`, nothing more read; a FIN does not
-  end it (the resume reads the rest of the body and the EOF). Elsewhere neither is noticed until the
-  resume or the timeout.
+  of READ (`kl_http_conn_body_interest`): a client reset ends the body at once, nothing more read; a
+  FIN does not end it (the watch is dropped, and the resume reads the rest of the body and the EOF).
+  The reset's `on_error` comes after the close is committed (`kl_http_conn_body_hangup`): it is a
+  notification only; `kl_async_suspend`, `kl_http_request_await_body` and
+  `kl_http_request_send_response` are refused from it, and the request, the reader and the response
+  stay valid until it returns. See "Paused body: accepted limitations and the deadline bound" below.
 - *resume*: `kl_http_request_resume_body(req)`: re-enable reading. Idempotent (a no-op unless a pause is
   in effect). Readiness re-arms READ; completion posts a fresh recv (`kl_http_comp_post_read`).
 - *abort*: `on_data` → -1.
 
 A conn that stays paused is **not** exempt from the idle-read timeout: an indefinitely paused
 consumer is eventually timed out (backpressure/slowloris defense).
+
+### Paused body: accepted limitations and the deadline bound
+
+Accepted limitations (no extra polling, watcher or backend-specific HTTP mechanism covers them):
+
+- A reset after an observed FIN on a paused body is not seen until the resume or the deadline: the
+  hang-up watch ends at the FIN, since a level-triggered backend would report the FIN on every wait.
+- Loops without `KL_EVENT_CAP_HANGUP` (io_uring, pollcomp, IOCP, macOS/BSD poll, Windows select())
+  do not watch a paused body: one whose client reset ends only at its deadline (the 408 path,
+  `destroy` without `on_error`).
+
+The bound, which no configuration removes (`src/protocols/http/http_server_core.c`):
+
+- `kl_http_server_init` normalises `read_timeout_ms <= 0` to `KL_HTTP_SERVER_DEFAULT_READ_TIMEOUT`,
+  30000 ms (`http_server_core.c:184-185`, `include/keel/http_server.h:52`).
+- `body_timeout_ms <= 0` falls back to `read_timeout_ms` (`kl_http_server_sweep_conn_timeouts`,
+  `http_server_core.c:742-744`).
+- The sweep times out a READING_BODY connection when `now - last_active_ms > read_timeout_ms` or
+  `now - body_start_ms > body_timeout` (`http_server_core.c:899-905`); paused or not, it is not
+  exempt (only SUSPENDED, DRAINING, WebSocket and HTTP/2 are). On a completion loop a paused body,
+  with no receive posted, is released there directly (`http_server_core.c:928`).
+- While a body is paused nothing refreshes `last_active_ms`: the refreshes are a read
+  (`kl_http_conn_on_readable`), a write (`kl_http_conn_on_writable`), a handshake, a file
+  completion, a request reset, a resume from a suspension (`kl_http_conn_resume_body`) and send
+  progress, and a paused READING_BODY connection on readiness has no READ or WRITE interest. The
+  body deadline is absolute from `body_start_ms` in any case (only time suspended in a `KlAsyncOp`
+  is added back, `async.c:478-481`).
+- Both fields are `int`, so the largest bound is `INT_MAX` ms, about 24.8 days. The bound is always
+  finite.
+
+Policy is what a deployment picks within that range: a short `body_timeout_ms` ends a paused body
+with a vanished client sooner, at the cost of cutting off a slow consumer that pauses for longer.
+A paused body on a suspended connection is bounded by its op instead (`suspended_hangup_detection.md`).
 
 ## Termination (both sides): exactly one terminal outcome
 

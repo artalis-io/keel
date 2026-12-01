@@ -140,10 +140,15 @@ static inline KlHttpConn *kl_http_request_conn(const KlHttpRequest *req) {
  *    they are already off the connection, so the pause takes hold after them, as at a TLS record
  *    boundary.
  *  - A client hang-up while paused, readiness loops with KL_EVENT_CAP_HANGUP (epoll, kqueue, Linux
- *    poll): the paused connection is watched without reading. A reset ends the body at once with
- *    on_error (nothing more is read). A FIN does not end it (a client may send its whole body and
- *    half-close): the resume reads the rest and the EOF as usual. Other loops (completion, macOS/BSD
- *    poll, Windows select()) notice neither until the resume or the timeout below.
+ *    poll): the paused connection is watched without reading. A reset ends the body at once: the
+ *    connection is committed to its close first, then on_error is a notification (nothing more is
+ *    read; kl_async_suspend, kl_http_request_await_body and kl_http_request_send_response are
+ *    refused from it; the request and the reader stay valid until it returns). A FIN does not end
+ *    it (a client may send its whole body and half-close): the resume reads the rest and the EOF.
+ *  - Accepted limitations: a reset after an observed FIN is not seen until the resume or the
+ *    deadline (the watch ends at the FIN); loops without KL_EVENT_CAP_HANGUP (io_uring, pollcomp,
+ *    IOCP, macOS/BSD poll, Windows select()) end a paused body whose client reset only at its
+ *    deadline.
  *  - A conn that stays paused is NOT exempt from the idle-read timeout: an indefinitely paused
  *    consumer is eventually timed out (slowloris/backpressure defense).
  *  - Pausing before/outside KL_HTTP_CONN_READING_BODY is a no-op-safe state set; resume only re-arms
