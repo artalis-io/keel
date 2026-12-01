@@ -928,7 +928,7 @@ void kl_http_server_sweep_conn_timeouts(KlHttpServer *s, uint64_t now, int compl
              * posted for a complete body never answered either, but that client is owed the 408: its
              * send carries it out below, and the drain posts its own receive. */
             const int unanswered = completion_loop && tc->state == KL_HTTP_CONN_READING_BODY &&
-                                   !tc->comp_recv_posted && tc->request_body_complete &&
+                                   !tc->comp_recv_posted && kl_http_conn_body_done(tc) &&
                                    !tc->comp_closing;   /* that one ends by its last completion */
             if (completion_loop && tc->state == KL_HTTP_CONN_READING_BODY && !tc->comp_recv_posted &&
                 !unanswered) {
@@ -982,8 +982,10 @@ void kl_http_server_sweep_conn_timeouts(KlHttpServer *s, uint64_t now, int compl
                     continue;
                 }
             }
-            if (completion_loop) {
+            if (completion_loop && tc->comp_ops > 0) {
                 kl_comp_cancel(&s->ev, tc->stream.fd);   /* abort op → release via its completion */
+            } else if (completion_loop) {
+                kl_http_server_conn_release(s, tc);      /* nothing posted: no completion will */
             } else {
                 kl_event_del(&s->ev.loop, tc->stream.fd);
                 kl_http_server_conn_release(s, tc);
@@ -1121,7 +1123,7 @@ void kl_http_request_resume_body(const KlHttpRequest *req) {
     if (!c || !c->stream.read_paused) return;                /* idempotent */
     c->stream.read_paused = 0;
     if (c->state != KL_HTTP_CONN_READING_BODY) return;       /* applied when the body is read */
-    if (c->request_body_complete) return;                    /* no body left to read */
+    if (kl_http_conn_body_done(c)) return;                   /* no body left to read */
     if (kl_event_caps(&c->stream.ctx->loop) & KL_EVENT_CAP_COMPLETION)
         kl_http_comp_post_read(c);                    /* completion: re-post the body recv */
     else

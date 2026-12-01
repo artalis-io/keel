@@ -168,7 +168,7 @@ static void comp_start_body_read(struct KlHttpServer *s, KlHttpConn *c) {
     if (c->comp_recv_posted) return;     /* one receive at a time: it lands at read_buf[0] */
     c->stream.read_len = 0;
     if (kl_http_conn_body_read_stopped(c)) return;   /* paused: resume re-posts via
-                                                      * kl_http_comp_post_read; complete: its answer
+                                                      * kl_http_comp_post_read; over: its answer
                                                       * drives on */
     /* TLS: body records that came with the headers may already be in the engine; read those first
      * (the drive posts the receive once the engine wants the network). */
@@ -206,7 +206,7 @@ static void comp_after_send_complete(struct KlHttpServer *s, KlHttpConn *c, KlHt
     switch (st) {
     case KL_HTTP_CONN_READING:            /* keep-alive: next request */
         if (c->tls) { comp_tls_drive(s, c); break; }   /* a pipelined request may be in the engine */
-        if (kl_comp_post_recv(c) < 0) kl_comp_close(s, c);
+        if (!c->comp_recv_posted && kl_comp_post_recv(c) < 0) kl_comp_close(s, c);
         break;
     case KL_HTTP_CONN_DRAINING:
         /* Final response physically retired: the half-close left to the output queue (empty by
@@ -1382,8 +1382,10 @@ static void comp_on_read(struct KlHttpServer *s, const KlCompletionEvent *ev) {
     }
     else if (c->state == KL_HTTP_CONN_READING_BODY)
         comp_drive_body(s, c);
-    else
+    else if (c->state == KL_HTTP_CONN_READING)
         comp_drive_reading(s, c);
+    else
+        kl_http_conn_stray_input(c, ev->bytes);      /* neither a head nor the body is being read */
 }
 
 /* A TLS connection's write completion: the output queue's in-flight send is out. Once the queue has
@@ -1562,7 +1564,7 @@ void kl_http_comp_resume(struct KlHttpServer *s, struct KlHttpConn *conn) {
     if (conn->state == KL_HTTP_CONN_READING) {   /* handler yielded without a response: read on */
         conn->stream.read_len = 0;
         if (conn->tls) { comp_tls_drive(s, conn); return; }   /* input may be held in the engine */
-        if (kl_comp_post_recv(conn) < 0) kl_comp_close(s, conn);
+        if (!conn->comp_recv_posted && kl_comp_post_recv(conn) < 0) kl_comp_close(s, conn);
         return;
     }
     if (conn->state == KL_HTTP_CONN_READING_BODY) {

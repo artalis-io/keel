@@ -198,7 +198,10 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   answering (the application answers later), the connection went on reading, and the reader could get
   a second `on_complete`, or `on_error` and the client an error answer. Nothing more is read now until
   the answer: a next request stays where it is and is then served, or, if it came in the read that
-  ended the body, the answer says `Connection: close`. The client's half-close no longer ends such a
+  ended the body, the answer says `Connection: close`. A request without a body whose streaming handler
+  awaits one is treated the same. On a completion loop, input that arrives while a connection is
+  suspended or sending is kept for its body or ends keep-alive, and a connection left sending with
+  nothing that drives it is reclaimed at its deadline. The client's half-close no longer ends such a
   request (it is answered); a client that vanished is noticed at the answer, at the deadline, or from
   a hang-up report of epoll or poll (`kl_async_suspend` watches it, as before).
 - **Closing an io_uring loop no longer lets the kernel use memory Keel has released.**

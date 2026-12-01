@@ -1,8 +1,8 @@
 spec ServerTeardown.tla 3652507768-34026
-file src/protocols/http/http_server_core.c 1156310721-71473 model unchanged: resume_body does nothing for a complete body and the sweep answers such a body 408 instead of releasing it (completion); kl_http_server_free and its order are unchanged, and a slot is still released once
-file src/protocols/http/completion_http_server.c 2473556563-99105 model unchanged: fewer receives are posted (none for a complete body), so comp_ops is 0 there as for a paused body; the deferred release and the quiesce are unchanged, and a resume still posts I/O in the cases the model allows
-file src/protocols/http/http_server.c 640445679-49274 model unchanged: one registration mask condition; the run, stop and drain claim protocol is unchanged
-file src/protocols/http/http_connection.c 3528229623-116413 model unchanged: a complete body reads nothing more; end_sessions, pool_free and the release are untouched
+file src/protocols/http/http_server_core.c 2343144409-71634 model unchanged: the sweep releases a completion connection with no posted op; kl_http_server_free and its order unchanged, a slot still released once (conn_release refuses a closing one)
+file src/protocols/http/completion_http_server.c 4091906512-99300 model unchanged: a receive landing outside READING and READING_BODY is accounted without posting anything; comp_ops counting, the deferred release and the quiesce are unchanged; a resume to READING posts at most the one receive
+file src/protocols/http/http_server.c 158113784-50242 model unchanged: a captured per-event flag and one close branch in the dispatch; the run, stop and drain claim protocol is unchanged
+file src/protocols/http/http_connection.c 2618333688-117725 model unchanged: reading and head preservation only; end_sessions, pool_free and the release are untouched
 file src/protocols/http/async.c 2195556441-35214 model unchanged: the mask of a resume into READING_BODY also counts a complete body; the suspend, cancel_all, cancel_conn, cancel_close, lookup and complete guards are unchanged
 file src/protocols/websocket/http_server_ws.c 1248868430-37231 initial
 file src/protocols/http2/http2_server.c 3861513194-71460 model unchanged: comment only: h2_request_timeout seal comment states that the seal decides the outcome only on the reset path (no 408 built) and is defence in depth when the 408 was submitted; no code or modeled step changed

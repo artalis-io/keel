@@ -488,6 +488,10 @@ static int server_run(KlHttpServer *s) {
      * acquired again by an accept in the same batch. An event whose connection's generation moved
      * belongs to a connection that no longer exists, so it is dropped instead of acting on the slot. */
     unsigned event_gen[KL_EVENTS_PER_TICK];
+    /* Whether the connection already waited for its answer with its body over when the batch was
+     * captured: it was registered with no interest, so what is reported for it is the hang-up or
+     * error epoll and poll deliver unasked, never data. A report captured before that is stale. */
+    unsigned char event_parked[KL_EVENTS_PER_TICK];
 
     /* A completion loop (IOCP) is driven by the completion tick, not the readiness
      * wait/dispatch below. Detected once from the backend's advertised event model
@@ -592,8 +596,11 @@ static int server_run(KlHttpServer *s) {
 
         for (int i = 0; i < n; i++) {
             uintptr_t u = (uintptr_t)events[i].udata;
-            event_gen[i] = (u && !(u & 1))   /* a connection's stream: not the listener, not a watcher */
-                               ? kl_http_conn_from_stream((KlStream *)events[i].udata)->comp_gen : 0;
+            const KlHttpConn *ec = (u && !(u & 1))   /* a connection's stream: not the listener, not a watcher */
+                               ? kl_http_conn_from_stream((KlStream *)events[i].udata) : NULL;
+            event_gen[i] = ec ? ec->comp_gen : 0;
+            event_parked[i] = (unsigned char)(ec && ec->state == KL_HTTP_CONN_READING_BODY &&
+                                              kl_http_conn_body_done(ec));
         }
 
         /* Dispatch async file I/O completions */
@@ -783,6 +790,13 @@ rearm_listen:
                 if (new_state == KL_HTTP_CONN_HTTP2 &&
                     (events[i].ready & KL_EVENT_WRITE))
                     new_state = (KlHttpConnState)h2h->on_writable(c);
+                goto transition;
+            }
+
+            /* Its body over, waiting for its answer, and the client is gone (event_parked): close,
+             * reading nothing and telling the reader nothing (it had on_complete). */
+            if (event_parked[i] && c->state == KL_HTTP_CONN_READING_BODY && kl_http_conn_body_done(c)) {
+                c->state = new_state = KL_HTTP_CONN_CLOSED;
                 goto transition;
             }
 

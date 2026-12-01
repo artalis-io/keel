@@ -259,7 +259,12 @@ typedef struct KlHttpServerConfig {
     /* Appended in 3.5.0. */
     KlHttpSuspendHangup suspended_hangup; /**< a suspended connection's client hang-up; 0 = CANCEL
                                            *   (see KlHttpSuspendHangup). Any other value is rejected
-                                           *   by kl_http_server_init. */
+                                           *   by kl_http_server_init. It is the only thing
+                                           *   that ends a suspended request whose op has no
+                                           *   deadline_ms: where it acts on no hang-up (OFF, or
+                                           *   RESET_ONLY and a FIN), or the client never hangs
+                                           *   up, nothing in the server bounds that request
+                                           *   (no timeout applies to it) until it stops. */
     /* Appended after 3.5.0. */
     size_t stream_capacity;   /**< each streamed response's bound on pending output (0 = 1 MiB; see
                                *   kl_http_response_stream_try_writev). Per response, not a

@@ -325,15 +325,24 @@ chunks. `on_data` returns `0` to continue or `-1` to **abort** (→ 413 / connec
   in effect). Readiness re-arms READ; completion posts a fresh recv (`kl_http_comp_post_read`).
 - *abort*: `on_data` → -1.
 
-- *complete*: once `on_complete` ran, nothing the client sends next belongs to the request. A
-  streaming route that does not answer then leaves its connection waiting in the body phase, and no
-  more input is read (`kl_http_conn_body_read_stopped`, on both axes as for a pause): a pipelined
-  request stays in the kernel or in the TLS engine and is served after the answer on a kept-alive
-  connection; bytes taken in the read that ended the body end keep-alive ("Pipelined requests are not
-  supported" above). The client's end of input is not looked at either: it does not end the request,
-  and the reader gets no `on_error`. A hang-up or error that epoll and poll report unasked closes the
-  connection. The answer comes through `kl_async_suspend` / `kl_async_complete`, which also watch the
-  client's hang-up; a request never answered ends at its deadline (408).
+- *over*: once the body has ended (`on_complete` ran, or the request has none), nothing the client
+  sends next belongs to the request. A streaming route that neither answers nor suspends then leaves
+  its connection waiting in the body phase, and no more input is read (`kl_http_conn_body_read_stopped`,
+  on both axes as for a pause): what comes next stays in the kernel or in the TLS engine and is served
+  after the answer on a kept-alive connection. Bytes already taken off the connection (in the read that
+  ended the body, or by a receive posted before its end was known) end keep-alive ("Pipelined requests
+  are not supported" above). The client's end of input is not looked at: it does not end the request,
+  and the reader gets no `on_error`; only a hang-up or error that epoll and poll report unasked closes
+  the connection. Such a wait is bounded by `read_timeout_ms` (no read refreshes it) and, for a request
+  with a body, by `body_timeout_ms`: a 408.
+- *answering later*: suspend from `on_complete` (or the handler, or `on_data`) and complete the op
+  (`kl_async_suspend` / `kl_async_complete`). What arrives for a body that is not over while its
+  connection is suspended is kept for the resume that awaits it. A suspended request is exempt from
+  both timeouts above. What bounds it is the op's `deadline_ms`, and the client's hang-up as far as
+  `KlHttpServerConfig.suspended_hangup` acts on it (`CANCEL`: a FIN or a reset; `RESET_ONLY`: a reset;
+  `OFF`: neither). An op with no deadline whose client does not hang up, or whose hang-up the policy
+  ignores, is bounded by nothing but the application and the server's stop: that is accepted, as
+  `async.h` documents, and is the application's choice.
 
 A conn that stays paused is **not** exempt from the idle-read timeout: an indefinitely paused
 consumer is eventually timed out (backpressure/slowloris defense).

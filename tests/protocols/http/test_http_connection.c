@@ -35,6 +35,7 @@ UTEST(connection, readiness_transient_recv_does_not_end_headers_or_body) {
         c.stream.read_buf = buf; c.stream.read_cap = sizeof(buf);
         c.state = body ? KL_HTTP_CONN_READING_BODY : KL_HTTP_CONN_READING;
         c.req.body_reader = body ? &reader : NULL;
+        c.req.content_length = body ? 8 : 0;       /* a body is still to come */
         c.max_header_size = sizeof(buf);
         transient_calls = transient_errors = transient_terminal = 0;
         transient_interrupt = interrupt;
@@ -58,6 +59,7 @@ UTEST(connection, readiness_eof_and_reset_still_end_headers_or_body) {
         c.stream.read_buf = buf; c.stream.read_cap = sizeof(buf);
         c.state = body ? KL_HTTP_CONN_READING_BODY : KL_HTTP_CONN_READING;
         c.req.body_reader = body ? &reader : NULL;
+        c.req.content_length = body ? 8 : 0;       /* a body is still to come */
         c.max_header_size = sizeof(buf);
         transient_calls = transient_errors = transient_interrupt = 0;
         transient_terminal = terminal;
@@ -65,6 +67,26 @@ UTEST(connection, readiness_eof_and_reset_still_end_headers_or_body) {
         ASSERT_EQ(1, transient_calls);
         ASSERT_EQ(body, transient_errors);
     }
+}
+
+/* A head is parsed only while one is being read. */
+UTEST(connection, head_parse_only_in_reading) {
+    KlAllocator a = kl_allocator_default();
+    KlHttp1RequestParser *parser = kl_http1_parser_llhttp(&a);
+    char buf[] = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+    ASSERT_TRUE(parser != NULL);
+    for (int st = 0; st <= (int)KL_HTTP_CONN_CLOSED; st++) {
+        KlHttpConn c; memset(&c, 0, sizeof c);
+        const char *rest; size_t rest_len;
+        c.state = (KlHttpConnState)st;
+        c.parser = parser;
+        c.stream.read_buf = buf; c.stream.read_cap = sizeof buf; c.stream.read_len = sizeof buf - 1;
+        parser->reset(parser);
+        KlHttp1ParseResult pr = kl_http_conn_parse_headers(&c, &rest, &rest_len);
+        EXPECT_EQ(st == (int)KL_HTTP_CONN_READING, pr != KL_HTTP1_PARSE_ERROR);
+        EXPECT_EQ(st == (int)KL_HTTP_CONN_READING, c.req.path != NULL);
+    }
+    parser->destroy(parser);
 }
 
 UTEST(connection, pool_init_and_free) {
