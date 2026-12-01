@@ -193,6 +193,16 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ### Fixed
 
+- **Enabling a response's drain a second time no longer discards it.**
+  `kl_http_response_enable_drain` on a response whose drain was already enabled (by an earlier call,
+  or by `kl_http_response_begin_stream`) re-initialised the live drain and returned 0: the bytes it
+  held were dropped from the body (and their buffer leaked), and the `on_drain` a producer had
+  registered was forgotten, so a producer pacing on it stalled for good. A second call now keeps the
+  drain, its bytes, its `on_drain`, its writer and its allocator, and only applies a non-zero
+  `max_size` that still holds the bytes buffered, as `kl_ws_server_enable_drain` already did for a
+  WebSocket drain. A caller that relied on a second call with `max_size` 0 to lift an existing cap
+  now keeps the cap.
+
 - **Closing an io_uring loop no longer lets the kernel use memory Keel has released.**
   `kl_event_ctx_free`, and so `kl_http_server_free`, closed the ring without cancelling its posted
   operations and then freed every operation's storage: send copies, sockaddr and msghdr storage, the

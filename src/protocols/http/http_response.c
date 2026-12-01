@@ -829,6 +829,14 @@ int kl_http_response_enable_drain(KlHttpResponse *res, KlAllocator *alloc,
     /* The drain's writer flushes HTTP/1.1 bytes to the response's write target; with none, refuse
      * rather than install an emitter that cannot emit. */
     if (!res || !kl_allocator_ops_valid(alloc) || !res_has_wire(res)) return -1;
+    if (res->drain_enabled) {
+        /* Already on (by the caller, or by begin_stream): re-initialising would drop and leak the
+         * bytes it holds and the producer's on_drain. Keep it, with its writer and allocator; only a
+         * cap that still holds what is buffered may change. */
+        if (max_size > 0 && max_size >= kl_drain_buffered(&res->drain))
+            kl_drain_set_max_size(&res->drain, max_size);
+        return 0;
+    }
     kl_drain_init(&res->drain, response_drain_writer, res, alloc);
     if (max_size > 0)
         kl_drain_set_max_size(&res->drain, max_size);

@@ -6,5 +6,5 @@ file src/protocols/http/http_connection.c 260144859-115333 model unchanged: kl_h
 file src/protocols/http/async.c 3582823058-35163 initial
 file src/protocols/websocket/http_server_ws.c 1248868430-37231 initial
 file src/protocols/http2/http2_server.c 4294691141-70280 initial
-file src/protocols/http/http_response.c 1443054656-57039 initial
+file src/protocols/http/http_response.c 3268218031-57488 model unchanged: kl_http_response_enable_drain on an already-enabled drain now keeps it (its bytes, on_drain, writer) and only takes a cap that holds the buffered bytes, instead of re-initialising it. The model cites only kl_http_response_stream_closed / stream_close_fn here; enable_drain is a handler-time call on a live response, before any stop or free, and touches no modeled transition (no stop, drain-progress, cancel, session-end or release step reads or writes the drain)
 file src/event_ctx.c 261842252-18110 model unchanged: kl_event_ctx_free calls kl_event_ctx_teardown_begin after its dispatch-depth check and before it removes watchers; idempotent; FCtx's single step still covers the context free

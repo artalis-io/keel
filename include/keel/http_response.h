@@ -199,16 +199,24 @@ int kl_http_response_error(KlHttpResponse *res, int code, const char *message);
 /**
  * @brief Enable drain-based backpressure for chunked streaming.
  *
- * Must be called before kl_http_response_begin_stream(). When enabled,
- * kl_stream_write() buffers data on would-block instead of spin-looping.
+ * Call it before kl_http_response_begin_stream() to choose the cap (the begin otherwise enables
+ * the drain with the stream capacity). When enabled, kl_stream_write() buffers data on would-block
+ * instead of spin-looping.
  *
  * The drain's writer flushes HTTP/1.1 bytes to the response's write target, so a response with no
  * HTTP/1.1 target refuses it: the buffered remainder could never be flushed.
  *
+ * Idempotent: kl_http_response_begin_stream() enables the drain itself when it is off, and a call on
+ * a response whose drain is already enabled keeps that drain. The bytes it holds, its on_drain
+ * callback, its writer and its allocator (@p alloc is then unused) are all kept; only @p max_size
+ * is applied, and only when it is non-zero and not below the bytes already buffered (otherwise the
+ * current cap stays). The drain is released by kl_http_response_reset() / kl_http_response_free().
+ *
  * @param res      Response.
  * @param alloc    Allocator for drain buffer.
- * @param max_size Hard cap on buffered bytes (0 = unlimited).
- * @return 0 on success, -1 on error (including a response with no HTTP/1.1 write target).
+ * @param max_size Hard cap on buffered bytes (0 = unlimited; on an enabled drain, 0 = keep the cap).
+ * @return 0 on success (the drain is enabled, newly or already), -1 on error (a NULL @p res, an
+ *         invalid @p alloc, or a response with no HTTP/1.1 write target); -1 changes nothing.
  */
 int kl_http_response_enable_drain(KlHttpResponse *res, KlAllocator *alloc,
                               size_t max_size);
