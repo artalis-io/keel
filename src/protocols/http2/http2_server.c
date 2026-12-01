@@ -1363,8 +1363,11 @@ static void h2_request_timeout(KlHttp2ServerConn *h2c, KlHttp2ServerStream *s) {
     if (rc == 0) rc = h2_submit_response(h2c, s);
     if (rc < 0 && h2c->session->reset_stream)
         (void)h2c->session->reset_stream(h2c->session, id, 8u /* CANCEL */);
-    /* The seal: kl_http_response_begin_stream refuses (stream_ended), and with no sink and no wire
-     * so do the stream writes, kl_http_response_end_stream and kl_http_response_send. */
+    /* The seal. It decides the outcome only when no 408 could be built and the stream was reset:
+     * kl_http_response_begin_stream would otherwise submit a head on the reset stream. Either half
+     * refuses that begin alone: stream_ended in the response, or no sink to begin through (the
+     * stream has no HTTP/1.1 wire either). With the 408 submitted it is defence in depth: the
+     * sink's begin already refuses a submitted stream, and kl_http_response_send has no wire. */
     s->res.stream_ended = 1;
     s->res.stream_sink = NULL;
     s->res.stream_sink_ctx = NULL;
