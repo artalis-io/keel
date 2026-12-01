@@ -141,8 +141,12 @@ struct KlHttpConn {
     uint64_t drain_discarded;      /* bytes the drain and the answer's discard read and dropped */
     int      comp_recv_posted;          /* completion: a recv is posted (a paused body read has none) */
     int      comp_in_body_drive;        /* completion: the body core is consuming read_buf right now */
-    int      body_cut;                  /* this request's body was cut short: its reader had its one
-                                         * on_error (kl_http_conn_body_cut); no more body is read */
+    /* This request's body was cut short (the client's end of input or reset, a failed read, the body
+     * deadline) and its reader told so (kl_http_conn_body_cut). Set before that on_error runs and
+     * kept until the request is over: no second one is delivered, no more body is read, and
+     * kl_http_request_await_body / kl_http_request_send_response no longer change the state the
+     * connection was committed to. */
+    int      body_cut;
     int      drain_framing_usable;     /* DRAINING: the chunked decoder can still report completion;
                                         * cleared on decoder error, after which only the bounds apply */
     int      drain_unframed;           /* the rejection came before the head was parsed (431, a 408

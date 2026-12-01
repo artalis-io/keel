@@ -218,8 +218,19 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   a failed read or the client's close_notify mid-body is the same on a completion loop as it
   already was on a readiness loop. A resume from inside that `on_error`
   (`kl_http_request_resume_body`) reads no more of the cut body.
-  - Unchanged: a body cut by `read_timeout_ms` or `body_timeout_ms` is answered 408 and its reader
-    gets only `destroy`, with no `on_error`, on every loop.
+
+- **A request body cut by its deadline now ends its reader with `on_error`, as a notification.**
+  A body timed out by `body_timeout_ms` (or `read_timeout_ms`) got the 408 and the reader's
+  `destroy`, with no `on_error`, on every loop. The connection is now committed to its outcome
+  first (the 408, then the drain or close, exactly as before), then the reader gets one `on_error`,
+  then `destroy` at release. Never `on_complete`, and no `on_data` after it: body bytes the client
+  sends after the deadline are discarded by the drain, including those of a receive a completion
+  loop still had posted, which retires through its own completion as before. As for a body the
+  client cuts (Breaking, above), nothing called from that `on_error` changes the outcome:
+  `kl_async_suspend` is refused, `kl_http_request_await_body` and `kl_http_request_send_response`
+  have no effect, `kl_http_request_resume_body` reads nothing, and the response can no longer be
+  sent or streamed (on a completion loop a stream begun there used to follow the 408 onto the
+  wire). The 408 is what the client gets, and the deadline stays a hard bound.
 
 - **Closing an io_uring loop no longer lets the kernel use memory Keel has released.**
   `kl_event_ctx_free`, and so `kl_http_server_free`, closed the ring without cancelling its posted

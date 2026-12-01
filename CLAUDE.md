@@ -232,7 +232,7 @@ Factory signature: `KlHttpBodyReader *(*factory)(KlAllocator *alloc, KlHttpReque
 - Factory is called after headers are fully parsed (header pointers still valid)
 - `on_data` is called as body chunks arrive; return `-1` to abort (triggers 413)
 - `on_complete` signals end of body; handler is invoked after this
-- `on_error` is called on connection errors; clean up partial state
+- `on_error` is called on connection errors; clean up partial state. A body cut short (the client's end of input or reset, or its deadline) gets it once, as a notification after the connection is committed to its end (the close, or the 408): nothing called from it changes that outcome (suspend, await, send and raw response writes are refused), and no `on_data` or `on_complete` follows
 - `destroy` frees all reader resources
 
 To add a new reader: implement the 4 vtable functions, write a factory, register per-route.

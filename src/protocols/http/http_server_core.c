@@ -32,6 +32,7 @@
 #include <keel/proxy_protocol.h> /* KlCidr / kl_cidr_parse_list (PROXY allowlist) */
 #include <keel/file_io.h>        /* kl_file_io_create (async file I/O backend) */
 #endif
+#include <assert.h>
 #include <string.h>
 #include <stdint.h>
 #include "kl_atomic.h"    /* lock-free int atomics for the running/draining flags */
@@ -923,9 +924,18 @@ void kl_http_server_sweep_conn_timeouts(KlHttpServer *s, uint64_t now, int compl
             }
             if (tc->file_io_phase == 3)
                 continue;  /* FILE_IO_CANCELLING: still waiting */
+            /* A request body cut by its deadline: its reader is told with on_error (one, never
+             * on_complete), but only once the connection is committed to the outcome below (the 408
+             * and the drain or close), so that notification changes nothing: no state it could set
+             * is honoured, and the body receive a completion loop still has posted lands in that
+             * outcome (discarded), never in the reader. Not on a slot already being released
+             * (comp_closing): it ends with its destroy alone, and no user code runs there. */
+            const int body_cut = tc->state == KL_HTTP_CONN_READING_BODY && !tc->comp_closing;
             /* Completion, body read paused: nothing is posted, so there is no op to cancel and no
              * completion would ever release the slot (or carry a 408 out). Release it now. */
             if (completion_loop && tc->state == KL_HTTP_CONN_READING_BODY && !tc->comp_recv_posted) {
+                tc->state = KL_HTTP_CONN_CLOSED;          /* committed: the close */
+                if (body_cut) kl_http_conn_body_cut(tc);
                 kl_http_server_conn_release(s, tc);
                 continue;
             }
@@ -939,6 +949,13 @@ void kl_http_server_sweep_conn_timeouts(KlHttpServer *s, uint64_t now, int compl
                 KlHttpConnState rs = (tc->state == KL_HTTP_CONN_READING && tc->stream.read_len > 0)
                     ? kl_http_conn_reject_head(tc, kl_408_response, sizeof(kl_408_response) - 1)
                     : kl_http_conn_reject_final(tc, kl_408_response, sizeof(kl_408_response) - 1);
+                if (body_cut) {
+                    kl_http_conn_body_cut(tc);   /* committed (rs): the 408 is out or queued */
+                    if (tc->comp_closing) continue;   /* released meanwhile: its last completion ends it */
+#ifdef KEEL_DEBUG
+                    assert(tc->state == rs && "on_error changed a timed-out connection's outcome");
+#endif
+                }
                 /* Completion: the 408 is on the output queue (with TLS, possibly still in the
                  * engine), and the receive that is posted may never complete: send it now, then
                  * drain or close once it is out. */

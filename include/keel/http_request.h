@@ -177,8 +177,8 @@ void kl_http_request_resume_body(const KlHttpRequest *req);
  * from on_resume instead (kl_async_complete makes that legal), or before suspending.
  *
  * Also refused once the request's body was cut short (the client's end of input or reset, a failed
- * read; see http_body_reader.h): from the body reader's on_error, or a handler it resumes, the
- * connection is already committed to its end.
+ * read, or its deadline; see http_body_reader.h): from the body reader's on_error, or a handler it
+ * resumes, the connection is already committed to its end (on the deadline, its 408).
  *
  * A refusal is recoverable and leaves the connection exactly as it was: a caller that parked a
  * consumer on the body must not wait for it (no on_data follows) and should fail that wait instead.
