@@ -43,8 +43,6 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
-#include <unistd.h>                /* fork: the listener-quarantine case runs in a child */
-#include <sys/wait.h>
 
 /* connect_now is exported by socket_efi_tcp4.c but not in the public header. */
 int kl_uefi_socket_connect_now(KlSocketHandle fd);
@@ -1318,6 +1316,7 @@ static void t_accept_listener_close_drains(void) {
     CHECK(g_destroy_child_calls == 1, "listener child destroyed (clean teardown)");
 }
 
+#ifdef KL_MOCK_EFI_LISTENER_QUARANTINE   /* built into its own binary: see main */
 /* THE load-bearing test: an Accept-token cancel FAILS -> the listener is quarantined,
  * NEVER DestroyChild'd (the firmware may still write those tokens via its tcp). */
 static void t_accept_cancel_fail_quarantine(void) {
@@ -1364,19 +1363,7 @@ static void t_accept_cancel_fail_quarantine(void) {
     p->ops->close(p->context, l3);
     p->ops->close(p->context, l2);
 }
-
-/* The quarantine above survives every provider reset (by design: the firmware may still write
- * those tokens until ExitBootServices), so every later listen() in this process would be refused.
- * Run it in a forked child so the quarantine dies with it; the parent records the child's result. */
-static void run_isolated(void (*fn)(void), const char *name) {
-    fflush(stdout); fflush(stderr);
-    pid_t pid = fork();
-    if (pid == 0) { g_fail = 0; fn(); fflush(stdout); exit(g_fail ? 1 : 0); }   /* its own verdict only */
-    int status = 0;
-    int ok = pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
-    g_case = name;
-    CHECK(ok, "isolated case passed in its child process");
-}
+#endif
 
 /* An accepted child with a receive outstanding closes cleanly (cancel+drain): the
  * child reuses efi_sock_close's per-conn token discipline verbatim. */
@@ -3437,6 +3424,20 @@ static void t_event_non_owner_close_keeps_ops(void) {
     kl_uefi_event_provider_reset();
 }
 
+#ifdef KL_MOCK_EFI_LISTENER_QUARANTINE
+/* The listener-quarantine binary (build_mock_efi_test.sh builds this TU a second time with this
+ * macro). Its quarantine survives every provider reset by design (the firmware may still write
+ * those tokens until ExitBootServices), so every later listen() in the same process is refused.
+ * A separate executable gives it a process of its own; the main harness never runs it. */
+int main(void) {
+    printf("=== mock-EFI listener-quarantine harness ===\n");
+    mock_init();
+    t_accept_cancel_fail_quarantine();
+    printf(g_fail ? "\nmock-EFI listener-quarantine harness: FAIL\n"
+                  : "\nmock-EFI listener-quarantine harness: PASS\n");
+    return g_fail;
+}
+#else
 int main(void) {
     printf("=== mock-EFI failure-path harness (F7b) ===\n");
     mock_init();
@@ -3520,10 +3521,10 @@ int main(void) {
     t_listen_refused_while_listener_live();
     t_event_second_loop_init_refused();
     t_event_non_owner_close_keeps_ops();
-    run_isolated(t_accept_cancel_fail_quarantine,   /* quarantines the Accept pool: own process */
-                 "accept: Accept-token cancel FAILS -> quarantine listener (F1)");
+    /* t_accept_cancel_fail_quarantine runs in its own binary (KL_MOCK_EFI_LISTENER_QUARANTINE). */
     t_io_dead_conn_ops_complete();       /* intentional permanent slot leak */
 
     printf(g_fail ? "\nmock-EFI harness: FAIL\n" : "\nmock-EFI harness: PASS\n");
     return g_fail;
 }
+#endif /* KL_MOCK_EFI_LISTENER_QUARANTINE */
