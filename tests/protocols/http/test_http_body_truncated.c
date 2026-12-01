@@ -23,6 +23,9 @@
  *   - reset:        Content-Length body, part sent, then an abortive close (RST);
  *   - fin/reset_suspend_in_on_error: a streaming-async handler's on_error tries to suspend: refused
  *                   (-1), and no on_cancel follows, since nothing was suspended;
+ *   - fin/reset_await_in_on_error: a streaming-async handler's on_error answers, then awaits and
+ *                   resumes the body: the connection stays committed (one on_error, no re-read of
+ *                   the end of input, the slot released);
  *   - fin_send/stream_in_on_error: on_error sends, or begins streaming, a response of its own on
  *                   the request: refused (-1) on every loop, and nothing reaches the client.
  * Every on_error also reads the request (method, path, a header) and the reader's copy of the body
@@ -69,7 +72,7 @@ static CountReader g_r;
 
 /* How the reader behaves, per scenario. */
 enum { R_PLAIN, R_RESUME_ON_ERROR, R_PAUSE_ON_DATA, R_SUSPEND_ON_ERROR, R_SEND_ON_ERROR,
-       R_STREAM_ON_ERROR };
+       R_STREAM_ON_ERROR, R_AWAIT_ON_ERROR };
 static KlAsyncOp g_op;
 static KlAsyncToken g_tok;
 static int g_suspend_rc, g_send_rc, g_on_cancel, g_on_resume;
@@ -117,6 +120,12 @@ static void cr_on_error(KlHttpBodyReader *self) {
         kl_http_response_json(res, 503, "{}", 2);
         g_send_rc = kl_http_response_send(res);
         kl_http_request_send_response(g_req);
+    } else if (g_mode == R_AWAIT_ON_ERROR) {
+        /* A streaming handler resumed from here that answers, then asks for more body: neither may
+         * put the cut connection back to reading (it would read the same end of input again). */
+        kl_http_request_send_response(g_req);
+        kl_http_request_await_body(g_req);
+        kl_http_request_resume_body(g_req);
     } else if (g_mode == R_STREAM_ON_ERROR) {
         KlHttpResponseWriteFn wfn;
         void *wctx;
@@ -371,6 +380,16 @@ UTEST(body_truncated, fin_suspend_in_on_error) {
 UTEST(body_truncated, reset_suspend_in_on_error) {
     run_case(utest_result, "reset_suspend", CL_HEAD("/await"), "0123456789abcdef",
              END_RESET, R_SUSPEND_ON_ERROR, 1, NULL);
+}
+
+UTEST(body_truncated, fin_await_in_on_error) {
+    run_case(utest_result, "fin_await_on_error", CL_HEAD("/await"), "0123456789abcdef",
+             END_FIN, R_AWAIT_ON_ERROR, 1, NULL);
+}
+
+UTEST(body_truncated, reset_await_in_on_error) {
+    run_case(utest_result, "reset_await_on_error", CL_HEAD("/await"), "0123456789abcdef",
+             END_RESET, R_AWAIT_ON_ERROR, 1, NULL);
 }
 
 UTEST(body_truncated, fin_send_in_on_error) {

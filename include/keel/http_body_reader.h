@@ -25,7 +25,11 @@ typedef struct KlHttpRequest KlHttpRequest;
  * An HTTP/1.1 request body that the client cuts short, by ending its input (a FIN, or a TLS
  * close_notify) or resetting the connection before the framing ends, delivers exactly one on_error,
  * then exactly one destroy: no on_complete, and nothing but the destroy after the on_error. This
- * is the same on every event loop, readiness and completion.
+ * is the same on every event loop, readiness and completion, and over TLS (a close_notify, or a
+ * record the engine cannot read). One exception: a streaming-async route whose handler is suspended
+ * (kl_async_suspend) when the client hangs up has its suspension cancelled (on_cancel, under
+ * KlHttpServerConfig.suspended_hangup); on_cancel is then the terminal notification, and the
+ * reader gets only its destroy.
  *
  * on_error for a cut body is a notification, delivered after the connection is committed to its
  * end (closed for the client's end of input or a reset). Nothing called from it, or from a
