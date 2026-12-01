@@ -5,8 +5,8 @@
  * A body reader's contract (http_body_reader.h): a body cut short by the client (its end of input,
  * or a reset) delivers exactly one on_error, then exactly one destroy, and never on_complete;
  * nothing reaches the reader after on_error but its destroy. A body cut by a deadline
- * (read_timeout_ms / body_timeout_ms) is answered 408 and its reader only destroyed, with no
- * on_error, on every loop today: the timeout cases pin that, so changing it is a deliberate act.
+ * (read_timeout_ms / body_timeout_ms) ends the same way, after the 408 is committed (the timeout
+ * cases here; test_http_body_timeout covers the deadline in depth).
  *
  * The loops learn of an end of input differently: a readiness loop reads zero bytes (or fails the
  * read on a reset), the pollcomp double completes a posted receive with success and no bytes, and
@@ -32,7 +32,7 @@
  * bytes it was fed: the connection is committed to closing, but none of that storage is reclaimed
  * before on_error returns (an ASan build checks it).
  *   - timeout:      Content-Length body, part sent, the client stalls past body_timeout_ms: 408,
- *                   destroy only (no on_error);
+ *                   then one on_error and one destroy;
  *   - timeout_paused: as timeout, with the body paused by the reader (kl_http_request_pause_body).
  */
 #include "utest.h"
@@ -406,17 +406,17 @@ UTEST(body_truncated, fin_stream_in_on_error) {
              END_FIN, R_STREAM_ON_ERROR, 1, NULL);
 }
 
-/* A deadline: 408, the reader destroyed without on_error (current behaviour, every loop). */
+/* A deadline: 408, then the reader's one on_error and its destroy (every loop). */
 UTEST(body_truncated, timeout) {
     run_case(utest_result, "timeout", CL_HEAD("/plain"), "0123456789abcdef", END_STALL, R_PLAIN,
-             0, "HTTP/1.1 408");
+             1, "HTTP/1.1 408");
 }
 
 /* The deadline passes while the reader has paused the body (kl_http_request_pause_body): on a
  * completion loop nothing is posted then. */
 UTEST(body_truncated, timeout_paused) {
     run_case(utest_result, "timeout_paused", CL_HEAD("/plain"), "0123456789abcdef", END_STALL,
-             R_PAUSE_ON_DATA, 0, NULL);
+             R_PAUSE_ON_DATA, 1, NULL);
 }
 
 UTEST_STATE();

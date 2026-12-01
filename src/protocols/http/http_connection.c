@@ -303,6 +303,11 @@ void kl_http_conn_release(KlHttpConnPool *pool, KlHttpConn *c) {
     /* A completion loop: nothing may be posted from here on (a cleanup callback writing, the TLS
      * close_notify). A send posted now would complete against a slot already back in the pool.
      * The posts refuse a closing connection; the queue reset below clears the mark. */
+#ifdef KEEL_DEBUG
+    /* Only the last completion of a closing slot releases it (kl_http_server_conn_release): an op
+     * still posted would land in this slot's buffers after it went back to the pool. */
+    assert(c->comp_ops == 0 && "a connection released while a completion op is still posted");
+#endif
     c->comp_closing = 1;
     /* WebSocket / HTTP-2 cleanup via the per-protocol upgrade seam (no-op when the
      * module isn't linked, e.g. a freestanding HTTP/1.1 server). */

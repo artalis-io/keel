@@ -10,12 +10,17 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 - **A body reader's `on_error` for a cut body is a notification after the outcome is committed
   (4.0 behaviour change).** When the client's end of input, a TLS close_notify, a reset or a failed
   read cuts an HTTP/1.1 request body short, the connection is committed to closing first, then the
-  reader gets its one `on_error`. From that `on_error` (or a streaming handler it resumes):
+  reader gets its one `on_error`. A body cut by its deadline (`body_timeout_ms`, `read_timeout_ms`)
+  now gets an `on_error` too, where it got only `destroy` before (Fixed, below): its 408 is
+  committed first, and the same refusals apply. From that `on_error` (or a streaming handler it
+  resumes):
   - `kl_async_suspend` returns -1 and no `on_cancel` follows. Before, it returned 0 and the
     suspension was cancelled at release (`on_cancel`).
   - `kl_http_response_send` and `kl_http_response_begin_stream` on the request's response return
     -1 on every loop. Before, a readiness loop wrote that response to the half-closed client (a
-    completion loop already refused it).
+    completion loop already refused it). Only a new response is refused: when the answer's head was
+    already out before the deadline (a streamed response that began early), `on_error` may still
+    finish that response, and its chunks and `kl_http_response_end_stream` reach the client.
   - `kl_http_request_await_body` and `kl_http_request_send_response` are refused (return -1,
     nothing changed; the int return comes from the request-writer change below), and
     `kl_http_request_resume_body` reads nothing (the client saw no difference before either: the
@@ -218,8 +223,26 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   a failed read or the client's close_notify mid-body is the same on a completion loop as it
   already was on a readiness loop. A resume from inside that `on_error`
   (`kl_http_request_resume_body`) reads no more of the cut body.
-  - Unchanged: a body cut by `read_timeout_ms` or `body_timeout_ms` is answered 408 and its reader
-    gets only `destroy`, with no `on_error`, on every loop.
+
+- **A request body cut by its deadline now ends its reader with `on_error`, as a notification.**
+  A body timed out by `body_timeout_ms` (or `read_timeout_ms`) got the 408 and the reader's
+  `destroy`, with no `on_error`, on every loop. The connection is now committed to its outcome
+  first (the 408, then the drain or close, exactly as before), then the reader gets one `on_error`,
+  then `destroy` at release. Never `on_complete`, and no `on_data` after it: body bytes the client
+  sends after the deadline are discarded by the drain, including those of a receive a completion
+  loop still had posted, which retires through its own completion as before. As for a body the
+  client cuts (Breaking, above), nothing called from that `on_error` changes the outcome:
+  `kl_async_suspend` is refused, `kl_http_request_await_body` and `kl_http_request_send_response`
+  are refused (-1), `kl_http_request_resume_body` reads nothing, and no new response can be sent or
+  streamed (an answer whose head was already out may still be finished from `on_error`; no 408
+  replaces it then). Otherwise the 408 is what the client gets, and the deadline stays a hard
+  bound.
+- **A completion loop now answers 408 to a body that was paused when its deadline passed.** On
+  io_uring, IOCP and pollcomp a body read paused by `kl_http_request_pause_body` (so with no receive
+  posted) was closed at its deadline with no 408, while a readiness loop sent one. The 408 is now
+  committed and sent there too, and the drain posts its own receive. Delivery is attempted, not
+  guaranteed: a client that never reads is still released within the drain's bound
+  (`reject_drain_timeout_ms`), and posted operations still retire through their own completions.
 
 - **Closing an io_uring loop no longer lets the kernel use memory Keel has released.**
   `kl_event_ctx_free`, and so `kl_http_server_free`, closed the ring without cancelling its posted
