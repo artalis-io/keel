@@ -326,15 +326,19 @@ KlHttpConnState kl_http_conn_run_post_body(KlHttpConn *c, KlHttpRouter *router);
  * body reader. Returns the next state (KL_HTTP_CONN_READING_BODY = need more). */
 KlHttpConnState kl_http_conn_ingest_body(KlHttpConn *c, size_t nread);
 
-/* The request body was cut short (the client's end of input or reset, a failed read) while it was
- * being read: end the body reader with its one on_error. Its destroy follows at release, and
- * nothing else reaches it; the caller closes the connection. The body is marked cut (body_cut)
- * before the callback, so a second call for the same body (a resume from inside on_error that
- * reaches a read again) delivers nothing, and no further receive is posted for it
- * (kl_http_comp_post_read). The on_error chain may resume a streaming handler parked on the body;
- * keep-alive is then ended if it changed the state. Returns the state after it. Any other entry
- * state (no reader, or a body already cut) is returned unchanged, with no callback. */
-KlHttpConnState kl_http_conn_body_cut(KlHttpConn *c);
+/* The request body was cut short (the client's end of input or reset, a failed read, the body
+ * deadline) and the connection is ALREADY committed to its terminal outcome, out of READING_BODY
+ * (CLOSED; or the 408 and the drain, or the close). Tell the body reader with its one on_error: a
+ * notification only. The body is marked cut (body_cut) before the call, so nothing delivers a second
+ * one and no further receive is posted for it (kl_http_comp_post_read); keep-alive is ended; unless
+ * the outcome is SENDING (an answer whose head was out before the cut), the response is unbound from
+ * the wire. Nothing called from the on_error chain changes the committed state: kl_async_suspend,
+ * kl_http_request_await_body and kl_http_request_send_response are refused, kl_http_request_resume_body
+ * posts nothing, and the response cannot be sent or streamed. The request, the reader and its data,
+ * the response and the read buffer stay valid during the call: the caller releases the connection
+ * afterwards, and outstanding I/O retires through its own completion. The destroy follows at
+ * release. A second call for the same request does nothing. */
+void kl_http_conn_body_cut(KlHttpConn *c);
 
 /* A suspended connection resumed (kl_async_complete) into READING_BODY: refresh its idle clock and
  * feed the body bytes kept across the suspend (body_kept) to the body core before either axis reads

@@ -975,8 +975,8 @@ static void comp_tls_drive_once(struct KlHttpServer *s, KlHttpConn *c) {
             if (c->comp_recv_posted) return;           /* one receive at a time */
             kl_ssize_t p = c->tls->read(c->tls, c->stream.fd, c->stream.read_buf, c->stream.read_cap);
             if (p < 0) {                               /* its close_notify, or a failure */
-                (void)kl_http_conn_body_cut(c);        /* the body ends short: on_error, as on readiness */
-                c->state = KL_HTTP_CONN_CLOSED;
+                c->state = KL_HTTP_CONN_CLOSED;        /* committed first: the body ends short */
+                kl_http_conn_body_cut(c);              /* then its reader is told, as on readiness */
                 kl_comp_tls_read_failed(s, c);
                 return;
             }
@@ -1265,10 +1265,11 @@ static void comp_on_read(struct KlHttpServer *s, const KlCompletionEvent *ev) {
     if (!ev->ok || ev->bytes == 0) {                           /* peer closed */
         /* A body cut short by the client's end of input or reset (pollcomp reports the end as a
          * success with no bytes, io_uring and IOCP as a failure): its reader ends with on_error, as
-         * on a readiness loop, then the connection closes (the destroy follows at release). */
+         * on a readiness loop, once the connection is committed to closing (the destroy follows at
+         * release). */
         if (c->state == KL_HTTP_CONN_READING_BODY) {
-            (void)kl_http_conn_body_cut(c);
             c->state = KL_HTTP_CONN_CLOSED;
+            kl_http_conn_body_cut(c);
         }
         /* A half-close (EOF) while a final response is still queued (a TLS 408 or 413): send it
          * first. An error closes now. */
