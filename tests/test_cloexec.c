@@ -82,11 +82,14 @@ UTEST(cloexec, every_descriptor_keel_creates_is_close_on_exec) {
      * The probe asks whether /dev/fd/N exists in the child (a stat, no redirection). It must not
      * probe with a redirection such as `(: <&$fd) 2>/dev/null`: bash (macOS /bin/sh) saves the fds a
      * redirection replaces by duplicating them to fd 10 or above, so that probe finds the shell's own
-     * saved descriptor whenever one of Keel's fd numbers is 10. That happens as soon as the test
-     * inherits three descriptors (make's jobserver pipe under `make -j`).
+     * saved descriptor whenever one of Keel's fd numbers lands on 10, for example when the test
+     * inherits extra descriptors (make's jobserver pipe under `make -j`) that push Keel's fds up.
      *
      * A control descriptor, deliberately inheritable and not Keel's, must be visible in the child,
-     * so a probe that cannot see descriptors at all fails instead of passing. */
+     * so a probe that cannot see descriptors at all fails instead of passing.
+     *
+     * On macOS a kqueue descriptor is not inherited across fork(), so this probe cannot see a kqueue
+     * leak there: the in-process FD_CLOEXEC assertion above is the primary check. */
     int ctl[2];
     ASSERT_EQ(pipe(ctl), 0);                                /* no O_CLOEXEC: survives the exec */
     char script[1024]; size_t off = 0;
