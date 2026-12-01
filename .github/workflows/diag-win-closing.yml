@@ -1,0 +1,33 @@
+name: diag-win-closing
+on:
+  push:
+    branches: ['diag/**']
+permissions:
+  contents: read
+jobs:
+  loop:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2.33.0
+        with:
+          msystem: MINGW64
+          release: false
+          install: mingw-w64-x86_64-gcc make
+      - name: Build
+        run: make -j4 OS=windows BACKEND=iocp CC=gcc tests/protocols/http/test_http_async.exe
+      - name: Loop the one test, then the whole binary
+        run: |
+          mkdir out; B=./tests/protocols/http/test_http_async.exe
+          for i in $(seq 1 250); do
+            timeout 60 $B --filter='async.a_stale_call_while_closing*' > out/solo.$i 2>&1 && rm out/solo.$i || echo "solo $i FAILED rc=$?"
+          done
+          for i in $(seq 1 12); do
+            timeout 200 $B > out/full.$i 2>&1 && rm out/full.$i || echo "full $i FAILED rc=$?"
+          done
+          ls out | sort | uniq -c | tail -40
+          for f in out/*; do echo "=== $f"; grep -aE "DIAG|closing window|FAILED|Failure" "$f" | tail -260; done

@@ -19,6 +19,7 @@
 #include <keel/async.h>
 #include <keel/timer.h>
 #include <keel/http_request.h>
+#include "../../diag_trace.h"
 #include "http_internal.h"
 #include "../../allocator_validate.h"   /* kl_allocator_ops_valid: valid-allocator gate */
 #include "completion_io.h"    /* kl_comp_cancel, kl_comp_stream_server_available (neutral seam) */
@@ -763,6 +764,8 @@ void kl_http_server_sweep_conn_timeouts(KlHttpServer *s, uint64_t now, int compl
         if (completion_loop) (void)kl_http_conn_comp_note_progress(tc, now);
         /* Completion: a connection closing once its queued TLS output is out stays in the pool
          * until that output goes; a client that never reads must not hold the slot for good. */
+        if (completion_loop && tc->state == KL_HTTP_CONN_CLOSED && tc->comp_tlsq_then_close)
+            kl_diag("SWEEP fd,age,closing,ops", (long long)tc->stream.fd, (long long)(now - tc->last_active_ms), tc->comp_closing, tc->comp_ops);
         if (completion_loop && tc->state == KL_HTTP_CONN_CLOSED && tc->comp_tlsq_then_close &&
             !tc->comp_closing && now - tc->last_active_ms > timeout) {
             kl_http_server_conn_release(s, tc);   /* cancels the send; its completion releases */

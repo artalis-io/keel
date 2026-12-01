@@ -22,6 +22,7 @@
 #include <keel/http_connection.h>
 #include <keel/tls.h>            /* KlTls vtable ops: TLS-over-completion */
 #include <keel/event_ctx.h>      /* KlEventCtx (comp_conn_dispatch hook) */
+#include "../../diag_trace.h"
 #include "http_internal.h"            /* kl_http_server_conn_release */
 #include "http_conn_internal.h"       /* kl_http_conn_dispatch_request / kl_http_conn_send_complete */
 #include "http_response_internal.h"   /* kl_http_response_build_iovec */
@@ -549,6 +550,7 @@ void kl_comp_close_after_output(struct KlHttpServer *s, KlHttpConn *c) {
     if (!comp_tlsq_idle(c)) {
         /* CLOSED, so the idle sweep times it out if the client never reads; and the idle clock starts
          * now, so output just queued (after a long suspension, say) gets its full timeout. */
+        kl_diag("CLOSE_AFTER_OUTPUT fd,ops", (long long)c->stream.fd, c->comp_ops, 0, 0);
         c->state = KL_HTTP_CONN_CLOSED;
         c->comp_tlsq_then_close = 1;
         c->last_active_ms = kl_monotonic_ms();
@@ -1257,6 +1259,8 @@ static void comp_on_read(struct KlHttpServer *s, const KlCompletionEvent *ev) {
         c->reject_input_eof = 1;
         return;
     }
+    if (!ev->ok || ev->bytes == 0)
+        kl_diag("EOF fd,ok,state,ops", (long long)c->stream.fd, ev->ok, (long long)c->state, c->comp_ops);
     if (!ev->ok || ev->bytes == 0) {                           /* peer closed */
         /* A half-close (EOF) while a final response is still queued (a TLS 408 or 413): send it
          * first. An error closes now. */

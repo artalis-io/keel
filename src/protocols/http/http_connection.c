@@ -5,6 +5,7 @@
 #include <keel/event.h>
 #include <keel/tls.h>
 #include <keel/websocket_server.h>
+#include "../../diag_trace.h"
 #include "../websocket/websocket_server_internal.h"
 #include <keel/http2_server.h>
 #include <keel/proxy_protocol.h>
@@ -351,6 +352,7 @@ void kl_http_conn_release(KlHttpConnPool *pool, KlHttpConn *c) {
     /* The request ends with its slot: a pointer kept past it names no connection now, so the request
      * API refuses it instead of acting on a slot that is back on the free list. */
     c->req._server_ctx = NULL;
+    kl_diag("RELEASE fd,active_after", (long long)c->stream.fd, pool->active_count - 1, 0, 0);
     c->next_free = pool->free_list;
     pool->free_list = c;
     pool->active_count--;

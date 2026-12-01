@@ -11,6 +11,8 @@
  * same completion.h and reuses the driver unchanged. See docs/archive/phases/phase8b_iocp_breadth_design.md.
  */
 #include <keel/event.h>
+#include "diag_trace.h"
+#include <keel/clock.h>
 #include "event_builtin.h"
 #include <keel/event_ctx.h>      /* KlEventCtx (->loop._backend): neutral accept/dgram ctx */
 #include <keel/stream_detail.h>  /* KlStream layout: fd / alloc / ctx (recv/send/sendfile) */
@@ -1495,7 +1497,8 @@ static void iocp_comp_cancel(struct KlEventCtx *ctx, KlSocketHandle fd) {
         if ((o->type == KL_IOCP_WRITE || o->type == KL_IOCP_SENDFILE) && o->op_sock == (SOCKET)fd &&
             o->stream && o->stream->fd == fd)   /* posted on this socket, for the stream that owns it */
             o->send_cancelled = 1;   /* a part-way completion ends the send: never re-posted */
-    CancelIoEx((HANDLE)(uintptr_t)fd, NULL);
+    BOOL cx = CancelIoEx((HANDLE)(uintptr_t)fd, NULL);
+    kl_diag("CANCEL fd,ok,gle", (long long)fd, cx, cx ? 0 : (long long)GetLastError(), 0);
 }
 
 #ifdef KEEL_IOCP_TEST_HOOKS
@@ -1591,6 +1594,29 @@ static int iocp_watch_service(KlIocpState *st, KlCompletionEvent *out, int max, 
     return count;
 }
 
+#include <stdio.h>
+typedef struct { LONGLONG t; unsigned long long ms; const char *tag; long long a, b, c, d; } KlDiagRec;
+static KlDiagRec g_diag[16384];
+static volatile LONG g_diag_n;
+void kl_diag(const char *tag, long long a, long long b, long long c, long long d) {
+    LARGE_INTEGER q; QueryPerformanceCounter(&q);
+    LONG n = InterlockedIncrement(&g_diag_n) - 1;
+    KlDiagRec *r = &g_diag[(unsigned)n % 16384u];
+    r->t = q.QuadPart; r->ms = (unsigned long long)kl_monotonic_ms(); r->tag = tag;
+    r->a = a; r->b = b; r->c = c; r->d = d;
+}
+void kl_diag_dump(void) {
+    LARGE_INTEGER f; QueryPerformanceFrequency(&f);
+    LONG n = g_diag_n, k = n > 600 ? n - 600 : 0;
+    LONGLONG t0 = g_diag[(unsigned)k % 16384u].t;
+    for (; k < n; k++) {
+        const KlDiagRec *r = &g_diag[(unsigned)k % 16384u];
+        fprintf(stderr, "DIAG %10lld us ms=%llu %s: %lld %lld %lld %lld\n",
+                (long long)((r->t - t0) * 1000000 / f.QuadPart), r->ms, r->tag, r->a, r->b, r->c, r->d);
+    }
+    fflush(stderr);
+}
+
 static int iocp_comp_drain(struct KlEventCtx *ctx, KlCompletionEvent *out, int max, int timeout_ms) {
     KlIocpState *st = ctx->loop._backend;
     st->ctx = ctx;   /* watcher dispatches come from here: see KlIocpState.ctx */
@@ -1605,8 +1631,10 @@ static int iocp_comp_drain(struct KlEventCtx *ctx, KlCompletionEvent *out, int m
     OVERLAPPED_ENTRY entries[64];
     ULONG got = 0;
     ULONG want = ((ULONG)(max - count) < 64) ? (ULONG)(max - count) : 64;
+    kl_diag("WAIT timeout", timeout_ms, 0, 0, 0);
     BOOL ok = GetQueuedCompletionStatusEx(st->port, entries, want, &got,
                                           (DWORD)timeout_ms, FALSE);
+    { DWORD ge = ok ? 0 : GetLastError(); kl_diag("WAKE ok,got,gle", ok, got, ge, 0); SetLastError(ge); }
     if (!ok) {
         /* Distinguish an idle tick from a fatal loop error. WAIT_TIMEOUT is the normal
          * "no completions this tick" case. Anything else (e.g. ERROR_ABANDONED_WAIT_0
@@ -1667,6 +1695,7 @@ static int iocp_comp_drain(struct KlEventCtx *ctx, KlCompletionEvent *out, int m
             count++;
             iocp_op_free(op);
         } else if (op->type == KL_IOCP_WRITE) {
+            kl_diag("WRITE fd,bytes,status,cancelled", (long long)op->op_sock, bytes, (long long)op->ov.Internal, op->send_cancelled);
             op->send_done += bytes;
             op->stream->send_progress += (uint64_t)bytes;   /* a long send that moves is not idle */
             if (st->quiescing) { iocp_op_free(op); continue; }   /* teardown: no re-post */

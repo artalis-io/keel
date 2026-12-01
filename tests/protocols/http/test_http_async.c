@@ -14,6 +14,7 @@
 #include <keel/keel.h>
 #include <keel/async.h>
 #include "net_compat.h"
+#include "diag_trace.h"
 #include "server_stats_probe.h"   /* kl_http_server_stats of a running server, from this thread */
 #include "event_caps.h"          /* kl_event_caps: the close-after-output case is completion-only */
 #include <string.h>
@@ -3029,6 +3030,7 @@ UTEST(async, a_stale_call_while_closing_after_output_is_refused) {
         (void)shutdown(fd, SHUT_WR);                       /* half-close; never read */
 #endif
         kl_test_sleep_ms(200);
+        kl_diag("TEST check1", 0, 0, 0, 0);
         p = st_probe_do(ST_CHECK);
         closing_state = g_st_slot_state;
         closing_then_close = g_st_then_close;
@@ -3044,7 +3046,9 @@ UTEST(async, a_stale_call_while_closing_after_output_is_refused) {
             kl_test_closesock(fd);
             fd = -2;
         }
+        kl_diag("TEST sleep2s", 0, 0, 0, 0);
         kl_test_sleep_ms(2000);                            /* past the read timeout: released */
+        kl_diag("TEST check2", 0, 0, 0, 0);
         p |= st_probe_do(ST_CHECK);
         free_len = g_st_free_len; cyclic = g_st_cyclic; active = g_st_active;
         slot_state = g_st_slot_state;
@@ -3059,6 +3063,7 @@ UTEST(async, a_stale_call_while_closing_after_output_is_refused) {
             fprintf(stderr, "closing window: 4 s later: probe=%d active=%d free=%d deferred=%d ops=%d "
                     "age=%lld\n", dp, g_st_active, g_st_free_len, g_st_comp_closing, g_st_ops, g_st_age);
         }
+        if (active != 0 || free_len != 4) kl_diag_dump();
         if (fd >= 0) kl_test_closesock(fd);
     }
     st_stop();
