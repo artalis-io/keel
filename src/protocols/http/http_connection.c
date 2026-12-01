@@ -159,6 +159,7 @@ static void conn_request_body_reset(KlHttpConn *c) {
     c->drain_framing_usable  = 0;
     c->drain_unframed        = 0;
     c->body_kept             = 0;   /* kept body bytes belong to the request that read them */
+    c->body_cut              = 0;   /* so does a cut */
     c->stream.read_paused    = 0;   /* a pause belongs to the request that asked for it */
 }
 
@@ -2050,7 +2051,8 @@ KlHttpConnState kl_http_conn_ingest_body(KlHttpConn *c, size_t nread) {
 }
 
 KlHttpConnState kl_http_conn_body_cut(KlHttpConn *c) {
-    if (c->state != KL_HTTP_CONN_READING_BODY || !c->req.body_reader) return c->state;
+    if (c->state != KL_HTTP_CONN_READING_BODY || !c->req.body_reader || c->body_cut) return c->state;
+    c->body_cut = 1;                     /* before the callback: a nested cut delivers nothing */
     c->dispatch_depth++;                 /* on_error may end an async op: the caller drives on */
     c->req.body_reader->on_error(c->req.body_reader);
     c->dispatch_depth--;

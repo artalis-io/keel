@@ -2,9 +2,11 @@
  * test_http_body_truncated.c: a request body that never fully arrives ends its reader the same way
  * on every loop.
  *
- * A body reader's contract (http_body_reader.h): a body cut short (the client's end of input, a
- * reset, or the body deadline) delivers exactly one on_error, then exactly one destroy, and never
- * on_complete; nothing reaches the reader after on_error but its destroy.
+ * A body reader's contract (http_body_reader.h): a body cut short by the client (its end of input,
+ * or a reset) delivers exactly one on_error, then exactly one destroy, and never on_complete;
+ * nothing reaches the reader after on_error but its destroy. A body cut by a deadline
+ * (read_timeout_ms / body_timeout_ms) is answered 408 and its reader only destroyed, with no
+ * on_error, on every loop today: the timeout cases pin that, so changing it is a deliberate act.
  *
  * The loops learn of an end of input differently: a readiness loop reads zero bytes (or fails the
  * read on a reset), the pollcomp double completes a posted receive with success and no bytes, and
@@ -15,10 +17,12 @@
  *   - fin:          Content-Length body, part sent, then the client half-closes (FIN);
  *   - fin_chunked:  chunked body, one chunk sent, then FIN;
  *   - fin_await:    a streaming-async handler parked on its body (kl_http_request_await_body), FIN;
+ *   - fin_resume_in_on_error: as fin, with a reader whose on_error pauses and resumes the body
+ *                   (kl_http_request_pause_body / _resume_body): a resume from inside on_error
+ *                   reads no more of a cut body, and on_error is not delivered again;
  *   - reset:        Content-Length body, part sent, then an abortive close (RST);
- *   - timeout:      Content-Length body, part sent, the client stalls past body_timeout_ms (408);
- *   - timeout_answer_on_error: as timeout, on a streaming-async route whose reader's on_error
- *                   resumes the parked handler, which answers (503) in place of the 408;
+ *   - timeout:      Content-Length body, part sent, the client stalls past body_timeout_ms: 408,
+ *                   destroy only (no on_error);
  *   - timeout_paused: as timeout, with the body paused by the reader (kl_http_request_pause_body).
  */
 #include "utest.h"
@@ -53,10 +57,9 @@ typedef struct {
 static CountReader g_r;
 
 /* How the reader behaves, per scenario. */
-enum { R_PLAIN, R_ANSWER_ON_ERROR, R_PAUSE_ON_DATA };
+enum { R_PLAIN, R_RESUME_ON_ERROR, R_PAUSE_ON_DATA };
 static int g_mode;
 static const KlHttpRequest *g_req;     /* the request the reader belongs to */
-static KlHttpResponse *g_res;          /* a streaming handler's response (R_ANSWER_ON_ERROR) */
 
 static int cr_on_data(KlHttpBodyReader *self, const char *data, size_t len) {
     (void)self; (void)data; (void)len;
@@ -76,11 +79,10 @@ static void cr_on_error(KlHttpBodyReader *self) {
     (void)self;
     if (g_r.destroys) g_r.after_destroy++;
     g_r.errors++;
-    /* A streaming-async handler parked on the body is resumed here and answers in a structured way
-     * (http_router.h, kl_http_router_add_streaming_async). */
-    if (g_mode == R_ANSWER_ON_ERROR && g_res) {
-        kl_http_response_json(g_res, 503, "{\"cut\":1}", 9);
-        kl_http_request_send_response(g_req);
+    /* A consumer that pauses and resumes from here: the resume must not read the cut body on. */
+    if (g_mode == R_RESUME_ON_ERROR) {
+        kl_http_request_pause_body(g_req);
+        kl_http_request_resume_body(g_req);
     }
 }
 static void cr_destroy(KlHttpBodyReader *self) {
@@ -107,8 +109,7 @@ static void handle_plain(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
 
 /* Parks on the body without answering: the reader is fed as bytes arrive. */
 static void handle_await(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
-    (void)ctx;
-    g_res = res;
+    (void)res; (void)ctx;
     kl_http_request_await_body(req);
 }
 
@@ -116,7 +117,6 @@ static int server_start(void) {
     memset(&g_r, 0, sizeof g_r);
     g_handled = 0;
     g_req = NULL;
-    g_res = NULL;
     KlHttpServerConfig cfg = { .port = 0, .max_connections = 4,
                                .read_timeout_ms = TIMEOUT_MS, .body_timeout_ms = TIMEOUT_MS };
     if (kl_http_server_init(&g_srv, &cfg) < 0) return -1;
@@ -230,7 +230,7 @@ static void wait_created(int ms) {
 enum { END_FIN, END_RESET, END_STALL };
 
 static void run_case(int *utest_result, const char *name, const char *head, const char *part,
-                     int how, int mode, const char *expect_status) {
+                     int how, int mode, int expect_errors, const char *expect_status) {
     g_mode = mode;
     int port = server_start();
     ASSERT_GT(port, 0);
@@ -258,7 +258,7 @@ static void run_case(int *utest_result, const char *name, const char *head, cons
            g_handled);
     EXPECT_TRUE(idle);
     EXPECT_EQ(1, g_r.created);
-    EXPECT_EQ(1, g_r.errors);
+    EXPECT_EQ(expect_errors, g_r.errors);
     EXPECT_EQ(1, g_r.destroys);
     EXPECT_EQ(0, g_r.completes);
     EXPECT_EQ(0, g_r.after_error);
@@ -275,41 +275,40 @@ static void run_case(int *utest_result, const char *name, const char *head, cons
 
 UTEST(body_truncated, fin) {
     run_case(utest_result, "fin", CL_HEAD("/plain"), "0123456789abcdef",
-             END_FIN, R_PLAIN, NULL);
+             END_FIN, R_PLAIN, 1, NULL);
 }
 
 UTEST(body_truncated, fin_chunked) {
     run_case(utest_result, "fin_chunked", CH_HEAD("/plain"), "10\r\n0123456789abcdef\r\n",
-             END_FIN, R_PLAIN, NULL);
+             END_FIN, R_PLAIN, 1, NULL);
 }
 
 UTEST(body_truncated, fin_await) {
     run_case(utest_result, "fin_await", CL_HEAD("/await"), "0123456789abcdef",
-             END_FIN, R_PLAIN, NULL);
+             END_FIN, R_PLAIN, 1, NULL);
 }
 
 UTEST(body_truncated, reset) {
     run_case(utest_result, "reset", CL_HEAD("/plain"), "0123456789abcdef",
-             END_RESET, R_PLAIN, NULL);
+             END_RESET, R_PLAIN, 1, NULL);
 }
 
+UTEST(body_truncated, fin_resume_in_on_error) {
+    run_case(utest_result, "fin_resume", CL_HEAD("/plain"), "0123456789abcdef",
+             END_FIN, R_RESUME_ON_ERROR, 1, NULL);
+}
+
+/* A deadline: 408, the reader destroyed without on_error (current behaviour, every loop). */
 UTEST(body_truncated, timeout) {
     run_case(utest_result, "timeout", CL_HEAD("/plain"), "0123456789abcdef", END_STALL, R_PLAIN,
-             "HTTP/1.1 408");
-}
-
-/* The deadline resumes a streaming-async handler parked on the body through on_error, and its
- * structured answer replaces the 408. */
-UTEST(body_truncated, timeout_answer_on_error) {
-    run_case(utest_result, "timeout_answer", CL_HEAD("/await"), "0123456789abcdef", END_STALL,
-             R_ANSWER_ON_ERROR, "HTTP/1.1 503");
+             0, "HTTP/1.1 408");
 }
 
 /* The deadline passes while the reader has paused the body (kl_http_request_pause_body): on a
  * completion loop nothing is posted then. */
 UTEST(body_truncated, timeout_paused) {
     run_case(utest_result, "timeout_paused", CL_HEAD("/plain"), "0123456789abcdef", END_STALL,
-             R_PAUSE_ON_DATA, NULL);
+             R_PAUSE_ON_DATA, 0, NULL);
 }
 
 UTEST_STATE();

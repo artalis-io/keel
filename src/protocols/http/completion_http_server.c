@@ -1646,7 +1646,7 @@ void kl_http_comp_post_read(struct KlHttpConn *c) {
      * behind them and the body core would take them twice, and a TLS drive would read over them.
      * kl_http_comp_resume feeds them, then posts the receive (or drives TLS) itself. */
     if (c->state != KL_HTTP_CONN_READING_BODY || c->comp_recv_posted || c->comp_in_body_drive ||
-        c->body_kept)
+        c->body_kept || c->body_cut)   /* a cut body (a resume from its on_error) reads no more */
         return;
     /* Nothing in read_buf is waiting for the body core (kept bytes returned above, everything else
      * was fed when it arrived), so the body window starts empty: the receive lands at read_buf[0],
