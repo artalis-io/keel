@@ -1378,7 +1378,16 @@ static void comp_on_read(struct KlHttpServer *s, const KlCompletionEvent *ev) {
      * it to the engine HERE (the backend does raw I/O only and no longer knows about TLS) then
      * handshake / decrypt. read_buf holds plaintext and is written by comp_tls_drive, not here. */
     if (c->tls) {
-        if (c->tls->feed_input(c->tls, c->comp_cipher, ev->bytes) < 0) { kl_comp_close(s, c); return; }
+        if (c->tls->feed_input(c->tls, c->comp_cipher, ev->bytes) < 0) {
+            /* The engine refused the input: a body being read is cut, as a failed read cuts it on a
+             * readiness loop. Committed to the close first, then the reader is told. */
+            if (c->state == KL_HTTP_CONN_READING_BODY) {
+                c->state = KL_HTTP_CONN_CLOSED;
+                kl_http_conn_body_cut(c);
+            }
+            kl_comp_close(s, c);
+            return;
+        }
         comp_tls_drive(s, c);
         return;
     }

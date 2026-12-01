@@ -417,7 +417,10 @@ producer's to complete.
 - **orderly finish**: response fully sent / body fully read → `on_complete`.
 - **protocol/application abort**: `on_data` → -1, or the handler errors.
 - **cancellation**: the consumer is no longer interested (aborts the body / closes the stream).
-- **peer close**: recv 0 / reset → `on_error` then teardown.
+- **peer close**: recv 0 / reset (or, over TLS, a close_notify or a record the engine cannot read)
+  → the connection is committed to closing, then `on_error` (a notification: from it a suspend, an
+  await, a send or a resume is refused or does nothing), then teardown. A handler suspended at that
+  moment gets `on_cancel` instead, and the reader only `destroy`.
 - **timeout**: idle/read deadline → teardown.
 
 The connection driver guarantees a single terminal path: the body reader gets `on_complete` XOR

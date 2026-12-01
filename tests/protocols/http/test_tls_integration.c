@@ -1,6 +1,7 @@
 #include "utest.h"
 #include <keel/keel.h>
 #include <keel/tls.h>
+#include <keel/async.h>
 #include "net_compat.h"
 #include "mock_tls.h"   /* shared identity TLS mock: completion-capable (feed_input/drain_output) */
 #include <string.h>
@@ -1230,5 +1231,109 @@ UTEST(tls_integration, a_cut_body_resumed_from_on_error_ends_once) {
     EXPECT_EQ(0, active);
     EXPECT_EQ(cap, listed);
 }
+
+/* ── A cut TLS body: on_error cannot suspend ───────────────────────────────────────────────────
+ * The engine fails mid-body: its read (a record it cannot decrypt; a completion loop sees it in the
+ * TLS drive, a readiness loop in the body read), or, in the feed variant, its feed_input only (a
+ * completion loop sees that when the next ciphertext arrives, in comp_on_read; a readiness loop
+ * never feeds, and the body is then cut by the client's close). Either way the connection is committed to
+ * closing before the reader's on_error, so a streaming handler's kl_async_suspend from it is refused
+ * (-1) and no on_cancel follows; the reader gets one on_error and one destroy. */
+static int g_ts_fail;          /* loop thread only: the engine fails from now on */
+static int g_ts_fail_feed;     /* the feed variant: feed_input fails as well */
+static int g_ts_errors, g_ts_destroys, g_ts_completes, g_ts_suspend_rc, g_ts_cancel, g_ts_resume;
+static const KlHttpRequest *g_ts_req;
+static KlHttpServer ts_srv;
+static KlAsyncOp g_ts_op;
+static KlAsyncToken g_ts_tok;
+
+static kl_ssize_t ts_read(KlTls *self, KlSocketHandle fd, void *buf, size_t len) {
+    if (g_ts_fail && !g_ts_fail_feed) return -1;
+    return mock_tls_read(self, fd, buf, len);
+}
+static int ts_feed(KlTls *self, const void *cipher, size_t len) {
+    if (g_ts_fail && g_ts_fail_feed && len > 0) return -1;
+    return mock_tls_feed_input(self, cipher, len);
+}
+static KlTls *ts_tls_create(KlTlsCtx *ctx, KlAllocator *alloc) {
+    KlTls *t = mock_tls_create(ctx, alloc);
+    if (t) {
+        t->read = ts_read;
+        t->feed_input = ts_feed;
+    }
+    return t;
+}
+static void ts_op_cancel(KlAsyncOp *op, void *ud) { (void)op; (void)ud; g_ts_cancel++; }
+static void ts_op_resume(KlAsyncOp *op, void *ud) { (void)op; (void)ud; g_ts_resume++; }
+static int ts_on_data(KlHttpBodyReader *self, const char *d, size_t n) {
+    (void)self; (void)d; (void)n;
+    g_ts_fail = 1;                                /* the next record cannot be read */
+    return 0;
+}
+static void ts_on_complete(KlHttpBodyReader *self) { (void)self; g_ts_completes++; }
+static void ts_on_error(KlHttpBodyReader *self) {
+    (void)self;
+    g_ts_errors++;
+    memset(&g_ts_op, 0, sizeof g_ts_op);
+    g_ts_op.on_cancel = ts_op_cancel;
+    g_ts_op.on_resume = ts_op_resume;
+    g_ts_suspend_rc = kl_async_suspend(&ts_srv, kl_http_request_conn(g_ts_req), &g_ts_op, &g_ts_tok);
+}
+static void ts_destroy(KlHttpBodyReader *self) { (void)self; g_ts_destroys++; }
+static KlHttpBodyReader g_ts_reader;
+static KlHttpBodyReader *ts_factory(KlAllocator *a, const KlHttpRequest *req, void *ud) {
+    (void)a; (void)ud;
+    g_ts_req = req;
+    g_ts_reader = (KlHttpBodyReader){ .on_data = ts_on_data, .on_complete = ts_on_complete,
+                                      .on_error = ts_on_error, .destroy = ts_destroy };
+    return &g_ts_reader;
+}
+static void ts_handle_await(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
+    (void)res; (void)ctx;
+    kl_http_request_await_body(req);
+}
+
+static void ts_case(int *utest_result, int fail_feed) {
+    g_ts_fail = 0;
+    g_ts_fail_feed = fail_feed;
+    g_ts_errors = g_ts_destroys = g_ts_completes = g_ts_cancel = g_ts_resume = 0;
+    g_ts_suspend_rc = 99;
+    g_ts_req = NULL;
+    KlTlsConfig tls_cfg = { .ctx = NULL, .factory = ts_tls_create };
+    KlHttpServerConfig cfg = { .port = 0, .tls = &tls_cfg, .max_connections = 4 };
+    ASSERT_EQ(0, kl_http_server_init(&ts_srv, &cfg));
+    kl_http_server_route_streaming_async(&ts_srv, "POST", "/up", ts_handle_await, NULL, ts_factory);
+    KlPlatThread tid;
+    kl_plat_thread_create(&tid, server_thread_fn, &ts_srv);
+    wait_for_bind(&ts_srv);
+    int fd = connect_to(kl_http_server_bound_port(&ts_srv));
+    ASSERT_GE(fd, 0);
+    const char *rq = "POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\n0123456789";
+    (void)kl_test_sockwrite(fd, rq, strlen(rq));
+    kl_test_sleep_ms(100);                       /* the head and the first body bytes are read */
+    (void)kl_test_sockwrite(fd, "abcdefghij", 10);   /* a record the engine cannot read */
+    char buf[256];
+    (void)read_response(fd, buf, sizeof buf, 1000);   /* until the server closes */
+    kl_test_closesock(fd);
+    kl_test_sleep_ms(100);
+    int completion = (kl_event_caps(&kl_http_server_event_ctx(&ts_srv)->loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    kl_http_server_stop(&ts_srv);
+    kl_plat_thread_join(&tid);
+    int active = ts_srv.pool.active_count;
+    kl_http_server_free(&ts_srv);
+    printf("  [%s, %s fails] errors %d destroys %d completes %d suspend %d on_cancel %d on_resume %d active %d\n",
+           completion ? "completion" : "readiness", fail_feed ? "feed_input" : "read", g_ts_errors,
+           g_ts_destroys, g_ts_completes, g_ts_suspend_rc, g_ts_cancel, g_ts_resume, active);
+    EXPECT_EQ(1, g_ts_errors);
+    EXPECT_EQ(1, g_ts_destroys);
+    EXPECT_EQ(0, g_ts_completes);
+    EXPECT_EQ(-1, g_ts_suspend_rc);   /* committed to closing: refused */
+    EXPECT_EQ(0, g_ts_cancel);        /* nothing was suspended */
+    EXPECT_EQ(0, g_ts_resume);
+    EXPECT_EQ(0, active);
+}
+
+UTEST(tls_integration, a_cut_body_read_failure_refuses_suspend_from_on_error) { ts_case(utest_result, 0); }
+UTEST(tls_integration, a_cut_body_feed_failure_refuses_suspend_from_on_error) { ts_case(utest_result, 1); }
 
 UTEST_MAIN();
