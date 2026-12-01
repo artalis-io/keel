@@ -328,8 +328,11 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   sealed, and only then does the reader get its one `on_error`, with the request, the reader and
   the response still valid. There `kl_http_response_begin_stream`, the stream writes,
   `kl_http_response_end_stream`, `kl_http_response_send` and `kl_http_response_stream_on_close`
-  return -1 and change nothing, and nothing set on the response reaches the client. A producer's close notification is delivered
-  once, as before. The connection's other streams are untouched.
+  return -1 and change nothing, and nothing set on the response reaches the client. A producer's
+  close notification is delivered once, as before. The connection's other streams are untouched.
+  - A stream is never reset twice: a refused body on a stream whose RST_STREAM had already gone
+    out (a producer's `kl_http_response_stream_abort`, flushed before the refusal) sent a second
+    one. Streams now get fewer RST_STREAM frames, never more.
 - **An HTTP/2 stream the client resets is over before its reader's `on_error`.** A RST_STREAM on a
   stream whose body was still arriving called the reader's `on_error` with the stream still open
   to its response: a `kl_http_response_begin_stream` there submitted a head for the reset stream,
