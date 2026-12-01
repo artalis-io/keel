@@ -7,6 +7,22 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ### Breaking
 
+- **A body reader's `on_error` for a cut body is a notification after the outcome is committed
+  (4.0 behaviour change).** When the client's end of input, a TLS close_notify, a reset or a failed
+  read cuts an HTTP/1.1 request body short, the connection is committed to closing first, then the
+  reader gets its one `on_error`. From that `on_error` (or a streaming handler it resumes):
+  - `kl_async_suspend` returns -1 and no `on_cancel` follows. Before, it returned 0 and the
+    suspension was cancelled at release (`on_cancel`).
+  - `kl_http_response_send` and `kl_http_response_begin_stream` on the request's response return
+    -1 on every loop. Before, a readiness loop wrote that response to the half-closed client (a
+    completion loop already refused it).
+  - `kl_http_request_await_body` and `kl_http_request_send_response` are refused (return -1,
+    nothing changed; the int return comes from the request-writer change below), and
+    `kl_http_request_resume_body` reads nothing (the client saw no difference before either: the
+    connection closed).
+  - The request, the reader and its data stay valid until `on_error` returns; `destroy` follows at
+    release.
+
 - **Every async suspension has its own identity: `kl_async_complete` and `kl_async_cancel` take a
   token, not the op.** Before, the only exactly-once guard was a flag in the caller's `KlAsyncOp`,
   and `kl_async_suspend` cleared it. A complete or cancel from an earlier suspension of a reused op
@@ -192,6 +208,18 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   still a data race.
 
 ### Fixed
+
+- **An HTTP/1.1 request body the client cuts short now ends its body reader with `on_error` on
+  every loop.** When the client's end of input (FIN) or a reset cut a body short, the readiness
+  loops (epoll, kqueue, poll, Windows select()) called the reader's `on_error` and then `destroy`;
+  the completion loops (io_uring, IOCP, pollcomp) called only `destroy`. Now every loop delivers
+  exactly one `on_error`, then exactly one `destroy`, and never `on_complete` (nothing but the
+  `destroy` reaches the reader after its `on_error`), as `http_body_reader.h` documents. Over TLS,
+  a failed read or the client's close_notify mid-body is the same on a completion loop as it
+  already was on a readiness loop. A resume from inside that `on_error`
+  (`kl_http_request_resume_body`) reads no more of the cut body.
+  - Unchanged: a body cut by `read_timeout_ms` or `body_timeout_ms` is answered 408 and its reader
+    gets only `destroy`, with no `on_error`, on every loop.
 
 - **Closing an io_uring loop no longer lets the kernel use memory Keel has released.**
   `kl_event_ctx_free`, and so `kl_http_server_free`, closed the ring without cancelling its posted

@@ -159,6 +159,7 @@ static void conn_request_body_reset(KlHttpConn *c) {
     c->drain_framing_usable  = 0;
     c->drain_unframed        = 0;
     c->body_kept             = 0;   /* kept body bytes belong to the request that read them */
+    c->body_cut              = 0;   /* so does a cut */
     c->stream.read_paused    = 0;   /* a pause belongs to the request that asked for it */
 }
 
@@ -1344,12 +1345,8 @@ read_more_body: ;
         if (nr == 0 && c->tls)
             return c->state;   /* TLS WANT_READ: part of a record arrived; wait for the rest */
         if (nr <= 0) {
-            if (c->req.body_reader) {
-                c->dispatch_depth++;            /* on_error may end an async op: closed below */
-                c->req.body_reader->on_error(c->req.body_reader);
-                c->dispatch_depth--;
-            }
-            c->state = KL_HTTP_CONN_CLOSED;
+            c->state = KL_HTTP_CONN_CLOSED;     /* end of input, a reset, a failed read: committed */
+            kl_http_conn_body_cut(c);           /* then the reader is told */
             return c->state;
         }
         KlHttpConnState bst = kl_http_conn_ingest_body(c, (size_t)nr);
@@ -2051,6 +2048,32 @@ KlHttpConnState kl_http_conn_ingest_body(KlHttpConn *c, size_t nread) {
     KlHttpConnState st = conn_ingest_body(c, nread);
     c->dispatch_depth--;
     return st;
+}
+
+void kl_http_conn_body_cut(KlHttpConn *c) {
+    if (c->body_cut) return;
+    c->body_cut = 1;                     /* before the call: nothing can deliver a second one */
+#ifdef KEEL_DEBUG
+    assert(c->state != KL_HTTP_CONN_READING_BODY && "on_error before the cut body's outcome is committed");
+    const KlHttpConnState committed = c->state;
+#endif
+    conn_end_keepalive(c);               /* the body is unread: never reused */
+    /* Committed to a close or a rejection (not SENDING, where the driver finishes a response whose
+     * head is already out): the response is unbound from the wire, so nothing on_error builds can
+     * reach the client. A readiness drain has half-closed already, but a completion loop's
+     * half-close waits behind its queued output, and a close without the drain has none. */
+    if (c->state != KL_HTTP_CONN_SENDING) {
+        c->res.stream_ended = 1;              /* kl_http_response_begin_stream refuses */
+        c->res.conn_fd = KL_INVALID_SOCKET;   /* ... and so does kl_http_response_send */
+        c->res.tls = NULL;
+    }
+    if (!c->req.body_reader) return;
+    c->dispatch_depth++;                 /* a frame on the stack drives this connection */
+    c->req.body_reader->on_error(c->req.body_reader);
+    c->dispatch_depth--;
+#ifdef KEEL_DEBUG
+    assert(c->state == committed && "on_error changed a cut body's committed outcome");
+#endif
 }
 
 KlHttpConnState kl_http_conn_resume_body(KlHttpConn *c) {

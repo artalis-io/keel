@@ -20,6 +20,31 @@ typedef struct KlHttpRequest KlHttpRequest;
  * multiple socket reads.  Handlers should access body data exclusively
  * through the body reader, not through KlHttpRequest header fields.
  *
+ * Callback order: on_data for each chunk as it arrives, then on_complete once the body's framing
+ * ends (the declared Content-Length reached, or the terminal chunk), then destroy at release.
+ * An HTTP/1.1 request body that the client cuts short, by ending its input (a FIN, or a TLS
+ * close_notify) or resetting the connection before the framing ends, delivers exactly one on_error,
+ * then exactly one destroy: no on_complete, and nothing but the destroy after the on_error. This
+ * is the same on every event loop, readiness and completion, and over TLS (a close_notify, or a
+ * record the engine cannot read). One exception: a streaming-async route whose handler is suspended
+ * (kl_async_suspend) when the client hangs up has its suspension cancelled (on_cancel, under
+ * KlHttpServerConfig.suspended_hangup); on_cancel is then the terminal notification, and the
+ * reader gets only its destroy.
+ *
+ * on_error for a cut body is a notification, delivered after the connection is committed to its
+ * end (closed for the client's end of input or a reset). Nothing called from it, or from a
+ * streaming handler it resumes, changes that: kl_async_suspend is refused (returns -1; there is no
+ * on_cancel, since nothing was suspended), kl_http_request_await_body and
+ * kl_http_request_send_response are refused (return -1, nothing changed),
+ * kl_http_request_resume_body reads nothing, and the
+ * request's response can no longer be sent or streamed (kl_http_response_send and
+ * kl_http_response_begin_stream return -1). The request, the reader and its data stay valid until
+ * on_error returns; destroy follows at release. A body cut by a deadline
+ * (read_timeout_ms, body_timeout_ms) is answered 408 and its reader currently gets only destroy,
+ * with no on_error, on every event loop. On HTTP/2, a stream reset or the request deadline ends a
+ * body still arriving with on_error. A reader still reading when the server itself ends the
+ * connection (kl_http_server_free, for one) is only destroyed.
+ *
  * Append-only vtable (see docs/contracts/compatibility.md): implementers
  * zero-initialize and recompile per major version. All four ops (on_data,
  * on_complete, on_error, destroy) are required; core calls each. New ops are
