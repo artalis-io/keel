@@ -199,16 +199,27 @@ int kl_http_response_error(KlHttpResponse *res, int code, const char *message);
 /**
  * @brief Enable drain-based backpressure for chunked streaming.
  *
- * Must be called before kl_http_response_begin_stream(). When enabled,
+ * Call it before kl_http_response_begin_stream() to choose the cap. On HTTP/1.1,
+ * kl_http_response_begin_stream() enables the drain itself when it is off (with a response
+ * allocator). An HTTP/2 stream has no drain: this call returns -1 there. When enabled,
  * kl_stream_write() buffers data on would-block instead of spin-looping.
  *
  * The drain's writer flushes HTTP/1.1 bytes to the response's write target, so a response with no
  * HTTP/1.1 target refuses it: the buffered remainder could never be flushed.
  *
+ * A call on a response whose drain is already enabled keeps that drain: the bytes it holds, its
+ * on_drain and writable callbacks, its writer, its counters and a sticky write error (a failed
+ * drain stays failed). @p alloc is used only by the first enable; a later call on an enabled drain
+ * keeps the drain's allocator and ignores @p alloc. A non-zero @p max_size replaces the cap; 0 keeps
+ * it. The drain is released by kl_http_response_reset() / kl_http_response_free().
+ *
  * @param res      Response.
  * @param alloc    Allocator for drain buffer.
- * @param max_size Hard cap on buffered bytes (0 = unlimited).
- * @return 0 on success, -1 on error (including a response with no HTTP/1.1 write target).
+ * @param max_size Hard cap on buffered bytes (0 = unlimited; on an enabled drain, 0 = keep the cap).
+ * @return 0 on success (the drain is enabled, newly or already). -1 on error, changing nothing: a
+ *         NULL @p res, an invalid @p alloc, a response with no HTTP/1.1 write target (an HTTP/2
+ *         stream included), or, on an already-enabled drain, a non-zero @p max_size below the
+ *         bytes already buffered.
  */
 int kl_http_response_enable_drain(KlHttpResponse *res, KlAllocator *alloc,
                               size_t max_size);

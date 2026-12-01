@@ -553,6 +553,104 @@ UTEST(drain, response_drain_enable_unlimited) {
     kl_drain_free(&res.drain);
 }
 
+/* Enabling a drain that is already enabled keeps it: the bytes it holds, its writer and the on_drain
+ * a producer registered all survive. Re-initialising the live drain would drop (and leak) the
+ * buffered bytes and the callback, so the response would lose part of its body and a producer pacing
+ * on on_drain would never be called again. A later call's allocator is ignored (the drain keeps its
+ * own), and a cap below the buffered bytes is refused (-1) and changes nothing. */
+UTEST(drain, response_drain_enable_twice_keeps_the_live_drain) {
+    KlAllocator a = kl_allocator_default();
+    MockWriter w;
+    mock_init(&w);
+    w.mode = 2;  /* would-block */
+    DrainCbCtx cb = {0};
+
+    KlHttpResponse res;
+    ASSERT_EQ(kl_http_response_init(&res, &a), 0);
+    res.conn_fd = 1;                       /* a write target, so the enable is accepted */
+    ASSERT_EQ(kl_http_response_enable_drain(&res, &a, 4096), 0);
+    res.drain.write_fn = mock_write;       /* observe the writer instead of a real socket */
+    res.drain.write_ctx = &w;
+    ASSERT_EQ(kl_drain_write(&res.drain, "0123456789", 10), 0);
+    ASSERT_EQ(kl_drain_buffered(&res.drain), (size_t)10);
+    kl_drain_on_drain(&res.drain, drain_cb, &cb);
+    kl_drain_set_low_water(&res.drain, 4);
+    res.drain.on_writable = drain_cb;
+    res.drain.writable_ctx = &cb;
+    const char *buf = res.drain.buf;
+    const size_t buf_cap = res.drain.buf_cap;
+
+    ASSERT_EQ(kl_http_response_enable_drain(&res, &a, 0), 0);      /* 0: the cap is kept */
+    EXPECT_EQ(res.drain_enabled, 1);
+    EXPECT_EQ(kl_drain_buffered(&res.drain), (size_t)10);
+    EXPECT_TRUE(res.drain.buf == buf);
+    EXPECT_TRUE(res.drain.write_fn == mock_write);
+    EXPECT_EQ(res.drain.max_size, (size_t)4096);
+    ASSERT_EQ(kl_http_response_enable_drain(&res, &a, 8), -1);     /* below the buffered bytes: */
+    EXPECT_EQ(res.drain.max_size, (size_t)4096);                    /* refused, nothing changed */
+    EXPECT_EQ(kl_drain_buffered(&res.drain), (size_t)10);
+    KlAllocator other = a;                 /* a different allocator: ignored, the drain keeps its own */
+    other.ctx = &other;
+    ASSERT_EQ(kl_http_response_enable_drain(&res, &other, 0), 0);
+    EXPECT_TRUE(res.drain.alloc == &a);
+    EXPECT_TRUE(res.drain.buf == buf);
+    EXPECT_TRUE(res.drain.on_drain == drain_cb);
+    EXPECT_TRUE(res.drain.drain_ctx == &cb);
+    EXPECT_TRUE(res.drain.on_writable == drain_cb);
+    EXPECT_TRUE(res.drain.writable_ctx == &cb);
+    EXPECT_EQ(res.drain.low_water, (size_t)4);
+    EXPECT_EQ(res.drain.buf_cap, buf_cap);
+    EXPECT_EQ(res.drain.error, 0);
+    EXPECT_EQ(kl_drain_buffered(&res.drain), (size_t)10);
+    EXPECT_EQ(memcmp(res.drain.buf, "0123456789", 10), 0);
+    ASSERT_EQ(kl_http_response_enable_drain(&res, &a, 10), 0);     /* holds them: taken */
+    EXPECT_EQ(res.drain.max_size, (size_t)10);
+    EXPECT_EQ(kl_drain_buffered(&res.drain), (size_t)10);
+
+    kl_drain_set_low_water(&res.drain, 0); /* off, so the flush below reports through on_drain */
+    res.drain.on_writable = NULL;
+    w.mode = 0;                            /* the peer reads: everything goes, on_drain fires */
+    ASSERT_EQ(kl_drain_flush(&res.drain), 0);
+    EXPECT_EQ(w.len, (size_t)10);
+    EXPECT_EQ(memcmp(w.buf, "0123456789", 10), 0);
+    EXPECT_EQ(cb.count, 1);
+    ASSERT_EQ(kl_http_response_enable_drain(&res, &a, 0), 0);      /* empty now: 0 still keeps */
+    EXPECT_EQ(res.drain.max_size, (size_t)10);                      /* the cap (no lift to unlimited) */
+
+    res.conn_fd = KL_INVALID_SOCKET;
+    kl_http_response_free(&res);
+}
+
+/* A drain whose writer failed stays failed: enabling it again must not clear the sticky error and
+ * revive a response whose output already broke. */
+UTEST(drain, response_drain_enable_twice_keeps_a_sticky_error) {
+    KlAllocator a = kl_allocator_default();
+    MockWriter w;
+    mock_init(&w);
+    w.mode = 2;  /* would-block */
+
+    KlHttpResponse res;
+    ASSERT_EQ(kl_http_response_init(&res, &a), 0);
+    res.conn_fd = 1;
+    ASSERT_EQ(kl_http_response_enable_drain(&res, &a, 0), 0);
+    res.drain.write_fn = mock_write;
+    res.drain.write_ctx = &w;
+    ASSERT_EQ(kl_drain_write(&res.drain, "abc", 3), 0);
+    w.mode = 3;                            /* the writer fails: the drain's error is sticky */
+    ASSERT_EQ(kl_drain_flush(&res.drain), -1);
+    ASSERT_TRUE(res.drain.error != 0);
+
+    ASSERT_EQ(kl_http_response_enable_drain(&res, &a, 0), 0);
+    EXPECT_TRUE(res.drain.error != 0);                              /* still failed */
+    EXPECT_TRUE(res.drain.write_fn == mock_write);
+    w.mode = 0;
+    EXPECT_LT(kl_drain_write(&res.drain, "d", 1), 0);              /* and still refusing */
+    EXPECT_EQ(w.len, (size_t)0);
+
+    res.conn_fd = KL_INVALID_SOCKET;
+    kl_http_response_free(&res);
+}
+
 UTEST(drain, response_stream_with_drain) {
     KlAllocator a = kl_allocator_default();
     MockWriter w;

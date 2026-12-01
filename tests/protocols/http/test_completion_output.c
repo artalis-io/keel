@@ -1568,8 +1568,10 @@ typedef struct {
     void *wc;
     size_t sent;
     int paused, drains, failed, ended;
+    int reenabled, reenable_failed;    /* the drain enabled again at a pause (pace_reenable_case) */
 } PaceStream;
 static PaceStream g_pace;
+static int g_pace_reenable;            /* set by the test before the request; read on the loop */
 static int g_pace_cancelled;   /* polled by the test thread: atomic (atomic_flags.h) */
 static KlHttpServer pace_srv;
 
@@ -1590,7 +1592,15 @@ static void pace_pump(void *ud) {
     static char chunk[PACE_CHUNK];
     memset(chunk, 'p', sizeof chunk);
     while (g_pace.sent < PACE_TOTAL) {
-        if (kl_drain_buffered(&g_pace.res->drain) >= PACE_HIGH) { g_pace.paused = 1; return; }
+        if (kl_drain_buffered(&g_pace.res->drain) >= PACE_HIGH) {
+            g_pace.paused = 1;
+            if (g_pace_reenable) {                        /* a second enable, with bytes buffered */
+                g_pace.reenabled++;
+                if (kl_http_response_enable_drain(g_pace.res, g_pace.res->alloc, 0) < 0)
+                    g_pace.reenable_failed = 1;
+            }
+            return;
+        }
         if (g_pace.w(g_pace.wc, chunk, sizeof chunk) < 0) {
             g_pace.failed = 1;                            /* the client is gone: end the op, as an */
             kl_async_cancel(&pace_srv, g_pace.tok);       /* application would on a failed write */
@@ -1617,7 +1627,8 @@ static void handle_paced(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
     (void)kl_timer_add(kl_http_server_event_ctx(&pace_srv), 0, pace_pump, NULL);
 }
 
-UTEST(completion_output, a_suspended_stream_paced_on_on_drain_completes) {
+static void paced_case(int *utest_result, int reenable) {
+    g_pace_reenable = reenable;
     KlHttpServerConfig cfg = { .port = 0, .max_connections = 4 };
     ASSERT_EQ(0, kl_http_server_init(&pace_srv, &cfg));
     kl_http_server_route(&pace_srv, "GET", "/paced", handle_paced, NULL, NULL);
@@ -1650,14 +1661,30 @@ UTEST(completion_output, a_suspended_stream_paced_on_on_drain_completes) {
     kl_http_server_stop(&pace_srv);
     kl_plat_thread_join(&tid);
     int drains = g_pace.drains, failed = g_pace.failed;
+    int reenabled = g_pace.reenabled, reenable_failed = g_pace.reenable_failed;
     kl_http_server_free(&pace_srv);
-    printf("  paced stream: %zu bytes read, %d drains, cancelled %d, failed %d\n",
-           got, drains, cancelled, failed);
+    g_pace_reenable = 0;
+    printf("  paced stream%s: %zu bytes read, %d drains, %d re-enables, cancelled %d, failed %d\n",
+           reenable ? " (drain enabled again at each pause)" : "", got, drains, reenabled,
+           cancelled, failed);
     ASSERT_FALSE(failed);
     ASSERT_EQ(cancelled, 0);
     ASSERT_TRUE(drains > 0);                              /* the producer was paced by on_drain */
+    if (reenable) {
+        ASSERT_TRUE(reenabled > 0);                       /* the second enable met buffered bytes */
+        ASSERT_FALSE(reenable_failed);
+    }
     ASSERT_TRUE(got > (size_t)PACE_TOTAL);                /* every byte, plus framing */
     ASSERT_TRUE(ended);                                   /* was (readiness): stalled at the pause */
+}
+UTEST(completion_output, a_suspended_stream_paced_on_on_drain_completes) {
+    paced_case(utest_result, 0);
+}
+/* The same producer enabling the response's drain again at each pause, with bytes buffered and its
+ * on_drain registered: the second enable keeps the live drain. It used to re-initialise it, so the
+ * buffered bytes were dropped from the body and on_drain was never called again: the stream stalled. */
+UTEST(completion_output, a_drain_enabled_again_keeps_its_bytes_and_its_on_drain) {
+    paced_case(utest_result, 1);
 }
 
 /* A client that goes away while the paced stream's output waits: the op is cancelled exactly once,
