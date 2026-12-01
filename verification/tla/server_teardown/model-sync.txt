@@ -5,6 +5,6 @@ file src/protocols/http/http_server.c 2908878670-49126 initial
 file src/protocols/http/http_connection.c 3469644224-115434 spec updated: kl_http_conn_pool_end_sessions now ends an HTTP/2 slot through the teardown hook (kl_http2_server_teardown_hook) instead of kl_http2_server_cleanup: the same seal, notify, destroy that SessSeal / SessNotify / SessDestroy model, with a request body reader still reading only destroyed; readers are not modeled and the step order is unchanged
 file src/protocols/http/async.c 3582823058-35163 initial
 file src/protocols/websocket/http_server_ws.c 1248868430-37231 initial
-file src/protocols/http2/http2_server.c 4075040477-72964 model unchanged: comment only: in h2_streams_end the answered mark of the cut pass is described as defensive, and the on_error loop notes its re-entry safety (cut_owed cleared first, h2_stream_destroy re-checks in_use); SessSeal, SessNotify, SessDestroy and the free path are unchanged
+file src/protocols/http2/http2_server.c 3986474992-72980 model unchanged: the owed on_error is now carried as the reader pointer (cut_reader) instead of a flag, read and cleared before the call; the order seal, on_error, notifications, destroys and the free path (SessSeal, SessNotify, SessDestroy) are unchanged
 file src/protocols/http/http_response.c 1443054656-57039 initial
 file src/event_ctx.c 261842252-18110 model unchanged: kl_event_ctx_free calls kl_event_ctx_teardown_begin after its dispatch-depth check and before it removes watchers; idempotent; FCtx's single step still covers the context free
