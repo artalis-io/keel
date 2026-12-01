@@ -20,6 +20,18 @@ typedef struct KlHttpRequest KlHttpRequest;
  * multiple socket reads.  Handlers should access body data exclusively
  * through the body reader, not through KlHttpRequest header fields.
  *
+ * Callback order: on_data for each chunk as it arrives, then on_complete once the body's framing
+ * ends (the declared Content-Length reached, or the terminal chunk), then destroy at release.
+ * A truncated HTTP/1.1 request body, one whose framing never ends because the client ended its
+ * input (a FIN, or a TLS close_notify), reset the connection, or let a deadline pass
+ * (body_timeout_ms, or the idle read_timeout_ms), delivers exactly one on_error, then exactly one
+ * destroy: no on_complete, and nothing but the destroy after the on_error. This is the same on
+ * every event loop, readiness and completion. On a streaming-async route that on_error resumes the
+ * handler parked on the body (http_router.h); at a deadline, an answer it then sends replaces the
+ * 408. On HTTP/2, a stream reset or the request deadline ends a body still arriving the same way.
+ * A reader still reading when the server itself ends the connection (kl_http_server_free, for
+ * one) is only destroyed.
+ *
  * Append-only vtable (see docs/contracts/compatibility.md): implementers
  * zero-initialize and recompile per major version. All four ops (on_data,
  * on_complete, on_error, destroy) are required; core calls each. New ops are

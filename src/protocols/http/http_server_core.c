@@ -923,6 +923,20 @@ void kl_http_server_sweep_conn_timeouts(KlHttpServer *s, uint64_t now, int compl
             }
             if (tc->file_io_phase == 3)
                 continue;  /* FILE_IO_CANCELLING: still waiting */
+            /* A body cut short by its deadline ends its reader as one the client cuts does: one
+             * on_error (the destroy follows at release), never on_complete. A streaming handler
+             * parked on the body is resumed by it and may answer, suspend or close: that choice
+             * stands in place of the 408, as on a body error. Not on a slot already being released
+             * (comp_closing): no user code runs there, and a paused body's release (below) can leave
+             * one in READING_BODY across ticks after its on_error was delivered. */
+            int body_cut = (tc->state == KL_HTTP_CONN_READING_BODY && !tc->comp_closing);
+            KlHttpConnState cs = body_cut ? kl_http_conn_body_cut(tc) : tc->state;
+            if (body_cut && cs == KL_HTTP_CONN_SUSPENDED) continue;   /* its op owns it now */
+            if (body_cut && cs != KL_HTTP_CONN_READING_BODY && cs != KL_HTTP_CONN_SENDING) {
+                if (!completion_loop) kl_event_del(&s->ev.loop, tc->stream.fd);
+                kl_http_server_conn_release(s, tc);   /* completion: cancels what is posted */
+                continue;
+            }
             /* Completion, body read paused: nothing is posted, so there is no op to cancel and no
              * completion would ever release the slot (or carry a 408 out). Release it now. */
             if (completion_loop && tc->state == KL_HTTP_CONN_READING_BODY && !tc->comp_recv_posted) {
@@ -931,12 +945,14 @@ void kl_http_server_sweep_conn_timeouts(KlHttpServer *s, uint64_t now, int compl
             }
             /* Best-effort 408 (skip for TLS handshake, no HTTP framing yet). */
             if (tc->state == KL_HTTP_CONN_READING ||
-                tc->state == KL_HTTP_CONN_READING_BODY) {
+                tc->state == KL_HTTP_CONN_READING_BODY || (body_cut && cs == KL_HTTP_CONN_SENDING)) {
                 /* 408 is a final response too, so it goes through the same ownership point; a
                  * timed-out upload is precisely the case with unread body left (#278). A partial
                  * head (a slow drip cut off by the header deadline) has no framing yet, and its
-                 * sender may still be sending. */
-                KlHttpConnState rs = (tc->state == KL_HTTP_CONN_READING && tc->stream.read_len > 0)
+                 * sender may still be sending. The handler's own answer (cs, above) replaces it. */
+                KlHttpConnState rs = (body_cut && cs == KL_HTTP_CONN_SENDING)
+                    ? KL_HTTP_CONN_SENDING
+                    : (tc->state == KL_HTTP_CONN_READING && tc->stream.read_len > 0)
                     ? kl_http_conn_reject_head(tc, kl_408_response, sizeof(kl_408_response) - 1)
                     : kl_http_conn_reject_final(tc, kl_408_response, sizeof(kl_408_response) - 1);
                 /* Completion: the 408 is on the output queue (with TLS, possibly still in the

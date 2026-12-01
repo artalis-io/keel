@@ -324,6 +324,14 @@ KlHttpConnState kl_http_conn_run_post_body(KlHttpConn *c, KlHttpRouter *router);
  * body reader. Returns the next state (KL_HTTP_CONN_READING_BODY = need more). */
 KlHttpConnState kl_http_conn_ingest_body(KlHttpConn *c, size_t nread);
 
+/* The request body was cut short (the client's end of input or reset, a failed read, the body
+ * deadline) while it was being read: end the body reader with its one on_error. Its destroy follows
+ * at release, and nothing else reaches it; the caller must not read the body on. The on_error chain
+ * may resume a streaming handler parked on the body, which may answer (SENDING), suspend or close;
+ * keep-alive is then ended. Returns the state after it: READING_BODY when the chain left it there.
+ * Any other entry state (or no reader) is returned unchanged, with no callback. */
+KlHttpConnState kl_http_conn_body_cut(KlHttpConn *c);
+
 /* A suspended connection resumed (kl_async_complete) into READING_BODY: refresh its idle clock and
  * feed the body bytes kept across the suspend (body_kept) to the body core before either axis reads
  * or posts. Returns the next state; READING_BODY means read on. Any other entry state is returned

@@ -193,6 +193,20 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ### Fixed
 
+- **An HTTP/1.1 request body cut short now ends its body reader with `on_error` on every loop.**
+  When the client's end of input (FIN) or a reset cut a body short, the readiness loops (epoll,
+  kqueue, poll, Windows select()) called the reader's `on_error` and then `destroy`; the completion
+  loops (io_uring, IOCP, pollcomp) called only `destroy`. A body cut by its deadline
+  (`body_timeout_ms`, or the idle `read_timeout_ms`) got only `destroy` on every loop. Now each of
+  these delivers exactly one `on_error`, then exactly one `destroy`, and never `on_complete`
+  (nothing but the `destroy` reaches the reader after its `on_error`), as `http_body_reader.h`
+  documents. Over TLS, a failed read or the client's close_notify mid-body is the same on a
+  completion loop as it already was on a readiness loop.
+  - On a `kl_http_server_route_streaming_async` route, that `on_error` resumes the handler parked
+    on the body, as a body error already did. At a deadline, an answer it writes there
+    (`kl_http_request_send_response`) is sent in place of the 408, and the connection is not kept
+    alive; if it suspends, its op owns the connection; if it closes, the connection is released.
+
 - **Closing an io_uring loop no longer lets the kernel use memory Keel has released.**
   `kl_event_ctx_free`, and so `kl_http_server_free`, closed the ring without cancelling its posted
   operations and then freed every operation's storage: send copies, sockaddr and msghdr storage, the

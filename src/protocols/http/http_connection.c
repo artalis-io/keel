@@ -1344,11 +1344,7 @@ read_more_body: ;
         if (nr == 0 && c->tls)
             return c->state;   /* TLS WANT_READ: part of a record arrived; wait for the rest */
         if (nr <= 0) {
-            if (c->req.body_reader) {
-                c->dispatch_depth++;            /* on_error may end an async op: closed below */
-                c->req.body_reader->on_error(c->req.body_reader);
-                c->dispatch_depth--;
-            }
+            (void)kl_http_conn_body_cut(c);     /* end of input, a reset, a failed read */
             c->state = KL_HTTP_CONN_CLOSED;
             return c->state;
         }
@@ -2051,6 +2047,17 @@ KlHttpConnState kl_http_conn_ingest_body(KlHttpConn *c, size_t nread) {
     KlHttpConnState st = conn_ingest_body(c, nread);
     c->dispatch_depth--;
     return st;
+}
+
+KlHttpConnState kl_http_conn_body_cut(KlHttpConn *c) {
+    if (c->state != KL_HTTP_CONN_READING_BODY || !c->req.body_reader) return c->state;
+    c->dispatch_depth++;                 /* on_error may end an async op: the caller drives on */
+    c->req.body_reader->on_error(c->req.body_reader);
+    c->dispatch_depth--;
+    /* The on_error chain resumed a streaming handler parked on the body, and it answered, suspended
+     * or closed: the body is unread, so the connection cannot be kept, as on a body error. */
+    if (c->state != KL_HTTP_CONN_READING_BODY) conn_end_keepalive(c);
+    return c->state;
 }
 
 KlHttpConnState kl_http_conn_resume_body(KlHttpConn *c) {
