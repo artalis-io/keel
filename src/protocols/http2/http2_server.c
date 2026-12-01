@@ -110,6 +110,9 @@ static void h2_streams_end(KlHttp2ServerConn *h2c, int cut) {
     for (int i = 0; cut && i < h2c->slots_hwm; i++) {
         KlHttp2ServerStream *s = &h2c->streams[i];
         if (!s->in_use || !s->body_reader || s->body_done) continue;
+        /* Set before the callback against a re-entry from inside on_error (a stream reset or
+         * another release reported there). No path reaches one today: the destroy below follows
+         * in this same pass, so no test can observe this guard; it keeps on_error to one. */
         s->body_done = 1;
         s->body_reader->on_error(s->body_reader);
     }
