@@ -20,6 +20,22 @@ typedef struct KlHttpRequest KlHttpRequest;
  * multiple socket reads.  Handlers should access body data exclusively
  * through the body reader, not through KlHttpRequest header fields.
  *
+ * HTTP/2: a request body still arriving when its stream or its connection ends early (the client's
+ * RST_STREAM, the request deadline, or the loss of the connection: the client's FIN or reset, a
+ * failed send, a session error or end, the connection's close) delivers exactly one on_error, then
+ * exactly one destroy: no on_complete, and nothing but the destroy after the on_error. This is the
+ * same on every event loop. On the loss of the connection the end is committed first: every stream
+ * of the connection is marked terminal and its response sealed. In on_error, on this stream or any
+ * other of the connection, kl_http_response_begin_stream, the stream writes, end_stream, send and
+ * stream_on_close are refused (-1; KL_HTTP_STREAM_CLOSED from kl_http_response_stream_try_write(v)
+ * and kl_http_response_stream_admit) and change nothing in the response; nothing reaches the
+ * session or the client. Calls that only build a response (kl_http_response_status, _header,
+ * _json) still change it, but it is destroyed unsent. The request, the reader and the response
+ * stay valid until on_error returns; a streamed response already begun hears once that it was cut
+ * short, after the on_error. A body that
+ * completed (on_complete) never gets on_error. A reader still reading when the server itself is
+ * freed (kl_http_server_free) is only destroyed.
+ *
  * Append-only vtable (see docs/contracts/compatibility.md): implementers
  * zero-initialize and recompile per major version. All four ops (on_data,
  * on_complete, on_error, destroy) are required; core calls each. New ops are

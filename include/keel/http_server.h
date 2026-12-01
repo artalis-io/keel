@@ -649,7 +649,9 @@ int  kl_http_server_draining(const KlHttpServer *s);
  *
  * A request body reader still attached to an HTTP/1.1 connection is destroyed later, with the
  * connections, after the event context is freed: its destroy must not use the loop (as after
- * kl_event_ctx_free, only kl_timer_cancel and kl_watcher_del / _mod are defined there).
+ * kl_event_ctx_free, only kl_timer_cancel and kl_watcher_del / _mod are defined there). An HTTP/2
+ * stream's reader still reading is destroyed in the session pass above. Neither gets on_error: a
+ * body the free cuts is only destroyed (http_body_reader.h).
  *
  * io_uring: closing the loop's ring makes the kernel's ring teardown queue task work, with a
  * signal notification, on every thread the ring knows, which includes the thread that created it

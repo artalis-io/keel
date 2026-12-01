@@ -378,7 +378,8 @@ void kl_http_conn_pool_end_sessions(KlHttpConnPool *pool) {
         pool->conns[i].comp_closing = 1;   /* nothing is posted while it is torn down */
     for (int i = 0; i < pool->capacity; i++) {
         if (wsh && wsh->cleanup) wsh->cleanup(&pool->conns[i]);
-        if (h2h && h2h->cleanup) h2h->cleanup(&pool->conns[i]);
+        if (h2h && h2h->teardown) h2h->teardown(&pool->conns[i]);   /* readers: destroy only */
+        else if (h2h && h2h->cleanup) h2h->cleanup(&pool->conns[i]);
     }
 }
 

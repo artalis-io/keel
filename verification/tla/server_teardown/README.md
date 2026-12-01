@@ -14,8 +14,9 @@ action to its source symbol. It covers:
      still posted: `kl_comp_drain` reaps raw completions, a `KL_COMP_ACCEPT` goes to the listener,
      and every other kind is dropped undispatched;
   4. `kl_http_conn_pool_end_sessions`: every slot is marked `comp_closing` first, then per slot
-     `kl_ws_server_cleanup` and `kl_http2_server_cleanup` (`h2_streams_release_all` seals, notifies,
-     destroys);
+     `kl_ws_server_cleanup` and the HTTP/2 teardown hook (`kl_http2_server_teardown_hook`:
+     `h2_streams_end` without a cut seals, notifies, destroys; a request body reader still reading
+     is only destroyed, with no `on_error`);
   5. the stop wakeup closes;
   6. `kl_event_ctx_free`;
   7. `kl_http_conn_pool_free`, including its own `end_sessions` call.
@@ -83,7 +84,7 @@ Each other Buggy config breaks only its named property.
 | `MC_Buggy_NoClosingMarkFirst` | `NoSuspensionOutlivesCancel` | a slot is marked closing only as its own cleanup runs: an `on_close` suspends a later slot |
 | `MC_Buggy_CancelSinglePass` | `NoSuspensionOutlivesCancel` | `kl_async_cancel_all` walks the list once, as it was at the start: a suspension an `on_cancel` starts is never cancelled |
 | `MC_Buggy_PoolBeforeCtx` | `NoBufferUnderPostedOp` | the pool is freed before the event context reclaims the posted ops |
-| `MC_Buggy_NoSealFirst` | `SiblingWriteRefused` | `h2_streams_release_all` seals each stream only as its own notification runs |
+| `MC_Buggy_NoSealFirst` | `SiblingWriteRefused` | `h2_streams_end` seals each stream only as its own notification runs |
 | `MC_Buggy_WakeFirst` | `StopWakeupOpenInCallbacks` | the stop wakeup is closed before the terminal callbacks |
 | `MC_Buggy_StopNoClaim` | `DeadlineOneWriter` | no claim: every stop that does not see the drain established publishes it |
 | `MC_Buggy_DeadlineIgnored` | `RunStopsAtDeadline` | the drain stops only when nothing is active |
