@@ -1246,6 +1246,7 @@ static int g_ts_fail_feed;     /* 1: only feed_input fails; 2: feed_input fails,
                                 * fails too, and on_error asks for more body */
 static int g_ts_feed_failed;   /* feed_input has refused input */
 static int g_ts_errors, g_ts_destroys, g_ts_completes, g_ts_suspend_rc, g_ts_cancel, g_ts_resume;
+static int g_ts_await_rc;   /* kl_http_request_await_body from on_error (mode 2) */
 static const KlHttpRequest *g_ts_req;
 static KlHttpServer ts_srv;
 static KlAsyncOp g_ts_op;
@@ -1290,7 +1291,7 @@ static void ts_on_error(KlHttpBodyReader *self) {
          * body, hence the pause. Without the cut mark, the resume drives the engine on a
          * completion loop (kl_http_comp_post_read -> comp_tls_drive), its read fails, and a nested
          * cut delivers a second on_error and releases the slot under this one. */
-        kl_http_request_await_body(g_ts_req);
+        g_ts_await_rc = kl_http_request_await_body(g_ts_req);
         kl_http_request_pause_body(g_ts_req);
         kl_http_request_resume_body(g_ts_req);
     }
@@ -1315,6 +1316,7 @@ static void ts_case(int *utest_result, int fail_feed) {
     g_ts_feed_failed = 0;
     g_ts_errors = g_ts_destroys = g_ts_completes = g_ts_cancel = g_ts_resume = 0;
     g_ts_suspend_rc = 99;
+    g_ts_await_rc = 99;
     g_ts_req = NULL;
     KlTlsConfig tls_cfg = { .ctx = NULL, .factory = ts_tls_create };
     KlHttpServerConfig cfg = { .port = 0, .tls = &tls_cfg, .max_connections = 4 };
@@ -1348,6 +1350,7 @@ static void ts_case(int *utest_result, int fail_feed) {
     EXPECT_EQ(0, g_ts_cancel);        /* nothing was suspended */
     EXPECT_EQ(0, g_ts_resume);
     EXPECT_EQ(0, active);
+    if (fail_feed == 2) EXPECT_EQ(-1, g_ts_await_rc);   /* refused: the body was cut */
 }
 
 UTEST(tls_integration, a_cut_body_read_failure_refuses_suspend_from_on_error) { ts_case(utest_result, 0); }
