@@ -1645,6 +1645,17 @@ void kl_http_comp_post_read(struct KlHttpConn *c) {
     if (c->state != KL_HTTP_CONN_READING_BODY || c->comp_recv_posted || c->comp_in_body_drive ||
         c->body_kept)
         return;
+    /* Nor from inside a frame that is driving this connection (dispatch_depth > 0: the dispatch with
+     * its middleware, factory, handler and the body bytes it feeds from read_buf; a body read's
+     * on_data; kl_async_complete's on_resume). Posting there handed read_buf to the backend while
+     * that frame may still be parsing it, and a post that failed released the slot under the frame
+     * (and under the application, whose request and response it freed). The resume stays in effect
+     * (read_paused is clear): every such frame ends by acting on the connection's state, and for a
+     * body read that is comp_start_body_read, which posts the receive (or drives TLS) then: the
+     * dispatch and the body drives through comp_after_state, kl_async_complete through
+     * kl_http_comp_resume, and a frame nested in another leaves it to the outermost. */
+    if (c->dispatch_depth > 0)
+        return;
     /* Nothing in read_buf is waiting for the body core (kept bytes returned above, everything else
      * was fed when it arrived), so the body window starts empty: the receive lands at read_buf[0],
      * not behind whatever the buffer last held (the request head of a handler that suspended before
