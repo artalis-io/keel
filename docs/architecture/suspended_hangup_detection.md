@@ -118,8 +118,10 @@ Out of scope:
 - **A paused request body** (`kl_http_request_pause_body`). Not suspended, so not covered here; it
   reuses the capability since: on a readiness loop with `KL_EVENT_CAP_HANGUP` the paused connection's
   own registration is `KL_EVENT_HANGUP` instead of none (`kl_http_conn_body_interest`). A reset ends
-  the body with `on_error`; a FIN is noted and the watch dropped (no policy option: a FIN never ends a
-  body, the resume reads to the EOF). Completion loops and the loops without the capability are not
+  the body with `on_error`; a FIN is noted and the watch dropped (no policy option: a FIN does not end a
+  paused body, the resume reads to the EOF). A paused body on a SUSPENDED connection is watched by
+  this document's mechanism instead, so its policy applies: the default `CANCEL` ends the request on
+  a FIN; `RESET_ONLY` keeps it. Completion loops and the loops without the capability are not
   watched and not swept: a paused body there ends at the resume or its timeout.
 - The client side (`KlHttpClient`), which owns its sockets and reads them.
 

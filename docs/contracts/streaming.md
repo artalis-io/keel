@@ -324,6 +324,9 @@ chunks. `on_data` returns `0` to continue or `-1` to **abort** (→ 413 / connec
   with `KL_EVENT_CAP_HANGUP` (epoll, kqueue, Linux poll) the paused conn watches the hang-up instead
   of READ (`kl_http_conn_body_interest`): a client reset ends the body at once, nothing more read; a
   FIN does not end it (the watch is dropped, and the resume reads the rest of the body and the EOF).
+  Exception: a paused body whose connection is also suspended (`kl_async_suspend`) follows the
+  suspension's policy, `KlHttpServerConfig.suspended_hangup`: the default `CANCEL` ends the request
+  on a FIN; `RESET_ONLY` keeps it.
   The reset's `on_error` comes after the close is committed (`kl_http_conn_body_hangup`): it is a
   notification only; `kl_async_suspend`, `kl_http_request_await_body` and
   `kl_http_request_send_response` are refused from it, and the request, the reader and the response

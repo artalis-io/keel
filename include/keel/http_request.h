@@ -145,6 +145,9 @@ static inline KlHttpConn *kl_http_request_conn(const KlHttpRequest *req) {
  *    read; kl_async_suspend, kl_http_request_await_body and kl_http_request_send_response are
  *    refused from it; the request and the reader stay valid until it returns). A FIN does not end
  *    it (a client may send its whole body and half-close): the resume reads the rest and the EOF.
+ *    Exception: a body paused while its connection is also suspended (kl_async_suspend) follows the
+ *    suspension's policy, KlHttpServerConfig.suspended_hangup: the default CANCEL ends the request on
+ *    a FIN; RESET_ONLY keeps it.
  *  - Accepted limitations: a reset after an observed FIN is not seen until the resume or the
  *    deadline (the watch ends at the FIN); loops without KL_EVENT_CAP_HANGUP (io_uring, pollcomp,
  *    IOCP, macOS/BSD poll, Windows select()) end a paused body whose client reset only at its
