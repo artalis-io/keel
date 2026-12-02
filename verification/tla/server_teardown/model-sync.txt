@@ -1,5 +1,5 @@
 spec ServerTeardown.tla 3652507768-34026
-file src/protocols/http/http_server_core.c 595855839-71870 model unchanged: one more refusal in kl_http_request_send_response; terminal callbacks of the free run outside every frame, so there it is refused and advances nothing; the free and its order are unchanged
+file src/protocols/http/http_server_core.c 2210991221-72254 model unchanged: one more refusal in kl_http_request_await_body (a route that is not a streaming route, or none), which changes nothing when it refuses; the free and its order are unchanged
 file src/protocols/http/completion_http_server.c 749499031-99698 model unchanged: kl_http_comp_post_read posts nothing inside a driving frame; no teardown, cancel, close or free path is touched
 file src/protocols/http/http_server.c 158113784-50242 model unchanged: a captured per-event flag and one close branch in the dispatch; the run, stop and drain claim protocol is unchanged
 file src/protocols/http/http_connection.c 993850377-118028 model unchanged: the keep-alive decision in conn_send_complete only; teardown order, on_cancel, the session-end callbacks and the release are untouched

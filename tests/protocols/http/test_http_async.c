@@ -3346,8 +3346,12 @@ UTEST(async, send_response_from_on_resume_still_sends) {
  * 0 and the target state in the states a request is handled in (handler or resume: PROCESSING, its
  * body: READING_BODY, its answer: SENDING); -1 and the state untouched everywhere else (a pending
  * suspension, before a request, upgraded, draining, closed), and for a request that names no
- * connection. White-box over a zeroed connection: the writers read and write only its state. */
+ * connection. Awaiting the body takes a streaming route: on a plain route, or with no route, it is
+ * refused in every state. White-box over a zeroed connection: the writers read and write only its
+ * state and route. */
 static KlHttpConn g_rv_conn;
+static KlHttpRoute g_rv_stream_route = { .streaming_handler = 1 };
+static KlHttpRoute g_rv_plain_route;
 UTEST(async, request_writers_return_whether_they_were_accepted) {
     static const KlHttpConnState all[] = {
         KL_HTTP_CONN_PROXY_HEADER, KL_HTTP_CONN_TLS_HANDSHAKE, KL_HTTP_CONN_READING,
@@ -3365,7 +3369,14 @@ UTEST(async, request_writers_return_whether_they_were_accepted) {
         const KlHttpConnState st = all[i];
         const int handling = st == KL_HTTP_CONN_PROCESSING || st == KL_HTTP_CONN_READING_BODY ||
                              st == KL_HTTP_CONN_SENDING;
+        g_rv_conn.route = &g_rv_plain_route;           /* a plain route: nothing to await */
         g_rv_conn.state = st;
+        EXPECT_EQ(kl_http_request_await_body(&req), -1);
+        EXPECT_EQ((int)g_rv_conn.state, (int)st);
+        g_rv_conn.route = NULL;                        /* no route matched (404 / 405) */
+        EXPECT_EQ(kl_http_request_await_body(&req), -1);
+        EXPECT_EQ((int)g_rv_conn.state, (int)st);
+        g_rv_conn.route = &g_rv_stream_route;
         EXPECT_EQ(kl_http_request_await_body(&req), handling ? 0 : -1);
         EXPECT_EQ((int)g_rv_conn.state, handling ? (int)KL_HTTP_CONN_READING_BODY : (int)st);
         g_rv_conn.state = st;

@@ -1213,6 +1213,11 @@ static KlHttpConn *request_handling_conn(const KlHttpRequest *req) {
 int kl_http_request_await_body(const KlHttpRequest *req) {
     KlHttpConn *c = request_handling_conn(req);
     if (!c) return -1;                               /* refused before any write */
+    /* Only a streaming route reads its body after its handler runs (the dispatch's own discriminator);
+     * a plain route's body was read before its handler, and a request with no route had its body, if
+     * any, discarded before it was answered: nothing to await, and the request is answered as it
+     * stands. */
+    if (!c->route || !c->route->streaming_handler) return -1;
     c->state = KL_HTTP_CONN_READING_BODY;
     return 0;
 }

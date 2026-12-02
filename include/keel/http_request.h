@@ -164,13 +164,16 @@ void kl_http_request_resume_body(const KlHttpRequest *req);
  *
  * Call from the streaming-async handler (or its on_data resume) on the event-loop thread. Orthogonal to
  * kl_http_request_pause_body / kl_http_request_resume_body, which are read-side flow control WITHIN the
- * body-reading state; this selects the body-reading state itself. Outside a streaming handler it has no
- * useful effect.
+ * body-reading state; this selects the body-reading state itself.
  *
  * Refused (returns -1, nothing changed) when the request no longer names a connection handling a
  * request: its connection was released, has moved on to its next request's head, is draining after its final
  * answer, was upgraded, or is closing. See kl_http_request_conn for when a request pointer stops
  * being valid; a pointer kept until its slot handles a later request acts on that request.
+ *
+ * Also refused on a route that is not a streaming route (and for a request no route matched): its
+ * body was read before its handler ran (with no route, its body, if any, was discarded before it was
+ * answered), so there is nothing to await, and the request is answered as it stands.
  *
  * Also refused while a suspension of the connection is pending (kl_async_suspend, until its
  * on_resume or on_cancel is entered): the pending op owns the request's lifecycle. Await the body
@@ -200,9 +203,11 @@ int kl_http_request_await_body(const KlHttpRequest *req);
  * the send, handling partial writes / would-block by re-arming WRITE. Outside a streaming-async handler
  * it has no useful effect.
  *
- * Refused (returns -1, nothing changed) under the same conditions as kl_http_request_await_body: a request whose
- * connection was released, has moved on to its next request's head, is draining after its final
- * answer, was upgraded, or is closing, and while a suspension of its connection is pending. A
+ * Refused (returns -1, nothing changed) under the same conditions as kl_http_request_await_body, except
+ * its refusal on a route that is not a streaming route, which applies to kl_http_request_await_body
+ * only: a request whose connection was released, has moved on to its next request's head, is
+ * draining after its final answer, was upgraded, or is closing, and while a suspension of its
+ * connection is pending. A
  * response built while an op is pending is sent by its completion: kl_async_complete sends what
  * on_resume leaves, and on_resume may also call this. See kl_http_request_conn for when a request
  * pointer stops being valid.

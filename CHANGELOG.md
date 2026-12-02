@@ -86,7 +86,9 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   They return 0 when the call took effect and -1 when it was refused, and a refusal changes nothing.
   They refuse a request whose connection is no longer handling it (released, reading its next head,
   draining after its final answer, upgraded to WebSocket or HTTP/2, closing) and, new in this
-  release, a connection whose async suspension is still pending (see Fixed). Both used to refuse
+  release, a connection whose async suspension is still pending (see Fixed).
+  `kl_http_request_await_body` also refuses, new in this release, on a route that is not a streaming
+  route and for a request no route matched (see Fixed). Both used to refuse
   silently, so a caller could not tell that, for example, the body it parked a consumer on would
   never be read.
   - API: `int kl_http_request_await_body(const KlHttpRequest *)` and
@@ -193,6 +195,10 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ### Fixed
 
+- **`kl_http_request_await_body` is refused (-1, nothing changed) on a route that is not a streaming
+  route**, and for a request no route matched: that body was read before the handler ran (with no
+  route, discarded before the answer), so there is nothing to await, and the request is answered as it
+  stands.
 - **A connection carries another request only once the previous request's body has ended.** A request
   answered before all of its body was read (one suspended part way through its body and answered
   without awaiting the rest, for instance) now ends its connection after the answer, through the

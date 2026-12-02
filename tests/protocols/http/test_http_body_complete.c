@@ -861,6 +861,90 @@ UTEST(http_body_complete, resume_awaits_then_resumes) {
         EXPECT_EQ(1, r.r2);
     }
 }
+/* A plain route's handler suspends; its resume answers and then awaits a body. Nothing is awaited
+ * there (the call is refused): the answer goes out at once and the connection serves the next request.
+ * A bodyless GET, a POST whose body a reader took, and a POST with no reader; plaintext and TLS. The
+ * check is the answer itself, within a window far shorter than the idle deadline. */
+enum { PA_GET, PA_POST_READER, PA_POST_NOREADER };
+static KlAsyncOp g_pa_op;
+static KlAsyncToken g_pa_tok;
+static const KlHttpRequest *g_pa_req;
+static int g_pa_rc, g_pa_state, g_pa_resumes;
+static void pa_resume(KlAsyncOp *op, void *ud) {
+    (void)ud;
+    g_pa_resumes++;
+    kl_http_response_json(kl_http_conn_response(op->conn), 200, "{\"p\":1}", 7);
+    g_pa_rc = kl_http_request_await_body(g_pa_req);
+    g_pa_state = (int)op->conn->state;
+}
+static void pa_complete(void *ud) { (void)ud; (void)kl_async_complete(&g_srv, g_pa_tok); }
+static void pa_handler(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)res; (void)ud;
+    g_pa_req = req;
+    memset(&g_pa_op, 0, sizeof g_pa_op);
+    g_pa_op.on_resume = pa_resume;
+    if (kl_async_suspend(&g_srv, kl_http_request_conn(req), &g_pa_op, &g_pa_tok) == 0)
+        (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 20, pa_complete, NULL);
+}
+static int pa_read_answer(KlSocketHandle fd, char *in, size_t cap, size_t *got) {
+    for (int i = 0; i < 60; i++) {                     /* at most ~1.2 s: the idle deadline is 20 s */
+        if (strstr(in, "{\"p\":1}")) return 1;
+        if (kl_test_poll1(fd, 0, 20) <= 0) continue;
+        long n = kl_test_sockread(fd, in + *got, cap - 1 - *got);
+        if (n <= 0) return 0;
+        *got += (size_t)n;
+        in[*got] = 0;
+    }
+    return strstr(in, "{\"p\":1}") != NULL;
+}
+UTEST(http_body_complete, plain_route_await_is_answered) {
+    static const char *const reqs[] = {
+        "GET /pa HTTP/1.1\r\nHost: x\r\n\r\n",
+        "POST /pa-reader HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello",
+        "POST /pa-plain HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello",
+    };
+    for (int tls = 0; tls < 2; tls++)
+        for (int kind = PA_GET; kind <= PA_POST_NOREADER; kind++) {
+            KlTlsConfig tc = { .factory = mock_tls_create };
+            KlHttpServerConfig cfg = { .port = 0, .bind_addr = "127.0.0.1", .max_connections = 4,
+                                       .read_timeout_ms = 20000, .body_timeout_ms = 20000,
+                                       .tls = tls ? &tc : NULL };
+            g_pa_rc = -9; g_pa_state = -1; g_pa_resumes = 0;
+            mock_tls_read_max = mock_tls_sock_serve_max = 0;
+            ASSERT_EQ(0, kl_http_server_init(&g_srv, &cfg));
+            int routes = kl_http_server_route(&g_srv, "GET", "/pa", pa_handler, NULL, NULL);
+            routes |= kl_http_server_route(&g_srv, "POST", "/pa-reader", pa_handler, NULL,
+                                           kl_http_body_reader_buffer);
+            routes |= kl_http_server_route(&g_srv, "POST", "/pa-plain", pa_handler, NULL, NULL);
+            KlPlatThread tid;
+            ASSERT_EQ(0, routes);
+            ASSERT_EQ(0, kl_plat_thread_create(&tid, server_thread, NULL));
+            for (int i = 0; i < 400 && kl_http_server_bound_port(&g_srv) <= 0; i++) kl_test_sleep_ms(5);
+            KlSocketHandle fd = dial(kl_http_server_bound_port(&g_srv));
+            int first = 0, second = 0;
+            char in[4096] = { 0 };
+            size_t got = 0;
+            if (kl_handle_valid(fd)) {
+                (void)kl_test_sockwrite(fd, reqs[kind], strlen(reqs[kind]));
+                first = pa_read_answer(fd, in, sizeof in, &got);
+                if (first) {                           /* the same connection serves the next one */
+                    got = 0; in[0] = 0;
+                    (void)kl_test_sockwrite(fd, reqs[kind], strlen(reqs[kind]));
+                    second = pa_read_answer(fd, in, sizeof in, &got);
+                }
+                kl_test_closesock(fd);
+            }
+            kl_http_server_stop(&g_srv);
+            kl_plat_thread_join(&tid);
+            kl_http_server_free(&g_srv);
+            EXPECT_EQ(1, first);
+            EXPECT_EQ(1, second);
+            EXPECT_EQ(2, g_pa_resumes);
+            EXPECT_EQ(-1, g_pa_rc);                    /* nothing to await on a plain route */
+            EXPECT_NE((int)KL_HTTP_CONN_READING_BODY, g_pa_state);
+        }
+}
+
 /* A receive posted before the body was over is the next request's when nothing came: it is not posted
  * twice, and the read buffer it was posted into stays where it is. */
 UTEST(http_body_complete, one_receive_after_the_answer) {
