@@ -1,14 +1,11 @@
 /*
- * test_http_body_complete.c: once a request's body is complete, nothing more of the connection's
- * input is that request's.
+ * test_http_body_complete.c: the contract of a streaming request whose body is complete and whose
+ * answer comes later (docs/contracts/streaming.md, "complete").
  *
- * A streaming route's reader gets on_complete without answering, and the connection waits in the
- * body phase for the application's answer. Input that comes next (a pipelined request, held by the
- * TLS engine or still on the socket, or the client's end of input) must not be read into the
- * finished request: the reader gets nothing after on_complete but its destroy. The input stays where
- * it is until the answer is out, and then a kept-alive connection serves it.
- * Bytes read in the same read as the body's end are taken off the connection already: that request
- * is not served, the answer says Connection: close (docs/contracts/streaming.md).
+ * The reader gets on_complete once and then only its destroy. The connection reads nothing more until
+ * the answer is out; then a kept-alive connection serves the next request whole. Input read together
+ * with the body's end ends keep-alive: the answer says Connection: close. A request never answered
+ * gets a 408 at its deadline, and the slot is released promptly once the client leaves.
  *
  * TLS is the mock (mock_tls.h), which returns at most UNIT bytes per read: the head, the body and
  * the next request are laid out on UNIT boundaries, so a read ends exactly where a case needs it to.
@@ -57,6 +54,7 @@ typedef struct {
     int ok200, r1, r2, n408, close_hdr, eof;
     int cpu_ms;
     int released;                              /* the slot was released soon after the client left */
+    int release_ms;                            /* ... this long after the client closed */
     int setup;
     int grew, flooded;                         /* server memory taken, and bytes sent, by a flood */
     int stop_ms;                               /* how long the stop took to end the run */
@@ -300,6 +298,7 @@ static int count_of(const char *hay, const char *needle) {
 static Result run_case(Case c) {
     char msg[4 * UNIT], in[8192];
     size_t got = 0;
+    in[0] = 0;                                 /* nothing received yet */
     memset(&g_r, 0, sizeof g_r);
     g_r.suspend_rc = -99;
     g_c = &c;
@@ -399,12 +398,21 @@ static Result run_case(Case c) {
         /* The answers: until the connection ends, or (kept alive) nothing comes for a while. */
         while (kl_handle_valid(fd) && got < sizeof in - 1) {
             int quiet = c.stop == S_NOW ? 50 : c.answer == A_NEVER ? 3000 : 600;
+            if (c.answer == A_NEVER && c.when == G_SAME_READ && count_of(in, " 408 ")) break;
             if (kl_test_poll1(fd, 0, quiet) <= 0) break;
             long n = kl_test_sockread(fd, in + got, sizeof in - 1 - got);
             if (n <= 0) { g_r.eof = 1; break; }
             got += (size_t)n;
+            in[got] = 0;
         }
-        if (c.stop != S_NOW) g_r.released = wait_flag(&g_destroyed, 1500);
+        if (c.stop != S_NOW) {
+            int ms = 0;
+            if (kl_handle_valid(fd)) kl_test_closesock(fd);   /* the client leaves */
+            fd = KL_INVALID_SOCKET;
+            while (!T_LOAD(g_destroyed) && ms < 1500) { kl_test_sleep_ms(5); ms += 5; }
+            g_r.released = T_LOAD(g_destroyed);
+            g_r.release_ms = ms;
+        }
     }
     in[got] = 0;
     kl_http_server_stop(&g_srv);
@@ -660,6 +668,22 @@ CASE_ENDS(plain_never_get, .answer = A_NEVER)
 CASE_STALLS(tls_never_get,          T(.framing = F_CHUNKED, .next = N_GET))
 CASE_STALLS(tls_never_none,         T(.next = N_NONE))
 CASE_STALLS(plain_never_none,       P(.next = N_NONE))
+
+/* Never answered, with the next request read together with the body's end: the client gets the 408,
+ * and once it closes the connection the slot is released at once: not at the drain's deadline, nor
+ * at a later timeout sweep (once a second), so every one of several runs must be quick. */
+UTEST(http_body_complete, never_answered_input_taken) {
+    for (int i = 0; i < 6; i++) {
+        Case c = { .tls = i & 1, .framing = F_CHUNKED, .next = N_GET, .where = W_LATER, .when = G_SAME_READ,
+                   .answer = A_NEVER };
+        Result r = run_case(c);
+        CHECK_READER(r, c);
+        EXPECT_EQ(1, r.n408);
+        EXPECT_EQ(0, r.next_handler);
+        EXPECT_EQ(1, r.released);
+        EXPECT_LT(r.release_ms, 250);
+    }
+}
 
 /* The client resets with input unread: no spin, no on_error after on_complete, released once. */
 #define CASE_RESET(name, ...)                                                     \

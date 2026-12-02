@@ -11,15 +11,14 @@ Patch release. No public API or ABI change: a drop-in replacement for 3.6.0.
 
 ### Fixed
 
-- **A streaming route's body reader gets nothing after `on_complete` but its destroy.** When the reader
-  of a `kl_http_server_route_streaming_async` or `_streaming` route completed its body without
-  answering (the application answers later), the connection went on reading, and the reader could get
-  a second `on_complete`, or `on_error` and the client an error answer. Nothing more is read now until
-  the answer: a next request stays where it is and is then served, or, if it came in the read that
-  ended the body, the answer says `Connection: close`. The same holds for a streaming request that
-  declares no body and whose handler awaits one.
-- On a completion loop, body bytes that arrive while a request is suspended are kept for the resume
-  that awaits the body, or for the drain; a request head is parsed only between requests.
+- **A streaming request whose body is complete waits for its answer without reading.** On a
+  `kl_http_server_route_streaming_async` or `_streaming` route whose reader got `on_complete` and whose
+  application answers later, the reader gets nothing more but its destroy, and the connection reads
+  no input until the answer is out. On a kept-alive connection the next request is then served; input
+  read together with the body's end ends keep-alive (the answer says `Connection: close`). A streaming
+  request that declares no body and whose handler awaits one waits the same way.
+- On a completion loop, a request head is parsed only between requests; body bytes that arrive while
+  a request is suspended are delivered to a resume that awaits the body.
 - On a completion loop, a connection that times out with no operation posted releases its slot.
 
 ### Changed
