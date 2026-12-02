@@ -3,7 +3,7 @@ file src/protocols/http/http_connection.c 993850377-118028 model unchanged: a re
 file src/protocols/http/http_conn_internal.h 4053517410-28678 model unchanged: a derived predicate and a declaration; no drain or completion field changed
 file src/protocols/http/http_server_core.c 595855839-71870 model unchanged: one more refusal in kl_http_request_send_response (no driving frame); the sweep, release, finish and free are untouched
 file src/protocols/http/http_server.c 158113784-50242 model unchanged: a captured flag closes a READING_BODY connection on a hang-up report; event_gen, its guard and the DRAINING arm (RCapture, RDispatch) are unchanged and run first
-file src/protocols/http/completion_http_server.c 4091906512-99300 model unchanged: comp_on_read: a receive landing outside READING and READING_BODY is accounted, after every DRAINING and closing branch (CRecv unchanged); the READING re-post skips a receive already posted
+file src/protocols/http/completion_http_server.c 749499031-99698 model unchanged: kl_http_comp_post_read posts nothing while a frame drives the connection (dispatch_depth > 0), and that frame posts on return; CRecv, the drain receive, the DRAINING and closing branches and the release are untouched
 file src/protocols/http2/http2_server.c 3861513194-71460 model unchanged: comment only: h2_request_timeout seal comment states that the seal decides the outcome only on the reset path (no 408 built) and is defence in depth when the 408 was submitted; no code or modeled step changed
 file src/protocols/http2/completion_http2.c 3660935715-4473 spec updated: newly cited: the completion drive into the linger (Enter)
 file include/keel/stream_detail.h 935269513-5685 initial

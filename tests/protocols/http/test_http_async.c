@@ -1429,7 +1429,8 @@ UTEST(async, a_connection_closed_after_a_nested_complete_leaves_the_loop) {
 static char g_aw_body[AW_CAP];
 static size_t g_aw_len;
 static int g_aw_delay_ms;
-static int g_aw_pause;                                   /* pause at dispatch, resume in on_resume */
+static int g_aw_pause;                                   /* pause at dispatch, resume in on_resume;
+                                                         * 2: the handler also awaits and resumes */
 static KlAsyncOp g_aw_op;
 static KlAsyncToken g_aw_op_tok;
 static KlHttpRequest *g_aw_req;
@@ -1493,7 +1494,7 @@ static void aw_resume(KlAsyncOp *op, void *ud) {
     if (g_aw_pause && g_aw_hold_ms > 0)
         (void)kl_timer_add(kl_http_server_event_ctx(&end_srv), (uint64_t)g_aw_hold_ms, aw_unpause,
                            NULL);
-    else if (g_aw_pause)
+    else if (g_aw_pause == 1)
         kl_http_request_resume_body(g_aw_req);
     (void)kl_timer_add(kl_http_server_event_ctx(&end_srv), 100, aw_tick, NULL);
 }
@@ -1508,6 +1509,10 @@ static void handle_aw(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
     memset(&g_aw_op, 0, sizeof g_aw_op);
     g_aw_op.on_resume = aw_resume;
     if (g_aw_pause) kl_http_request_pause_body(req);
+    if (g_aw_pause == 2) {                               /* the documented order, in the handler */
+        kl_http_request_await_body(req);
+        kl_http_request_resume_body(req);
+    }
     if (kl_async_suspend(&end_srv, kl_http_request_conn(req), &g_aw_op, &g_aw_op_tok) < 0) return;
     (void)kl_timer_add(kl_http_server_event_ctx(&end_srv), (uint64_t)g_aw_delay_ms,
                        aw_complete_timer, NULL);
@@ -1596,6 +1601,28 @@ UTEST(async, kept_body_bytes_are_fed_once_when_the_resume_unpauses) {
     g_aw_pause = 0;
     ASSERT_TRUE(cl);                                       /* was (completion): "[hellohello ]" */
     ASSERT_TRUE(ch);                                       /* was (completion): "[hellohello world]" */
+}
+
+/* ── Body bytes kept across a suspension are the body's, whole and in order ────────────────────────
+ * The handler pauses the body read, awaits the body, resumes the read and then suspends, all in its
+ * own frame; the rest of the body arrives while the request is suspended. The bytes read with the
+ * head are kept for the resume, and nothing the connection receives meanwhile lands on them: the
+ * reader gets the body once, in order. */
+UTEST(async, kept_body_bytes_survive_a_resume_in_the_handler) {
+    g_aw_delay_ms = 600;                                  /* the rest arrives while suspended */
+    g_aw_pause = 2;
+    end_start();
+    char buf[1024], buf2[1024];
+    int cl = aw_exchange(kl_http_server_bound_port(&end_srv),
+                         "POST /aw HTTP/1.1\r\nHost: x\r\nContent-Length: 11\r\n\r\nhello", 300,
+                         " world", "[hello world]", buf, sizeof buf);
+    int ch = aw_exchange(kl_http_server_bound_port(&end_srv),
+                         "POST /aw HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+                         300, "6\r\n world\r\n0\r\n\r\n", "[hello world]", buf2, sizeof buf2);
+    end_stop();
+    g_aw_pause = 0;
+    EXPECT_TRUE(cl);
+    EXPECT_TRUE(ch);
 }
 
 /* ── A body read un-paused on resume starts at the front of read_buf ─────────────────────────────

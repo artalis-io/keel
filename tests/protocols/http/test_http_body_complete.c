@@ -43,8 +43,9 @@ enum { A_TIMER, A_SUSPEND, A_INLINE, A_NEVER, A_RESUME_THEN_TIMER, A_AWAIT_AGAIN
        A_RESUME_INSIDE, A_UNDRIVEN };
 enum { D_PLAIN, D_RESUME, D_SUSPEND, D_ABORT,  /* on_data also: pauses and resumes / and then
                                                 * suspends; or refuses the body */
-       D_SUSPEND_ANSWER };                     /* suspends, and the resume answers without awaiting
+       D_SUSPEND_ANSWER,                       /* suspends, and the resume answers without awaiting
                                                 * the rest of the body */
+       D_SUSPEND_PAUSED };                     /* suspends paused; the resume awaits, then resumes */
 enum { R_ASYNC, R_STREAMING };
 typedef struct {
     int tls, framing, next, where, when, answer, route, pause, close, http10;
@@ -95,6 +96,7 @@ static void build_answer(KlHttpConn *c) {
 }
 static void answer_timer(void *ud);
 static int g_awaited;
+static int g_in_resume, g_nested;              /* a body callback ran inside on_resume */
 static void after_answer(void *ud) {           /* what the connection does once the answer is out */
     (void)ud;
     g_r.st_after = (int)g_conn->state;
@@ -107,6 +109,13 @@ static void op_resume(KlAsyncOp *op, void *ud) {
         g_awaited = 1;
         (void)kl_http_request_await_body(g_req);
         (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), ANSWER_MS, answer_timer, NULL);
+        return;
+    }
+    if (g_c->on_data == D_SUSPEND_PAUSED && !g_r.completes) {   /* the documented order */
+        g_in_resume = 1;
+        (void)kl_http_request_await_body(g_req);
+        kl_http_request_resume_body(g_req);
+        g_in_resume = 0;
         return;
     }
     if (g_c->on_data == D_SUSPEND_ANSWER) {    /* answered with the rest of the body unread */
@@ -164,11 +173,21 @@ static void answer_timer(void *ud) {
 
 static int rd_on_data(KlHttpBodyReader *self, const char *d, size_t n) {
     (void)self; (void)d;
+    if (g_in_resume) g_nested++;
     if (g_r.completes) g_r.after_complete++;
     g_r.datas++;
     g_r.bytes += n;
     if (g_c->pause) kl_http_request_pause_body(g_req);
     if (g_c->on_data == D_ABORT) return -1;
+    if (g_c->on_data == D_SUSPEND_PAUSED) {
+        if (g_r.datas == 1) {                  /* paused, and suspended with the rest to come */
+            kl_http_request_pause_body(g_req);
+            suspend_now();
+            (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), ANSWER_MS, body_timer, NULL);
+            T_STORE(g_suspended, 1);
+        }
+        return 0;
+    }
     if (g_c->on_data != D_PLAIN && g_r.datas == 1) {
         kl_http_request_pause_body(g_req);
         kl_http_request_resume_body(g_req);
@@ -182,6 +201,7 @@ static int rd_on_data(KlHttpBodyReader *self, const char *d, size_t n) {
 }
 static void rd_on_complete(KlHttpBodyReader *self) {
     (void)self;
+    if (g_in_resume) g_nested++;
     if (g_r.completes) g_r.after_complete++;
     if (g_r.completes++) return;
     if (g_c->answer == A_INLINE) {
@@ -372,6 +392,7 @@ static Result run_case(Case c) {
     T_STORE(g_destroyed, 0);
     T_STORE(g_suspended, 0);
     g_awaited = 0;
+    g_in_resume = g_nested = 0;
     memset(&g_tok, 0, sizeof g_tok);
 
     size_t first = make_first(&c, msg);
@@ -388,7 +409,9 @@ static Result run_case(Case c) {
     size_t unit = c.when == G_SAME_READ ? 4 * UNIT : c.where == W_WITH_HEAD ? 2 * UNIT : UNIT;
     if (c.when == G_SAME_READ && c.where == W_LATER) unit = UNIT + UNIT / 2;   /* head+half, half+next */
     mock_tls_read_max = mock_tls_sock_serve_max = unit;
-    T_STORE(mock_tls_split_record, c.tls && c.on_data != D_SUSPEND_ANSWER ? (int)together : 0);
+    T_STORE(mock_tls_split_record,
+            c.tls && c.on_data != D_SUSPEND_ANSWER && c.on_data != D_SUSPEND_PAUSED ? (int)together : 0);
+    if (c.on_data == D_SUSPEND_PAUSED) mock_tls_read_max = 64;   /* records left in the engine */
 
     if (kl_http_server_init(&g_srv, &cfg) != 0) return g_r;
     int routes = c.route == R_ASYNC
@@ -429,7 +452,8 @@ static Result run_case(Case c) {
             }
             (void)kl_test_sockwrite(fd, msg + cut, first - cut);
             if (nnext) (void)kl_test_sockwrite(fd, msg + first, nnext);
-        } else if (c.on_data == D_SUSPEND) {          /* half the body, then the rest while suspended */
+        } else if (c.on_data == D_SUSPEND || c.on_data == D_SUSPEND_PAUSED) {
+            /* half the body, then the rest while suspended */
             size_t cut = first - UNIT / 2;
             (void)kl_test_sockwrite(fd, msg, cut);
             (void)wait_flag(&g_suspended, 2000);
@@ -817,6 +841,24 @@ UTEST(http_body_complete, answered_before_the_body_ended_read_first) {
         EXPECT_NE((int)KL_HTTP_CONN_READING, r.st_after);   /* not kept for another request */
         EXPECT_TRUE(r.st_after == (int)KL_HTTP_CONN_DRAINING || r.st_after == (int)KL_HTTP_CONN_CLOSED);
         EXPECT_EQ(1, r.eof);                    /* the server ended the connection */
+    }
+}
+/* Suspended with its body read paused part way; the resume awaits the body and then resumes the read
+ * (the documented order). No body callback runs inside on_resume: the body is read once on_resume has
+ * returned, the reader answers from on_complete, and that answer is sent exactly once. TLS (records
+ * left in the engine) and plaintext, both framings. */
+UTEST(http_body_complete, resume_awaits_then_resumes) {
+    for (int i = 0; i < 4; i++) {
+        Case c = { .tls = i & 1, .framing = (i & 2) ? F_CHUNKED : F_CL, .next = N_GET, .where = W_LATER,
+                   .when = G_AFTER, .answer = A_INLINE, .on_data = D_SUSPEND_PAUSED };
+        Result r = run_case(c);
+        const int nested = g_nested;
+        CHECK_READER(r, c);
+        EXPECT_EQ(0, r.suspend_rc);
+        EXPECT_EQ(0, nested);
+        EXPECT_EQ(1, r.r1);
+        EXPECT_EQ(2, r.ok200);
+        EXPECT_EQ(1, r.r2);
     }
 }
 /* A receive posted before the body was over is the next request's when nothing came: it is not posted

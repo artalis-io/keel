@@ -197,6 +197,11 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   answered before all of its body was read (one suspended part way through its body and answered
   without awaiting the rest, for instance) now ends its connection after the answer, through the
   bounded post-response drain, as an early rejection does.
+- **On a completion loop, a body read resumed inside a frame that drives the connection starts when
+  that frame returns.** When `kl_http_request_resume_body` is called from the handler, a body
+  reader's callback or an op's `on_resume`, the read starts once that frame has returned. Body
+  callbacks never run nested inside such a frame, and body bytes kept across a suspension are fed to
+  the reader in order.
 - **`kl_http_request_send_response` is refused (-1, nothing changed) outside a frame that drives the
   connection** (a timer, a watcher, a thread-pool `done_fn` before its completion, another
   connection's frame). It selects the state such a frame acts on, so elsewhere it returned 0 and
