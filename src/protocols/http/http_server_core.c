@@ -1054,8 +1054,20 @@ void kl_http_conn_ws_request_write(KlHttpConn *c) {
  * produced a response, send it". This is the public replacement for the direct conn->state write the
  * (now-opaque) KlHttpConn no longer permits. No event-axis work here: it only selects the state the
  * dispatch inspects; the actual reads are driven by the existing READING_BODY machinery. */
-void kl_http_request_await_body(const KlHttpRequest *req) {
+/* The connection a request writer may act on: the request names one, a frame that drives it is on the
+ * stack (its handler, a body callback, an op's on_resume), and it is handling that request. Anything
+ * else (a timer, a watcher, a pointer kept past the request) is refused: the call does nothing. */
+static KlHttpConn *request_writer_conn(const KlHttpRequest *req) {
     KlHttpConn *c = req ? kl_http_request_conn(req) : NULL;
+    if (!c || c->dispatch_depth == 0) return NULL;
+    if (c->state != KL_HTTP_CONN_PROCESSING && c->state != KL_HTTP_CONN_READING_BODY &&
+        c->state != KL_HTTP_CONN_SENDING)
+        return NULL;
+    return c;
+}
+
+void kl_http_request_await_body(const KlHttpRequest *req) {
+    KlHttpConn *c = request_writer_conn(req);
     if (!c) return;
     c->state = KL_HTTP_CONN_READING_BODY;
 }
@@ -1070,7 +1082,7 @@ void kl_http_request_await_body(const KlHttpRequest *req) {
  * the public replacement for the direct conn->state = SENDING write the (now-opaque) KlHttpConn no longer
  * permits. Outside a streaming-async handler it has no useful effect. */
 void kl_http_request_send_response(const KlHttpRequest *req) {
-    KlHttpConn *c = req ? kl_http_request_conn(req) : NULL;
+    KlHttpConn *c = request_writer_conn(req);
     if (!c) return;
     c->state = KL_HTTP_CONN_SENDING;
 }

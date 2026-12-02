@@ -263,9 +263,10 @@ chunks. `on_data` returns `0` to continue or `-1` to **abort** (→ 413 / connec
   either: it does not end the request, and the reader gets no `on_error`. The loops differ only in
   what they report unasked: epoll and poll report a hang-up or an error, which closes the connection;
   kqueue, Windows `select()` and the completion loops report nothing. The answer comes through
-  `kl_async_suspend` / `kl_async_complete` (`kl_http_request_send_response` works only in a frame that
-  drives the connection: elsewhere the answer may not be sent, and the idle timeout releases the
-  connection). While suspended, the request is bounded only by the op's
+  `kl_async_suspend` / `kl_async_complete` (`kl_http_request_send_response` and
+  `kl_http_request_await_body` take effect only from a frame that drives the request: its handler, a
+  body reader's callback, an op's `on_resume`, or a thread that frame handed its execution context to;
+  elsewhere they do nothing). While suspended, the request is bounded only by the op's
   own deadline and the hang-up policy (`suspended_hangup`), and one with no deadline, whose client
   stays connected, has no bound at all; while not, by the idle deadline
   (`read_timeout_ms`, which is always set) and, for a body read past the head's own read,

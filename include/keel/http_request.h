@@ -142,6 +142,10 @@ void kl_http_request_resume_body(const KlHttpRequest *req);
  * kl_http_request_pause_body / kl_http_request_resume_body, which are read-side flow control WITHIN the
  * body-reading state; this selects the body-reading state itself. Outside a streaming handler it has no
  * useful effect.
+ *
+ * It takes effect only from a frame that drives the request: its handler, a body reader's callback, an
+ * op's on_resume, or a thread that frame handed its execution context to. Anywhere else (a timer, a
+ * watcher, a thread-pool done_fn, a request whose connection has moved on) the call does nothing.
  */
 void kl_http_request_await_body(const KlHttpRequest *req);
 
@@ -156,10 +160,10 @@ void kl_http_request_await_body(const KlHttpRequest *req);
  * built on kl_http_conn_response() is ready". Call it (on the event-loop thread, from the handler or its
  * on_data resume) after producing the response, including an error response such as 413.
  *
- * It must be called from a frame that drives the connection (the handler, a body reader's callback, an
- * op's on_resume). Called from anywhere else (a timer, a watcher), nothing sends the answer: it may not
- * go out, and the connection is released by the idle timeout. Answer from there with kl_async_suspend
- * and kl_async_complete.
+ * It takes effect only from a frame that drives the request: its handler, a body reader's callback, an
+ * op's on_resume, or a thread that frame handed its execution context to. Anywhere else (a timer, a
+ * watcher, a thread-pool done_fn, a request whose connection has moved on) the call does nothing; answer
+ * from there with kl_async_suspend and kl_async_complete.
  *
  * This transitions the connection to sending; it does NOT itself flush, unlike kl_http_response_send
  * (which operates on a KlHttpResponse and writes bytes to the fd). The existing write machinery performs

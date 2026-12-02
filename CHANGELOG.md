@@ -20,6 +20,11 @@ Patch release. No public API or ABI change: a drop-in replacement for 3.6.0.
 - On a completion loop, a request head is parsed only between requests; body bytes that arrive while
   a request is suspended are delivered to a resume that awaits the body.
 - On a completion loop, a connection that times out with no operation posted releases its slot.
+- **`kl_http_request_send_response` and `kl_http_request_await_body` take effect only from a frame
+  that drives the request:** its handler, a body reader's callback, an op's `on_resume`, or a thread
+  that frame handed its execution context to. Anywhere else (a timer, a watcher, a thread-pool
+  `done_fn`, a request whose connection has moved on) the call does nothing, which is the "no useful
+  effect" the 3.6 documentation stated. Signatures are unchanged.
 - **A connection carries another request only once the previous request's message has ended.** A
   request answered before all of its body was read (for instance one suspended part way through its
   body and answered without awaiting the rest) now ends its connection after the answer, through the
@@ -33,9 +38,7 @@ Patch release. No public API or ABI change: a drop-in replacement for 3.6.0.
   watches the hang-up as its policy says, as before. A request never answered nor suspended still ends
   at its deadline (`read_timeout_ms`, or `body_timeout_ms`) with a 408, on readiness and completion
   loops alike; a suspended one is bounded only by its op's own deadline and the hang-up policy, and one
-  with no deadline has no bound while its client stays connected. `kl_http_request_send_response` must
-  be called from a frame that drives the connection (the handler, a body reader's callback, an op's
-  `on_resume`); elsewhere the answer may not be sent, and the idle timeout releases the slot. Input
+  with no deadline has no bound while its client stays connected. Input
   still unread when the connection then ends (the 408, or an answer that says `Connection: close`) may
   make the operating system reset it, and the client may not receive that last answer.
 - On a completion loop, `kl_http_request_resume_body` called from a body callback while the bytes read

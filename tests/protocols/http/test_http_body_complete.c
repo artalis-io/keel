@@ -21,7 +21,8 @@
 #include "platform_thread.h"
 #include "mock_tls.h"
 #include "event_caps.h"
-#include "http_conn_internal.h"   /* KlHttpConn.state: what the connection does after the answer */
+#include "http_conn_internal.h"   /* KlHttpConn.state: after the answer; a refused writer leaves it */
+#include <keel/thread_pool.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,7 +41,8 @@ enum { W_WITH_HEAD, W_LATER };                 /* the body ends in the read of t
 enum { G_TOGETHER, G_AFTER, G_SAME_READ };     /* the next input: sent with the body / once it is
                                                 * complete / with it, in the body's own last read */
 enum { A_TIMER, A_SUSPEND, A_INLINE, A_NEVER, A_RESUME_THEN_TIMER, A_AWAIT_AGAIN,
-       A_RESUME_INSIDE, A_RESUME_INSIDE_SUSPEND, A_SUSPEND_MID, A_SEND_OUTSIDE, A_SUSPEND_MID_ANSWER };
+       A_RESUME_INSIDE, A_RESUME_INSIDE_SUSPEND, A_SUSPEND_MID, A_SEND_OUTSIDE, A_SUSPEND_MID_ANSWER,
+       A_REFUSE_TIMER, A_REFUSE_DONE_FN, A_REFUSE_SENDING, A_REFUSE_STALE, A_REFUSE_SUSPENDED };
 enum { S_END, S_NOW, S_DRAIN };                /* stop: at the end / while waiting / with a drain */
 enum { R_ASYNC, R_STREAMING };
 typedef struct {
@@ -59,7 +61,9 @@ typedef struct {
     int setup;
     int grew, flooded;                         /* server memory taken, and bytes sent, by a flood */
     int stop_ms;                               /* how long the stop took to end the run */
-    int st_after;                              /* the connection's state once the answer is out */
+    int st_after;                              /* the connection's state once the answer is out, or */
+    int st_before, refused;                    /* ... around refused writer calls */
+    int got;                                   /* bytes the client received */
 } Result;
 
 static KlHttpServer g_srv;
@@ -134,7 +138,8 @@ static void suspend_now(void) {
 static void answer_timer(void *ud) {
     (void)ud;
     if (g_r.destroys == 0) {                   /* not if the connection already ended */
-        if (g_c->answer != A_SUSPEND && g_c->answer != A_RESUME_INSIDE_SUSPEND && !(g_c->answer == A_AWAIT_AGAIN && !g_awaited)) suspend_now();
+        if (g_c->answer != A_SUSPEND && g_c->answer != A_RESUME_INSIDE_SUSPEND &&
+            g_c->answer != A_REFUSE_SUSPENDED && !(g_c->answer == A_AWAIT_AGAIN && !g_awaited)) suspend_now();
         const int again = g_c->answer == A_AWAIT_AGAIN && !g_awaited;
         kl_async_complete(&g_srv, &g_op);
         if (again) return;
@@ -169,6 +174,28 @@ static void send_outside(void *ud) {
     kl_http_request_send_response(g_req);
 }
 
+/* The request writers called where no frame drives the request: they must change nothing. */
+static void try_writers(void) {
+    KlHttpConn *c = kl_http_request_conn(g_req);
+    g_r.st_before = c ? (int)c->state : -1;
+    kl_http_request_send_response(g_req);
+    kl_http_request_await_body(g_req);
+    g_r.st_after = c ? (int)c->state : -1;
+    g_r.refused++;
+    T_STORE(g_answered, 1);
+}
+static void refuse_timer(void *ud) { (void)ud; if (!g_r.refused) try_writers(); }
+static KlThreadPool *g_pool;
+static void pool_work(void *ud) { (void)ud; }
+static void pool_done(void *ud) {             /* on the loop thread, after the op's work */
+    (void)ud;
+    kl_async_complete(&g_srv, &g_op);
+    try_writers();
+    T_STORE(g_answered, 1);
+}
+#define BIG_BODY (4u << 20)
+static char *g_big;
+
 static int rd_on_data(KlHttpBodyReader *self, const char *d, size_t n) {
     (void)self; (void)d;
     if (g_r.completes) g_r.after_complete++;
@@ -183,7 +210,28 @@ static void rd_on_complete(KlHttpBodyReader *self) {
     (void)self;
     if (g_r.completes) g_r.after_complete++;
     if (g_r.completes++) return;
-    if (g_c->answer == A_SEND_OUTSIDE) {
+    if (g_c->answer == A_REFUSE_TIMER) {       /* refused at 60 ms, answered at ANSWER_MS */
+        (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 60, refuse_timer, NULL);
+        (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), ANSWER_MS, answer_timer, NULL);
+    } else if (g_c->answer == A_REFUSE_SUSPENDED) {   /* in a frame, but the request waits on its op */
+        suspend_now();
+        try_writers();
+        (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), ANSWER_MS, answer_timer, NULL);
+    } else if (g_c->answer == A_REFUSE_DONE_FN) {
+        suspend_now();
+        KlWorkItem w = { .work_fn = pool_work, .done_fn = pool_done, .user_data = NULL };
+        (void)kl_thread_pool_submit(g_pool, &w);
+    } else if (g_c->answer == A_REFUSE_SENDING) {   /* a large answer; the writers while it goes out */
+        KlHttpResponse *res = kl_http_conn_response(g_conn);
+        kl_http_response_status(res, 200);
+        (void)kl_http_response_body_borrow(res, g_big, BIG_BODY);
+        kl_http_request_send_response(g_req);
+        (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 30, refuse_timer, NULL);
+    } else if (g_c->answer == A_REFUSE_STALE) {     /* answered now; the writers once it is released */
+        build_answer(g_conn);
+        kl_http_request_send_response(g_req);
+        (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 300, refuse_timer, NULL);
+    } else if (g_c->answer == A_SEND_OUTSIDE) {
         (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 60, send_outside, NULL);
     } else if (g_c->answer == A_INLINE || g_c->answer == A_SUSPEND_MID) {
         build_answer(g_conn);
@@ -312,7 +360,8 @@ static int count_of(const char *hay, const char *needle) {
 }
 
 static Result run_case(Case c) {
-    char msg[4 * UNIT], in[8192];
+    static char in[BIG_BODY + 8192];
+    char msg[4 * UNIT];
     size_t got = 0;
     in[0] = 0;                                 /* nothing received yet */
     memset(&g_r, 0, sizeof g_r);
@@ -352,6 +401,14 @@ static Result run_case(Case c) {
         : kl_http_server_route_streaming(&g_srv, "POST", "/up", up_handler, NULL, rd_factory);
     routes |= kl_http_server_route(&g_srv, "GET", "/next", next_handler, NULL, NULL);
     (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 1, port_timer, NULL);
+    if (c.answer == A_REFUSE_DONE_FN) {
+        KlThreadPoolConfig pc = { .num_workers = 1, .queue_capacity = 4 };
+        g_pool = kl_thread_pool_create(kl_http_server_event_ctx(&g_srv), &pc);
+    }
+    if (c.answer == A_REFUSE_SENDING && !g_big) {
+        g_big = malloc(BIG_BODY);
+        if (g_big) memset(g_big, 'x', BIG_BODY);
+    }
     KlPlatThread tid;
     if (routes != 0 || kl_plat_thread_create(&tid, server_thread, NULL) != 0) {
         kl_http_server_free(&g_srv);
@@ -438,10 +495,12 @@ static Result run_case(Case c) {
     in[got] = 0;
     kl_http_server_stop(&g_srv);
     kl_plat_thread_join(&tid);
+    if (g_pool) { kl_thread_pool_free(g_pool); g_pool = NULL; }
     kl_http_server_free(&g_srv);
     if (kl_handle_valid(fd)) kl_test_closesock(fd);
     mock_tls_read_max = mock_tls_sock_serve_max = 0;
     mock_tls_split_record = 0;
+    g_r.got = (int)got;
     g_r.ok200 = count_of(in, "HTTP/1.1 200");
     g_r.r1 = count_of(in, "{\"r\":1}");
     g_r.r2 = count_of(in, "{\"r\":2}");
@@ -589,6 +648,43 @@ UTEST(http_body_complete, suspended_mid_body_paused) {
         EXPECT_EQ(1, r.resumed);
         EXPECT_EQ(1, r.r1);
         EXPECT_EQ(1, r.r2);
+    }
+}
+
+/* The request writers called where no frame drives the request change nothing: from a timer while
+ * the body waits for its answer, from a thread pool's done_fn after the op completed, from a timer while
+ * a large answer is going out, on a request whose connection was released, and in a body callback on a
+ * request that waits on its op (suspended). Each request gets
+ * exactly one answer, and a kept-alive connection serves the next request. */
+UTEST(http_body_complete, writers_refused_outside_a_frame) {
+    static const int modes[] = { A_REFUSE_TIMER, A_REFUSE_DONE_FN, A_REFUSE_SENDING, A_REFUSE_STALE,
+                                 A_REFUSE_SUSPENDED };
+    for (int i = 0; i < 10; i++) {
+        const int m = modes[i / 2];
+        Case c = { .tls = i & 1, .framing = F_CHUNKED, .where = W_LATER, .when = G_AFTER,
+                   .next = m == A_REFUSE_SENDING || m == A_REFUSE_STALE ? N_NONE : N_GET,
+                   .close = m == A_REFUSE_STALE, .answer = m };
+        Result r = run_case(c);
+        CHECK_READER(r, c);
+        EXPECT_EQ(1, r.refused);
+        EXPECT_EQ(r.st_before, r.st_after);
+        if (m == A_REFUSE_TIMER || m == A_REFUSE_DONE_FN || m == A_REFUSE_SUSPENDED) {
+            if (m == A_REFUSE_TIMER) EXPECT_EQ((int)KL_HTTP_CONN_READING_BODY, r.st_before);
+            if (m == A_REFUSE_SUSPENDED) EXPECT_EQ((int)KL_HTTP_CONN_SUSPENDED, r.st_before);
+            EXPECT_EQ(2, r.ok200);
+            EXPECT_EQ(1, r.r1);
+            EXPECT_EQ(1, r.r2);
+        }
+        if (m == A_REFUSE_SENDING) {
+            EXPECT_EQ((int)KL_HTTP_CONN_SENDING, r.st_before);
+            EXPECT_EQ(1, r.ok200);
+            EXPECT_GE(r.got, (int)BIG_BODY);           /* all of it */
+        }
+        if (m == A_REFUSE_STALE) {
+            EXPECT_EQ((int)KL_HTTP_CONN_CLOSED, r.st_before);
+            EXPECT_EQ(1, r.ok200);
+            EXPECT_EQ(1, r.r1);
+        }
     }
 }
 
