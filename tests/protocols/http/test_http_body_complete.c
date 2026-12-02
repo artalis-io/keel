@@ -26,6 +26,7 @@
 #include "http_conn_internal.h"   /* white box: the undriven and the stale-report cases */
 #include <keel/wakeup.h>
 #include <string.h>
+#include <errno.h>
 #include <stdio.h>
 #include <time.h>
 
@@ -40,12 +41,16 @@ enum { G_TOGETHER, G_AFTER, G_SAME_READ };     /* the next input: sent with the 
                                                 * complete / with it, in the body's own last read */
 enum { A_TIMER, A_SUSPEND, A_INLINE, A_NEVER, A_RESUME_THEN_TIMER, A_AWAIT_AGAIN,
        A_RESUME_INSIDE, A_UNDRIVEN };
-enum { D_PLAIN, D_RESUME, D_SUSPEND, D_ABORT };   /* on_data also: pauses and resumes / and then
+enum { D_PLAIN, D_RESUME, D_SUSPEND, D_ABORT,  /* on_data also: pauses and resumes / and then
                                                 * suspends; or refuses the body */
+       D_SUSPEND_ANSWER };                     /* suspends, and the resume answers without awaiting
+                                                * the rest of the body */
 enum { R_ASYNC, R_STREAMING };
 typedef struct {
     int tls, framing, next, where, when, answer, route, pause, close, http10;
     int on_data, long_idle, big_head;
+    int read_first;                            /* D_SUSPEND_ANSWER: the client reads the answer
+                                                * before it sends the rest of the body */
 } Case;
 
 typedef struct {
@@ -62,6 +67,11 @@ typedef struct {
     int ops_after, cap_after;                  /* completion: posted ops, read_cap, once answered */
     int complete_at_error;                     /* the body counted as complete in on_error */
     int released;                              /* the slot was released soon after the client left */
+    int st_after;                              /* the connection's state once the answer is out */
+    int n400;
+    int got;                                   /* bytes the client received */
+    int whole;                                 /* exactly one complete 200 answer, nothing else */
+    int term, term_err;                        /* how the client saw the connection end, and the error */
     int setup;
 } Result;
 
@@ -85,6 +95,11 @@ static void build_answer(KlHttpConn *c) {
 }
 static void answer_timer(void *ud);
 static int g_awaited;
+static void after_answer(void *ud) {           /* what the connection does once the answer is out */
+    (void)ud;
+    g_r.st_after = (int)g_conn->state;
+    T_STORE(g_answered, 1);
+}
 static void op_resume(KlAsyncOp *op, void *ud) {
     (void)ud;
     if (op->conn->body_kept) g_r.kept = 1;
@@ -92,6 +107,11 @@ static void op_resume(KlAsyncOp *op, void *ud) {
         g_awaited = 1;
         (void)kl_http_request_await_body(g_req);
         (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), ANSWER_MS, answer_timer, NULL);
+        return;
+    }
+    if (g_c->on_data == D_SUSPEND_ANSWER) {    /* answered with the rest of the body unread */
+        build_answer(op->conn);
+        (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 150, after_answer, NULL);
         return;
     }
     if (g_c->on_data == D_SUSPEND && !g_r.completes) {   /* the rest of the body is still to come */
@@ -152,7 +172,7 @@ static int rd_on_data(KlHttpBodyReader *self, const char *d, size_t n) {
     if (g_c->on_data != D_PLAIN && g_r.datas == 1) {
         kl_http_request_pause_body(g_req);
         kl_http_request_resume_body(g_req);
-        if (g_c->on_data == D_SUSPEND) {
+        if (g_c->on_data == D_SUSPEND || g_c->on_data == D_SUSPEND_ANSWER) {
             suspend_now();
             (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), ANSWER_MS, body_timer, NULL);
             T_STORE(g_suspended, 1);
@@ -294,9 +314,54 @@ static int count_of(const char *hay, const char *needle) {
     return n;
 }
 
+/* How the client saw the connection end. */
+enum { TERM_NONE, TERM_EOF, TERM_RESET, TERM_ERROR };   /* none (quiet, timeout) / clean end / reset
+                                                         * or abort / another error */
+#ifdef _WIN32
+#define T_RESET_ERR WSAECONNRESET
+#define T_ABORT_ERR WSAECONNABORTED
+#else
+#define T_RESET_ERR ECONNRESET
+#define T_ABORT_ERR ECONNABORTED
+#endif
+static int sock_error(void) {
+#ifdef _WIN32
+    return WSAGetLastError();
+#else
+    return errno;
+#endif
+}
+static int classify_end(long n, int err) {
+    if (n == 0) return TERM_EOF;
+    return err == T_RESET_ERR || err == T_ABORT_ERR ? TERM_RESET : TERM_ERROR;
+}
+static const char *term_name(int t) {
+    return t == TERM_EOF ? "eof" : t == TERM_RESET ? "reset" : t == TERM_ERROR ? "error" : "none";
+}
+/* Exactly one complete, correct answer: the 200 status line, its headers, the whole body, nothing
+ * after it. */
+static int whole_answer(const char *in, size_t got) {
+    static const char body1[] = "{\"r\":1}";
+    const char *end = strstr(in, "\r\n\r\n");
+    if (got == 0 || !end) return 0;
+    size_t hl = (size_t)(end - in) + 4;
+    const char *cl = strstr(in, "\r\nContent-Length: 7\r\n");
+    const char *ct = strstr(in, "\r\nContent-Type: application/json\r\n");
+    return strncmp(in, "HTTP/1.1 200 ", 13) == 0 && count_of(in, "HTTP/1.") == 1 &&
+           cl && cl < end && ct && ct < end &&
+           got - hl == sizeof body1 - 1 && memcmp(in + hl, body1, sizeof body1 - 1) == 0;
+}
+/* The documented drain residual (docs/contracts/early_rejection_drain.md, "The residual: a peer that
+ * resumes sending after an empty queue") is the only accepted way not to get the answer: the
+ * connection reset or aborted with nothing received. Anything that did arrive is the whole answer. */
+static int residual_ok(int got, int whole, int term) {
+    return got > 0 ? whole : term == TERM_RESET;
+}
+
 static Result run_case(Case c) {
     char msg[4 * UNIT], in[8192];
     size_t got = 0;
+    in[0] = 0;
     memset(&g_r, 0, sizeof g_r);
     g_r.suspend_rc = g_r.complete_rc = -99;
     g_c = &c;
@@ -323,7 +388,7 @@ static Result run_case(Case c) {
     size_t unit = c.when == G_SAME_READ ? 4 * UNIT : c.where == W_WITH_HEAD ? 2 * UNIT : UNIT;
     if (c.when == G_SAME_READ && c.where == W_LATER) unit = UNIT + UNIT / 2;   /* head+half, half+next */
     mock_tls_read_max = mock_tls_sock_serve_max = unit;
-    T_STORE(mock_tls_split_record, c.tls ? (int)together : 0);
+    T_STORE(mock_tls_split_record, c.tls && c.on_data != D_SUSPEND_ANSWER ? (int)together : 0);
 
     if (kl_http_server_init(&g_srv, &cfg) != 0) return g_r;
     int routes = c.route == R_ASYNC
@@ -347,6 +412,23 @@ static Result run_case(Case c) {
             (void)kl_test_sockwrite(fd, msg, at);
             (void)kl_test_sockwrite(fd, pad, sizeof pad);
             (void)kl_test_sockwrite(fd, msg + at, together - at);
+        } else if (c.on_data == D_SUSPEND_ANSWER) {   /* half the body; the rest once answered */
+            size_t cut = first - UNIT / 2;
+            (void)kl_test_sockwrite(fd, msg, cut);
+            (void)wait_flag(&g_answered, 2000);
+            while (c.read_first && !strstr(in, "{\"r\":1}") && got < sizeof in - 1) {
+                if (kl_test_poll1(fd, 0, 2000) <= 0) break;   /* the answer, read whole */
+                long n = kl_test_sockread(fd, in + got, sizeof in - 1 - got);
+                if (n <= 0) {
+                    g_r.term_err = n < 0 ? sock_error() : 0;
+                    g_r.term = classify_end(n, g_r.term_err);
+                    break;
+                }
+                got += (size_t)n;
+                in[got] = 0;
+            }
+            (void)kl_test_sockwrite(fd, msg + cut, first - cut);
+            if (nnext) (void)kl_test_sockwrite(fd, msg + first, nnext);
         } else if (c.on_data == D_SUSPEND) {          /* half the body, then the rest while suspended */
             size_t cut = first - UNIT / 2;
             (void)kl_test_sockwrite(fd, msg, cut);
@@ -361,8 +443,8 @@ static Result run_case(Case c) {
         } else {
             (void)kl_test_sockwrite(fd, msg, together);
         }
-        (void)wait_flag(&g_complete, 2000);
-        if (c.when == G_AFTER && nnext) (void)kl_test_sockwrite(fd, msg + first, nnext);
+        if (c.on_data != D_SUSPEND_ANSWER) (void)wait_flag(&g_complete, 2000);
+        if (c.when == G_AFTER && nnext && c.on_data != D_SUSPEND_ANSWER) (void)kl_test_sockwrite(fd, msg + first, nnext);
         if (c.next == N_FIN) {
 #ifdef _WIN32
             (void)shutdown(fd, SD_SEND);
@@ -389,7 +471,12 @@ static Result run_case(Case c) {
             int quiet = (c.answer == A_NEVER || c.answer == A_UNDRIVEN) ? 3000 : 600;
             if (kl_test_poll1(fd, 0, quiet) <= 0) break;
             long n = kl_test_sockread(fd, in + got, sizeof in - 1 - got);
-            if (n <= 0) { g_r.eof = 1; break; }
+            if (n <= 0) {
+                g_r.eof = 1;
+                g_r.term_err = n < 0 ? sock_error() : 0;
+                g_r.term = classify_end(n, g_r.term_err);
+                break;
+            }
             got += (size_t)n;
         }
         if (kl_handle_valid(fd)) kl_test_closesock(fd);
@@ -406,6 +493,9 @@ static Result run_case(Case c) {
     g_r.r2 = count_of(in, "{\"r\":2}");
     g_r.n408 = count_of(in, " 408 ");
     g_r.close_hdr = count_of(in, "Connection: close");
+    g_r.n400 = count_of(in, " 400 ");
+    g_r.got = (int)got;
+    g_r.whole = whole_answer(in, got);
     return g_r;
 }
 
@@ -642,6 +732,91 @@ UTEST(http_body_complete, body_arriving_while_suspended) {
         EXPECT_EQ(1, r.r1);
         EXPECT_EQ(1, r.ok200);
         if (r.kept) EXPECT_EQ(1, r.close_hdr);     /* taken outside the body phase: no keep-alive */
+    }
+}
+/* Suspended part way through its body and answered without awaiting the rest: the answer is sent
+ * whole, and the connection does not carry another request (the rest of the body and the request
+ * after it are not parsed as a request); it ends through the drain. On every loop and with TLS. */
+UTEST(http_body_complete, answered_before_the_body_ended) {
+    for (int i = 0; i < 4; i++) {
+        Case c = { .tls = i & 1, .framing = (i & 2) ? F_CHUNKED : F_CL, .next = N_GET, .where = W_LATER,
+                   .when = G_AFTER, .answer = A_INLINE, .on_data = D_SUSPEND_ANSWER };
+        Result r = run_case(c);
+        ASSERT_EQ(1, r.setup);
+        EXPECT_EQ(0, r.suspend_rc);
+        EXPECT_EQ(0, r.completes);
+        EXPECT_EQ(0, r.after_complete);
+        EXPECT_EQ(1, r.destroys);
+        printf("answered_before_the_body_ended case %d: received %d bytes, whole %d, end %s (%d)\n", i,
+               r.got, r.whole, term_name(r.term), r.term_err);
+#ifdef _WIN32
+        /* docs/contracts/early_rejection_drain.md, "The residual: a peer that resumes sending after an
+         * empty queue": the drain may end once the body's framing is complete and the queue is empty,
+         * before the pipelined request arrives, and Windows may then reset the connection, discarding
+         * the answer the client had not read yet. Only that reset or abort may stand in for the answer
+         * (never a clean end with nothing, a timeout or a hang); what does arrive is the whole answer. */
+        EXPECT_EQ(1, residual_ok(r.got, r.whole, r.term));
+        if (r.got > 0) {
+            EXPECT_EQ(1, r.r1);
+            EXPECT_EQ(1, r.ok200);
+        }
+#else
+        EXPECT_EQ(1, r.r1);
+        EXPECT_EQ(1, r.ok200);
+        EXPECT_EQ(1, r.whole);
+#endif
+        EXPECT_EQ(0, r.n400);
+        EXPECT_EQ(0, r.r2);
+        EXPECT_EQ(0, r.next_handler);
+        EXPECT_NE((int)KL_HTTP_CONN_READING, r.st_after);   /* not kept for another request */
+        EXPECT_TRUE(r.st_after == (int)KL_HTTP_CONN_DRAINING || r.st_after == (int)KL_HTTP_CONN_CLOSED);
+        EXPECT_EQ(1, r.eof);                    /* the server ended the connection */
+    }
+}
+/* The Windows allowance above accepts a missing answer only on a reset or an abort, and a received
+ * answer only when it is whole. */
+UTEST(http_body_complete, residual_allowance_needs_a_reset) {
+    EXPECT_EQ(TERM_EOF, classify_end(0, 0));
+    EXPECT_EQ(TERM_RESET, classify_end(-1, T_RESET_ERR));
+    EXPECT_EQ(TERM_RESET, classify_end(-1, T_ABORT_ERR));
+    EXPECT_EQ(TERM_ERROR, classify_end(-1, 0));
+    EXPECT_EQ(0, residual_ok(0, 0, TERM_EOF));     /* a clean end with nothing received */
+    EXPECT_EQ(0, residual_ok(0, 0, TERM_NONE));    /* a timeout or a hang */
+    EXPECT_EQ(0, residual_ok(0, 0, TERM_ERROR));
+    EXPECT_EQ(1, residual_ok(0, 0, TERM_RESET));
+    EXPECT_EQ(0, residual_ok(40, 0, TERM_EOF));    /* part of the answer, then the end */
+    EXPECT_EQ(0, residual_ok(40, 0, TERM_RESET));
+    EXPECT_EQ(1, residual_ok(101, 1, TERM_EOF));
+    static const char ok[] = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 7\r\n\r\n{\"r\":1}";
+    char buf[256];
+    EXPECT_EQ(1, whole_answer(ok, sizeof ok - 1));
+    memcpy(buf, ok, sizeof ok - 2);            /* the body one byte short */
+    buf[sizeof ok - 2] = 0;
+    EXPECT_EQ(0, whole_answer(buf, sizeof ok - 2));
+    snprintf(buf, sizeof buf, "%sHTTP/1.1 400 Bad Request\r\n\r\n", ok);   /* something after it */
+    EXPECT_EQ(0, whole_answer(buf, strlen(buf)));
+}
+/* The same, with the client reading the answer before it sends the rest of the body, and sending
+ * nothing after it: the answer arrives whole on every loop, and the server then ends the connection
+ * once the rest of the body has come (its framing complete), not parsing it as a request. */
+UTEST(http_body_complete, answered_before_the_body_ended_read_first) {
+    for (int i = 0; i < 4; i++) {
+        Case c = { .tls = i & 1, .framing = (i & 2) ? F_CHUNKED : F_CL, .next = N_NONE, .where = W_LATER,
+                   .when = G_AFTER, .answer = A_INLINE, .on_data = D_SUSPEND_ANSWER, .read_first = 1 };
+        Result r = run_case(c);
+        ASSERT_EQ(1, r.setup);
+        EXPECT_EQ(0, r.suspend_rc);
+        EXPECT_EQ(0, r.completes);
+        EXPECT_EQ(0, r.after_complete);
+        EXPECT_EQ(1, r.destroys);
+        EXPECT_EQ(1, r.r1);
+        EXPECT_EQ(1, r.ok200);
+        EXPECT_EQ(1, r.whole);
+        EXPECT_EQ(0, r.n400);
+        EXPECT_EQ(0, r.next_handler);
+        EXPECT_NE((int)KL_HTTP_CONN_READING, r.st_after);   /* not kept for another request */
+        EXPECT_TRUE(r.st_after == (int)KL_HTTP_CONN_DRAINING || r.st_after == (int)KL_HTTP_CONN_CLOSED);
+        EXPECT_EQ(1, r.eof);                    /* the server ended the connection */
     }
 }
 /* A receive posted before the body was over is the next request's when nothing came: it is not posted

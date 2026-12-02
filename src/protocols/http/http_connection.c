@@ -1449,6 +1449,11 @@ static KlHttpConnState conn_send_complete(KlHttpConn *c) {
         kl_drain_pending(&c->res.drain)) {
         conn_end_keepalive(c);
     }
+    /* Another request only once this one's body has ended: a request answered before all of its
+     * body was read (a suspended request answered without awaiting the rest) ends with its
+     * connection, through the drain below. */
+    if (!kl_http_conn_body_done(c))
+        conn_end_keepalive(c);
     /* A response begun before a graceful drain started still ends its connection. */
     if (conn_server_draining(c))
         c->req.keep_alive = 0;

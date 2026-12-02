@@ -1,5 +1,5 @@
 spec H2Linger.tla 2073638011-22210
-file src/protocols/http/http_connection.c 2618333688-117725 model unchanged: READING_BODY, the keep-alive shrink of read_buf under a posted receive and the head parse gate only; begin_drain, the half-close, drain_step, drain_on_writable and the release are untouched
+file src/protocols/http/http_connection.c 993850377-118028 model unchanged: a request whose body has not ended no longer takes the keep-alive reset in conn_send_complete but the existing begin_drain arm; begin_drain, the half-close, drain_step, drain_on_writable and the release are untouched
 file src/protocols/http/http_conn_internal.h 4053517410-28678 model unchanged: a derived predicate and a declaration; no drain or completion field changed
 file src/protocols/http/http_server_core.c 595855839-71870 model unchanged: one more refusal in kl_http_request_send_response (no driving frame); the sweep, release, finish and free are untouched
 file src/protocols/http/http_server.c 158113784-50242 model unchanged: a captured flag closes a READING_BODY connection on a hang-up report; event_gen, its guard and the DRAINING arm (RCapture, RDispatch) are unchanged and run first

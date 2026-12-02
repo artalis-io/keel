@@ -193,6 +193,10 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ### Fixed
 
+- **A connection carries another request only once the previous request's body has ended.** A request
+  answered before all of its body was read (one suspended part way through its body and answered
+  without awaiting the rest, for instance) now ends its connection after the answer, through the
+  bounded post-response drain, as an early rejection does.
 - **`kl_http_request_send_response` is refused (-1, nothing changed) outside a frame that drives the
   connection** (a timer, a watcher, a thread-pool `done_fn` before its completion, another
   connection's frame). It selects the state such a frame acts on, so elsewhere it returned 0 and

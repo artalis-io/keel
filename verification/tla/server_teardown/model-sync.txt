@@ -2,7 +2,7 @@ spec ServerTeardown.tla 3652507768-34026
 file src/protocols/http/http_server_core.c 595855839-71870 model unchanged: one more refusal in kl_http_request_send_response; terminal callbacks of the free run outside every frame, so there it is refused and advances nothing; the free and its order are unchanged
 file src/protocols/http/completion_http_server.c 4091906512-99300 model unchanged: a receive landing outside READING and READING_BODY is accounted without posting anything; comp_ops counting, the deferred release and the quiesce are unchanged; a resume to READING posts at most the one receive
 file src/protocols/http/http_server.c 158113784-50242 model unchanged: a captured per-event flag and one close branch in the dispatch; the run, stop and drain claim protocol is unchanged
-file src/protocols/http/http_connection.c 2618333688-117725 model unchanged: reading and head preservation only; end_sessions, pool_free and the release are untouched
+file src/protocols/http/http_connection.c 993850377-118028 model unchanged: the keep-alive decision in conn_send_complete only; teardown order, on_cancel, the session-end callbacks and the release are untouched
 file src/protocols/http/async.c 2195556441-35214 model unchanged: the mask of a resume into READING_BODY also counts a complete body; the suspend, cancel_all, cancel_conn, cancel_close, lookup and complete guards are unchanged
 file src/protocols/websocket/http_server_ws.c 1248868430-37231 initial
 file src/protocols/http2/http2_server.c 3861513194-71460 model unchanged: comment only: h2_request_timeout seal comment states that the seal decides the outcome only on the reset path (no 408 built) and is defence in depth when the 408 was submitted; no code or modeled step changed
