@@ -25,6 +25,10 @@ Patch release. No public API or ABI change: a drop-in replacement for 3.6.0.
   that frame handed its execution context to. Anywhere else (a timer, a watcher, a thread-pool
   `done_fn`, a request whose connection has moved on) the call does nothing, which is the "no useful
   effect" the 3.6 documentation stated. Signatures are unchanged.
+- **`kl_http_request_await_body` does nothing on a route that is not a streaming route**, in any state
+  and whether or not the request declares a body: that route's body was read before its handler ran,
+  so the request is answered as it stands. This is the "no useful effect outside a streaming handler"
+  the 3.6 documentation stated.
 - **A connection carries another request only once the previous request's message has ended.** A
   request answered before all of its body was read (for instance one suspended part way through its
   body and answered without awaiting the rest) now ends its connection after the answer, through the

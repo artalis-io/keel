@@ -277,9 +277,28 @@ static void up_handler(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
     }
 }
 
+/* The plain route's handler suspends; the resume answers and awaits a body (it declares none). */
+static int g_next_awaits;
+static KlAsyncOp g_next_op;
+static const KlHttpRequest *g_next_req;
+static void next_resume(KlAsyncOp *op, void *ud) {
+    (void)ud;
+    kl_http_response_json(kl_http_conn_response(op->conn), 200, "{\"r\":2}", 7);
+    kl_http_request_await_body(g_next_req);              /* a plain route: nothing to await */
+}
+static void next_complete(void *ud) { (void)ud; kl_async_complete(&g_srv, &g_next_op); }
 static void next_handler(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
-    (void)req; (void)ud;
+    (void)ud;
     g_r.next_handler++;
+    if (g_next_awaits) {
+        memset(&g_next_op, 0, sizeof g_next_op);
+        g_next_op.on_resume = next_resume;
+        g_next_req = req;
+        if (kl_async_suspend(&g_srv, kl_http_request_conn(req), &g_next_op) == 0) {
+            (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 20, next_complete, NULL);
+            return;
+        }
+    }
     kl_http_response_json(res, 200, "{\"r\":2}", 7);
 }
 
@@ -685,6 +704,93 @@ UTEST(http_body_complete, writers_refused_outside_a_frame) {
             EXPECT_EQ(1, r.ok200);
             EXPECT_EQ(1, r.r1);
         }
+    }
+}
+
+/* A plain route's resume that awaits a body (its GET declares none) is answered as it stands: the
+ * call does nothing there, so the request neither waits for a body nor ends in a 408. */
+UTEST(http_body_complete, plain_route_await_is_answered) {
+    for (int i = 0; i < 4; i++) {
+        Case c = { .tls = i & 1, .framing = F_CHUNKED, .next = N_GET, .where = W_LATER,
+                   .when = (i & 1) ? G_TOGETHER : G_AFTER, .route = (i & 2) ? R_STREAMING : R_ASYNC };
+        g_next_awaits = 1;
+        Result r = run_case(c);
+        g_next_awaits = 0;
+        CHECK_READER(r, c);
+        EXPECT_EQ(1, r.next_handler);
+        EXPECT_EQ(1, r.r2);                        /* answered: a body awaited would leave it unanswered */
+        EXPECT_EQ(2, r.ok200);
+    }
+}
+
+/* A plain POST with a body, read by a reader or not, whose resume answers and awaits the body: the
+ * call does nothing, the answer goes out with the body the reader got, and the connection serves the
+ * next request. The deadline is short, so a request left waiting for a body would show as a 408. */
+static KlAsyncOp g_post_op;
+static const KlHttpRequest *g_post_req;
+static char g_post_seen[32];
+static void post_resume(KlAsyncOp *op, void *ud) {
+    (void)ud;
+    const KlHttpBufReader *br = (const KlHttpBufReader *)g_post_req->body_reader;
+    if (br && br->len < sizeof g_post_seen) { memcpy(g_post_seen, br->data, br->len); g_post_seen[br->len] = 0; }
+    kl_http_response_json(kl_http_conn_response(op->conn), 200, "{\"r\":3}", 7);
+    kl_http_request_await_body(g_post_req);
+}
+static void post_complete(void *ud) { (void)ud; kl_async_complete(&g_srv, &g_post_op); }
+static void post_handler(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)res; (void)ud;
+    memset(&g_post_op, 0, sizeof g_post_op);
+    g_post_op.on_resume = post_resume;
+    g_post_req = req;
+    if (kl_async_suspend(&g_srv, kl_http_request_conn(req), &g_post_op) == 0)
+        (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 20, post_complete, NULL);
+}
+UTEST(http_body_complete, plain_post_await_is_answered) {
+    static const char post[] = "POST /p HTTP/1.1\r\nHost: x\r\nContent-Length: 11\r\n\r\nhello world";
+    static const char get[] = "GET /next HTTP/1.1\r\nHost: x\r\n\r\n";
+    for (int i = 0; i < 4; i++) {
+        const int tls = i & 1, reader = (i & 2) != 0;
+        KlTlsConfig tc = { .factory = mock_tls_create };
+        KlHttpServerConfig cfg = { .port = 0, .bind_addr = "127.0.0.1", .max_connections = 4,
+                                   .tls = tls ? &tc : NULL, .alloc = &g_alloc, .read_timeout_ms = 1000 };
+        memset(&g_r, 0, sizeof g_r);
+        g_post_seen[0] = 0;
+        T_STORE(g_port, 0);
+        mock_tls_read_max = mock_tls_sock_serve_max = 0;
+        mock_tls_split_record = 0;
+        ASSERT_EQ(0, kl_http_server_init(&g_srv, &cfg));
+        ASSERT_EQ(0, kl_http_server_route(&g_srv, "POST", "/p", post_handler, NULL,
+                                          reader ? kl_http_body_reader_buffer : NULL));
+        ASSERT_EQ(0, kl_http_server_route(&g_srv, "GET", "/next", next_handler, NULL, NULL));
+        (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 1, port_timer, NULL);
+        KlPlatThread tid;
+        ASSERT_EQ(0, kl_plat_thread_create(&tid, server_thread, NULL));
+        (void)wait_flag(&g_port, 3000);
+        KlSocketHandle fd = dial(T_LOAD(g_port));
+        ASSERT_TRUE(kl_handle_valid(fd));
+        static char in[8192];
+        size_t got = 0;
+        in[0] = 0;
+        for (int step = 0; step < 2; step++) {          /* the POST, then (once answered) a GET */
+            const char *m = step ? get : post;
+            if (step && !strstr(in, "{\"r\":3}")) break;
+            (void)kl_test_sockwrite(fd, m, strlen(m));
+            while (got < sizeof in - 1 && kl_test_poll1(fd, 0, 2500) > 0) {   /* past the 1 s deadline */
+                long n = kl_test_sockread(fd, in + got, sizeof in - 1 - got);
+                if (n <= 0) break;
+                got += (size_t)n;
+                in[got] = 0;
+                if (strstr(in, step ? "{\"r\":2}" : "{\"r\":3}")) break;
+            }
+        }
+        kl_test_closesock(fd);
+        kl_http_server_stop(&g_srv);
+        kl_plat_thread_join(&tid);
+        kl_http_server_free(&g_srv);
+        EXPECT_EQ(1, count_of(in, "{\"r\":3}"));        /* the POST answered */
+        EXPECT_EQ(1, count_of(in, "{\"r\":2}"));        /* then the next request served */
+        EXPECT_EQ(0, count_of(in, " 408 "));
+        if (reader) EXPECT_STREQ("hello world", g_post_seen);
     }
 }
 

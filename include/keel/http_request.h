@@ -140,8 +140,8 @@ void kl_http_request_resume_body(const KlHttpRequest *req);
  *
  * Call from the streaming-async handler (or its on_data resume) on the event-loop thread. Orthogonal to
  * kl_http_request_pause_body / kl_http_request_resume_body, which are read-side flow control WITHIN the
- * body-reading state; this selects the body-reading state itself. Outside a streaming handler it has no
- * useful effect.
+ * body-reading state; this selects the body-reading state itself. On a route that is not a streaming
+ * route it does nothing: that route's body was read before its handler ran.
  *
  * It takes effect only from a frame that drives the request: its handler, a body reader's callback, an
  * op's on_resume, or a thread that frame handed its execution context to. Anywhere else (a timer, a

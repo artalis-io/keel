@@ -1069,6 +1069,9 @@ static KlHttpConn *request_writer_conn(const KlHttpRequest *req) {
 void kl_http_request_await_body(const KlHttpRequest *req) {
     KlHttpConn *c = request_writer_conn(req);
     if (!c) return;
+    /* Only a streaming route's handler reads its body after it runs; a plain route's body was read
+     * before its handler, so there is nothing to await and the request is answered as it stands. */
+    if (!c->route || !c->route->streaming_handler) return;
     c->state = KL_HTTP_CONN_READING_BODY;
 }
 
