@@ -1554,6 +1554,11 @@ void kl_http_comp_post_read(struct KlHttpConn *c) {
     if (c->state != KL_HTTP_CONN_READING_BODY || c->comp_recv_posted || c->comp_in_body_drive ||
         c->body_kept)
         return;
+    /* Not inside a frame that drives the connection (its handler, a body callback, an op's
+     * on_resume): that frame posts the receive, or drives TLS, once it returns. A drive from here
+     * would run nested inside it. */
+    if (c->dispatch_depth > 0)
+        return;
     /* Nothing in read_buf is waiting for the body core (kept bytes returned above, everything else
      * was fed when it arrived), so the body window starts empty: the receive lands at read_buf[0],
      * not behind whatever the buffer last held (the request head of a handler that suspended before

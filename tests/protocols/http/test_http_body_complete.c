@@ -21,6 +21,7 @@
 #include "platform_thread.h"
 #include "mock_tls.h"
 #include "event_caps.h"
+#include "http_conn_internal.h"   /* KlHttpConn.state: what the connection does after the answer */
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,7 +40,7 @@ enum { W_WITH_HEAD, W_LATER };                 /* the body ends in the read of t
 enum { G_TOGETHER, G_AFTER, G_SAME_READ };     /* the next input: sent with the body / once it is
                                                 * complete / with it, in the body's own last read */
 enum { A_TIMER, A_SUSPEND, A_INLINE, A_NEVER, A_RESUME_THEN_TIMER, A_AWAIT_AGAIN,
-       A_RESUME_INSIDE, A_RESUME_INSIDE_SUSPEND, A_SUSPEND_MID, A_SEND_OUTSIDE };
+       A_RESUME_INSIDE, A_RESUME_INSIDE_SUSPEND, A_SUSPEND_MID, A_SEND_OUTSIDE, A_SUSPEND_MID_ANSWER };
 enum { S_END, S_NOW, S_DRAIN };                /* stop: at the end / while waiting / with a drain */
 enum { R_ASYNC, R_STREAMING };
 typedef struct {
@@ -58,6 +59,7 @@ typedef struct {
     int setup;
     int grew, flooded;                         /* server memory taken, and bytes sent, by a flood */
     int stop_ms;                               /* how long the stop took to end the run */
+    int st_after;                              /* the connection's state once the answer is out */
 } Result;
 
 static KlHttpServer g_srv;
@@ -105,6 +107,7 @@ static void op_resume(KlAsyncOp *op, void *ud) {
     (void)ud;
     if (g_c->answer == A_SUSPEND_MID) {        /* suspended with the body still coming: read on */
         g_r.resumed++;
+        if (g_c->pause) kl_http_request_resume_body(g_req);   /* from the resume's own frame */
         kl_http_request_await_body(g_req);
         return;
     }
@@ -139,7 +142,20 @@ static void answer_timer(void *ud) {
     T_STORE(g_answered, 1);
 }
 
-static void mid_resume(void *ud) { (void)ud; kl_async_complete(&g_srv, &g_op); }
+static void after_answer(void *ud) {       /* what the connection does once the answer is out */
+    (void)ud;
+    KlHttpConn *c = kl_http_request_conn(g_req);
+    g_r.st_after = c ? (int)c->state : -1;
+    T_STORE(g_answered, 1);
+}
+static void mid_resume(void *ud) {
+    (void)ud;
+    kl_async_complete(&g_srv, &g_op);
+    if (g_c->answer == A_SUSPEND_MID_ANSWER)
+        (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 150, after_answer, NULL);
+    else
+        T_STORE(g_answered, 1);
+}
 static void mid_suspend(void *ud) {
     (void)ud;
     suspend_now();
@@ -158,7 +174,7 @@ static int rd_on_data(KlHttpBodyReader *self, const char *d, size_t n) {
     if (g_r.completes) g_r.after_complete++;
     g_r.datas++;
     g_r.bytes += n;
-    if (g_c->answer == A_SUSPEND_MID && g_r.datas == 1)
+    if ((g_c->answer == A_SUSPEND_MID || g_c->answer == A_SUSPEND_MID_ANSWER) && g_r.datas == 1)
         (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 40, mid_suspend, NULL);
     if (g_c->pause) kl_http_request_pause_body(g_req);
     return 0;
@@ -327,7 +343,8 @@ static Result run_case(Case c) {
     size_t unit = c.when == G_SAME_READ ? 4 * UNIT : c.where == W_WITH_HEAD ? 2 * UNIT : UNIT;
     if (c.when == G_SAME_READ && c.where == W_LATER) unit = UNIT + UNIT / 2;   /* head+half, half+next */
     mock_tls_read_max = mock_tls_sock_serve_max = unit;
-    mock_tls_split_record = c.tls && c.answer != A_SUSPEND_MID ? together : 0;
+    mock_tls_split_record = c.tls && c.answer != A_SUSPEND_MID && c.answer != A_SUSPEND_MID_ANSWER
+                            ? together : 0;
 
     if (kl_http_server_init(&g_srv, &cfg) != 0) return g_r;
     int routes = c.route == R_ASYNC
@@ -344,16 +361,18 @@ static Result run_case(Case c) {
     KlSocketHandle fd = T_LOAD(g_port) > 0 ? dial(T_LOAD(g_port)) : KL_INVALID_SOCKET;
     if (kl_handle_valid(fd)) {
         g_r.setup = 1;
-        const int mid = c.answer == A_SUSPEND_MID;   /* half of the body while suspended */
+        const int mid = c.answer == A_SUSPEND_MID ||   /* half of the body while suspended */
+                        c.answer == A_SUSPEND_MID_ANSWER;
         if (mid || (!c.tls && c.where == W_LATER)) {    /* the head alone, then the rest */
             size_t cut = mid || c.when == G_SAME_READ ? UNIT + UNIT / 2 : UNIT;
             (void)kl_test_sockwrite(fd, msg, cut);
             kl_test_sleep_ms(mid ? 140 : 60);
-            (void)kl_test_sockwrite(fd, msg + cut, together - cut);
+            if (c.answer != A_SUSPEND_MID_ANSWER)     /* that one never gets the rest of its body */
+                (void)kl_test_sockwrite(fd, msg + cut, together - cut);
         } else {
             (void)kl_test_sockwrite(fd, msg, together);
         }
-        (void)wait_flag(&g_complete, 2000);
+        if (c.answer != A_SUSPEND_MID_ANSWER) (void)wait_flag(&g_complete, 2000);
         if (c.when == G_AFTER && nnext) (void)kl_test_sockwrite(fd, msg + first, nnext);
         if (c.next == N_FIN) {
 #ifdef _WIN32
@@ -392,7 +411,9 @@ static Result run_case(Case c) {
         int c0 = cpu_ms();
         kl_test_sleep_ms(c.answer == A_NEVER ? STALL_TIMEOUT_MS / 2 : ANSWER_MS / 2);
         g_r.cpu_ms = cpu_ms() - c0;
+        if (c.answer == A_SUSPEND_MID_ANSWER) (void)wait_flag(&g_answered, 2000);
         if (c.answer != A_INLINE && c.answer != A_NEVER && c.answer != A_SUSPEND_MID &&
+            c.answer != A_SUSPEND_MID_ANSWER &&
             c.answer != A_SEND_OUTSIDE && c.stop != S_NOW)
             (void)wait_flag(&g_answered, 2000);
         /* The answers: until the connection ends, or (kept alive) nothing comes for a while. */
@@ -532,6 +553,39 @@ UTEST(http_body_complete, suspended_mid_body) {
         Result r = run_case(c);
         CHECK_READER(r, c);
         EXPECT_EQ(0, r.suspend_rc);
+        EXPECT_EQ(1, r.resumed);
+        EXPECT_EQ(1, r.r1);
+        EXPECT_EQ(1, r.r2);
+    }
+}
+
+/* Suspended with half of its body read and answered without awaiting the rest: the answer is sent
+ * whole, and the connection is not kept for another request (it waits in the drain for the rest of the
+ * body, then ends), on every loop and with TLS. A paused body resumed from the resume's frame reads on
+ * as usual. */
+UTEST(http_body_complete, answered_before_the_body_ended) {
+    for (int tls = 0; tls < 2; tls++) {
+        Case c = { .tls = tls, .framing = F_CL, .next = N_NONE, .where = W_LATER, .when = G_AFTER,
+                   .answer = A_SUSPEND_MID_ANSWER };
+        Result r = run_case(c);
+        ASSERT_EQ(1, r.setup);
+        EXPECT_EQ(0, r.suspend_rc);
+        EXPECT_EQ(1, r.resumed);
+        EXPECT_EQ(0, r.completes);
+        EXPECT_EQ(0, r.errors);
+        EXPECT_EQ(1, r.destroys);
+        EXPECT_EQ(1, r.r1);
+        EXPECT_NE((int)KL_HTTP_CONN_READING, r.st_after);   /* not kept for another request */
+        EXPECT_TRUE(r.st_after == (int)KL_HTTP_CONN_DRAINING || r.st_after == (int)KL_HTTP_CONN_CLOSED);
+        EXPECT_EQ(0, r.next_handler);
+    }
+}
+UTEST(http_body_complete, suspended_mid_body_paused) {
+    for (int i = 0; i < 4; i++) {
+        Case c = { .tls = i & 1, .framing = (i & 2) ? F_CHUNKED : F_CL, .next = N_GET, .where = W_LATER,
+                   .when = G_AFTER, .answer = A_SUSPEND_MID, .pause = 1 };
+        Result r = run_case(c);
+        CHECK_READER(r, c);
         EXPECT_EQ(1, r.resumed);
         EXPECT_EQ(1, r.r1);
         EXPECT_EQ(1, r.r2);

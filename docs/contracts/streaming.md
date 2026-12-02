@@ -213,6 +213,12 @@ op's deadline and hang-up watch, completion callbacks) is tied to the connection
 (the op still attached, the connection's generation unchanged, its state) before it acts, and a reset
 or release clears the response's callbacks, so none of it reaches a later request.
 
+**Reuse needs an ended message.** A connection is kept alive for another request only once the
+current request's message has ended: its body's framing is complete, or it declared no body. A
+response sent while the body is not all read (a request suspended part way through its body and
+answered without awaiting the rest) is still sent whole, and the connection then ends through the
+bounded post-response drain, whatever the response's head said about keep-alive.
+
 **Pipelined requests are not supported.** HTTP/1.1 requests are served one at a time per
 connection. When bytes of a further request arrive together with the current one (read in the same
 receive), the connection is not reused: the current response says `Connection: close` (unless the

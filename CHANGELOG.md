@@ -20,6 +20,10 @@ Patch release. No public API or ABI change: a drop-in replacement for 3.6.0.
 - On a completion loop, a request head is parsed only between requests; body bytes that arrive while
   a request is suspended are delivered to a resume that awaits the body.
 - On a completion loop, a connection that times out with no operation posted releases its slot.
+- **A connection carries another request only once the previous request's message has ended.** A
+  request answered before all of its body was read (for instance one suspended part way through its
+  body and answered without awaiting the rest) now ends its connection after the answer, through the
+  bounded post-response drain, as an early rejection does.
 
 ### Changed
 

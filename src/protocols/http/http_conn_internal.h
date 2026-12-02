@@ -306,6 +306,12 @@ KlHttpConnState kl_http_conn_run_post_body(KlHttpConn *c, KlHttpRouter *router);
  * READING_BODY the bytes wait for the resume that awaits the body, or for the drain (body_kept). */
 KlHttpConnState kl_http_conn_ingest_body(KlHttpConn *c, size_t nread);
 
+/* The request's message has ended: its body's framing is complete, or it declares no body. Only then
+ * may its connection carry another request (conn_send_complete). */
+static inline int kl_http_conn_message_ended(const KlHttpConn *c) {
+    return c->request_body_complete || (!c->req.chunked && c->req.content_length == 0);
+}
+
 /* The current request's body has ended: its framing is complete, or none was declared (a streaming
  * handler runs, and may await the body, without one). Derived rather than recorded in
  * request_body_complete, which also ends a drain early. */
