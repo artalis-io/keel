@@ -64,6 +64,10 @@ typedef struct {
     int st_after;                              /* the connection's state once the answer is out, or */
     int st_before, refused;                    /* ... around refused writer calls */
     int got;                                   /* bytes the client received */
+    int slot_changed;                          /* the refused writers changed the slot (KlHttpConn) */
+    int slot_state;                            /* the slot's state when they ran */
+    int completion;                            /* the loop is a completion loop */
+    int body_intact;                           /* the large answer's body arrived byte for byte */
 } Result;
 
 static KlHttpServer g_srv;
@@ -175,11 +179,15 @@ static void send_outside(void *ud) {
 }
 
 /* The request writers called where no frame drives the request: they must change nothing. */
+static KlHttpConn g_slot_before;
 static void try_writers(void) {
     KlHttpConn *c = kl_http_request_conn(g_req);
     g_r.st_before = c ? (int)c->state : -1;
+    memcpy(&g_slot_before, g_conn, sizeof g_slot_before);   /* the slot, whether or not still named */
+    g_r.slot_state = (int)g_conn->state;
     kl_http_request_send_response(g_req);
     kl_http_request_await_body(g_req);
+    g_r.slot_changed = memcmp(&g_slot_before, g_conn, sizeof g_slot_before) != 0;
     g_r.st_after = c ? (int)c->state : -1;
     g_r.refused++;
     T_STORE(g_answered, 1);
@@ -415,6 +423,7 @@ static Result run_case(Case c) {
                             ? together : 0;
 
     if (kl_http_server_init(&g_srv, &cfg) != 0) return g_r;
+    g_r.completion = (kl_event_caps(&g_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
     int routes = c.route == R_ASYNC
         ? kl_http_server_route_streaming_async(&g_srv, "POST", "/up", up_handler, NULL, rd_factory)
         : kl_http_server_route_streaming(&g_srv, "POST", "/up", up_handler, NULL, rd_factory);
@@ -520,6 +529,11 @@ static Result run_case(Case c) {
     mock_tls_read_max = mock_tls_sock_serve_max = 0;
     mock_tls_split_record = 0;
     g_r.got = (int)got;
+    if (c.answer == A_REFUSE_SENDING) {                /* the body after the head, byte for byte */
+        const char *b = strstr(in, "\r\n\r\n");
+        size_t at = b ? (size_t)(b + 4 - in) : got;
+        g_r.body_intact = got - at == BIG_BODY && memcmp(in + at, g_big, BIG_BODY) == 0;
+    }
     g_r.ok200 = count_of(in, "HTTP/1.1 200");
     g_r.r1 = count_of(in, "{\"r\":1}");
     g_r.r2 = count_of(in, "{\"r\":2}");
@@ -687,6 +701,7 @@ UTEST(http_body_complete, writers_refused_outside_a_frame) {
         CHECK_READER(r, c);
         EXPECT_EQ(1, r.refused);
         EXPECT_EQ(r.st_before, r.st_after);
+        EXPECT_EQ(0, r.slot_changed);              /* state, response, request: all as they were */
         if (m == A_REFUSE_TIMER || m == A_REFUSE_DONE_FN || m == A_REFUSE_SUSPENDED) {
             if (m == A_REFUSE_TIMER) EXPECT_EQ((int)KL_HTTP_CONN_READING_BODY, r.st_before);
             if (m == A_REFUSE_SUSPENDED) EXPECT_EQ((int)KL_HTTP_CONN_SUSPENDED, r.st_before);
@@ -695,9 +710,24 @@ UTEST(http_body_complete, writers_refused_outside_a_frame) {
             EXPECT_EQ(1, r.r2);
         }
         if (m == A_REFUSE_SENDING) {
+#ifdef _WIN32
+            /* Winsock takes a 4 MiB send whole at once, on a loopback peer that reads nothing, so a
+             * plaintext answer can be out before the timer: the writers then meet the request over
+             * (no connection named) and its slot waiting for the next request. Over TLS on a
+             * completion loop the answer goes out record by record, so it is still being sent. */
+            if (c.tls && r.completion) {
+                EXPECT_EQ((int)KL_HTTP_CONN_SENDING, r.st_before);
+            } else if (r.st_before == -1) {
+                EXPECT_EQ((int)KL_HTTP_CONN_READING, r.slot_state);
+            } else {
+                EXPECT_EQ((int)KL_HTTP_CONN_SENDING, r.st_before);
+            }
+#else
             EXPECT_EQ((int)KL_HTTP_CONN_SENDING, r.st_before);
+#endif
             EXPECT_EQ(1, r.ok200);
             EXPECT_GE(r.got, (int)BIG_BODY);           /* all of it */
+            EXPECT_EQ(1, r.body_intact);
         }
         if (m == A_REFUSE_STALE) {
             EXPECT_EQ((int)KL_HTTP_CONN_CLOSED, r.st_before);
