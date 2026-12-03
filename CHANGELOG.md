@@ -49,6 +49,17 @@ Patch release. No public API or ABI change: a drop-in replacement for 3.6.0.
   with the request head are delivered no longer posts a receive itself: the driver posts it after the
   delivery, as it already did for later reads.
 
+### Known limitations
+
+- **`kl_async_suspend` keeps its 3.6.0 contract and is outside this release's assurance.** The frame
+  rule above covers the request writers only: `kl_async_suspend` is not restricted to a frame that
+  drives the request, and a suspension made from anywhere else (a timer, a watcher, a thread-pool
+  `done_fn`) is not covered by the guarantees of this release. Suspend a connection only from the
+  handler, or a body reader's callback, of the request it suspends.
+- After an early answer, a peer that resumes sending once the post-response drain has found nothing
+  more to read may still have its connection reset, as documented in
+  `docs/contracts/early_rejection_drain.md` ("a peer that resumes sending after an empty queue").
+
 ## [3.6.0]
 
 Minor release that makes Keel's HTTP server usable as a streaming gateway. A streamed response, plain
