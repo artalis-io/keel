@@ -289,9 +289,8 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   affected. Present in 3.6.1.
 
 - **`kl_async_suspend` is refused (-1, nothing changed) outside a frame that drives the connection**,
-  the same authority the request writers need (`async.h`, "Three authorities"). It checked only the
-  connection state, and a streaming connection waiting for its body is in that state between reads
-  too. Accepted: the connection's handler, a body reader's `on_data` on a streaming route, an op's
+  the same authority the request writers need (`async.h`, "Three authorities"), not only when the
+  connection is in a state that handles a request. Accepted: the connection's handler, a body reader's `on_data` on a streaming route, an op's
   `on_resume`, and a thread one of them hands its execution context to
   (`kl_http_server_exec_transfer_in` / `_out`). Refused: a timer, a watcher, a thread pool's
   `done_fn`, `on_deadline`, `on_cancel`, and a frame of another connection; to suspend from there,

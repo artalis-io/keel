@@ -99,9 +99,10 @@ typedef struct KlAsyncToken {
  *
  * **Three authorities.** Advancing a request (kl_http_request_send_response,
  * kl_http_request_await_body) and suspending it (kl_async_suspend) require a frame that drives that
- * request's connection: its handler, a body reader's callback, or an op's on_resume, or a thread such
- * a frame has handed its execution context to (kl_http_server_exec_transfer_in/out). Elsewhere (a
- * timer, a watcher, a done_fn, on_deadline, on_cancel, another connection's frame) the call returns
+ * request's connection: its handler, a body reader's callback (for a suspension: only a streaming
+ * route's on_data, see kl_async_suspend), or an op's on_resume, or a thread such a frame has handed
+ * its execution context to (kl_http_server_exec_transfer_in/out). Elsewhere (a timer, a watcher, a
+ * done_fn, on_deadline, on_cancel, another connection's frame) the call returns
  * -1 and changes nothing; to act from there, suspend in a frame and end the op with its token. The
  * one exception is a suspension started by kl_http_server_free's terminal callbacks, which the same
  * free cancels (kl_async_suspend; http_server.h). A callback that runs nested inside a
@@ -155,9 +156,10 @@ struct KlAsyncOp {
  * (kl_async_complete), or, on a streaming route only, of a body reader's on_data (already suspended,
  * between requests, released or being closed are all refused). The frame is required, not only the
  * state, and it must be a frame driving THIS connection, the same authority the request writers need
- * ("Three authorities" above); a frame of another connection does not count. Refused, even while the connection waits for the rest of its body: a call from a timer, a
- * watcher, or a thread-pool done_fn other than through on_resume; and a call from the handler,
- * on_data or on_resume of another connection. A thread the frame's thread has handed its execution
+ * ("Three authorities" above); a frame of another connection does not count. Refused, even while
+ * the connection waits for the rest of its body: a call from a timer, a watcher, a thread-pool
+ * done_fn other than through on_resume, an on_deadline, or an on_cancel outside kl_http_server_free;
+ * and a call from the handler, on_data or on_resume of another connection. A thread the frame's thread has handed its execution
  * context to (see kl_async_cancel) is inside that frame. The one exception is kl_http_server_free:
  * its terminal callbacks (on_cancel, and what they run) may suspend a connection that is handling a
  * request without a frame of it, and the same free cancels that suspension (http_server.h). Every

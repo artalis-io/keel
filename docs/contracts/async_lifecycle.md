@@ -58,7 +58,8 @@ newer suspension has overwritten names the newer suspension, so the copy must be
    call made with it. A token presented after `kl_http_server_free()` is rejected only while the
    server storage is still allocated and has not been initialised again. Tokens may contain padding:
    compare their `server`, `slot` and `gen` fields, never their bytes.
-4. **A pending op cannot be suspended twice, nor a connection outside a request.**
+4. **A pending op cannot be suspended twice, nor a connection outside a request or outside a frame
+   that drives it.**
    `kl_async_suspend()` refuses (-1, nothing changed) an op that is still pending, on this or any
    connection or server, a connection that is not the server's, and a connection that is not handling
    a request. Only `PROCESSING` (the handler's frame) is accepted, and `READING_BODY` only on a
@@ -68,6 +69,16 @@ newer suspension has overwritten names the newer suspension, so the copy must be
    and the op's later complete used to answer the connection's next request too. Pre-body middleware
    (`READING`) is refused as well; it never worked. A released slot used to be accepted, and its next
    acquire dropped the suspension without a terminal.
+   The state is not enough: the call must also come from a frame that drives that same connection
+   (its handler, a streaming route's `on_data`, an op's `on_resume`, or a thread one of them handed
+   its execution context to), the authority the request writers need too (`async.h`, "Three
+   authorities"). A timer, a watcher, a thread pool's `done_fn`, `on_deadline`, an `on_cancel`, or a
+   frame of another connection is refused, even while the connection waits for its body. The one
+   exception is `kl_http_server_free`'s cancel pass: an `on_cancel` it runs (and what that runs) may
+   suspend a connection that is handling a request without a frame of it, and the same pass cancels
+   that suspension exactly once; every other refusal still applies there. The free's later
+   session-end callbacks (a WebSocket's `on_close`, an HTTP/2 stream's close notification) are
+   refused: every connection is marked closing (`comp_closing`) before the first of them runs.
 5. **`on_deadline` fires at most once per deadline**, and an expired deadline that is neither
    resolved nor re-armed cancels its suspension; a suspension with no deadline, or one re-armed
    indefinitely, is unbounded by application choice. A re-arm to now or earlier, judged on the clock

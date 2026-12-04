@@ -1881,7 +1881,12 @@ static void tf_complete_timer(void *ud) {
     (void)ud;
     (void)kl_async_complete(&end_srv, g_tf_tok);
 }
-static void tf_suspend_timer(void *ud) {                  /* the loop's timer: no frame */
+/* Where the attempt comes from (each a loop callback outside every frame of the connection):
+ * 0 a timer, 1 a watcher, 2 a thread pool's done_fn. */
+static int g_tf_mode;
+static KlWakeup g_tf_wk;
+static KlThreadPool *g_tf_pool;
+static void tf_suspend_timer(void *ud) {                  /* the attempt: no frame */
     (void)ud;
     if (g_tf_rc != 99) return;                             /* one attempt, for the first request */
     memset(&g_tf_op, 0, sizeof g_tf_op);
@@ -1890,36 +1895,89 @@ static void tf_suspend_timer(void *ud) {                  /* the loop's timer: n
     if (g_tf_rc == 0)
         (void)kl_timer_add(kl_http_server_event_ctx(&end_srv), 400, tf_complete_timer, NULL);
 }
+static void tf_watch(KlSocketHandle fd, KlEventMask ready, void *ud) {   /* a watcher: no frame */
+    (void)ready; (void)ud;
+    kl_wakeup_drain(&g_tf_wk);
+    kl_watcher_del(kl_http_server_event_ctx(&end_srv), fd);
+    tf_suspend_timer(NULL);
+}
+static void tf_work(void *ud) { (void)ud; kl_test_sleep_ms(50); }
+static void tf_done(void *ud) { tf_suspend_timer(ud); }  /* a done_fn: no frame */
 static void handle_tf(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
     (void)res; (void)ud;
     g_tf_req = req;
     g_tf_handled++;
     g_tf_len = 0;
     kl_http_request_await_body(req);                       /* the body follows */
-    (void)kl_timer_add(kl_http_server_event_ctx(&end_srv), 50, tf_suspend_timer, NULL);
+    if (g_tf_rc != 99) return;                             /* only the first request attempts */
+    KlEventCtx *ctx = kl_http_server_event_ctx(&end_srv);
+    if (g_tf_mode == 1) {
+        if (kl_wakeup_open(&g_tf_wk) == 0 &&
+            kl_watcher_add(ctx, g_tf_wk.rd, KL_EVENT_READ, tf_watch, NULL) == 0)
+            kl_wakeup_signal(&g_tf_wk);
+    } else if (g_tf_mode == 2) {
+        KlThreadPoolConfig pc = { .num_workers = 1 };
+        if (!g_tf_pool) g_tf_pool = kl_thread_pool_create(ctx, &pc);
+        KlWorkItem it = { .work_fn = tf_work, .done_fn = tf_done, .user_data = NULL };
+        if (g_tf_pool) (void)kl_thread_pool_submit(g_tf_pool, &it);
+    } else {
+        (void)kl_timer_add(ctx, 50, tf_suspend_timer, NULL);
+    }
 }
 
-UTEST(async, a_suspend_from_a_timer_is_refused_and_the_body_is_read_as_body) {
+typedef struct { int rc, handled, resumed, got200, ok, st_probe, active, served; } TfRes;
+/* One request on a streaming route that awaits its body; a loop callback of kind `mode` attempts to
+ * suspend it while it waits. */
+static TfRes tf_case(int mode) {
+    TfRes r;
+    g_tf_mode = mode;
     g_tf_rc = 99;
     g_tf_resumed = g_tf_handled = 0;
     end_start();
     char buf[1024];
-    int ok = aw_exchange(kl_http_server_bound_port(&end_srv),
-                         "POST /tf HTTP/1.1\r\nHost: x\r\nContent-Length: 11\r\n\r\nhello", 300,
-                         " world", "<hello world>", buf, sizeof buf);
-    kl_test_sleep_ms(500);                                 /* past a complete the timer would make */
+    r.ok = aw_exchange(kl_http_server_bound_port(&end_srv),
+                       "POST /tf HTTP/1.1\r\nHost: x\r\nContent-Length: 11\r\n\r\nhello", 300,
+                       " world", "<hello world>", buf, sizeof buf);
+    kl_test_sleep_ms(500);                                 /* past a complete the attempt would arm */
     KlHttpServerStats st;
-    const int st_probe = kl_test_stats_probe_get(&end_probe, &st);
-    const int served = end_hellos(kl_http_server_bound_port(&end_srv));
-    end_stop();
-    ASSERT_EQ(g_tf_rc, -1);                                /* was: 0, suspended from the timer */
-    ASSERT_EQ(g_tf_handled, 1);
-    ASSERT_EQ(g_tf_resumed, 0);
-    ASSERT_TRUE(strstr(buf, "HTTP/1.1 200") != NULL);
-    ASSERT_TRUE(ok);                                       /* the body, read as body */
-    ASSERT_EQ(st_probe, 0);
-    ASSERT_EQ(st.active_connections, 0);
-    ASSERT_EQ(served, 4);
+    r.st_probe = kl_test_stats_probe_get(&end_probe, &st);
+    r.active = (int)st.active_connections;
+    r.served = end_hellos(kl_http_server_bound_port(&end_srv));
+    kl_http_server_stop(&end_srv);
+    kl_plat_thread_join(&end_tid);
+    if (g_tf_pool) { kl_thread_pool_free(g_tf_pool); g_tf_pool = NULL; }   /* before its ctx */
+    kl_test_stats_probe_free(&end_probe);
+    kl_http_server_free(&end_srv);
+    if (mode == 1) kl_wakeup_close(&g_tf_wk);
+    g_tf_mode = 0;
+    r.rc = g_tf_rc;
+    r.handled = g_tf_handled;
+    r.resumed = g_tf_resumed;
+    r.got200 = strstr(buf, "HTTP/1.1 200") != NULL;
+    return r;
+}
+#define TF_CHECK(r) do {                                                                        \
+        ASSERT_EQ((r).rc, -1);               /* was: 0, suspended from outside every frame */    \
+        ASSERT_EQ((r).handled, 1);                                                               \
+        ASSERT_EQ((r).resumed, 0);                                                               \
+        ASSERT_TRUE((r).got200);                                                                 \
+        ASSERT_TRUE((r).ok);                 /* the body, read as body */                        \
+        ASSERT_EQ((r).st_probe, 0);                                                              \
+        ASSERT_EQ((r).active, 0);                                                                \
+        ASSERT_EQ((r).served, 4);                                                                \
+    } while (0)
+
+UTEST(async, a_suspend_from_a_timer_is_refused_and_the_body_is_read_as_body) {
+    TfRes r = tf_case(0);
+    TF_CHECK(r);
+}
+UTEST(async, a_suspend_from_a_watcher_is_refused_and_the_body_is_read_as_body) {
+    TfRes r = tf_case(1);
+    TF_CHECK(r);
+}
+UTEST(async, a_suspend_from_a_done_fn_is_refused_and_the_body_is_read_as_body) {
+    TfRes r = tf_case(2);
+    TF_CHECK(r);
 }
 
 /* ── The frames a suspension is accepted from ────────────────────────────────────────────────────
@@ -2724,9 +2782,11 @@ static void rs_cancel(KlAsyncOp *op, void *ud) {
         /* Each as if from that connection's own frame. The refusal tested for its own connection is
          * the closing state's. The suspension of the other connection stands in for the production
          * path where that connection suspends itself from one of its own frames (its handler, its
-         * on_data, its on_resume) while this op's storage is reused for it: it is not the call an
-         * on_cancel makes on another connection, which is refused (no frame of it is on the stack;
-         * see the_frees_on_cancel_cannot_suspend_another_connection). */
+         * on_data, its on_resume) while this op's storage is reused for it. It is not the call an
+         * on_cancel makes on another connection: outside kl_http_server_free that is refused, no
+         * frame of it being on the stack (an_on_cancel_outside_the_free_cannot_suspend), and inside
+         * the free its cancel pass admits it and cancels it once
+         * (the_frees_on_cancel_may_suspend_another_connection_and_it_is_cancelled_once). */
         g_rs_rc = frame_suspend(g_rs_srv, op->conn, op, &g_rs_tok2);      /* its own conn: refused */
         if (g_rs_rc == -1)
             g_rs_rc = frame_suspend(g_rs_srv, g_rs_other, op, &g_rs_tok2);
@@ -2809,6 +2869,70 @@ UTEST(async_identity, retire_needs_the_connection_and_the_op_to_agree) {
  * no terminal, the op could never be completed, cancelled or suspended again, and freeing it left the
  * deadline sweep walking freed memory. Also refused: a slot a completion loop is closing, and an idle
  * keep-alive connection between requests. */
+/* ── A terminal callback outside kl_http_server_free cannot suspend another connection ────────────
+ * on_deadline (from the deadline sweep) and on_cancel (from a kl_async_cancel made outside every
+ * frame) run in no frame of connection B, which is handling a request: their kl_async_suspend of B is
+ * refused and B is unchanged. B's own frame may then suspend it, so the refusal was the frame's. */
+static KlHttpServer *g_oc_srv;
+static KlHttpConn *g_oc_other;
+static KlAsyncOp g_oc_op;
+static KlAsyncToken g_oc_tok;
+static int g_oc_rc, g_oc_calls;
+static void oc_noop(KlAsyncOp *op, void *ud) { (void)op; (void)ud; }
+static void oc_try(KlAsyncOp *op, void *ud) {
+    (void)op; (void)ud;
+    g_oc_calls++;
+    memset(&g_oc_op, 0, sizeof g_oc_op);
+    g_oc_op.on_cancel = oc_noop;
+    g_oc_rc = kl_async_suspend(g_oc_srv, g_oc_other, &g_oc_op, &g_oc_tok);
+}
+
+UTEST(async_identity, an_on_deadline_cannot_suspend_another_connection) {
+    ID_SETUP(2);
+    int pa, pb;
+    KlHttpConn *a = id_conn(&s, &pa);
+    KlHttpConn *b = id_conn(&s, &pb);
+    ASSERT_TRUE(a != NULL && b != NULL);
+    g_oc_srv = &s; g_oc_other = b; g_oc_rc = 99; g_oc_calls = 0;
+    KlAsyncOp op = { .deadline_ms = 1, .on_resume = oc_noop, .on_deadline = oc_try,
+                     .on_cancel = oc_noop };
+    KlAsyncToken ta;
+    ASSERT_EQ(frame_suspend(&s, a, &op, &ta), 0);
+    kl_async_sweep_deadlines(&s, kl_monotonic_ms());      /* on_deadline, then the cancel of A */
+    ASSERT_EQ(g_oc_calls, 1);
+    ASSERT_EQ(g_oc_rc, -1);                                /* refused: no frame of B */
+    ASSERT_EQ(b->state, KL_HTTP_CONN_PROCESSING);
+    ASSERT_TRUE(b->async_op == NULL);
+    ASSERT_EQ(g_oc_op._gen, (uint64_t)0);
+    KlAsyncToken tb;
+    ASSERT_EQ(frame_suspend(&s, b, &g_oc_op, &tb), 0);     /* B's own frame may */
+    ASSERT_EQ(kl_async_cancel(&s, tb), 0);
+    kl_test_closesock(pa); kl_test_closesock(pb);
+    cleanup_test_server(&s);
+}
+
+UTEST(async_identity, an_on_cancel_outside_the_free_cannot_suspend) {
+    ID_SETUP(2);
+    int pa, pb;
+    KlHttpConn *a = id_conn(&s, &pa);
+    KlHttpConn *b = id_conn(&s, &pb);
+    ASSERT_TRUE(a != NULL && b != NULL);
+    g_oc_srv = &s; g_oc_other = b; g_oc_rc = 99; g_oc_calls = 0;
+    KlAsyncOp op = { .on_resume = oc_noop, .on_cancel = oc_try };
+    KlAsyncToken ta;
+    ASSERT_EQ(frame_suspend(&s, a, &op, &ta), 0);
+    ASSERT_EQ(kl_async_cancel(&s, ta), 0);                 /* outside every frame, not the free */
+    ASSERT_EQ(g_oc_calls, 1);
+    ASSERT_EQ(g_oc_rc, -1);                                /* refused: no frame of B */
+    ASSERT_EQ(b->state, KL_HTTP_CONN_PROCESSING);
+    ASSERT_TRUE(b->async_op == NULL);
+    KlAsyncToken tb;
+    ASSERT_EQ(frame_suspend(&s, b, &g_oc_op, &tb), 0);     /* B's own frame may */
+    ASSERT_EQ(kl_async_cancel(&s, tb), 0);
+    kl_test_closesock(pa); kl_test_closesock(pb);
+    cleanup_test_server(&s);
+}
+
 UTEST(async_identity, only_a_connection_handling_a_request_can_be_suspended) {
     ID_SETUP(1);
     int p1;
