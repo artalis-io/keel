@@ -107,11 +107,19 @@ Abstraction:
   "nothing" branch, as `kl_async_sweep_deadlines` treats it. "Now" is the clock read after the
   callback, so a slow callback's re-arm that is already due is the "nothing" branch too.
 - `kl_async_suspend`'s eligibility rule. Only a connection handling a request is accepted:
-  PROCESSING, or READING_BODY on a streaming route. The model's `Suspend` acts on an "active" slot,
-  which abstracts exactly the accepted states, so the refused states (released, idle, closing, and a
-  plain route's body phase) are steps the model never takes. That is sound: refusal changes nothing.
-  The refusals are unit-tested (`async_identity.only_a_connection_handling_a_request_can_be_suspended`,
-  `async_identity.a_plain_routes_body_reader_cannot_suspend_and_no_response_is_doubled`).
+  PROCESSING, or READING_BODY on a streaming route, and only from inside a frame driving it (the
+  handler, the body core's on_data, an op's on_resume: `kl_http_conn_in_driving_frame`, the request
+  writers' authority too), except while
+  `kl_http_server_free` runs (`s->freeing`), whose callbacks are the server_teardown model's. The model's
+  `Suspend` acts on an "active" slot, which abstracts the accepted states, and has no frames (each
+  action is one atomic loop callback), so the refused cases (released, idle, closing, a plain route's
+  body phase, and a call from a timer, watcher or done_fn outside every frame) are steps the model
+  never takes. That is sound: refusal changes nothing. What a suspension outside a frame breaks (how
+  the connection then goes on with its request) is a property of the connection drivers, readiness and
+  completion alike, that this model does not have. The refusals are unit-tested
+  (`async_identity.only_a_connection_handling_a_request_can_be_suspended`,
+  `async_identity.a_plain_routes_body_reader_cannot_suspend_and_no_response_is_doubled`,
+  `async.a_suspend_from_a_timer_is_refused_and_the_body_is_read_as_body`).
 
 - The states an advanced connection goes through (reading the body, sending, the idle sweep). The
   model has one abstraction, "active", and checks only that a pending op's slot never reaches it:

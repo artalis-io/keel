@@ -6,14 +6,15 @@
 \* event context free (which reclaims a completion loop's posted operations) and the pool free.
 \*
 \* Models:
-\*   src/protocols/http/http_server_core.c: kl_http_server_free accept_alive kl_async_cancel_all kl_http_conn_pool_end_sessions stop_wake_rd kl_event_ctx_free kl_http_conn_pool_free kl_http_server_drain_progress kl_http_server_drain_wait server_drain_stop_listening kl_http_server_run_completion_loop kl_http_server_conn_release comp_ops
+\*   src/protocols/http/http_server_core.c: kl_http_server_free accept_alive freeing kl_async_cancel_all kl_http_conn_pool_end_sessions stop_wake_rd kl_event_ctx_free kl_http_conn_pool_free kl_http_server_drain_progress kl_http_server_drain_wait server_drain_stop_listening kl_http_server_run_completion_loop kl_http_server_conn_release comp_ops
 \*   src/protocols/http/completion_http_server.c: kl_http_comp_quiesce_accepts kl_comp_drain KL_COMP_ACCEPT comp_on_read comp_on_write comp_ops comp_closing kl_http_comp_resume
 \*   src/protocols/http/http_server.c: server_run kl_http_server_stop kl_http_server_stop_claim kl_http_server_stop_publish stop_requested KL_HTTP_STOP_NONE KL_HTTP_STOP_CLAIMED KL_HTTP_STOP_ESTABLISHED drain_deadline_ms kl_timer_fire kl_async_sweep_deadlines
 \*   src/protocols/http/http_connection.c: kl_http_conn_pool_end_sessions kl_http_conn_pool_free kl_http_conn_release comp_closing
-\*   src/protocols/http/async.c: kl_async_suspend comp_closing kl_async_cancel_all async_cancel_conn async_cancel_close async_lookup on_cancel kl_async_complete kl_async_cancel
+\*   src/protocols/http/async.c: kl_async_suspend kl_http_conn_in_driving_frame freeing comp_closing kl_async_cancel_all async_cancel_conn async_cancel_close async_lookup on_cancel kl_async_complete kl_async_cancel
 \*   src/protocols/websocket/http_server_ws.c: kl_ws_server_cleanup ws_handle_close close_received close_sent on_close
 \*   src/protocols/http2/http2_server.c: kl_http2_server_cleanup h2_streams_release_all h2_stream_closed h2_cb_on_stream_reset h2_sink_write h2_schedule_flush streaming stream_ended
 \*   src/protocols/http/http_response.c: kl_http_response_stream_closed stream_close_fn
+\*   src/protocols/http/http_conn_internal.h: kl_http_conn_in_driving_frame dispatch_depth
 \*   src/event_ctx.c: kl_event_ctx_free dispatch_depth kl_event_close
 \* End of models.
 \*
@@ -76,7 +77,8 @@ CONSTANTS
   BugNoStartupRecheck,       \* the run does not re-read stop_requested after `running = 1`
   BugCancelSinglePass,       \* kl_async_cancel_all walks the list once, as it was at the start
   BugWakeFirst,              \* the stop wakeup is closed before the terminal callbacks run
-  BugActiveOpenOnly          \* the drain counts only open slots, not ones with ops still posted
+  BugActiveOpenOnly,         \* the drain counts only open slots, not ones with ops still posted
+  BugFreeingAfterCancel      \* kl_http_server_free sets `freeing` only after its cancel pass
 
 (* The kind of each slot, in pool order (the order kl_http_conn_pool_end_sessions walks). *)
 Kinds == CASE Layout = "ws_h1_h2" -> <<"ws", "h1", "h2">>
@@ -102,6 +104,8 @@ Order ==
   ELSE <<"f_cancel", "f_quiesce", "f_mark", "f_sess", "f_wake", "f_ctx", "f_pool", "done">>
 Idx(p) == CHOOSE n \in 1..Len(Order) : Order[n] = p
 AfterCancel(p) == p \in FreePcs \cup {"done"} /\ Idx(p) > Idx("f_cancel")
+(* s->freeing: set by kl_http_server_free before its cancel pass (FreeBegin), never cleared. *)
+Freeing(p) == IF BugFreeingAfterCancel THEN AfterCancel(p) ELSE p \in FreePcs \cup {"done"}
 
 VARIABLES
   pc, running, draining, stopReq, past, dlWrites, stp,   \* run and stop
@@ -430,14 +434,17 @@ FPool ==
                  stOpen, stOwed, stSealed, h1V, ctxAlive, reclaimed, wakeOpen, timer, acc, curV>>
 
 (* What a terminal callback does in its one step. Every callback may: nothing; arm a timer (or a
- * watcher); try kl_async_suspend on an HTTP/1.1 connection still reading a streamed body; write to
+ * watcher); try kl_async_suspend on an HTTP/1.1 connection still reading a streamed body (admitted
+ * while `freeing` is set, see the "susp" arm); write to
  * an HTTP/2 stream (queued); on a completion loop, write to another connection (post a send).
  * on_cancel only: kl_async_complete / kl_async_cancel of another pending suspension. *)
 Acts(c) ==
   {<<"none">>, <<"timer">>} \cup {<<"susp", j>> : j \in H1}
   \cup {<<"write", j, s>> : j \in H2, s \in Streams}
   \cup (IF Model = "C" THEN {<<"post", j>> : j \in Slots \ {c.c}} ELSE {})
-  \cup (IF c.k = "cancel" THEN {<<"term", j, t>> : j \in H1, t \in {"complete", "cancel"}} ELSE {})
+  \cup (IF c.k \in {"cancel", "resume"} THEN {<<"term", j, t>> : j \in H1, t \in {"complete", "cancel"}}
+       ELSE {})
+  \cup (IF c.k = "resume" THEN {<<"resusp">>} ELSE {})
 
 CbBody ==
   /\ cb # NoCb
@@ -448,14 +455,24 @@ CbBody ==
               /\ cb' = NoCb /\ timer' = TRUE /\ ev' = ev \cup {"armedInFree"} \cup LoopErr
               /\ UNCHANGED <<connV, h1V>>
          [] a[1] = "susp" ->
+              \* Suspending ANOTHER connection j. No frame of j is on the stack (j's dispatch_depth is
+              \* 0: kl_http_conn_in_driving_frame is false), which kl_async_suspend admits only while
+              \* s->freeing is set (Freeing). The state
+              \* conditions apply either way: a slot the cancel pass already cancelled stays "susp",
+              \* and a slot marked closing is refused. An eligible slot refused only for want of
+              \* `freeing` breaks the documented teardown contract (TeardownSuspendAdmitted).
               LET j == a[2]
-                  ok == ph[j] = "open" /\ hph[j] = "body" /\ ~closing[j] /\ ~opPend[j] IN
+                  st == ph[j] = "open" /\ hph[j] = "body" /\ ~closing[j] /\ ~opPend[j]
+                  ok == st /\ Freeing(pc) IN
               /\ cb' = NoCb /\ UNCHANGED <<connV, timer>>
               /\ IF ok
                    THEN /\ hph' = [hph EXCEPT ![j] = "susp"] /\ opPend' = [opPend EXCEPT ![j] = TRUE]
-                        /\ work' = [work EXCEPT ![j] = TRUE] /\ UNCHANGED opTerm
+                        \* a new suspension's terminals count from 0 (j may be a resumed slot whose
+                        \* earlier suspension already had its one terminal)
+                        /\ work' = [work EXCEPT ![j] = TRUE] /\ opTerm' = [opTerm EXCEPT ![j] = 0]
                         /\ ev' = ev \cup LoopErr \cup (IF cb.k = "cancel" THEN {"cancelSusp"} ELSE {})
-                   ELSE UNCHANGED <<h1V, ev>>                                   \* refused
+                   ELSE /\ UNCHANGED h1V                                       \* refused
+                        /\ ev' = ev \cup (IF st THEN {"teardownSuspRefused"} ELSE {})
          [] a[1] = "write" ->   \* queued on an unsealed stream (never flushed: no tick runs), else refused
               LET j == a[2]  s == a[3]
                   queued == h2Sess[j] /\ stOpen[j][s] /\ ~stSealed[j][s] IN
@@ -469,15 +486,37 @@ CbBody ==
                    THEN /\ outQ' = [outQ EXCEPT ![j] = TRUE]
                         /\ ev' = ev \cup LoopErr \cup (IF cb.k = "cancel" THEN {"postInCancel"} ELSE {})
                    ELSE UNCHANGED <<outQ, ev>>
+         [] a[1] = "resusp" ->
+              \* The on_resume of a suspension an on_cancel completed suspends its own connection again:
+              \* kl_async_complete runs it in that connection's frame (dispatch_depth 1, PROCESSING, not
+              \* yet closing), so kl_async_suspend accepts it whether or not `freeing` is set. The
+              \* "complete" arm already posted the resumed connection's I/O on a completion loop, which
+              \* the code skips when on_resume suspends again: an over-approximation (one more send).
+              LET j == cb.c
+                  ok == ph[j] = "open" /\ ~closing[j] /\ ~opPend[j] IN
+              /\ cb' = NoCb /\ UNCHANGED <<connV, timer>>
+              /\ IF ok
+                   THEN /\ hph' = [hph EXCEPT ![j] = "susp"] /\ opPend' = [opPend EXCEPT ![j] = TRUE]
+                        /\ work' = [work EXCEPT ![j] = TRUE]
+                        \* opTerm counts the terminals of the slot's latest suspension: a new one
+                        \* starts at 0 (its predecessor's one terminal was checked when it fired)
+                        /\ opTerm' = [opTerm EXCEPT ![j] = 0]
+                        /\ ev' = ev \cup LoopErr \cup {"resumeSusp"}
+                   ELSE UNCHANGED <<h1V, ev>>
          [] OTHER ->            \* "term": complete or cancel another pending suspension
               LET j == a[2]  t == a[3] IN
               IF opPend[j] /\ j # cb.c
                 THEN /\ opPend' = [opPend EXCEPT ![j] = FALSE] /\ opTerm' = [opTerm EXCEPT ![j] = @ + 1]
-                     /\ cb' = [k |-> "cancel", c |-> j, s |-> 0]   \* its on_resume / on_cancel next
+                     \* its on_resume ("resume") or on_cancel ("cancel") runs next
+                     /\ cb' = [k |-> IF t = "complete" THEN "resume" ELSE "cancel", c |-> j, s |-> 0]
                      /\ ev' = ev \cup {"termInCancel"} \cup LoopErr
                      /\ UNCHANGED <<work, timer, inFin>>
                      /\ IF t = "complete"
-                          THEN /\ hph' = [hph EXCEPT ![j] = "idle"] /\ UNCHANGED <<ph, closing>>
+                          \* its on_resume may build the answer ("idle") or, on a streaming route,
+                          \* await the body (kl_http_request_await_body: READING_BODY at depth 0,
+                          \* "body"), which a later callback of the free may then suspend ("susp")
+                          THEN /\ \E h \in {"idle", "body"} : hph' = [hph EXCEPT ![j] = h]
+                               /\ UNCHANGED <<ph, closing>>
                                \* kl_http_comp_resume: a completion loop posts its I/O
                                /\ outQ' = IF Model = "C" THEN [outQ EXCEPT ![j] = TRUE] ELSE outQ
                           ELSE \* async_cancel_close: CLOSED and released (deferred on completion)
@@ -485,7 +524,10 @@ CbBody ==
                                /\ ph' = [ph EXCEPT ![j] = IF Model = "R" THEN "ended" ELSE "closing"]
                                /\ closing' = IF Model = "C" THEN [closing EXCEPT ![j] = TRUE] ELSE closing
                 ELSE /\ cb' = NoCb /\ UNCHANGED <<connV, h1V, timer, ev>>   \* refused
-  /\ UNCHANGED <<runV, wsV, h2V, ctxAlive, reclaimed, bufFreed, wakeOpen, acc, sc, sst, snap>>
+  \* Only an accepted "term" leaves a callback to run (j's): that listed suspension is gone, so a
+  \* single cancel walk (BugCancelSinglePass) does not visit j again.
+  /\ snap' = IF cb' # NoCb THEN snap \ {cb'.c} ELSE snap
+  /\ UNCHANGED <<runV, wsV, h2V, ctxAlive, reclaimed, bufFreed, wakeOpen, acc, sc, sst>>
 
 Next ==
   \/ RunStore \/ RunRecheck \/ LoopTop \/ EndTick \/ Tick
@@ -514,7 +556,8 @@ TypeOK ==
   /\ stopReq \in {"NONE", "CLAIMED", "ESTABLISHED"}
   /\ \A i \in Slots : ph[i] \in {"open", "closing", "ended"}
 
-(* Each terminal at most once: async on_cancel / on_resume, WebSocket on_close, stream close. *)
+(* Each terminal at most once: async on_cancel / on_resume (per suspension: opTerm counts the slot's
+ * latest one, reset when a resumed on_resume suspends again), WebSocket on_close, stream close. *)
 TerminalAtMostOnce ==
   \A i \in Slots : wsClosed[i] <= 1 /\ opTerm[i] <= 1 /\ \A s \in Streams : stNote[i][s] <= 1
 (* Once the free is done, every terminal fired: each WebSocket's on_close, each streamed response's
@@ -530,6 +573,9 @@ CallbacksWhileLoopAlive == "loop_after_free" \notin ev
 NothingDeliveredInFree == "delivered" \notin ev
 (* No suspension is pending after kl_async_cancel_all finished: none would ever get its on_cancel. *)
 NoSuspensionOutlivesCancel == AfterCancel(pc) => \A i \in Slots : ~opPend[i]
+(* The documented teardown contract: an on_cancel (or a callback it runs) that suspends another
+ * connection handling a request is accepted, though no frame of it is on the stack. *)
+TeardownSuspendAdmitted == "teardownSuspRefused" \notin ev
 (* No slot buffer is freed under an operation a completion loop still has posted. *)
 NoBufferUnderPostedOp == bufFreed => \A i \in Slots : ~Posted(i)
 (* A producer notified of its stream's close finds every sibling stream already sealed. *)
@@ -556,6 +602,7 @@ W_LateDoneFn         == "lateDone" \notin ev
 W_ResumeAfterReturn  == "resumeAfterReturn" \notin ev
 W_SuspendInOnCancel  == "cancelSusp" \notin ev
 W_TermInOnCancel     == "termInCancel" \notin ev
+W_ResuspendInFree    == "resumeSusp" \notin ev
 W_PostInOnCancel     == "postInCancel" \notin ev
 W_DroppedInQuiesce   == "dropped" \notin ev
 W_H2WriteLostInFree  == "lost" \notin ev

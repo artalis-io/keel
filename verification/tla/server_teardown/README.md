@@ -24,8 +24,14 @@ Each terminal callback then takes one step (`CbBody`). It may do nothing, arm a 
 `kl_async_suspend` on an HTTP/1.1 connection still reading a streamed body, or write to an HTTP/2
 stream (queued). On a completion loop it may also write to another connection (post a send). The two
 callback windows differ, as the `kl_http_server_free` header says:
-- **`on_cancel`** runs before any slot is marked closing. A suspend of another connection is
-  accepted, and the same `kl_async_cancel_all` cancels it. `kl_async_complete` or `kl_async_cancel`
+- **`on_cancel`** runs before any slot is marked closing. A suspend of another connection that is
+  handling a request is accepted, and the same `kl_async_cancel_all` cancels it. No frame of that
+  connection is on the stack (`dispatch_depth` 0), which `kl_async_suspend` refuses everywhere else;
+  the free sets `s->freeing` before its cancel pass, and while it is set that one check is waived
+  (`Freeing`; every state refusal still applies). An `on_cancel` that completes another pending
+  suspension also runs that suspension's `on_resume` in its own connection's frame
+  (`kl_async_complete`), which may suspend its own connection again: accepted, and the same pass
+  cancels it (`resusp`, witness `ResuspendInFree`). `kl_async_complete` or `kl_async_cancel`
   of another pending suspension is accepted, and its own `on_resume` or `on_cancel` runs next. A
   completion send is posted, and the context free later reclaims it undelivered.
 - **The session-end callbacks** (`on_close`, stream close) run once every slot is closing: a suspend
@@ -45,14 +51,53 @@ deadline, and `MC_Witness_OpenAtReturn` shows the run returning with one still o
 | `TerminalsComplete` | invariant | once the free is done, every WebSocket heard `on_close`, every streamed response its close, every suspension its resume or cancel | `SkipClosing` |
 | `CallbacksWhileLoopAlive` | invariant | every terminal callback, anything it arms, and the quiesce run while the event context is alive | `SessionsAfterCtxFree` |
 | `NothingDeliveredInFree` | invariant | once the free began, no timer, watcher or connection completion is dispatched; the quiesce dispatches only accepts | `QuiesceLiveTick` |
-| `NoSuspensionOutlivesCancel` | invariant | after `kl_async_cancel_all`, no suspension is pending (a later one would never hear `on_cancel`) | `CancelSinglePass`, `NoClosingMarkFirst` |
+| `NoSuspensionOutlivesCancel` | invariant | after `kl_async_cancel_all`, no suspension is pending, including every one a callback started during the free (a later one would never hear `on_cancel`) | `CancelSinglePass`, `NoClosingMarkFirst` |
 | `NoBufferUnderPostedOp` | invariant | the pool's buffers are never freed while a completion loop still has an operation posted on them | `PoolBeforeCtx` |
 | `SiblingWriteRefused` | invariant | a producer told its stream closed finds every sibling stream of its connection sealed: a write there is refused, not queued | `NoSealFirst` |
 | `StopWakeupOpenInCallbacks` | invariant | while a terminal callback runs, the stop wakeup (which `kl_http_server_stop` signals) is still open | `WakeFirst` |
 | `DeadlineOneWriter` | invariant | the drain deadline is written once | `StopNoClaim` |
 | `RunStopsAtDeadline` | invariant | once the drain deadline passed, the loop starts no further tick: the run returns | `DeadlineIgnored` |
 | `DrainWaitsForClosing` | invariant | a drain that ends before its deadline, and not by a second stop, leaves no slot with a release in progress (ops posted) | `ActiveOpenOnly` |
+| `TeardownSuspendAdmitted` | invariant | an `on_cancel` that suspends another connection handling a request is accepted (the documented teardown contract), though no frame of it is on the stack | `FreeingAfterCancel` |
 | `StopEndsRun` | temporal | every stop ends the run (a drain by its deadline at the latest), whether or not any connection ends | `NoStartupRecheck` |
+
+**Suspensions started during the free, and why none escapes.** `kl_async_suspend` needs a frame
+driving the connection (`kl_http_conn_in_driving_frame`: `dispatch_depth > 0`, the same authority as
+the request writers) except while `s->freeing` is set, which
+`kl_http_server_free` does before its cancel pass. So during the free a callback may start a
+suspension two ways: an `on_cancel` suspends another connection handling a request (`susp`), or it
+completes another pending suspension whose `on_resume` suspends its own connection again in its own
+frame (`resusp`). `kl_async_cancel_all` takes the head of the list until it is empty, and a new
+suspension is linked at the head, so whichever slot it is on, the same pass cancels it next. A slot
+the pass has cancelled stays suspended with no op: `kl_async_suspend` refuses it by state (`hph` is
+"susp"), so no suspension can target a visited slot. The pass is bounded: each iteration leaves one
+slot in that state for good (nothing runs the loop during the free), so it ends within the pool's
+capacity, however the callbacks re-suspend. **Both claims rely on #566** (the request writers refuse
+a SUSPENDED or CLOSED connection): without it, an `on_cancel` that calls
+`kl_http_request_await_body` on its own cancelled slot (or a released one) moves it back to
+READING_BODY, and with `freeing` set it can be suspended again, without bound (the native test
+`async.an_on_cancel_cannot_revive_its_cancelled_slot_in_the_free`). The model does not have that
+writer: its cancelled slot stays "susp", which is #566's behaviour. A resumed slot is different and
+legitimate: its `on_resume` may await the body, leaving it READING_BODY at depth 0, and a later callback of the same free may suspend it; the complete arm
+chooses "idle" or "body" for that. A PROCESSING slot at depth 0 is not modelled because none exists
+during the free: `kl_async_complete` turns PROCESSING into SENDING or CLOSED before it returns. How
+far `kl_async_complete` then drives a connection resumed inside the free, past its response, is not
+modelled. `NoSuspensionOutlivesCancel` checks that every
+suspension, including those started during the free, is cancelled before the pass ends
+(`FCancelDone`); `MC_Buggy_CancelSinglePass` (one walk over the list as it was at the start) breaks
+it. The closing mark (`NoClosingMarkFirst`) keeps the session-end callbacks from suspending: with
+`freeing` set they get no frame check either, so the mark is what refuses them.
+
+**Guard to code (suspensions during the free).**
+
+| Spec guard | Code |
+| --- | --- |
+| `susp` arm: `Freeing(pc)` waives the frame check | `kl_async_suspend`: `if (!kl_http_conn_in_driving_frame(conn) && !s->freeing) return -1;` (async.c), the predicate (`dispatch_depth > 0`, http_conn_internal.h) the request writers' `request_handling_conn` reads too, which has no `freeing` exception; `s->freeing = 1` before `kl_async_cancel_all` (`kl_http_server_free`, http_server_core.c) |
+| `susp` arm: `hph[j] = "body"`, `~opPend[j]`, `~closing[j]` | `kl_async_suspend`'s state check (PROCESSING, or READING_BODY on a streaming route), `conn->async_op`, `comp_closing` |
+| `susp` arm: a cancelled slot stays "susp" | `async_cancel_conn` leaves the connection SUSPENDED; that it cannot be moved back to READING_BODY is #566's request-writer refusal (`request_handling_conn`), an assumption here |
+| complete arm: `hph'` in {"idle", "body"} | `kl_async_complete` sets PROCESSING; `on_resume` may call `kl_http_request_await_body` (READING_BODY), otherwise PROCESSING becomes SENDING or CLOSED |
+| `resusp` arm: accepted whatever `Freeing` | `on_resume` runs with `dispatch_depth` 1 (`kl_async_complete`) |
+| `FCancel` enabled on any pending slot until none is left | `kl_async_cancel_all`: `while (s->async_ops)`, head first |
 
 **What a Buggy config shows.** The harness checks each Buggy config against its named property only,
 and requires a violation of exactly that one with the trace steps it names. Several regressions break
@@ -72,7 +117,7 @@ Each other Buggy config breaks only its named property.
 | Config | Expect | What it selects |
 | --- | --- | --- |
 | `MC_R`, `MC_C` | ok, every invariant | a WebSocket, an HTTP/1.1 and an HTTP/2 connection with two streamed responses |
-| `MC_R_h1h1`, `MC_C_h1h1` | ok, every invariant | two HTTP/1.1 connections: an `on_cancel` suspends, completes, cancels or posts to the other one inside `kl_async_cancel_all` |
+| `MC_R_h1h1`, `MC_C_h1h1` | ok, every invariant | two HTTP/1.1 connections: an `on_cancel` suspends (admitted while `freeing` is set), completes (whose `on_resume` may suspend its own connection again), cancels or posts to the other one inside `kl_async_cancel_all` |
 | `MC_Stop` | ok, every invariant | two stoppers racing the run's startup, the drain and its deadline |
 | `MC_Live_Drain`, `MC_Live_Plain`, `MC_Live_C` | ok, `StopEndsRun` | a drain, a plain stop (`drain_timeout_ms` 0), and a drain on a completion loop (a release in progress counts as active) |
 | `MC_Buggy_SessionsAfterCtxFree` | `CallbacksWhileLoopAlive` | the order before #557: the sessions end inside the pool free, after `kl_event_ctx_free` |
@@ -81,7 +126,8 @@ Each other Buggy config breaks only its named property.
 | `MC_Buggy_SkipClosing` | `TerminalsComplete` | the session-end pass skips a completion slot whose release is in progress: its ops are reclaimed undispatched, so its `on_close` never fires |
 | `MC_Buggy_QuiesceLiveTick` | `NothingDeliveredInFree` | the accept quiesce dispatches every completion kind it reaps (and fires timers), not only `KL_COMP_ACCEPT` |
 | `MC_Buggy_NoClosingMarkFirst` | `NoSuspensionOutlivesCancel` | a slot is marked closing only as its own cleanup runs: an `on_close` suspends a later slot |
-| `MC_Buggy_CancelSinglePass` | `NoSuspensionOutlivesCancel` | `kl_async_cancel_all` walks the list once, as it was at the start: a suspension an `on_cancel` starts is never cancelled |
+| `MC_Buggy_CancelSinglePass` | `NoSuspensionOutlivesCancel` | `kl_async_cancel_all` walks the list once, as it was at the start: a suspension an `on_cancel` starts (`susp` or `resusp`) is never cancelled |
+| `MC_Buggy_FreeingAfterCancel` | `TeardownSuspendAdmitted` | `freeing` is set only after the cancel pass: an `on_cancel` suspending another connection is refused |
 | `MC_Buggy_PoolBeforeCtx` | `NoBufferUnderPostedOp` | the pool is freed before the event context reclaims the posted ops |
 | `MC_Buggy_NoSealFirst` | `SiblingWriteRefused` | `h2_streams_release_all` seals each stream only as its own notification runs |
 | `MC_Buggy_WakeFirst` | `StopWakeupOpenInCallbacks` | the stop wakeup is closed before the terminal callbacks |
@@ -98,13 +144,14 @@ The witnesses show:
 - a done_fn run by `kl_thread_pool_free` after the run returned resumes its suspension
   (`ResumeAfterReturn`);
 - an `on_cancel` suspends another connection (`SuspendInOnCancel`), completes or cancels another
-  suspension (`TermInOnCancel`), or posts a send on a completion loop (`PostInOnCancel`);
+  suspension (`TermInOnCancel`), whose `on_resume` suspends its own connection again
+  (`ResuspendInFree`), or posts a send on a completion loop (`PostInOnCancel`);
 - the quiesce drops a connection's completion undispatched (`DroppedInQuiesce`);
 - an HTTP/2 write from a WebSocket `on_close` is queued and never sent (`H2WriteLostInFree`);
 - a WebSocket whose close frame came is still releasing when the free runs (`ClosingAtFree`);
 - a second stop ends an established drain before its deadline (`SecondStopForces`).
 
-The whole set, 33 configs, runs in about 38 s on `core`. That is mostly JVM startup; the largest
+The whole set, 35 configs, runs in about 38 s on `core`. That is mostly JVM startup; the largest
 config is `MC_C`, at 205,828 distinct states.
 
 ## Bounds, fairness, abstraction
@@ -122,8 +169,12 @@ config is `MC_C`, at 205,828 distinct states.
   completion loop's HTTP/1.1 slot (on readiness no teardown step reads them); a send posted from
   `on_cancel` sets `outQ` on any slot. The WebSocket and HTTP/2 slots keep their output queued and
   input open, so their ops stay posted, which is the case that stresses `NoBufferUnderPostedOp`.
-- **Async op**: one suspension per HTTP/1.1 connection, abstracted to pending / terminal count / work
-  outstanding. Its identity guard (token, generation) is `async_op`'s model; here a terminal is just
+- **Async op**: one suspension at a time per HTTP/1.1 connection, abstracted to pending / terminal
+  count / work outstanding. The count is the latest suspension's: every suspension started inside the free
+  (`susp` on a resumed slot, or `resusp`) starts it at 0, so `TerminalAtMostOnce` and
+  `TerminalsComplete` judge each suspension on its own. That arm also keeps the I/O the resume
+  posted on a completion loop, which the code skips when `on_resume` suspends again: one send more
+  than the code, an over-approximation. Its identity guard (token, generation) is `async_op`'s model; here a terminal is just
   refused once the suspension is no longer pending.
 - **The stop's decision is one step.** `kl_http_server_stop` does a compare-and-swap
   (`kl_http_server_stop_claim`) and, when that fails, a separate load of `stop_requested`.
