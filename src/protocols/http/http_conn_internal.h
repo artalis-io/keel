@@ -237,7 +237,8 @@ struct KlHttpConn {
     int served_request;
     /* Frames on the stack that drive this connection (the route handler, a body reader's on_data,
      * kl_async_complete's on_resume). An op ended inside one is left to that frame to drive or close,
-     * so the connection is never driven or released twice. */
+     * so the connection is never driven or released twice. It is also the authority for advancing
+     * and suspending the connection's request (kl_http_conn_in_driving_frame). */
     int dispatch_depth;
 
     KlFileIO *file_io;
@@ -343,6 +344,18 @@ void kl_http_conn_stray_input(KlHttpConn *c, size_t n);
  * interest, completion posts no receive, and the idle and body deadlines bound the wait on both. */
 static inline int kl_http_conn_body_read_stopped(const KlHttpConn *c) {
     return c->stream.read_paused || kl_http_conn_body_done(c);
+}
+
+/* A frame that drives this connection is on the stack: its route handler, a body reader's callback,
+ * an op's on_resume (kl_async_complete), or a thread one of those handed its execution context to
+ * (kl_http_server_exec_transfer_in/out). The one authority both for advancing the connection's
+ * request (the request writers, request_handling_conn) and for suspending it (kl_async_suspend):
+ * what such a frame leaves in the connection's state is read when it returns. Outside every one (a
+ * timer, a watcher, a done_fn, on_deadline, on_cancel, another connection's frame) no frame would
+ * take the connection back. dispatch_depth is per connection, so a frame of another connection does
+ * not count. */
+static inline int kl_http_conn_in_driving_frame(const KlHttpConn *c) {
+    return c->dispatch_depth > 0;
 }
 
 /* A suspended connection resumed (kl_async_complete) into READING_BODY: refresh its idle clock and

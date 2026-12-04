@@ -98,11 +98,13 @@ typedef struct KlAsyncToken {
  * (no early end, exactly one terminal callback, a resume that runs and is answered) relies on this.
  *
  * **Three authorities.** Advancing a request (kl_http_request_send_response,
- * kl_http_request_await_body) requires a frame that drives that request's connection: its handler, a
- * body reader's callback, or an op's on_resume, or a thread such a frame has handed its execution
- * context to (kl_http_server_exec_transfer_in/out). Elsewhere (a timer, a watcher, a done_fn,
- * on_deadline, on_cancel, another connection's frame) the call returns -1 and changes nothing; to act
- * from there, suspend in a frame and end the op with its token. A callback that runs nested inside a
+ * kl_http_request_await_body) and suspending it (kl_async_suspend) require a frame that drives that
+ * request's connection: its handler, a body reader's callback, or an op's on_resume, or a thread such
+ * a frame has handed its execution context to (kl_http_server_exec_transfer_in/out). Elsewhere (a
+ * timer, a watcher, a done_fn, on_deadline, on_cancel, another connection's frame) the call returns
+ * -1 and changes nothing; to act from there, suspend in a frame and end the op with its token. The
+ * one exception is a suspension started by kl_http_server_free's terminal callbacks, which the same
+ * free cancels (kl_async_suspend; http_server.h). A callback that runs nested inside a
  * frame of the connection (an on_cancel run by a kl_async_cancel that frame made) is inside it.
  * Ending an op (kl_async_complete, kl_async_cancel) needs only its current token and the loop's
  * execution context, never a frame; so do kl_http_request_pause_body / kl_http_request_resume_body.
@@ -149,12 +151,20 @@ struct KlAsyncOp {
  *
  * Refused (-1, nothing changed, *token untouched) when an argument is NULL, the connection does not
  * belong to @p s, @p op is still pending (on this or any other connection or server), or the
- * connection is not handling a request: it must be in the frame of the handler or, on a streaming
- * route only, of a body reader's on_data or a resume awaiting the body (already suspended, between
- * requests, released or being closed are all refused). On a plain (non-streaming) route the body
- * reader's on_data and on_complete and the post-body middleware must not suspend: the request is
- * answered after them, so the suspension is refused. A KlHttpConn pointer kept past its request names
- * a slot that may already serve another client.
+ * connection is not handling a request: it must be in the frame of the handler, of an op's on_resume
+ * (kl_async_complete), or, on a streaming route only, of a body reader's on_data (already suspended,
+ * between requests, released or being closed are all refused). The frame is required, not only the
+ * state, and it must be a frame driving THIS connection, the same authority the request writers need
+ * ("Three authorities" above); a frame of another connection does not count. Refused, even while the connection waits for the rest of its body: a call from a timer, a
+ * watcher, or a thread-pool done_fn other than through on_resume; and a call from the handler,
+ * on_data or on_resume of another connection. A thread the frame's thread has handed its execution
+ * context to (see kl_async_cancel) is inside that frame. The one exception is kl_http_server_free:
+ * its terminal callbacks (on_cancel, and what they run) may suspend a connection that is handling a
+ * request without a frame of it, and the same free cancels that suspension (http_server.h). Every
+ * other refusal still applies there.
+ * On a plain (non-streaming) route the body reader's on_data and on_complete and the post-body
+ * middleware must not suspend: the request is answered after them, so the suspension is refused. A
+ * KlHttpConn pointer kept past its request names a slot that may already serve another client.
  *
  * @param s     Server instance.
  * @param conn  Connection to suspend.

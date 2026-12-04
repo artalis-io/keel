@@ -34,6 +34,11 @@ typedef struct KlHttpRequest KlHttpRequest;
  * and kl_http_response_send return -1, and nothing set on it reaches the
  * client. The outcome is that stream's only: the connection's other streams
  * go on.
+ *
+ * Suspension (kl_async_suspend): only a streaming route's on_data may suspend the connection.
+ * on_error and destroy must not: on_error runs because the connection is ending, and it is closed
+ * right after, so a suspension started there is cancelled at once (on_cancel). On a plain route
+ * on_data and on_complete must not either (see kl_async_suspend).
  */
 typedef struct KlHttpBodyReader KlHttpBodyReader;
 

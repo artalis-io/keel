@@ -833,7 +833,10 @@ static int run_hup_case(int mode, int obs, int rep, char *why, size_t whylen) {
     fs_peeks = 0; fs_peek_ret = -1; fs_status = KL_IO_WOULD_BLOCK;
     KlAsyncOp op = { .on_resume = t_resume, .on_cancel = t_cancel };
     KlAsyncToken tok;
-    if (kl_async_suspend(&s, c, &op, &tok) != 0) return -1;
+    c->dispatch_depth++;                            /* suspended from its handler's frame */
+    const int src = kl_async_suspend(&s, c, &op, &tok);
+    c->dispatch_depth--;
+    if (src != 0) return -1;
     const int hup_before = c->hup_state;
 
     if (rep == R_WRITE) {   /* output waits: the readiness loop's pre-wait pass arms the write watch */

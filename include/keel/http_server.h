@@ -396,6 +396,11 @@ typedef struct KlHttpServer {
     uint64_t exec_owner_tag;       /**< kl_plat_thread_tag() of the thread holding the context */
     int      exec_bound;           /**< 1 while kl_http_server_run is in progress (atomic) */
     int      exec_depth;           /**< hand-offs in effect (0 = the run's own thread holds it) */
+    /* Appended in 4.0. INTERNAL: set by kl_http_server_free before it cancels the suspended ops and
+     * left set for the rest of the free. While it is set, kl_async_suspend does not require a frame
+     * driving the connection (the free's terminal callbacks run outside every frame); every other
+     * refusal still applies, and the free's cancel pass cancels whatever is suspended then. */
+    int      freeing;              /**< 1 = kl_http_server_free is in progress (loop thread only) */
 } KlHttpServer;
 
 /**
@@ -636,10 +641,13 @@ int  kl_http_server_draining(const KlHttpServer *s);
  *
  * The on_cancel callbacks run first, before any connection is marked closing:
  * - kl_async_suspend on another connection that is handling a request is accepted, and the same
- *   cancel pass then cancels it (its on_cancel runs as well).
+ *   cancel pass then cancels it (its on_cancel runs as well). The free is the one place a suspension
+ *   needs no frame driving its connection (see kl_async_suspend in async.h).
  * - kl_async_complete and kl_async_cancel on another suspension that is still pending are
  *   accepted (its on_resume or on_cancel runs); a resumed connection's response is not guaranteed
- *   to reach its client, since the connection is closed by this free.
+ *   to reach its client, since the connection is closed by this free. An on_resume run this way is
+ *   in its own connection's frame, so it may suspend that connection again; the same cancel pass
+ *   then cancels that suspension (its on_cancel runs once).
  * - Writing to another connection is best effort: on a completion loop the send is posted and then
  *   reclaimed, undelivered, by the accept quiesce or the context free.
  *

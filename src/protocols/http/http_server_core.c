@@ -482,6 +482,10 @@ void kl_http_server_free(KlHttpServer *s) {
      * while connections drain below must see accept_alive == 0 and no-op, never touching the
      * about-to-be-destroyed listener/pool. Ordered first, before the pool is freed. */
     s->accept_alive = 0;
+    /* The free is in progress from here on: its terminal callbacks run outside every frame, and
+     * kl_async_suspend admits them while this is set (the cancel pass below cancels what they
+     * suspend). Set before the first one runs, and never cleared: nothing runs the loop again. */
+    s->freeing = 1;
 
 #ifndef KEEL_FREESTANDING
     /* Cancel all active async ops (idempotent terminal: fires on_cancel once, removes
@@ -1184,8 +1188,9 @@ void kl_http_conn_request_write(KlHttpConn *c) {
  * posted ops (comp_closing) keeps the state it had and the pointer too; a write then is harmless,
  * since the last completion releases the slot whatever its state.
  *
- * And only inside a frame that drives this connection (dispatch_depth > 0: the handler, a body
- * reader's callback, an op's on_resume, or a thread one of them handed its execution context to).
+ * And only inside a frame that drives this connection (kl_http_conn_in_driving_frame: the handler, a
+ * body reader's callback, an op's on_resume, or a thread one of them handed its execution context
+ * to); kl_async_suspend reads the same authority.
  * The writers only select the state that frame acts on when it returns; outside every such frame
  * (a timer, a watcher, a done_fn, on_deadline, on_cancel, another connection's frame) no frame acts
  * on it: it would be ignored, or taken up by the connection's next event instead (an answer going out
@@ -1193,7 +1198,7 @@ void kl_http_conn_request_write(KlHttpConn *c) {
 static KlHttpConn *request_handling_conn(const KlHttpRequest *req) {
     KlHttpConn *c = req ? kl_http_request_conn(req) : NULL;
     if (!c) return NULL;
-    if (c->dispatch_depth == 0) return NULL;
+    if (!kl_http_conn_in_driving_frame(c)) return NULL;
     switch (c->state) {
     case KL_HTTP_CONN_PROCESSING:
     case KL_HTTP_CONN_READING_BODY:

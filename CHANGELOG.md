@@ -288,6 +288,19 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   kqueue only (macOS, the BSDs); epoll, poll, Windows select() and the completion backends were not
   affected. Present in 3.6.1.
 
+- **`kl_async_suspend` is refused (-1, nothing changed) outside a frame that drives the connection**,
+  the same authority the request writers need (`async.h`, "Three authorities"). It checked only the
+  connection state, and a streaming connection waiting for its body is in that state between reads
+  too. Accepted: the connection's handler, a body reader's `on_data` on a streaming route, an op's
+  `on_resume`, and a thread one of them hands its execution context to
+  (`kl_http_server_exec_transfer_in` / `_out`). Refused: a timer, a watcher, a thread pool's
+  `done_fn`, `on_deadline`, `on_cancel`, and a frame of another connection; to suspend from there,
+  suspend in a frame of the connection instead. `kl_async_complete` / `kl_async_cancel` and
+  `kl_http_request_pause_body` / `_resume_body` stay callable outside a frame. The one exception is
+  `kl_http_server_free`, as `http_server.h` documents: an `on_cancel` it runs may still suspend another
+  connection that is handling a request, and the same cancel pass cancels that suspension (and
+  anything its own `on_cancel` suspends) exactly once. `KlHttpServer` gains an internal `freeing`
+  field for this, appended: the struct's layout grows (ABI).
 - **`kl_http_request_await_body` is also refused (-1, nothing changed) outside a frame that drives
   the request's connection**, as `kl_http_request_send_response` is: one rule now covers both request
   writers. Outside such a frame (a timer, a watcher, a thread pool's `done_fn`, `on_deadline`,

@@ -389,6 +389,16 @@ int kl_async_suspend(KlHttpServer *s, KlHttpConn *conn, KlAsyncOp *op, KlAsyncTo
     if (conn->state != KL_HTTP_CONN_PROCESSING &&
         !(conn->state == KL_HTTP_CONN_READING_BODY && conn->route && conn->route->streaming_handler))
         return -1;
+    /* And only from inside a frame that drives this connection: the same authority as the request
+     * writers (kl_http_conn_in_driving_frame, read by request_handling_conn too). The state alone
+     * does not show one: a streaming route waiting for its body is READING_BODY between reads too,
+     * when timers, watchers, done_fns and other connections' frames run, and outside every driving
+     * frame nothing that drives the connection sees the suspension or the resume, on a readiness loop
+     * as on a completion loop. The one exception is kl_http_server_free (s->freeing): its terminal
+     * callbacks run outside every frame, the loop runs no further tick, and its cancel pass cancels a
+     * suspension still pending. The writers have no such exception: a suspension started there is
+     * only ever cancelled. */
+    if (!kl_http_conn_in_driving_frame(conn) && !s->freeing) return -1;
     if (conn->comp_closing || conn->async_op) return -1;
     if (op->_gen != 0) return -1;                    /* still pending: on this or another conn */
 
@@ -640,6 +650,16 @@ void kl_async_cancel_detached(KlHttpServer *s, KlHttpConn *conn) {
     (void)async_cancel_conn(s, conn);
 }
 
+/* The free's cancel pass. It takes the head of the list each time, until the list is empty, never a
+ * pointer kept across a callback: a suspension an on_cancel starts (allowed during the free, see
+ * kl_async_suspend) is linked at the head and cancelled next, whichever slot it is on, so none
+ * escapes. A slot the pass has cancelled stays SUSPENDED with no op, which kl_async_suspend refuses
+ * and kl_async_complete cannot reach, and no loop tick runs during the free to change that: each
+ * iteration retires one slot for good, so the pass ends after at most the pool's capacity of them,
+ * however its callbacks re-suspend. Both rely on the request writers (kl_http_request_await_body,
+ * kl_http_request_send_response) refusing a SUSPENDED or CLOSED connection: without that, an
+ * on_cancel could move its cancelled slot back to READING_BODY and suspend it again, and this loop
+ * would not end. */
 void kl_async_cancel_all(KlHttpServer *s) {
     while (s->async_ops) {
         KlAsyncOp *op = s->async_ops;
