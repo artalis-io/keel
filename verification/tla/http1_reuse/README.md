@@ -94,8 +94,11 @@ a frame that drives the connection, or the free).
 
 At `8d5075f3` main held only for a caller that used its own request inside its frames, and 28
 `MC_Defect_*` configs failed. Run with main's constants above (each config's own caller behaviour and
-bounds kept), 25 of them hold; they are removed and their properties are checked by `MC_Main_*`, which
-admit every caller those defects needed. The "Closed by" column is read from the code and the
+bounds kept), 25 of them hold. Each is kept as a passing config under main's constants, renamed
+`MC_Main_<name>` (`MC_Main_From_early`, `MC_Main_BodyStaysBody_CT`, ...), with its own bounds and
+caller flags: they are the only configs that check main with a second request body and two
+suspensions (`MaxBody2 = 1`, `MaxSus = 2`). `MC_Main_RP`, `_RT`, `_CP`, `_CT` check the same
+properties for every caller at the smaller bounds. The "Closed by" column is read from the code and the
 constants; the ablations that are checked one at a time are listed after the table.
 
 | Former defect config(s) | Property | Closed by |
