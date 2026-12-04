@@ -1,0 +1,597 @@
+----------------------------- MODULE Http1Reuse -----------------------------
+\* Request identity on one kept-alive HTTP/1.1 server connection: from a request's head to its
+\* terminal, and the single transition that makes the connection eligible for the next request.
+\*
+\* Models:
+\*   src/protocols/http/http_connection.c: conn_dispatch_request_body conn_invoke_streaming_handler conn_process conn_run_post_middleware_and_handle conn_ingest_body kl_http_conn_resume_body kl_http_conn_parse_headers kl_http_conn_on_readable kl_http_conn_on_writable conn_send_complete conn_keepalive_reset conn_end_keepalive conn_note_overrun conn_body_framing_complete kl_http_conn_begin_drain kl_http_conn_reject_final kl_http_conn_redrive_tls kl_http_conn_tls_body_pending conn_stream_given_up conn_stream_handed_over kl_http_conn_stray_input request_body_complete request_body_received request_overrun body_kept dispatch_depth
+\*   src/protocols/http/http_conn_internal.h: kl_http_conn_body_done kl_http_conn_body_read_stopped kl_http_conn_in_driving_frame request_body_complete request_body_received request_overrun body_kept comp_recv_posted comp_ops comp_tlsq_resp_pending async_op async_gen dispatch_depth reject_discard comp_gen
+\*   src/protocols/http/completion_http_server.c: comp_on_read comp_on_write comp_tls_on_write comp_after_state comp_after_send_complete comp_drive_reading comp_try_reading comp_drive_body comp_start_body_read comp_tls_drive_once comp_tls_send_stream kl_comp_post_recv kl_http_comp_resume kl_http_comp_post_read kl_http_comp_quiesce_accepts comp_drain_receive
+\*   src/protocols/http/async.c: kl_async_suspend kl_async_complete async_lookup async_retire async_cancel_close kl_async_cancel_all kl_async_sweep_deadlines
+\*   src/protocols/http/http_server_core.c: request_handling_conn kl_http_request_await_body kl_http_request_send_response kl_http_request_pause_body kl_http_request_resume_body kl_http_server_sweep_conn_timeouts kl_http_server_free kl_http_server_conn_release kl_http_server_run_completion_loop
+\*   src/protocols/http/http_server.c: server_run kl_http_conn_redrive_tls kl_http_conn_on_readable kl_http_conn_on_writable
+\*   src/protocols/http/http_response.c: kl_http_response_reset kl_http_response_begin_stream kl_http_response_end_stream kl_http_response_stream_open stream_ended
+\*   src/protocols/http/http1_chunked.c: kl_http1_chunked_decode_used KL_HTTP1_CHUNK_DONE
+\*   src/protocols/http/http1_parser_llhttp.c: on_headers_complete on_message_complete llhttp_parse
+\*   include/keel/http_request.h: kl_http_request_conn _server_ctx keep_alive
+\* End of models.
+\*
+\* The input stream is fixed at the start: for each message a head unit, then its body units. The
+\* units are used strictly in order, so a position says where each one is: `cur` are used (by a parser,
+\* or discarded), then `raw` + `kept` sit unparsed in read_buf (`kept` is the code's body_kept; `raw` is
+\* what the code no longer accounts for), then `eng` sit in the TLS engine, the rest is on the wire.
+\* The request in progress is (gen, cm): gen counts the reuse transitions, cm is the message whose
+\* head the server parsed; rem is what its framing still needs. Nothing in the model assumes that
+\* the two agree: whether the head really came from a head unit is checked (BodyStaysBody).
+\*
+\* Three notions are kept apart:
+\*   logical termination  - the request's one terminal (ans): SendDone, or the connection's end;
+\*   reuse eligibility    - Reuse (conn_keepalive_reset), the only step that raises gen;
+\*   physical retirement  - rq (posted receives), sg (a posted send), op / work (a suspension and the
+\*                          tokens still held for it), each carrying the gen it was made for.
+\*
+\* Action map (every action is one callback of the loop thread, so it is atomic):
+\*   ReadEvent = a readable event (kl_http_conn_on_readable; READ is armed only in READING and an
+\*     unpaused READING_BODY, http_server.c transition); RecvDone = comp_on_read; SendDoneC =
+\*     comp_on_write; SendProgress = kl_http_conn_on_writable (readiness); Redrive = the read of
+\*     input the TLS engine already holds (kl_http_conn_redrive_tls, comp_tls_drive_once,
+\*     kl_http_conn_tls_body_pending), run before the frame returns, so nothing interleaves;
+\*   HeadIn = conn_dispatch_request_body; BodyIn = conn_ingest_body; Finish = conn_send_complete;
+\*   Reuse = conn_keepalive_reset; EndConn = kl_http_conn_begin_drain;
+\*   Resume = kl_async_complete with the token of one suspension; CancelOp = a deadline, a hang-up or
+\*     kl_async_cancel; ExtSend / ExtAwait / ExtSuspend / ExtResume / ExtStream = a timer, watcher or
+\*     worker callback of request g calling kl_http_request_send_response, _await_body,
+\*     kl_async_suspend, kl_http_request_resume_body, or a stream writer, outside any dispatch frame;
+\*   BodyTimeout = the sweep's reject (kl_http_server_sweep_conn_timeouts); BodyError = a framing or
+\*     reader error (kl_http_conn_reject_final, or the on_error chain's own answer or suspension);
+\*   Die = peer end, idle timeout, write failure; StopRun = kl_http_server_run returned; FreeBegin ..
+\*     FreeEnd = kl_async_cancel_all, in which another op's on_cancel may call Resume, ExtSend, ExtResume.
+\*   Release / Accept = the slot returns to the pool once nothing is posted on it (comp_ops) and the
+\*     next connection is accepted into the same slot (kl_http_conn_acquire).
+\*
+\* Identities. Request: gen (never reused). Connection: cid. Slot: the one KlHttpConn, whose req and
+\* res storage every request of every connection of the slot shares; the storage carries no request
+\* identity. Authority, by the path it is exercised through:
+\*   request pointer   slot storage; checked: _server_ctx set, the state, and a frame that drives it
+\*                     (request_handling_conn, kl_http_conn_in_driving_frame)
+\*   response pointer  slot storage; checked: the stream's own state (open / not yet begun)
+\*   connection ptr    the slot; checked: the state, and a frame that drives it unless the free runs
+\*                     (kl_async_suspend, kl_http_conn_in_driving_frame, s->freeing)
+\*   token             server, slot, async_gen; checked: that suspension is the pending one
+\*   posted receive    the slot's stream; checked: comp_closing, then dispatched by the CURRENT state
+\*   posted send       the slot's stream; checked: comp_closing
+\* `work` is the tokens still held for a suspension, live or not; a stale one is isolated by its check.
+EXTENDS Naturals, Sequences, FiniteSets
+
+CONSTANTS
+  Model,         \* "R" readiness | "C" completion
+  Tls,           \* the connection's transport is TLS
+  MaxBody,       \* the first message's body: 0..MaxBody units
+  MaxBody2,      \* the second message's: 0..MaxBody2 (0 or 1)
+  MaxSus,        \* suspensions in one behaviour
+  \* Caller behaviour the API accepts today. TRUE = the caller may do it.
+  OutOfFrame,    \* ExtSend / ExtSuspend / ExtAwait while its own request is still in progress
+  PastEnd,       \* awaits the body (or stays parked) after the framing ended, or after it answered
+  ResumeInFeed,  \* pauses and resumes the body inside on_data while the dispatch feeds the leftover
+  KeepsPointers, \* a callback acts through its request / response pointer after its request ended
+  SlotReuse,     \* a second connection is accepted into the slot
+  Teardown,      \* the run may return and the server be freed
+  NestedDrive,   \* a resume awaits and un-pauses the body inside its own frame (completion over TLS)
+  Drain,         \* a graceful stop may begin
+  HeadReq,       \* the first request has a bodyless response (HEAD): an open stream is complete
+  ParserGap,     \* the parser may report the end early (an assumption test; the code's parser: FALSE)
+  \* The design. Main (the tree in model-sync.txt): Guard = {"parsed"}, Flags = TRUE, SuspendFrame, WriteFrame, D,
+  \* PostOnce, Backstop and LateAwait TRUE, OffState = "stray", PastInput = "e2d", the rest FALSE.
+  Guard,         \* candidate predicates Reuse requires besides req.keep_alive (see GuardOK)
+  Flags,         \* the per-path conn_end_keepalive calls for unread or over-read input
+  SuspendFrame,            \* kl_async_suspend is accepted only inside a frame of its connection, or in the free
+  WriteFrame,    \* the request writers (send_response, await_body) likewise
+  OffState,      \* plaintext: input landing outside READING / READING_BODY is "parse"d, "park"ed, "end"s it,
+                 \* or is "stray" input (kl_http_conn_stray_input: kept for an unfinished body, else an overrun)
+  PastInput,     \* input after the body's end: "parse"d, or refused
+                 \* ("ingest", "e2", "ingestf", "e2f", "e2d": see Refused)
+  D,             \* no body receive is posted from inside a frame that drives the connection
+  PostOnce,      \* the reuse posts no receive while one is posted
+  Backstop,      \* the sweep releases a timed-out completion connection that has nothing posted
+  HandleGen,     \* a request / response handle carries its request's generation, and is refused after it
+LateAwait,     \* awaiting the body is refused outside a frame once the answer is being sent
+  PlainAwait,    \* awaiting the body takes effect on a plain route too (main: FALSE, the call is refused there)
+  \* Regressions (never in a design; each makes one property fail).
+  EarlyReuse,    \* completion: the answer's end is taken before its send completed
+  TokenBySlot    \* a token is accepted for whatever suspension is pending
+
+Predicates == {"framing", "parsed", "flag", "count", "noover", "kept", "nodisc", "op", "frame", "recv",
+               "recvp", "send", "eng", "live", "livefree", "never"}
+ASSUME Guard \subseteq Predicates
+
+VARIABLES msg, c
+vars == <<msg, c>>
+
+Units == [i \in 1..(3 + msg.b[1] + msg.b[2]) |->
+           IF i = 3 + msg.b[1] + msg.b[2] THEN [m |-> 3, i |-> 0] ELSE IF i <= 1 + msg.b[1] THEN [m |-> 1, i |-> i - 1] ELSE [m |-> 2, i |-> i - msg.b[1] - 2]]
+Len1 == 2 + msg.b[1] + msg.b[2]
+T == Len1 + 1                                        \* the last unit: the second connection's only head
+Top(x) == IF x.cid = 1 THEN Len1 ELSE T              \* the end of this connection's input
+EndOf(m) == IF m = 1 THEN 1 + msg.b[1] ELSE Len1 + (IF m = 3 THEN 1 ELSE 0)
+Min(a, b) == IF a < b THEN a ELSE b
+Avail(x) == Top(x) - x.cur - x.kept - x.raw - x.eng       \* units still on the wire
+Stream(x) == msg.r[x.cm] # "plain"
+Chunked(x) == msg.k[x.cm] = "chunked"
+
+Tag(x, t)      == [x EXCEPT !.e = @ \cup {t}]
+TagIf(x, p, t) == IF p THEN Tag(x, t) ELSE x
+EndKeep(x)     == IF Flags THEN [x EXCEPT !.keep = FALSE] ELSE x
+
+Init ==
+  /\ \E b1 \in 0..MaxBody, b2 \in 0..MaxBody2, r1, r2 \in {"plain", "stream", "astream"}, k1 \in {"cl", "chunked"} :
+       /\ (b1 = 0 => k1 = "cl") /\ (b2 = 0 => r2 # "astream")
+       /\ msg = [b |-> <<b1, b2, 0>>, r |-> <<r1, r2, "plain">>, k |-> <<k1, "cl", "cl">>]
+  /\ c = [st |-> "READING", gen |-> 1, cid |-> 1, closing |-> FALSE, cm |-> 1, rem |-> 0,
+          cur |-> 0, kept |-> 0, raw |-> 0, eng |-> 0,
+          keep |-> FALSE, rbc |-> FALSE, rbr |-> 0, ovr |-> FALSE, disc |-> FALSE, paused |-> FALSE,
+          resp |-> "none", sg |-> 0, sf |-> FALSE,
+          rq |-> IF Model = "C" THEN <<1>> ELSE <<>>,
+          op |-> 0, own |-> <<>>, work |-> {}, fr |-> "none", ph |-> "run",
+          disp |-> <<0, 0, 0, 0>>, ans |-> <<0, 0, 0, 0>>, org |-> "none", g2 |-> 0,
+          want |-> FALSE, died |-> FALSE, hn |-> FALSE, pd |-> FALSE, nt |-> 0, nest |-> 0, drn |-> FALSE, lr |-> "none", e |-> {}]
+
+(* ---------------- the guard of the one transition into the next request ---------------- *)
+GuardOK(x) ==
+  /\ "parsed" \in Guard => x.rbc \/ msg.b[x.cm] = 0   \* the parser itself reached the end of the framing
+                                                    \* (request_body_complete, or no body was declared)
+  /\ "flag"   \in Guard => x.rbc                    \* request_body_complete alone
+  /\ "count"  \in Guard => x.rbc \/ (~Chunked(x) /\ x.rbr >= msg.b[x.cm])  \* conn_body_framing_complete
+  /\ "noover" \in Guard => ~x.ovr                   \* ~request_overrun
+  /\ "kept"   \in Guard => x.kept = 0               \* body_kept == 0
+  /\ "framing" \in Guard => IF Chunked(x) THEN x.rbc
+                               ELSE msg.b[x.cm] <= x.rbr /\ (x.rbc \/ msg.b[x.cm] = 0)
+  /\ "nodisc" \in Guard => ~x.disc
+  /\ "frame"  \in Guard => x.nest = 0              \* dispatch_depth = 0
+  /\ "recvp"  \in Guard => Tls \/ x.rq = <<>>       \* no receive posted, plaintext only
+  /\ "livefree" \in Guard => x.ph # "cancel"        \* the free has not begun
+  /\ "op"     \in Guard => x.op = 0                 \* no suspension pending
+  /\ "recv"   \in Guard => x.rq = <<>>              \* no receive posted
+  /\ "send"   \in Guard => x.sg = 0                 \* no send posted
+  /\ "eng"    \in Guard => x.eng = 0                \* the TLS engine holds nothing
+  /\ "live"   \in Guard => x.ph = "run"             \* the server's loop is running
+
+GuardNever(x) == "never" \in Guard                   \* a design that never reuses (a trivially safe Buggy)
+
+(* ---------------- leaving a request ---------------- *)
+Reuse(x) ==
+  LET pos == x.cur + x.kept + x.raw
+      t1 == TagIf(x,  x.rem > 0,               "unfinished")
+      t2 == TagIf(t1, x.op # 0,                "op_pending")
+      t3 == TagIf(t2, x.rq # <<>>,             "recv_posted")
+      t4 == TagIf(t3, x.sg # 0,                "send_posted")
+      t5 == TagIf(t4, pos > EndOf(x.cm),       "input_lost")
+      t6 == TagIf(t5, x.rem > 0,               x.org)
+      y  == [t6 EXCEPT !.st = "READING", !.gen = @ + 1, !.rem = 0, !.keep = FALSE, !.cur = pos,
+                       !.kept = 0, !.raw = 0, !.rbc = FALSE, !.rbr = 0, !.ovr = FALSE, !.disc = FALSE,
+                       !.paused = FALSE, !.resp = "none", !.org = "none",
+                       !.lr = x.resp, !.pd = FALSE, !.hn = Tls /\ x.eng > 0]
+  IN IF Tls /\ y.eng > 0 THEN [y EXCEPT !.fr = "drive"]
+     ELSE IF Model = "C" /\ (x.rq = <<>> \/ (~Tls /\ ~PostOnce))
+       THEN [y EXCEPT !.rq = Append(@, y.gen), !.fr = "none"]
+     ELSE [y EXCEPT !.fr = "none"]
+
+(* The connection ends. What is posted stays posted until it retires; the slot is released after. *)
+Closed(x) == [x EXCEPT !.st = "CLOSED", !.op = 0, !.keep = FALSE, !.fr = "none",
+                       !.closing = x.rq # <<>> \/ x.sg # 0]
+EndConn(x) ==
+  LET y == [x EXCEPT !.keep = FALSE, !.cur = @ + x.kept + x.raw, !.kept = 0, !.raw = 0, !.fr = "none"]
+  IN IF x.rem > 0 \/ x.ovr \/ x.kept + x.raw > 0
+       THEN [y EXCEPT !.st = "DRAIN",
+                      !.rq = IF Model = "C" /\ @ = <<>> THEN <<x.gen>> ELSE @]
+       ELSE Closed(y)
+
+Finish(x) ==
+  LET y == [x EXCEPT !.ans[x.gen] = @ + 1, !.sg = 0, !.sf = FALSE]
+  IN IF y.keep /\ ~y.drn /\ (y.resp # "open" \/ (HeadReq /\ y.cm = 1)) /\ y.gen < 4 /\ GuardOK(y) /\ ~GuardNever(y) THEN Reuse(y) ELSE EndConn(y)
+
+(* The connection is SENDING and a frame drives it. *)
+Drive(x0) ==
+  LET x == [x0 EXCEPT !.st = "SENDING", !.fr = "none"] IN
+  IF Model = "R" THEN {Finish(x), x}
+  ELSE IF EarlyReuse THEN {[Finish(x) EXCEPT !.sg = x.gen, !.sf = TRUE]}
+  ELSE IF x.resp # "none" /\ x.sg = 0 THEN {Finish(x)}     \* a stream already out (comp_tls_send_stream)
+  ELSE {[x EXCEPT !.sg = IF @ = 0 THEN x.gen ELSE @, !.sf = TRUE,
+                  !.rq = IF x.disc /\ @ = <<>> THEN <<x.gen>> ELSE @]}
+
+StreamSend(x) == IF Model = "C" /\ x.sg = 0 THEN [x EXCEPT !.sg = x.gen, !.sf = FALSE] ELSE x
+Resp(x, r) == IF r = x.resp THEN x ELSE StreamSend([x EXCEPT !.resp = r])
+(* The answers a callback can leave: buffered, or streamed (its stream ended, or not). *)
+Answers(x) == {Resp(x, r) : r \in IF x.resp = "none" THEN {"none", "open", "ended"}
+                                  ELSE IF x.resp = "open" THEN {"open", "ended"} ELSE {"ended"}}
+Answer(x) == UNION {Drive(y) : y \in Answers(x)}
+
+(* kl_async_suspend: refused (the callback answers instead) while one is pending. *)
+Suspend(x, o) ==
+  IF x.op # 0 \/ Len(x.own) >= MaxSus THEN {}
+  ELSE LET n == Len(x.own) + 1 IN
+       {[x EXCEPT !.st = "SUSP", !.op = n, !.own = Append(@, x.gen), !.work = @ \cup {n},
+                  !.fr = "none", !.org = IF x.rem > 0 THEN o ELSE @]}
+
+(* The refusal of input after the end: what it is decided by, and where it is applied.
+ *   "ingest"  request_body_complete, at the entry of the body core only
+ *   "e2"      request_body_complete, there and at every site that reads or posts
+ *   "e2f"     conn_body_framing_complete, there and at every site that reads or posts
+ *   "ingestf" conn_body_framing_complete, at the entry of the body core only
+ *   "e2d"     kl_http_conn_body_done (request_body_complete, or no body declared), there and at every
+ *             site that reads or posts (kl_http_conn_body_read_stopped) *)
+Ended(x) == x.rbc \/ (~Chunked(x) /\ msg.b[x.cm] <= x.rbr)
+BodyDone(x) == x.rbc \/ msg.b[x.cm] = 0               \* kl_http_conn_body_done
+Refused(x) == (PastInput \in {"ingest", "e2"} /\ x.rbc) \/ (PastInput \in {"ingestf", "e2f"} /\ Ended(x))
+              \/ (PastInput = "e2d" /\ BodyDone(x))
+NoRead(x) == (PastInput = "e2" /\ x.rbc) \/ (PastInput = "e2f" /\ Ended(x))      \* per site
+             \/ (PastInput = "e2d" /\ BodyDone(x))
+
+(* Wait in READING_BODY for more input (comp_start_body_read; the readiness READ interest). *)
+Wait(x0) ==
+  LET x == [x0 EXCEPT !.st = "BODY", !.fr = "none"] IN
+  IF NoRead(x) THEN {x}                  \* nothing more is read
+  ELSE IF Tls /\ x.eng > 0 /\ ~x.paused /\ x.rq = <<>> THEN {[x EXCEPT !.fr = "drive"]}
+  ELSE {[x EXCEPT !.paused = TRUE]} \cup
+       {[x EXCEPT !.paused = FALSE, !.rq = IF Model = "C" /\ @ = <<>> THEN <<x.gen>> ELSE @]}
+
+(* The parser takes n units for the current request: what it needs, the rest is over-read. *)
+Take(x, n) ==
+  LET used == Min(n, x.rem)
+      y == [x EXCEPT !.cur = @ + n, !.rem = @ - used, !.rbc = (x.rem > 0 /\ x.rem = used) \/ @]
+      z == IF x.rem > 0 /\ x.rem = used THEN [y EXCEPT !.nt = @ + 1] ELSE y      \* on_complete
+  IN IF n > used THEN EndKeep([z EXCEPT !.ovr = TRUE]) ELSE z
+(* The parser's own verdict, which the model keeps apart from the truth (rem) and from what was
+ * received (rbr). They differ only under ParserGap. *)
+PDone(x) == x.rem = 0 \/ x.pd
+Early(x) == IF ParserGap /\ x.rem > 0 THEN {x, [x EXCEPT !.pd = TRUE, !.rbc = TRUE]} ELSE {x}
+
+Invoke(x, o) == Answer([x EXCEPT !.org = IF x.rem > 0 THEN o ELSE @]) \cup Suspend(x, o)
+
+(* A parked streaming handler is driven by the reader callbacks of a feed (Take already applied). *)
+Fed(x, o) ==
+  IF ~PDone(x)
+    THEN Wait(x) \cup Answer(EndKeep([x EXCEPT !.org = o])) \cup Suspend(x, o)
+    ELSE Answer(x) \cup Suspend(x, o) \cup (IF PastEnd THEN Wait(x) ELSE {})
+
+Plain(x) == IF PDone(x) THEN Invoke(x, "none") ELSE Wait(x)
+
+(* conn_ingest_body on n units at the front of read_buf (already removed from kept / eng / the wire). *)
+BodyIn(x0, n) ==
+  LET x == [TagIf(x0, x0.raw > 0, "body_gap") EXCEPT !.cur = @ + x0.raw, !.raw = 0] IN   \* read_buf starts over
+  IF ~PDone(x)
+    THEN LET y == [Take(x, n) EXCEPT !.rbr = @ + n]
+             z == TagIf(y, x.cur + Min(n, x.rem) > EndOf(x.cm), "next_in_body") IN
+         UNION {IF Stream(x) THEN Fed(w, "fed_suspend") ELSE Plain(w) : w \in Early(z)}
+  ELSE IF Refused(x)                                    \* conn_note_overrun
+    THEN Wait(EndKeep([x EXCEPT !.cur = @ + n, !.ovr = TRUE]))
+  ELSE LET p == Tag(x, "fed_past_end") IN
+  IF msg.b[x.cm] = 0 /\ ~x.rbc                          \* the parser still owes message-complete
+    THEN LET y == EndKeep([p EXCEPT !.cur = @ + n, !.ovr = TRUE, !.rbc = TRUE]) IN
+         IF Stream(x) THEN Wait(y) ELSE Invoke([y EXCEPT !.disp[x.gen] = @ + 1], "none")
+  ELSE IF ~Chunked(x) \/ ~x.rbc                         \* llhttp starts the next message in place
+    THEN {TagIf(Tag([p EXCEPT !.cur = @ + n, !.keep = k], "next_in_body"),    \* and rewrites keep_alive
+                k /\ ~x.keep, "keep_rewritten") : k \in BOOLEAN}
+  ELSE LET y == EndKeep([p EXCEPT !.cur = @ + n, !.ovr = TRUE, !.nt = @ + 1]) IN   \* KL_HTTP1_CHUNK_DONE again
+       IF Stream(x) THEN Wait(y) ELSE Invoke([y EXCEPT !.disp[x.gen] = @ + 1], "none")
+
+(* conn_dispatch_request_body: a head unit, then `left` units read with it. *)
+HeadIn(x0, left) ==
+  LET u  == Units[x0.cur + 1]
+      x1 == TagIf(x0, x0.ph = "stopped", "start_after_run")
+      x2 == TagIf(x1, x0.ph = "cancel", "start_in_free")
+      m  == u.m
+      x  == [x2 EXCEPT !.cm = m, !.rem = msg.b[m], !.cur = @ + 1, !.rbr = left, !.fr = "none",
+                       !.disp[x0.gen] = @ + 1, !.resp = "none", !.pd = FALSE, !.nt = 0]
+  IN IF u.i # 0 THEN {Tag(x0, "body_as_head")}
+     ELSE UNION { LET y == [x EXCEPT !.keep = k /\ ~x.drn, !.want = k /\ ~x.drn] IN
+       CASE msg.b[m] = 0 ->
+              LET z == Take(y, left) IN
+              IF msg.r[m] = "plain" THEN Invoke(z, "none")
+              ELSE Invoke(z, "none") \cup (IF PastEnd THEN Wait(z) ELSE {})
+         [] msg.b[m] > 0 /\ msg.r[m] = "plain" -> Plain(Take(y, left))
+         [] msg.b[m] > 0 /\ msg.r[m] = "stream" ->
+              LET z == Take(y, left) IN
+              IF z.rem > 0 THEN Invoke(z, "early") \cup Wait(z)
+              ELSE Invoke(z, "none") \cup (IF PastEnd THEN Wait(z) ELSE {})
+         [] OTHER ->   \* the handler runs before the leftover is fed
+              Answer(EndKeep([y EXCEPT !.raw = left, !.org = "async_answer"]))
+              \cup {EndKeep([z EXCEPT !.kept = left]) : z \in Suspend(y, "async_suspend")}
+              \cup (IF left = 0 THEN Wait(y)
+                    ELSE UNION {Fed(Take(w, left), "leftover_suspend") :
+                                w \in {[y EXCEPT !.st = "BODY"]} \cup
+                                      (IF ResumeInFeed /\ ~D /\ Model = "C" /\ ~Tls
+                                         THEN {[y EXCEPT !.st = "BODY", !.rq = Append(@, y.gen)]}
+                                         ELSE {})})
+       : k \in BOOLEAN }
+
+\* The head parser is given n units while the connection is not waiting for a head: comp_on_read's
+\* last branch, comp_drive_reading. The request parser continues wherever it stands, and when it
+\* reports the message complete the request is dispatched again: kl_http_conn_dispatch_request with
+\* nothing left over, so a declared body is awaited again though the parser has had all of it.
+OffPhase(x, n) ==
+  IF x.rem = 0 THEN {Tag([x EXCEPT !.cur = @ + n], "head_before_terminal")}
+  ELSE LET used == Min(n, x.rem)
+           y == [x EXCEPT !.cur = @ + n, !.rem = @ - used, !.rbr = @ + n] IN
+       IF y.rem > 0 THEN {[y EXCEPT !.rq = Append(@, x.gen)]}
+       ELSE LET z == [y EXCEPT !.disp[x.gen] = @ + 1] IN
+            CASE msg.r[x.cm] = "plain"  -> Wait(z)
+              [] msg.r[x.cm] = "stream" -> Answer(z) \cup Suspend(z, "none") \cup Wait(z)
+              [] OTHER -> Answer(EndKeep(z)) \cup Suspend(EndKeep(z), "none") \cup Wait(z)
+
+(* ---------------- actions ---------------- *)
+Frozen == c.e \cap {"body_as_head", "next_in_body", "head_before_terminal"} # {}
+Running == c.ph = "run" /\ c.nest = 0 /\ c.fr = "none" /\ ~Frozen
+Callable == c.ph # "done" /\ c.nest = 0 /\ c.fr = "none" /\ ~Frozen
+Step(S) == c' \in S /\ UNCHANGED msg
+
+ReadEvent ==
+  /\ Running /\ Model = "R"
+  /\ \/ /\ c.st = "READING"
+        /\ \E j \in 1..Avail(c) :
+             IF Tls THEN \E n \in 1..(c.eng + j) : Step(HeadIn([c EXCEPT !.eng = @ + j - n], n - 1))
+             ELSE Step(HeadIn(c, j - 1))
+     \/ /\ c.st = "BODY" /\ ~c.paused /\ ~NoRead(c)
+        /\ \E j \in 1..Avail(c) :
+             IF Tls THEN \E n \in 1..(c.eng + j) : Step(BodyIn([c EXCEPT !.eng = @ + j - n], n))
+             ELSE Step(BodyIn(c, j))
+
+(* comp_on_read: the oldest posted receive completes with j units. *)
+RecvDone ==
+  /\ Running /\ Model = "C" /\ c.rq # <<>>
+  /\ \E j \in 1..Avail(c) :
+       LET g == Head(c.rq)
+           x == TagIf([c EXCEPT !.rq = Tail(@)], Len(c.rq) > 1 /\ g # c.gen, "recv_foreign")
+           h == [x EXCEPT !.eng = @ + j]
+       IN CASE c.st = "CLOSED" -> Step({x})
+            [] c.st = "DRAIN" \/ (c.st = "SENDING" /\ c.disc) ->
+                 Step({[x EXCEPT !.cur = @ + x.kept + x.raw + j + x.eng, !.kept = 0, !.raw = 0, !.eng = 0]})
+            [] c.st \in {"READING", "BODY"} /\ Tls ->
+                 IF c.st = "BODY" /\ x.paused THEN Step({h})
+                 ELSE Step({[h EXCEPT !.fr = "drive"]})
+            [] c.st = "READING" /\ ~Tls -> Step(HeadIn(x, j - 1))
+            [] c.st = "BODY" /\ ~Tls -> Step(BodyIn(x, j))
+            [] OTHER -> IF Tls THEN Step({h})
+                        ELSE IF OffState = "park" THEN Step({[x EXCEPT !.raw = @ + j]})
+                        ELSE IF OffState = "end" THEN Step({EndConn([x EXCEPT !.raw = @ + j, !.op = 0])})
+                        \* kl_http_conn_stray_input: keep-alive ends; a suspended request whose body is
+                        \* not over keeps the bytes for the resume that awaits it (body_kept), anything
+                        \* else is an overrun and read_buf starts over (the bytes are off the connection)
+                        ELSE IF OffState = "stray" THEN
+                          LET y == [x EXCEPT !.keep = FALSE, !.rbr = @ + j] IN   \* request_body_received += n
+                          IF c.st = "SUSP" /\ ~BodyDone(x) THEN Step({[y EXCEPT !.kept = @ + j]})
+                          ELSE Step({[y EXCEPT !.ovr = TRUE, !.cur = @ + x.raw + x.kept + j, !.raw = 0, !.kept = 0]})
+                        ELSE Step(OffPhase(x, j))
+
+(* Input the TLS engine holds is read before the frame returns. Stops when the state moves on. *)
+Redrive ==
+  /\ c.fr = "drive" /\ ~Frozen
+  /\ IF c.eng = 0 \/ c.st \notin {"READING", "BODY"} \/ (c.st = "BODY" /\ NoRead(c))
+       THEN Step({[c EXCEPT !.fr = "none",
+                  !.rq = IF Model = "C" /\ @ = <<>> /\ c.eng = 0 /\ (c.st = "READING" \/ (c.st = "BODY" /\ ~NoRead(c))) THEN <<c.gen>> ELSE @]})
+       ELSE \E n \in 1..c.eng :
+              LET x == [c EXCEPT !.eng = @ - n] IN
+              IF c.st = "READING" THEN Step(HeadIn(x, n - 1)) ELSE Step(BodyIn(x, n))
+
+SendProgress == Running /\ Model = "R" /\ c.st = "SENDING" /\ Step({Finish(c)})
+
+(* comp_on_write: the posted send is out. Its response ends only if it carried the response's end. *)
+SendDoneC ==
+  /\ Running /\ Model = "C" /\ c.sg # 0
+  /\ LET x == TagIf(c, c.sg # c.gen, "send_foreign") IN
+     IF c.sf /\ c.st \notin {"DRAIN", "CLOSED"} THEN Step({Finish(x)})
+     ELSE Step({[x EXCEPT !.sg = 0, !.sf = FALSE]})
+
+(* kl_async_complete with the token of suspension t: accepted only for the pending one. *)
+Resume(t) ==
+  /\ Callable /\ t \in c.work
+  /\ \E again \in BOOLEAN :    \* another holder of the same token may present it again later
+     LET x0 == IF again /\ c.op = t THEN c ELSE [c EXCEPT !.work = @ \ {t}] IN
+     IF c.op # t /\ ~(TokenBySlot /\ c.op # 0) THEN Step({x0})
+     ELSE LET x == [TagIf(x0, c.own[t] # c.gen, "token_foreign") EXCEPT !.op = 0] IN
+          Step(Answer(x) \cup Suspend(x, "resumed_suspend")
+               \cup (IF NestedDrive /\ ~D /\ Tls /\ Model = "C" /\ Stream(x) /\ x.rem > 0 /\ x.kept = 0
+                          /\ x.eng > 0 /\ x.rq = <<>>
+                       THEN {[x EXCEPT !.st = "BODY", !.fr = "drive", !.paused = FALSE, !.nest = x.gen]}
+                     ELSE {})
+               \cup (IF x.kept > 0
+                       THEN LET k == x.kept IN BodyIn([x EXCEPT !.kept = 0, !.rbr = @ - k], k)
+                     ELSE IF (Stream(x) /\ x.rem > 0) \/ (PastEnd /\ (Stream(x) \/ PlainAwait)) THEN Wait(x)
+                     ELSE {}))
+
+(* The frame of kl_async_complete goes on after a drive nested in its on_resume, on the state it finds. *)
+FrameEnd ==
+  /\ c.nest # 0 /\ c.fr = "none" /\ ~Frozen
+  /\ LET x == [TagIf(c, c.nest # c.gen, "frame_foreign") EXCEPT !.nest = 0] IN
+     CASE c.st = "BODY"    -> Step(Wait(x))
+       [] c.st = "SENDING" -> Step(Drive(Tag(x, "driven_twice")))
+       [] c.st = "CLOSED"  -> Step({Tag(x, "released_twice")})
+       [] OTHER            -> Step({x})
+
+CancelOp ==
+  /\ Callable /\ c.op # 0
+  /\ Step({IF c.st = "SUSP" THEN [Closed(c) EXCEPT !.died = TRUE]
+           ELSE [c EXCEPT !.op = 0]})
+
+(* Request g's callback outside any frame. Its own request (g = gen, in progress), or a kept pointer. *)
+InProgress == c.st \in {"BODY", "SENDING", "SUSP"} /\ c.disp[c.gen] > 0
+Own(g) == g = c.gen /\ InProgress
+May(g) == \/ Own(g) \/ (KeepsPointers /\ ~HandleGen /\ g < c.gen /\ InProgress)
+Ext(g, x) == IF g = c.gen THEN x
+             ELSE Tag(x, IF c.cid = 2 /\ g < c.g2 THEN "callback_foreign_slot" ELSE "callback_foreign")
+Acq(g, x) == TagIf(Ext(g, x), g = c.gen /\ c.ph # "cancel", "acquired_outside")
+Wrt(g, x) == TagIf(Ext(g, x), g = c.gen, "written_outside")
+Frameless == OutOfFrame /\ ~WriteFrame
+
+ExtSend(g) ==
+  /\ Callable /\ May(g) /\ Frameless /\ c.st = "BODY"
+  /\ Step({Wrt(g, [c EXCEPT !.st = "SENDING", !.org = IF c.rem > 0 THEN "ext_send" ELSE @])})
+ExtAwait(g) ==
+  /\ Callable /\ May(g) /\ Frameless /\ ~LateAwait /\ PastEnd /\ (Stream(c) \/ PlainAwait) /\ c.st = "SENDING"
+  /\ Step({Wrt(g, [c EXCEPT !.st = "BODY"])})
+ExtSuspend(g) ==
+  /\ Callable /\ May(g) /\ OutOfFrame /\ (SuspendFrame => c.ph = "cancel") /\ c.st = "BODY" /\ Stream(c)
+  /\ Step({Acq(g, y) : y \in Suspend(c, "ext_suspend")})
+ExtResume(g) ==
+  /\ Callable /\ May(g) /\ c.st = "BODY" /\ c.paused
+  /\ LET x == [c EXCEPT !.paused = FALSE] IN
+     Step({Ext(g, IF NoRead(c) THEN x ELSE IF Tls /\ c.eng > 0 /\ Model = "C" /\ c.rq = <<>> THEN [x EXCEPT !.fr = "drive"]
+                  ELSE IF Model = "C" /\ c.rq = <<>> THEN [x EXCEPT !.rq = <<c.gen>>] ELSE x)})
+ExtStream(g) ==
+  /\ Callable /\ May(g) /\ c.st \in {"SUSP", "BODY"} /\ c.resp # "ended"
+  /\ Step({Ext(g, Resp(c, r)) : r \in IF c.resp = "none" THEN {"open", "ended"} ELSE {"ended"}})
+
+BodyTimeout ==
+  /\ Running /\ c.st = "BODY"
+  /\ LET x == [c EXCEPT !.keep = FALSE, !.died = TRUE] IN
+     IF c.resp = "none" THEN Step({EndConn(x)})
+     ELSE Step(Drive([x EXCEPT !.disc = TRUE]))
+BodyError ==
+  /\ Running /\ c.st = "BODY" /\ c.rem > 0 /\ Avail(c) > 0 /\ (Model = "R" \/ c.rq # <<>>)
+  /\ LET x == [c EXCEPT !.keep = FALSE, !.died = TRUE, !.rq = IF @ = <<>> THEN @ ELSE Tail(@)] IN
+     Step({EndConn(x)} \cup Drive(x) \cup (IF Stream(c) THEN Suspend(x, "error") ELSE {}))
+Die ==
+  /\ Running /\ c.st # "CLOSED"
+  \* Completion: a peer's end and the sweep's cancel both arrive as the completion of something posted.
+  /\ (Model = "C" /\ c.st = "SENDING") => (c.rq # <<>> \/ c.sg # 0 \/ Backstop)
+  /\ Step({[Closed(c) EXCEPT !.died = TRUE]})
+
+Release ==
+  /\ SlotReuse /\ Running /\ c.st = "CLOSED" /\ c.rq = <<>> /\ c.sg = 0 /\ c.cid = 1
+  /\ Step({[c EXCEPT !.st = "READING", !.cid = 2, !.gen = @ + 1, !.g2 = c.gen + 1, !.closing = FALSE, !.cm = 3, !.rem = 0,
+                     !.cur = Len1, !.kept = 0, !.raw = 0, !.eng = 0, !.keep = FALSE, !.rbc = FALSE, !.rbr = 0,
+                     !.ovr = FALSE, !.disc = FALSE, !.paused = FALSE, !.resp = "none", !.org = "none",
+                     !.rq = IF Model = "C" THEN <<c.gen + 1>> ELSE <<>>]})
+DrainBegin == Drain /\ Running /\ ~c.drn /\ Step({[c EXCEPT !.drn = TRUE]})
+StopRun   == Teardown /\ Running /\ Step({[c EXCEPT !.ph = "stopped"]})
+FreeBegin == c.ph = "stopped" /\ Callable /\ Step({[c EXCEPT !.ph = "cancel"]})
+FreeEnd   == c.ph = "cancel" /\ Callable
+             /\ Step({[c EXCEPT !.ph = "done", !.op = 0, !.rq = <<>>, !.sg = 0]})
+
+Gens == 1..4
+Next ==
+  \/ ReadEvent \/ RecvDone \/ Redrive \/ SendProgress \/ SendDoneC
+  \/ \E t \in 1..MaxSus : Resume(t)
+  \/ CancelOp \/ FrameEnd \/ DrainBegin
+  \/ \E g \in Gens : ExtSend(g) \/ ExtAwait(g) \/ ExtSuspend(g) \/ ExtResume(g) \/ ExtStream(g)
+  \/ BodyTimeout \/ BodyError \/ Die \/ Release \/ StopRun \/ FreeBegin \/ FreeEnd
+Spec == Init /\ [][Next]_vars
+
+(* The sweep bounds READING_BODY (body deadline) and SENDING (idle timeout); both end the wait. A
+ * suspension has no bound of KEEL's own (its op's deadline is optional): no liveness for it. *)
+LeaveBody == BodyTimeout
+Fair == WF_vars(LeaveBody) /\ WF_vars(Die /\ c.st \in {"SENDING", "DRAIN"}) /\ WF_vars(Redrive) /\ WF_vars(FrameEnd)
+FairSpec == Spec /\ Fair
+(* Reuse progress: the loop delivers what is ready (a level-triggered readable or writable event, a
+ * posted operation's completion) and returns from its frames. The peer and the sweeps get none, and
+ * their ends of the connection (died) excuse it. *)
+FairReuse == /\ WF_vars(Redrive) /\ WF_vars(FrameEnd) /\ WF_vars(SendProgress) /\ WF_vars(SendDoneC)
+             /\ WF_vars(ReadEvent /\ c.st = "READING") /\ WF_vars(RecvDone /\ c.st = "READING")
+ReuseSpec == Spec /\ FairReuse
+
+(* ---------------- properties ---------------- *)
+TypeOK == /\ c.st \in {"READING", "BODY", "SENDING", "SUSP", "DRAIN", "CLOSED"}
+          /\ c.cur + c.kept + c.raw + c.eng <= Top(c) /\ c.gen \in Gens /\ c.rem <= MaxBody + 1
+(* Input and framing. *)
+BodyStaysBody      == "body_as_head" \notin c.e            \* a head is parsed only from a head unit
+NextStaysNext      == "next_in_body" \notin c.e            \* a request's body core takes only its body
+BodyWhole          == "body_gap" \notin c.e              \* a body core is given its body without a gap
+KeepOnce           == "keep_rewritten" \notin c.e        \* an ended keep-alive never comes back
+NothingFedPastEnd  == "fed_past_end" \notin c.e          \* the parser is given nothing after its message's end
+PlainNotParked     == ~(c.st = "BODY" /\ c.cm # 0 /\ msg.r[c.cm] = "plain" /\ PDone(c))
+                                       \* a plain route never waits for a body it has had
+NotifyOnce         == c.nt <= 1                          \* the reader's on_complete fires once
+NoInputLost        == "input_lost" \notin c.e              \* reuse never skips units of the next request
+(* Reuse only from a valid terminal state. *)
+ReuseFramed        == "unfinished" \notin c.e
+NoEarlyHead        == "head_before_terminal" \notin c.e    \* no head is parsed under an unfinished request
+(* Authority: what is made for one request acts on no other. *)
+TokenOwn           == "token_foreign" \notin c.e
+FrameOwn           == "frame_foreign" \notin c.e          \* a frame goes on only with its own request
+DriveOnce          == "driven_twice" \notin c.e           \* a response is handed to the transport once
+ReleaseOnce        == "released_twice" \notin c.e         \* a frame does not end a connection again
+RecvOwn            == Len(c.rq) <= 1                      \* one buffer, one receive: never two requests' at once
+SendOwn            == "send_foreign" \notin c.e
+CallbackOwn        == "callback_foreign" \notin c.e
+SlotOwn            == "callback_foreign_slot" \notin c.e
+PendingOwns        == c.op # 0 => c.st = "SUSP"
+(* Acquisition, a separate concern: new authority over the current request is taken only inside the
+ * frame that handles it. Says nothing about when authority expires. *)
+AcquireInFrame     == "acquired_outside" \notin c.e      \* a suspension (kl_http_server_free excepted)
+WriteInFrame       == "written_outside" \notin c.e       \* a request writer
+(* Exactly once. *)
+OneDispatch        == \A g \in Gens : c.disp[g] <= 1
+OneTerminal        == \A g \in Gens : c.ans[g] <= 1
+(* Teardown. *)
+NoStartInFree      == "start_in_free" \notin c.e
+NoStartAfterRun    == "start_after_run" \notin c.e
+
+(* ReuseFramed, split by the path that left the request unfinished (c.org). *)
+From_early            == "early" \notin c.e
+From_leftover_suspend == "leftover_suspend" \notin c.e
+From_fed_suspend      == "fed_suspend" \notin c.e
+From_resumed_suspend  == "resumed_suspend" \notin c.e
+From_ext_send         == "ext_send" \notin c.e
+From_ext_suspend      == "ext_suspend" \notin c.e
+From_async_answer     == "async_answer" \notin c.e
+From_async_suspend    == "async_suspend" \notin c.e
+From_error            == "error" \notin c.e
+
+(* An eligible request (framing over, nothing over-read, a delimited answer, the client keeps the
+ * connection) that is being sent leads to its successor, and a waiting connection reads what comes. *)
+Excused  == c.died \/ c.drn \/ c.nest # 0 \/ c.ph # "run" \/ Frozen
+Eligible == c.st = "SENDING" /\ c.want /\ c.rem = 0 /\ ~c.ovr /\ c.resp # "open" /\ c.kept + c.raw = 0
+            /\ ~c.disc /\ c.op = 0 /\ c.cid = 1 /\ (Model = "R" \/ (c.sg # 0 /\ c.sf))
+Reused(g) == c.gen > g
+EligibleKept == \A g \in 1..2 : (Eligible /\ c.keep /\ c.gen = g) ~> (Reused(g) \/ Excused)
+EligibleWant == \A g \in 1..2 : (Eligible /\ c.gen = g) ~> (Reused(g) \/ Excused)
+NextRead == (c.st = "READING" /\ c.gen = 2 /\ c.cid = 1 /\ Avail(c) + c.eng > 0) ~> (c.disp[2] > 0 \/ Excused)
+
+BodyEnds == (c.st = "BODY" /\ c.ph = "run") ~> (c.st # "BODY" \/ c.ph # "run" \/ Frozen)
+SendEnds == (c.st = "SENDING" /\ c.ph = "run") ~> (c.st # "SENDING" \/ c.ph # "run" \/ Frozen)
+
+(* Reachability witnesses: each is EXPECTED to be violated (the state exists). *)
+W_Reuse         == c.gen < 2
+W_ReuseBody     == ~(c.gen = 2 /\ msg.b[1] = 2)
+W_ReuseChunked  == ~(c.gen = 2 /\ msg.k[1] = "chunked")
+W_ReuseAsync    == ~(c.gen = 2 /\ msg.r[1] = "astream" /\ msg.b[1] = 2)
+W_ReuseAfterSusp == ~(c.gen = 2 /\ Len(c.own) = 2 /\ c.own[2] = 1)
+W_ReuseStreamed == ~(c.gen = 2 /\ c.disp[2] = 0 /\ c.e = {} /\ msg.r[1] = "stream" /\ msg.b[1] = 2)
+W_SecondDone    == c.ans[2] = 0
+W_HeldNext      == ~(c.gen = 2 /\ c.fr = "drive" /\ c.eng > 0)
+W_Kept          == ~(c.kept = 2)
+W_KeptResumed   == ~(c.st = "SENDING" /\ c.org = "async_suspend" /\ c.kept = 0 /\ c.rem = 0)
+W_Overrun       == ~(c.ovr /\ c.st = "DRAIN")
+W_Discard       == ~(c.st = "SENDING" /\ c.disc)
+W_LateToken     == ~(c.gen = 2 /\ c.work # {} /\ c.op = 0)
+W_SuspInSecond  == ~(c.st = "SUSP" /\ c.gen = 2)
+W_RecvOffPhase  == ~(c.st \in {"SUSP", "SENDING"} /\ c.rq # <<>> /\ ~c.disc)
+W_DoneStream    == ~(c.st = "SUSP" /\ c.resp = "ended" /\ c.sg = 0)
+W_FreeSusp      == ~(c.ph = "cancel" /\ c.st = "SUSP" /\ c.op # 0)
+W_FreeHeld      == ~(c.ph = "cancel" /\ c.st = "SUSP" /\ c.eng > 0)
+W_FreeAnswered  == ~(c.ph = "cancel" /\ c.gen = 2)
+(* Reuse, one witness per way a request may legitimately end (nothing violated, the next one read). *)
+Again(m)        == c.e = {} /\ c.gen = 2 /\ c.disp[2] = 1 /\ c.cm = 2 /\ msg.r[1] \in m
+W_AgainNoBody   == ~(Again({"plain"}) /\ msg.b[1] = 0)
+W_AgainLength   == ~(Again({"plain"}) /\ msg.b[1] = 2 /\ msg.k[1] = "cl")
+W_AgainChunked  == ~(Again({"plain"}) /\ msg.b[1] = 2 /\ msg.k[1] = "chunked")
+W_AgainAsync    == ~(Again({"plain", "stream"}) /\ msg.b[1] = 2 /\ c.own = <<1>> /\ c.op = 0)
+W_AgainStream   == ~(Again({"stream"}) /\ msg.b[1] = 2)
+W_AgainHeld     == ~(Again({"plain"}) /\ c.hn)
+W_AgainStreamed == ~(Again({"plain"}) /\ c.lr = "ended")
+W_AgainAstream  == ~(Again({"astream"}) /\ msg.b[1] = 2)
+(* Reuse with something outstanding: isolated in the first two (nothing is violated), and the state
+ * the authority properties judge in the third. *)
+W_OutWorkSafe   == ~(c.e = {} /\ c.gen = 2 /\ c.disp[2] = 1 /\ c.work # {} /\ c.st = "SENDING")
+W_OutRecvSafe   == ~("recv_posted" \in c.e /\ c.e \subseteq {"recv_posted", "acquired_outside", "written_outside"} /\ c.gen = 2 /\ c.disp[2] = 1)
+W_OutOp         == "op_pending" \notin c.e
+W_OutSend       == "send_posted" \notin c.e
+W_ReuseHead     == ~(c.gen = 2 /\ c.lr = "open")
+W_DrainAnswered == ~(c.drn /\ c.ans[1] = 1 /\ c.keep = FALSE)
+ReleaseTwiceLegit == ~("released_twice" \in c.e /\ c.want /\ c.resp # "open")
+W_Nested        == c.nest = 0
+W_NestedReuse   == ~(c.nest # 0 /\ c.gen > c.nest)
+W_AnswerPending == ~(c.st = "BODY" /\ c.rem = 0 /\ c.nt = 1 /\ c.ans[c.gen] = 0)
+W_AnswerLate    == ~(c.st = "BODY" /\ c.rem = 0 /\ c.nt = 1 /\ c.ovr)
+W_SlotReused    == ~(c.cid = 2 /\ c.disp[c.gen] = 1)
+W_SlotWaits     == ~(c.st = "CLOSED" /\ c.closing)
+W_PausedBody    == ~(c.st = "BODY" /\ c.paused)
+=============================================================================
