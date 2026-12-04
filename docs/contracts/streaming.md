@@ -285,7 +285,13 @@ consumer is eventually timed out (backpressure/slowloris defense).
 - **timeout**: idle/read deadline → teardown.
 
 The connection driver guarantees a single terminal path: the body reader gets `on_complete` XOR
-`on_error` (never both), then `destroy`. On teardown while paused, the conn releases through the
+`on_error` (never both), then `destroy`. A body the server refuses as it reads it (a chunked framing
+or parse error, `on_data` -1, a failed 100 Continue or head copy) gets one `on_error`, and body
+processing ends there: for that request `kl_http_request_await_body` does nothing, so the body is not
+read again. Request execution has not ended: the request may still be answered from that `on_error`
+with `kl_http_request_send_response` where a handler is driving the request (a parked streaming
+handler), or after a suspension made from it (`kl_async_suspend`, `kl_async_complete`). Where the 100
+Continue could not be written, the connection itself is lost. On teardown while paused, the conn releases through the
 normal completion/close path (no dangling op, no double release; verified under ASan by
 `test_read_flow_control.shutdown_while_paused`).
 

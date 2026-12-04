@@ -5,6 +5,23 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ## [Unreleased]
 
+### Fixed
+
+- **A request body the server refuses while reading it ends its reader with exactly one `on_error`.**
+  The body ends in an error when its chunked framing or its parse fails, when the reader's `on_data`
+  returns -1, or when a 100 Continue cannot be written or the copy of the request head cannot be
+  allocated. Body processing ends there: from then on, for that request,
+  `kl_http_request_await_body` does nothing. Previously a resume that awaited the body (after a
+  suspension made from that `on_error`, or one `on_data` made before the error) read it again, and
+  the reader got a second `on_error`, or `on_data` and `on_complete` after its `on_error`, against the
+  reader's "`on_complete` XOR `on_error`, then `destroy`" contract. The request itself can still be
+  answered as before: from `on_data` before it returned -1, from `on_error` with
+  `kl_http_request_send_response` where a handler is driving the request, or asynchronously after
+  `kl_async_suspend` from `on_error`. When the copy of the head fails on a
+  `kl_http_server_route_streaming_async` route (before any handler runs), an answer made after a
+  suspension from `on_error` is now kept instead of a 500 written under it. No public API or ABI
+  change.
+
 ## [3.6.1]
 
 Patch release. No public API or ABI change: a drop-in replacement for 3.6.0.

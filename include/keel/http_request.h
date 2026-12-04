@@ -146,6 +146,10 @@ void kl_http_request_resume_body(const KlHttpRequest *req);
  * It takes effect only from a frame that drives the request: its handler, a body reader's callback, an
  * op's on_resume, or a thread that frame handed its execution context to. Anywhere else (a timer, a
  * watcher, a thread-pool done_fn, a request whose connection has moved on) the call does nothing.
+ * Nor does it once the request's body ended in an error the server found reading it (a chunked framing
+ * or parse error, an on_data that returned -1, a 100 Continue or a copy of the request head that
+ * failed): body processing has ended and that body is not read again (http_body_reader.h). The
+ * request can still be answered.
  */
 void kl_http_request_await_body(const KlHttpRequest *req);
 

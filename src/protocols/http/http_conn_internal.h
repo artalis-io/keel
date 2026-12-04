@@ -118,6 +118,13 @@ struct KlHttpConn {
      * byte figures are an optimization for Content-Length, where remaining is knowable, so the drain
      * does not sit out its deadline waiting for bytes the client already finished sending. */
     int      request_body_complete;
+    /* The request's body ended in an error the server found while reading it (a chunked framing or
+     * parse error, an on_data that returned -1, a 100 Continue or the copy of the head that failed):
+     * the reader had its one on_error. Nothing may read that body again, so kl_http_request_await_body
+     * does nothing for the rest of the request. The request itself may still be answered, at once or
+     * after a suspension. Set by conn_body_error, cleared with the rest of the request's body state
+     * (a slot's next connection starts clean). */
+    int      body_error;
     /* Bytes past the end of this request arrived with it (a pipelined request), in read_buf, which
      * the next request's read would start over. Pipelining is not supported: the connection is not
      * reused (the response says Connection: close where its head is still to be sent), and it ends

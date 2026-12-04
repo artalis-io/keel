@@ -1072,6 +1072,9 @@ void kl_http_request_await_body(const KlHttpRequest *req) {
     /* Only a streaming route's handler reads its body after it runs; a plain route's body was read
      * before its handler, so there is nothing to await and the request is answered as it stands. */
     if (!c->route || !c->route->streaming_handler) return;
+    /* A body that ended in an error the server found reading it is never read again: its reader had
+     * its one on_error (body_error). Answering it (kl_http_request_send_response) stays allowed. */
+    if (c->body_error) return;
     c->state = KL_HTTP_CONN_READING_BODY;
 }
 

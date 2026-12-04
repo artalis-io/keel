@@ -20,6 +20,15 @@ typedef struct KlHttpRequest KlHttpRequest;
  * multiple socket reads.  Handlers should access body data exclusively
  * through the body reader, not through KlHttpRequest header fields.
  *
+ * A body the server refuses as it reads it (a chunked framing or parse error, an on_data that
+ * returns -1, a 100 Continue or a copy of the request head that failed) gets its one on_error, and
+ * body processing ends there: from then on, for that request, kl_http_request_await_body does nothing,
+ * so no second on_error (nor an on_data or on_complete) can follow. The request itself has not ended:
+ * a response an on_data selected before it returned -1, one the on_error chain selects with
+ * kl_http_request_send_response where a handler is driving the request (a parked streaming handler),
+ * or one sent after a suspension made from on_error (kl_async_suspend, then kl_async_complete)
+ * stands. Where the 100 Continue could not be written, the connection itself is lost.
+ *
  * Append-only vtable (see docs/contracts/compatibility.md): implementers
  * zero-initialize and recompile per major version. All four ops (on_data,
  * on_complete, on_error, destroy) are required; core calls each. New ops are
