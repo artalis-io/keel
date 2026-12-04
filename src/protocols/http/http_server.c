@@ -488,6 +488,10 @@ static int server_run(KlHttpServer *s) {
      * acquired again by an accept in the same batch. An event whose connection's generation moved
      * belongs to a connection that no longer exists, so it is dropped instead of acting on the slot. */
     unsigned event_gen[KL_EVENTS_PER_TICK];
+    /* Whether each connection event's body read was paused when the batch was captured. An earlier
+     * event in the batch (a watcher, a timer, another connection's callback) may pause the body
+     * after its READ was captured; that READ is then stale and is dropped (see the dispatch). */
+    unsigned char event_paused[KL_EVENTS_PER_TICK];
 
     /* A completion loop (IOCP) is driven by the completion tick, not the readiness
      * wait/dispatch below. Detected once from the backend's advertised event model
@@ -592,8 +596,10 @@ static int server_run(KlHttpServer *s) {
 
         for (int i = 0; i < n; i++) {
             uintptr_t u = (uintptr_t)events[i].udata;
-            event_gen[i] = (u && !(u & 1))   /* a connection's stream: not the listener, not a watcher */
-                               ? kl_http_conn_from_stream((KlStream *)events[i].udata)->comp_gen : 0;
+            const KlHttpConn *ec = (u && !(u & 1))   /* a connection's stream: not the listener, not a watcher */
+                                       ? kl_http_conn_from_stream((KlStream *)events[i].udata) : NULL;
+            event_gen[i] = ec ? ec->comp_gen : 0;
+            event_paused[i] = ec ? (unsigned char)(ec->stream.read_paused != 0) : 0;
         }
 
         /* Dispatch async file I/O completions */
@@ -707,6 +713,15 @@ rearm_listen:
             /* Client connection event, unless an earlier event in this batch released its
              * connection (the slot may since hold a new one). */
             if (c->comp_gen != event_gen[i]) continue;
+            /* A body an earlier event in this batch paused: its READ was captured while the body was
+             * read, and taking it now would read into a paused body. The pause dropped READ interest
+             * and the resume re-arms it; the unread bytes are still on the socket and are reported
+             * again: edge-triggered epoll re-checks readiness on EPOLL_CTL_MOD, kqueue re-evaluates
+             * the filter on EV_ADD|EV_ENABLE, and poll and select are level-triggered. A report
+             * captured while already paused (a hang-up or error some loops deliver without interest)
+             * is handled as before. */
+            if (c->state == KL_HTTP_CONN_READING_BODY && c->stream.read_paused && !event_paused[i])
+                continue;
             KlHttpConnState new_state = c->state;
 
             /* PROXY protocol header: read before TLS/HTTP */
