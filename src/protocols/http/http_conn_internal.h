@@ -363,8 +363,10 @@ static inline int kl_http_conn_in_driving_frame(const KlHttpConn *c) {
 /* The request body was cut short (the client's end of input or reset, a failed read, the body
  * deadline) and the connection is ALREADY committed to its terminal outcome, out of READING_BODY
  * (CLOSED; or the 408 and the drain, or the close). Tell the body reader with its one on_error: a
- * notification only. The body is marked cut (body_cut) before the call, so nothing delivers a second
- * one and no further receive is posted for it (kl_http_comp_post_read); keep-alive is ended; unless
+ * notification only. A body that has ended (kl_http_conn_body_done: its reader had on_complete) is
+ * not cut: the call does nothing. The body is marked cut (body_cut) before the call, so nothing
+ * delivers a second one; no further receive is posted for it (the on_error is a frame of the
+ * connection, and after it the state is not READING_BODY); keep-alive is ended; unless
  * the outcome is SENDING (an answer whose head was out before the cut), the response is unbound from
  * the wire. Nothing called from the on_error chain changes the committed state: kl_async_suspend,
  * kl_http_request_await_body and kl_http_request_send_response are refused, kl_http_request_resume_body

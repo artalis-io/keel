@@ -1661,7 +1661,7 @@ void kl_http_comp_post_read(struct KlHttpConn *c) {
      * behind them and the body core would take them twice, and a TLS drive would read over them.
      * kl_http_comp_resume feeds them, then posts the receive (or drives TLS) itself. */
     if (c->state != KL_HTTP_CONN_READING_BODY || c->comp_recv_posted || c->comp_in_body_drive ||
-        c->body_kept || c->body_cut)   /* a cut body (a resume from its on_error) reads no more */
+        c->body_kept)
         return;
     /* Not inside a frame that drives the connection (its handler, a body callback, an op's
      * on_resume): that frame posts the receive, or drives TLS, once it returns. A drive from here

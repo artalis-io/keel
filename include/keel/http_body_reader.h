@@ -45,6 +45,9 @@ typedef struct KlHttpRequest KlHttpRequest;
  * body still arriving with on_error. A reader still reading when the server itself ends the
  * connection (kl_http_server_free, for one) is only destroyed.
  *
+ * A body that has ended (on_complete ran, or the request has none) is never cut: a request parked
+ * for its answer whose client then leaves is closed, and its reader gets only its destroy.
+ *
  * Append-only vtable (see docs/contracts/compatibility.md): implementers
  * zero-initialize and recompile per major version. All four ops (on_data,
  * on_complete, on_error, destroy) are required; core calls each. New ops are

@@ -2092,6 +2092,10 @@ void kl_http_conn_stray_input(KlHttpConn *c, size_t n) {
 
 void kl_http_conn_body_cut(KlHttpConn *c) {
     if (c->body_cut) return;
+    /* A body that has ended (on_complete ran, or the request has none) is not cut: a request parked
+     * for its answer whose client leaves closes, and its reader, which had on_complete, is told
+     * nothing more (the same rule as the readiness dispatch's parked close). */
+    if (kl_http_conn_body_done(c)) return;
     c->body_cut = 1;                     /* before the call: nothing can deliver a second one */
 #ifdef KEEL_DEBUG
     assert(c->state != KL_HTTP_CONN_READING_BODY && "on_error before the cut body's outcome is committed");

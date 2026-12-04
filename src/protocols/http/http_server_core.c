@@ -1190,15 +1190,18 @@ void kl_http_conn_request_write(KlHttpConn *c) {
  *
  * And only inside a frame that drives this connection (kl_http_conn_in_driving_frame: the handler, a
  * body reader's callback, an op's on_resume, or a thread one of them handed its execution context
- * to); kl_async_suspend reads the same authority.
- * The writers only select the state that frame acts on when it returns; outside every such frame
- * (a timer, a watcher, a done_fn, on_deadline, on_cancel, another connection's frame) no frame acts
- * on it: it would be ignored, or taken up by the connection's next event instead (an answer going out
- * would stall). This one check covers both writers. */
+ * to; kl_async_suspend reads the same authority), and not once the request's body was cut
+ * (body_cut). The writers only select the state that frame acts on when it returns; outside every
+ * such frame (a timer, a watcher, a done_fn, on_deadline, on_cancel, another connection's frame) no
+ * frame acts on it: it would be ignored, or taken up by the connection's next event instead (an
+ * answer going out would stall). A cut body's connection is committed to its end: the reader's
+ * on_error is a frame of it but is only told so (kl_http_conn_body_cut), and the state alone would
+ * still accept the SENDING of an answer whose head was out before the cut. This one check covers
+ * both writers. */
 static KlHttpConn *request_handling_conn(const KlHttpRequest *req) {
     KlHttpConn *c = req ? kl_http_request_conn(req) : NULL;
     if (!c) return NULL;
-    if (!kl_http_conn_in_driving_frame(c)) return NULL;
+    if (!kl_http_conn_in_driving_frame(c) || c->body_cut) return NULL;
     switch (c->state) {
     case KL_HTTP_CONN_PROCESSING:
     case KL_HTTP_CONN_READING_BODY:
@@ -1225,10 +1228,7 @@ static KlHttpConn *request_handling_conn(const KlHttpRequest *req) {
  * dispatch inspects; the actual reads are driven by the existing READING_BODY machinery. */
 int kl_http_request_await_body(const KlHttpRequest *req) {
     KlHttpConn *c = request_handling_conn(req);
-    /* Refused before any write: no request being handled, or a cut body (its connection is
-     * committed to its end; request_handling_conn alone still accepts the SENDING of an answer
-     * whose head was out before the cut). */
-    if (!c || c->body_cut) return -1;
+    if (!c) return -1;                               /* refused before any write */
     /* Only a streaming route reads its body after its handler runs (the dispatch's own discriminator);
      * a plain route's body was read before its handler, and a request with no route had its body, if
      * any, discarded before it was answered: nothing to await, and the request is answered as it
@@ -1251,7 +1251,7 @@ int kl_http_request_await_body(const KlHttpRequest *req) {
  * request_handling_conn), it does nothing and returns -1. */
 int kl_http_request_send_response(const KlHttpRequest *req) {
     KlHttpConn *c = request_handling_conn(req);
-    if (!c || c->body_cut) return -1;                /* refused before any write (see await_body) */
+    if (!c) return -1;                               /* refused before any write */
     c->state = KL_HTTP_CONN_SENDING;
     return 0;
 }
