@@ -415,7 +415,12 @@ producer's to complete.
 ## Termination (both sides): exactly one terminal outcome
 
 - **orderly finish**: response fully sent / body fully read → `on_complete`.
-- **protocol/application abort**: `on_data` → -1, or the handler errors.
+- **protocol/application abort**: `on_data` → -1, or the handler errors. A body refused as it is
+  read gets one `on_error`: body processing ends there (`kl_http_request_await_body` is refused for
+  the rest of the request), the request does not. On a streaming route still in its body phase that
+  `on_error` may select a structured answer (`kl_http_request_send_response`) or suspend and answer
+  from `on_resume`; otherwise the default 413 (or 500) follows. A raw `kl_http_response_send`
+  from there is loop-dependent: select the answer with `kl_http_request_send_response`.
 - **cancellation**: the consumer is no longer interested (aborts the body / closes the stream).
 - **peer close**: recv 0 / reset (or, over TLS, a close_notify or a record the engine cannot read)
   → the connection is committed to closing, then `on_error` (a notification: from it a suspend, an

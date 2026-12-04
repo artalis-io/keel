@@ -27,7 +27,13 @@
  *                   resumes the body: the connection stays committed (one on_error, no re-read of
  *                   the end of input, the slot released);
  *   - fin_send/stream_in_on_error: on_error sends, or begins streaming, a response of its own on
- *                   the request: refused (-1) on every loop, and nothing reaches the client.
+ *                   the request: refused (-1) on every loop, and nothing reaches the client;
+ *   - framing_error_suspend_then_await_in_on_error: a chunked framing error's on_error suspends to
+ *                   prepare its answer (accepted: body processing ended, the request did not), and
+ *                   its on_resume asks for the body again (refused) and answers: exactly one
+ *                   on_error, one on_resume, and the asynchronous answer reaches the client;
+ *   - refused_body_mark_is_per_request: a refused body on the server's only slot, then a second
+ *                   connection in that slot awaits its body and reads it whole.
  * Every on_error also reads the request (method, path, a header) and the reader's copy of the body
  * bytes it was fed: the connection is committed to closing, but none of that storage is reclaimed
  * before on_error returns (an ASan build checks it).
@@ -42,6 +48,7 @@
 #include "server_stats_probe.h"   /* kl_http_server_stats of a running server, from this thread */
 #include "platform_thread.h"
 #include "event_caps.h"
+#include "atomic_flags.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -72,15 +79,27 @@ static CountReader g_r;
 
 /* How the reader behaves, per scenario. */
 enum { R_PLAIN, R_RESUME_ON_ERROR, R_PAUSE_ON_DATA, R_SUSPEND_ON_ERROR, R_SEND_ON_ERROR,
-       R_STREAM_ON_ERROR, R_AWAIT_ON_ERROR };
+       R_STREAM_ON_ERROR, R_AWAIT_ON_ERROR, R_SUSPEND_AWAIT_ON_ERROR };
 static KlAsyncOp g_op;
 static KlAsyncToken g_tok;
 static int g_suspend_rc, g_send_rc, g_on_cancel, g_on_resume;
 static int g_send_resp_rc, g_await_rc;   /* kl_http_request_send_response / _await_body from on_error */
+static int g_resumed;                  /* atomic: on_resume ran (read by the client thread) */
 static void op_cancel(KlAsyncOp *op, void *ud) { (void)op; (void)ud; g_on_cancel++; }
-static void op_resume(KlAsyncOp *op, void *ud) { (void)op; (void)ud; g_on_resume++; }
 static int g_mode;
 static const KlHttpRequest *g_req;     /* the request the reader belongs to */
+static void op_resume(KlAsyncOp *op, void *ud) {
+    (void)op; (void)ud;
+    g_on_resume++;
+    T_STORE(g_resumed, 1);
+    if (g_mode == R_SUSPEND_AWAIT_ON_ERROR) {   /* ask for the body again: it must not be read */
+        g_await_rc = kl_http_request_await_body(g_req);
+        kl_http_request_resume_body(g_req);
+        /* The asynchronous answer to the refused body: kl_async_complete sends it. */
+        kl_http_response_json(kl_http_conn_response(op->conn), 422, "{\"e\":1}", 7);
+    }
+}
+static void op_complete_timer(void *ud) { (void)ud; (void)kl_async_complete(&g_srv, g_tok); }
 
 static int cr_on_data(KlHttpBodyReader *self, const char *data, size_t len) {
     (void)self; (void)data; (void)len;
@@ -112,11 +131,13 @@ static void cr_on_error(KlHttpBodyReader *self) {
                      memcmp(g_req->method, "POST", 4) == 0 && g_req->path_len > 1 &&
                      g_r.copy_len >= 16 && memcmp(g_r.copy, "0123456789abcdef", 16) == 0;
     KlHttpResponse *res = kl_http_conn_response(kl_http_request_conn(g_req));
-    if (g_mode == R_SUSPEND_ON_ERROR) {
+    if (g_mode == R_SUSPEND_ON_ERROR || g_mode == R_SUSPEND_AWAIT_ON_ERROR) {
         memset(&g_op, 0, sizeof g_op);
         g_op.on_cancel = op_cancel;
         g_op.on_resume = op_resume;
         g_suspend_rc = kl_async_suspend(&g_srv, kl_http_request_conn(g_req), &g_op, &g_tok);
+        if (g_suspend_rc == 0 && g_mode == R_SUSPEND_AWAIT_ON_ERROR)   /* resume it a little later */
+            (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 20, op_complete_timer, NULL);
     } else if (g_mode == R_SEND_ON_ERROR) {
         kl_http_response_json(res, 503, "{}", 2);
         g_send_rc = kl_http_response_send(res);
@@ -168,19 +189,32 @@ static void handle_plain(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
 }
 
 /* Parks on the body without answering: the reader is fed as bytes arrive. */
+static int g_await_first_rc[2];   /* the handler's first kl_http_request_await_body, per request */
+static int g_await_first_seen[2];
+
 static void handle_await(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
     (void)res; (void)ctx;
-    kl_http_request_await_body(req);
+    int rc = kl_http_request_await_body(req);
+    int k = g_r.created - 1;                    /* the reader is created before the handler runs */
+    if (k >= 0 && k < 2 && !g_await_first_seen[k]) {
+        g_await_first_seen[k] = 1;
+        g_await_first_rc[k] = rc;
+    }
 }
+
+static int g_max_conns = 4;
 
 static int server_start(void) {
     free(g_r.copy);
     memset(&g_r, 0, sizeof g_r);
     g_suspend_rc = g_send_rc = g_send_resp_rc = g_await_rc = 99;
     g_on_cancel = g_on_resume = 0;
+    T_STORE(g_resumed, 0);
     g_handled = 0;
     g_req = NULL;
-    KlHttpServerConfig cfg = { .port = 0, .max_connections = 4,
+    memset(g_await_first_rc, 0, sizeof g_await_first_rc);
+    memset(g_await_first_seen, 0, sizeof g_await_first_seen);
+    KlHttpServerConfig cfg = { .port = 0, .max_connections = g_max_conns,
                                .read_timeout_ms = TIMEOUT_MS, .body_timeout_ms = TIMEOUT_MS };
     if (kl_http_server_init(&g_srv, &cfg) < 0) return -1;
     kl_http_server_route(&g_srv, "POST", "/plain", handle_plain, NULL, count_reader);
@@ -305,6 +339,15 @@ static void run_case(int *utest_result, const char *name, const char *head, cons
     wait_created(2000);
     ASSERT_EQ(0, send_all(fd, part, strlen(part)));
     kl_test_sleep_ms(50);   /* the part is read into the body before the end arrives */
+    if (mode == R_SUSPEND_AWAIT_ON_ERROR) {
+        /* The suspension is answered from its on_resume: end the input only after that ran, or a
+         * hang-up seen first would cancel it (suspended_hangup) on a slow host. Bounded: 5 s. */
+        int resumed = 0;
+        for (int waited = 0; waited < 5000 && !(resumed = T_LOAD(g_resumed)); waited += 5)
+            kl_test_sleep_ms(5);
+        if (!resumed) fprintf(stderr, "  [%s] %s: on_resume did not run within 5 s\n", loop_kind(), name);
+        EXPECT_TRUE(resumed);
+    }
     if (how == END_FIN) {
         half_close(fd);
         read_to_close(fd, 3000);
@@ -334,6 +377,12 @@ static void run_case(int *utest_result, const char *name, const char *head, cons
         EXPECT_EQ(-1, g_suspend_rc);   /* refused: the connection is committed to closing */
         EXPECT_EQ(0, g_on_cancel);     /* nothing was suspended, so nothing is cancelled */
         EXPECT_EQ(0, g_on_resume);
+    }
+    if (mode == R_SUSPEND_AWAIT_ON_ERROR) {
+        EXPECT_EQ(0, g_suspend_rc);    /* a refused body's request is still handled */
+        EXPECT_EQ(0, g_on_cancel);
+        EXPECT_EQ(1, g_on_resume);     /* resumed once, and answered from there */
+        EXPECT_EQ(-1, g_await_rc);     /* the body is not read again */
     }
     if (mode == R_SEND_ON_ERROR || mode == R_AWAIT_ON_ERROR)
         EXPECT_EQ(-1, g_send_resp_rc);   /* refused: the cut connection is committed to its end */
@@ -404,6 +453,62 @@ UTEST(body_truncated, fin_send_in_on_error) {
 UTEST(body_truncated, fin_stream_in_on_error) {
     run_case(utest_result, "fin_stream", CL_HEAD("/plain"), "0123456789abcdef",
              END_FIN, R_STREAM_ON_ERROR, 1, NULL);
+}
+
+/* A body the server refuses as it reads it (a chunked framing error here) ends with one on_error.
+ * Body processing ends there, the request does not: the on_error suspends to prepare its answer,
+ * and the op's on_resume asks for the body again (refused: nothing reads the rest into a second
+ * on_error; more bad framing follows the first error, so a re-read would find it) and answers 422,
+ * which reaches the client. */
+UTEST(body_truncated, framing_error_suspend_then_await_in_on_error) {
+    run_case(utest_result, "framing_error_suspend_then_await_in_on_error", CH_HEAD("/await"),
+             "10\r\n0123456789abcdef\r\nzz\r\n10\r\nzzzzzzzzzzzzzzzz\r\nyy\r\n",
+             END_FIN, R_SUSPEND_AWAIT_ON_ERROR, 1, "HTTP/1.1 422");
+}
+
+/* The mark that a body ended in an error belongs to its request. The server has one slot: the first
+ * connection's body is refused (a chunked framing error, the default 413), and the second
+ * connection, in the same slot, must still be able to await its body and read it whole. */
+UTEST(body_truncated, refused_body_mark_is_per_request) {
+    g_mode = R_PLAIN;
+    g_max_conns = 1;
+    int port = server_start();
+    g_max_conns = 4;
+    ASSERT_GT(port, 0);
+    int a = connect_to(port);
+    ASSERT_GE(a, 0);
+    const char *ha = CH_HEAD("/await");
+    ASSERT_EQ(0, send_all(a, ha, strlen(ha)));
+    wait_created(2000);
+    const char *pa = "10\r\n0123456789abcdef\r\nzz\r\n";
+    ASSERT_EQ(0, send_all(a, pa, strlen(pa)));
+    kl_test_sleep_ms(50);
+    half_close(a);
+    read_to_close(a, 3000);
+    kl_test_closesock(a);
+    const int a_answer = strncmp(g_got, "HTTP/1.1 413", 12) == 0;
+    EXPECT_TRUE(wait_idle(5000));
+    int b = connect_to(port);
+    ASSERT_GE(b, 0);
+    const char *hb = "POST /await HTTP/1.1\r\nHost: x\r\nContent-Length: 16\r\n\r\n0123456789abcdef";
+    ASSERT_EQ(0, send_all(b, hb, strlen(hb)));
+    kl_test_sleep_ms(100);               /* the body is read whole before the client leaves */
+    half_close(b);
+    read_to_close(b, 3000);
+    kl_test_closesock(b);
+    int idle = wait_idle(5000);
+    server_stop();
+    printf("  [%s] refused_body_mark_is_per_request: created=%d data=%d complete=%d error=%d "
+           "destroy=%d await=%d/%d\n", loop_kind(), g_r.created, g_r.datas, g_r.completes,
+           g_r.errors, g_r.destroys, g_await_first_rc[0], g_await_first_rc[1]);
+    EXPECT_TRUE(a_answer);               /* the first body was refused: 413 */
+    EXPECT_TRUE(idle);
+    EXPECT_EQ(2, g_r.created);
+    EXPECT_EQ(1, g_await_first_seen[1]);
+    EXPECT_EQ(0, g_await_first_rc[1]);   /* the second request awaits its body */
+    EXPECT_EQ(1, g_r.errors);            /* the first body's only */
+    EXPECT_EQ(1, g_r.completes);         /* the second body, read whole */
+    EXPECT_EQ(2, g_r.destroys);
 }
 
 /* A deadline: 408, the reader destroyed without on_error (current behaviour, every loop). */

@@ -189,9 +189,12 @@ void kl_http_request_resume_body(const KlHttpRequest *req);
  * on_resume or on_cancel is entered): the pending op owns the request's lifecycle. Await the body
  * from on_resume instead (kl_async_complete makes that legal), or before suspending.
  *
- * Also refused once the request's body was cut short (the client's end of input or reset, a failed
- * read; see http_body_reader.h): from the body reader's on_error, or a handler it resumes, the
- * connection is already committed to its end.
+ * Also refused, for the rest of the request, once body processing ended in an error: the body was
+ * cut short (the client's end of input or reset, a failed read; the connection is then committed
+ * to its end), or the server refused it as it read it (a framing or parse error, an on_data that
+ * returned -1; see http_body_reader.h). The body is not read again, which is what keeps a second
+ * on_error from being delivered. A refused body's request is still handled: see
+ * kl_http_request_send_response.
  *
  * A refusal is recoverable and leaves the connection exactly as it was. If the connection was
  * already awaiting the body (a frame earlier selected it), the reads go on and on_data follows as
@@ -223,9 +226,11 @@ int kl_http_request_await_body(const KlHttpRequest *req);
  * its refusal on a route that is not a streaming route, which applies to kl_http_request_await_body
  * only: a request whose connection was released, has moved on to its next request's head, is
  * draining after its final answer, was upgraded, or is closing, while a suspension of its
- * connection is pending, and once the request's body was cut short (from the body reader's
- * on_error: the connection is committed to its end, even where an answer whose head is already out
- * is still being sent). A
+ * connection is pending, and once the request's body was cut short by the transport (from the body
+ * reader's on_error: the connection is already committed to closing, CLOSED, before that
+ * on_error runs). A body the server refused as it read it does not refuse it:
+ * that on_error, on a streaming route still in its body phase, and the on_resume of an op suspended
+ * there may select the request's answer (http_body_reader.h). A
  * response built while an op is pending is sent by its completion: kl_async_complete sends what
  * on_resume leaves, and on_resume may also call this. See kl_http_request_conn for when a request
  * pointer stops being valid.

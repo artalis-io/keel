@@ -505,8 +505,9 @@ int  kl_http_server_route_streaming(KlHttpServer *s, const char *method, const c
  *
  *        Enables the full error-path mid-stream early-exit: caps
  *        that fire during leftover processing now resume the parked
- *        handler via on_error so it can write a structured response,
- *        instead of clobbering with the hardcoded 413.
+ *        handler via on_error so it can write a structured response
+ *        (selected with kl_http_request_send_response), instead of
+ *        clobbering with the hardcoded 413.
  *
  *        Synchronous C handlers that need the body fully buffered
  *        before they run should keep using kl_http_server_route_streaming.

@@ -282,6 +282,7 @@ Excluded, with the reason:
 | an event of a released slot's old connection is dropped (`comp_gen`) | `h2_linger` (`MC_Buggy_NoGenGuard`); review |
 | each event is one atomic loop-thread step; a worker only enqueues | review (`async.h`, execution context) |
 | the request parser stops at the end of the message it was given | review of `llhttp_parse`; not model evidence |
+| a request body's reader gets at most one `on_error`, never after `on_complete`, and none once the body was marked as ended in an error (`body_cut`: set before the call, refusing `kl_http_request_await_body` for the rest of the request) | not modelled: a gap. No TLA+ property states exactly-once `on_error`; `BodyError` and `Die` carry no reader callback. Evidence: `test_http_body_truncated`, `test_tls_integration` (cut TLS bodies), `test_http_request_frame` (`on_error` row); review |
 
 ## Tiers
 

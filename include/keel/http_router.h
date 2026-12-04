@@ -140,7 +140,10 @@ int  kl_http_router_add_streaming(KlHttpRouter *r, const char *method, const cha
  *        Enables the full error-path mid-stream early-exit: if the
  *        body reader rejects bytes (on_data returns -1) at any point,
  *        the parked handler is resumed via on_error and can catch the
- *        parser error to write a structured response. Routes that opt
+ *        parser error to write a structured response, selected with
+ *        kl_http_request_send_response (or prepared from an op it
+ *        suspends; kl_http_request_await_body is refused after the
+ *        error, see keel/http_body_reader.h). Routes that opt
  *        out (use the legacy kl_http_router_add_streaming) still get the
  *        partial early-exit covering caps that fire after dispatch
  *        but lose the structured response for caps that fire during

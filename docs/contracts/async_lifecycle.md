@@ -79,6 +79,12 @@ newer suspension has overwritten names the newer suspension, so the copy must be
    that suspension exactly once; every other refusal still applies there. The free's later
    session-end callbacks (a WebSocket's `on_close`, an HTTP/2 stream's close notification) are
    refused: every connection is marked closing (`comp_closing`) before the first of them runs.
+   A body that ended in an error changes which callers can reach this: a body cut short by the
+   transport has its connection committed out of request handling before its reader's `on_error`
+   runs, so the state rule refuses a suspension from it (-1, no `on_cancel`); a body refused as it
+   is read leaves the request in its body phase, and on a streaming route its `on_error` may
+   suspend to prepare the answer, while `kl_http_request_await_body` stays refused for the rest of
+   the request (body processing has ended; the request has not).
 5. **`on_deadline` fires at most once per deadline**, and an expired deadline that is neither
    resolved nor re-armed cancels its suspension; a suspension with no deadline, or one re-armed
    indefinitely, is unbounded by application choice. A re-arm to now or earlier, judged on the clock
