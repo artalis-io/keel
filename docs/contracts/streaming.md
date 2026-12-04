@@ -424,7 +424,9 @@ producer's to complete.
 - **timeout**: idle/read deadline → teardown.
 
 The connection driver guarantees a single terminal path: the body reader gets `on_complete` XOR
-`on_error` (never both), then `destroy`. On teardown while paused, the conn releases through the
+`on_error` (never both), then `destroy`. The one case with neither is body processing ended
+deliberately by an early response (`http_body_reader.h`): its reader gets only `destroy`, also when
+the client's FIN or reset comes later. On teardown while paused, the conn releases through the
 normal completion/close path (no dangling op, no double release; verified under ASan by
 `test_read_flow_control.shutdown_while_paused`).
 

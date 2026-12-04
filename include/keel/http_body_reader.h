@@ -48,6 +48,20 @@ typedef struct KlHttpRequest KlHttpRequest;
  * A body that has ended (on_complete ran, or the request has none) is never cut: a request parked
  * for its answer whose client then leaves is closed, and its reader gets only its destroy.
  *
+ * HTTP/1.1, how body processing ends, and which callback that owes the reader (each reader gets at
+ * most one of on_complete and on_error, never both, then exactly one destroy):
+ * - The body completed: its framing ended, and on_complete was the terminal callback.
+ * - Body processing was ended deliberately by an early response: the request was answered
+ *   (kl_http_request_send_response, or a handler that answers without awaiting the body) before its
+ *   body ended, and nothing awaits the rest. The reader gets no further callback but its destroy;
+ *   the connection is not kept alive, and whatever more of the body the client sends is discarded
+ *   within the post-response bounds, never fed to the reader.
+ * - Body processing was still active (the connection was reading the body, including a body awaited
+ *   again with kl_http_request_await_body after an early answer) when the transport ended it
+ *   unexpectedly: the client's end of input, a reset, a failed read. Only this case owes the
+ *   reader its terminal on_error (above).
+ * A FIN or a reset that comes later gives the first two cases no new terminal notification.
+ *
  * Append-only vtable (see docs/contracts/compatibility.md): implementers
  * zero-initialize and recompile per major version. All four ops (on_data,
  * on_complete, on_error, destroy) are required; core calls each. New ops are

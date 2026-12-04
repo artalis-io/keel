@@ -230,6 +230,12 @@ int kl_http_request_await_body(const KlHttpRequest *req);
  * on_resume leaves, and on_resume may also call this. See kl_http_request_conn for when a request
  * pointer stops being valid.
  *
+ * Sent while the request's body is still being read, the response ends body processing
+ * deliberately (an early response; http_body_reader.h): unless a frame awaits the body again, the
+ * reader gets no further callback but its destroy, the connection is not kept alive, and a FIN or a
+ * reset that comes later gives the reader no on_error. A body awaited again after the answer is
+ * being read once more: an unexpected end of the transport then owes the reader its on_error.
+ *
  * Frame rule (both writers, kl_http_request_await_body and kl_http_request_send_response): advancing
  * a request requires a frame that drives that request's connection: its handler, a body reader's
  * callback, or an op's on_resume, or a thread such a frame has handed its execution context to
