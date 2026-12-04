@@ -1182,10 +1182,18 @@ void kl_http_conn_request_write(KlHttpConn *c) {
  * that half-closed while output is still queued (kl_comp_close_after_output: the request still
  * names the slot until the sweep or the last send releases it). A completion release deferred for
  * posted ops (comp_closing) keeps the state it had and the pointer too; a write then is harmless,
- * since the last completion releases the slot whatever its state. */
+ * since the last completion releases the slot whatever its state.
+ *
+ * And only inside a frame that drives this connection (dispatch_depth > 0: the handler, a body
+ * reader's callback, an op's on_resume, or a thread one of them handed its execution context to).
+ * The writers only select the state that frame acts on when it returns; outside every such frame
+ * (a timer, a watcher, a done_fn, on_deadline, on_cancel, another connection's frame) no frame acts
+ * on it: it would be ignored, or taken up by the connection's next event instead (an answer going out
+ * would stall). This one check covers both writers. */
 static KlHttpConn *request_handling_conn(const KlHttpRequest *req) {
     KlHttpConn *c = req ? kl_http_request_conn(req) : NULL;
     if (!c) return NULL;
+    if (c->dispatch_depth == 0) return NULL;
     switch (c->state) {
     case KL_HTTP_CONN_PROCESSING:
     case KL_HTTP_CONN_READING_BODY:
@@ -1231,14 +1239,11 @@ int kl_http_request_await_body(const KlHttpRequest *req) {
  * synchronously (unlike kl_http_response_send); it only selects the state the dispatch inspects. This is
  * the public replacement for the direct conn->state = SENDING write the (now-opaque) KlHttpConn no longer
  * permits. Outside a streaming-async handler it has no useful effect, and on a connection that is not
- * handling a request (request_handling_conn), or outside every frame that drives it, it does nothing
+ * handling a request, or outside every frame that drives it (request_handling_conn), it does nothing
  * and returns -1. */
 int kl_http_request_send_response(const KlHttpRequest *req) {
     KlHttpConn *c = request_handling_conn(req);
-    /* Refused before any write: nothing to act on, or no frame driving the connection on the stack
-     * (dispatch_depth). Only such a frame reads the state this selects; outside one nothing would
-     * send the response. */
-    if (!c || c->dispatch_depth == 0) return -1;
+    if (!c) return -1;                               /* refused before any write */
     c->state = KL_HTTP_CONN_SENDING;
     return 0;
 }

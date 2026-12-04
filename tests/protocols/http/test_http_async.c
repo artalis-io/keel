@@ -3347,8 +3347,9 @@ UTEST(async, send_response_from_on_resume_still_sends) {
  * body: READING_BODY, its answer: SENDING); -1 and the state untouched everywhere else (a pending
  * suspension, before a request, upgraded, draining, closed), and for a request that names no
  * connection. Awaiting the body takes a streaming route: on a plain route, or with no route, it is
- * refused in every state. White-box over a zeroed connection: the writers read and write only its
- * state and route. */
+ * refused in every state. Both writers take a frame that drives the connection (dispatch_depth > 0):
+ * outside one each is refused in every state, on every route. White-box over a zeroed connection: the
+ * writers read and write only its state, route and dispatch depth. */
 static KlHttpConn g_rv_conn;
 static KlHttpRoute g_rv_stream_route = { .streaming_handler = 1 };
 static KlHttpRoute g_rv_plain_route;
@@ -3369,6 +3370,19 @@ UTEST(async, request_writers_return_whether_they_were_accepted) {
         const KlHttpConnState st = all[i];
         const int handling = st == KL_HTTP_CONN_PROCESSING || st == KL_HTTP_CONN_READING_BODY ||
                              st == KL_HTTP_CONN_SENDING;
+        /* No frame drives the connection (dispatch_depth 0): both writers refused, on every route. */
+        static KlHttpRoute *const routes[] = { &g_rv_stream_route, &g_rv_plain_route, NULL };
+        g_rv_conn.dispatch_depth = 0;
+        for (size_t r = 0; r < sizeof routes / sizeof routes[0]; r++) {
+            g_rv_conn.route = routes[r];
+            g_rv_conn.state = st;
+            EXPECT_EQ(kl_http_request_await_body(&req), -1);
+            EXPECT_EQ((int)g_rv_conn.state, (int)st);
+            EXPECT_EQ(kl_http_request_send_response(&req), -1);
+            EXPECT_EQ((int)g_rv_conn.state, (int)st);
+        }
+        /* Inside one: the state table, and the route for awaiting the body. */
+        g_rv_conn.dispatch_depth = 1;
         g_rv_conn.route = &g_rv_plain_route;           /* a plain route: nothing to await */
         g_rv_conn.state = st;
         EXPECT_EQ(kl_http_request_await_body(&req), -1);
@@ -3380,12 +3394,9 @@ UTEST(async, request_writers_return_whether_they_were_accepted) {
         EXPECT_EQ(kl_http_request_await_body(&req), handling ? 0 : -1);
         EXPECT_EQ((int)g_rv_conn.state, handling ? (int)KL_HTTP_CONN_READING_BODY : (int)st);
         g_rv_conn.state = st;
-        EXPECT_EQ(kl_http_request_send_response(&req), -1);    /* no frame drives it */
-        EXPECT_EQ((int)g_rv_conn.state, (int)st);
-        g_rv_conn.dispatch_depth = 1;
         EXPECT_EQ(kl_http_request_send_response(&req), handling ? 0 : -1);
-        g_rv_conn.dispatch_depth = 0;
         EXPECT_EQ((int)g_rv_conn.state, handling ? (int)KL_HTTP_CONN_SENDING : (int)st);
+        g_rv_conn.dispatch_depth = 0;
     }
     req._server_ctx = NULL;                                /* a released request */
     EXPECT_EQ(kl_http_request_await_body(&req), -1);

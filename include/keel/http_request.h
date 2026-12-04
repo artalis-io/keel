@@ -162,9 +162,19 @@ void kl_http_request_resume_body(const KlHttpRequest *req);
  * reader returns NEED_DATA. Without it the dispatch treats the returning handler as having produced a
  * buffered response and sends it, ending the stream.
  *
- * Call from the streaming-async handler (or its on_data resume) on the event-loop thread. Orthogonal to
- * kl_http_request_pause_body / kl_http_request_resume_body, which are read-side flow control WITHIN the
- * body-reading state; this selects the body-reading state itself.
+ * Orthogonal to kl_http_request_pause_body / kl_http_request_resume_body, which are read-side flow
+ * control WITHIN the body-reading state (and, unlike the writers, may be called outside a frame);
+ * this selects the body-reading state itself.
+ *
+ * Frame rule (both writers, kl_http_request_await_body and kl_http_request_send_response): advancing
+ * a request requires a frame that drives that request's connection: its handler, a body reader's
+ * callback, or an op's on_resume, or a thread such a frame has handed its execution context to
+ * (kl_http_server_exec_transfer_in/out). Elsewhere (a timer, a watcher, a thread-pool done_fn,
+ * on_deadline, on_cancel, a frame of another connection) the call returns -1 and changes nothing,
+ * since no frame there acts on the state it selects; to act from there, suspend in a frame and
+ * end the op with its token (async.h, "Three authorities"). A callback that runs nested inside a
+ * frame of the connection (an on_cancel run by a kl_async_cancel that frame made, for instance) is
+ * inside that frame. Answering and then awaiting the rest of the body in the same frame is supported.
  *
  * Refused (returns -1, nothing changed) when the request no longer names a connection handling a
  * request: its connection was released, has moved on to its next request's head, is draining after its final
@@ -179,8 +189,10 @@ void kl_http_request_resume_body(const KlHttpRequest *req);
  * on_resume or on_cancel is entered): the pending op owns the request's lifecycle. Await the body
  * from on_resume instead (kl_async_complete makes that legal), or before suspending.
  *
- * A refusal is recoverable and leaves the connection exactly as it was: a caller that parked a
- * consumer on the body must not wait for it (no on_data follows) and should fail that wait instead.
+ * A refusal is recoverable and leaves the connection exactly as it was. If the connection was
+ * already awaiting the body (a frame earlier selected it), the reads go on and on_data follows as
+ * before; otherwise no on_data follows, and a caller that parked a consumer on the body must not
+ * wait for it and should fail that wait instead.
  *
  * @param req The request (NULL is refused).
  * @return 0 if the connection now awaits the body; -1 if the call was refused (see above).
@@ -195,8 +207,8 @@ int kl_http_request_await_body(const KlHttpRequest *req);
  * from the body reader's on_data callback (rather than via kl_async_complete) has no KlAsyncOp to
  * complete and is not re-invoked by the dispatch, which returns the connection state as the handler left
  * it. Where kl_http_request_await_body says "keep reading", this says "I am done reading; the response I
- * built on kl_http_conn_response() is ready". Call it (on the event-loop thread, from the handler or its
- * on_data resume) after producing the response, including an error response such as 413.
+ * built on kl_http_conn_response() is ready". Call it (from the handler, a body reader's callback or an
+ * op's on_resume; see the frame rule below) after producing the response, including an error response such as 413.
  *
  * This transitions the connection to sending; it does NOT itself flush, unlike kl_http_response_send
  * (which operates on a KlHttpResponse and writes bytes to the fd). The existing write machinery performs
@@ -212,11 +224,15 @@ int kl_http_request_await_body(const KlHttpRequest *req);
  * on_resume leaves, and on_resume may also call this. See kl_http_request_conn for when a request
  * pointer stops being valid.
  *
- * Also refused outside a frame that drives this connection, since nothing there would send the
- * response: in a timer, a watcher, a thread-pool done_fn other than through on_resume, or a frame of
- * another connection. The frames are the route's handler, the body reader's callbacks, and an
- * op's on_resume (a thread such a frame handed its execution context to included).
- * To answer later, suspend (kl_async_suspend) in one of them and complete the op.
+ * Frame rule (both writers, kl_http_request_await_body and kl_http_request_send_response): advancing
+ * a request requires a frame that drives that request's connection: its handler, a body reader's
+ * callback, or an op's on_resume, or a thread such a frame has handed its execution context to
+ * (kl_http_server_exec_transfer_in/out). Elsewhere (a timer, a watcher, a thread-pool done_fn,
+ * on_deadline, on_cancel, a frame of another connection) the call returns -1 and changes nothing,
+ * since no frame there acts on the state it selects; to act from there, suspend in a frame and
+ * end the op with its token (async.h, "Three authorities"). A callback that runs nested inside a
+ * frame of the connection (an on_cancel run by a kl_async_cancel that frame made, for instance) is
+ * inside that frame. Answering and then awaiting the rest of the body in the same frame is supported.
  *
  * A refusal is recoverable: the response stays built, and the connection is answered by whatever owns
  * it then (the pending op's completion), or not at all if the request is over.

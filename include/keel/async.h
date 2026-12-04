@@ -97,6 +97,23 @@ typedef struct KlAsyncToken {
  * on_resume may await the body or send, and the recorded pause applies there. Each guarantee above
  * (no early end, exactly one terminal callback, a resume that runs and is answered) relies on this.
  *
+ * **Three authorities.** Advancing a request (kl_http_request_send_response,
+ * kl_http_request_await_body) requires a frame that drives that request's connection: its handler, a
+ * body reader's callback, or an op's on_resume, or a thread such a frame has handed its execution
+ * context to (kl_http_server_exec_transfer_in/out). Elsewhere (a timer, a watcher, a done_fn,
+ * on_deadline, on_cancel, another connection's frame) the call returns -1 and changes nothing; to act
+ * from there, suspend in a frame and end the op with its token. A callback that runs nested inside a
+ * frame of the connection (an on_cancel run by a kl_async_cancel that frame made) is inside it.
+ * Ending an op (kl_async_complete, kl_async_cancel) needs only its current token and the loop's
+ * execution context, never a frame; so do kl_http_request_pause_body / kl_http_request_resume_body.
+ * A request's storage (the request, its
+ * headers, its response, kl_http_conn_response) may be used inside such a frame. Outside one it may
+ * be used only through the connection kl_async_conn(token) returns, and only while that token is
+ * still the pending suspension's and the caller holds the loop's execution context. The pointer has
+ * no lifetime of its own: it must be fetched again after anything that could end the suspension or
+ * give up the execution context (a terminal call, a return to the loop, an exec_transfer_out), and
+ * must not be kept.
+ *
  * **Initialisation.** Zero-initialise an op before its first suspension (`= {0}`, a designated
  * initializer, calloc or memset), then set the public fields. The fields marked internal are KEEL's
  * from then on: never write them, and never re-initialise an op while a suspension of it is pending.
@@ -216,7 +233,8 @@ int  kl_async_cancel(KlHttpServer *s, KlAsyncToken token);
  * For work that finishes before it completes: a done_fn that builds the response on the
  * connection (kl_http_conn_response) first checks that its suspension is still the one pending,
  * because after a cancel the connection slot may already serve another client. Never NULL for a
- * token kl_async_complete() would accept.
+ * token kl_async_complete() would accept. The pointer grants no lifetime: it is valid only while
+ * the token is still pending and the caller keeps the execution context ("Three authorities" above).
  */
 KlHttpConn *kl_async_conn(const KlHttpServer *s, KlAsyncToken token);   /* execution context: see kl_async_cancel */
 

@@ -195,6 +195,16 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ### Fixed
 
+- **`kl_http_request_await_body` is also refused (-1, nothing changed) outside a frame that drives
+  the request's connection**, as `kl_http_request_send_response` is: one rule now covers both request
+  writers. Outside such a frame (a timer, a watcher, a thread pool's `done_fn`, `on_deadline`,
+  `on_cancel`, another connection's handler or `on_resume`) no frame acted on the state it selected:
+  it was ignored, or taken up by the connection's next event instead (an answer going out could
+  stall).
+  The handler, a body reader's callbacks, an op's `on_resume` and a thread they hand their execution
+  context to are unaffected; `kl_async_complete` / `kl_async_cancel` and
+  `kl_http_request_pause_body` / `_resume_body` stay callable outside a frame. `async.h` states the
+  three authorities: advancing a request, ending an op, and using request storage.
 - **`kl_http_request_await_body` is refused (-1, nothing changed) on a route that is not a streaming
   route**, and for a request no route matched: that body was read before the handler ran (with no
   route, discarded before the answer), so there is nothing to await, and the request is answered as it

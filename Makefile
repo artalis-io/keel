@@ -706,7 +706,7 @@ WIN_TEST_SUITES = allocator allocator_validate alpn anon_pipe async atomic_lock_
                    http_client_alloc_sizes http_client_deadline http_client_backpressure http_client_eof http_client_proxy http_client_stream http_connection http_cors http_integration \
                    http_multipart_stream http_overflow http_proto_hooks http_redirect http_request \
                    http_response http_router http_server_integration http_server_state http_server_stats \
-                   http_split_request http_body_complete http_send_frame http_sse http_suspend_hangup http_tls io_status kl_cstr kl_cstr_builtin listener loop_teardown peer_addr peer_cert pipe_stream \
+                   http_split_request http_body_complete http_request_frame http_sse http_suspend_hangup http_tls io_status kl_cstr kl_cstr_builtin listener loop_teardown peer_addr peer_cert pipe_stream \
                    dns_ns_select proxy_protocol read_flow_control reject_drain resolver_cache resolver_vtable sockaddr \
                    socket_provider socket_provider_vtable socket_runtime socket_runtime_first_use stream stream_close stream_close_live stream_read stream_transport stream_writable \
                    thread_pool timeout timer tls tls_client_split tls_integration tls_vtable transport_public \
@@ -745,7 +745,7 @@ WIN_IOCP_TEST_SUITES = allocator allocator_validate alpn anon_pipe async atomic_
                         http_client_hostname_fail http_client_pool http_client_alloc_sizes http_client_deadline http_client_backpressure http_client_eof http_client_proxy http_client_stream \
                         http_connection http_cors http_multipart_stream http_overflow http_proto_hooks \
                         http_redirect http_request http_response http_router http_server_integration \
-                        http_server_state http_server_stats http_split_request http_body_complete http_send_frame http_sse http_suspend_hangup http_tls io_status iocp_engine kl_cstr \
+                        http_server_state http_server_stats http_split_request http_body_complete http_request_frame http_sse http_suspend_hangup http_tls io_status iocp_engine kl_cstr \
                         kl_cstr_builtin listener loop_teardown peer_addr peer_cert pipe_stream proxy_protocol read_flow_control \
                         reject_drain resolver_cache resolver_vtable sockaddr socket_provider_vtable socket_runtime socket_runtime_first_use stream \
                         stream_close stream_close_live stream_read stream_single_shot stream_writable thread_pool timeout timer tls \
@@ -1128,7 +1128,7 @@ IOURING_TEST_SUITES = allocator alpn anon_pipe async cloexec completion_output h
                           http2_overflow http_async http_body_reader http_client http_client_free_in_done http_client_happy_eyeballs \
                           http_client_pool http_client_alloc_sizes http_client_backpressure http_client_eof http_client_proxy http_client_stream http_connection http_cors \
                           http_integration http_multipart_stream http_overflow http_redirect http_request \
-                          http_response http_router http_server_integration http_server_stats http_split_request http_body_complete http_send_frame http_sse http_suspend_hangup http_tls \
+                          http_response http_router http_server_integration http_server_stats http_split_request http_body_complete http_request_frame http_sse http_suspend_hangup http_tls \
                           iouring_retire iouring_sqe_fail peer_addr peer_cert proxy_protocol read_flow_control reject_drain \
                           resolver_cache sockaddr stream_single_shot stream_transport thread_pool timeout timer tls \
                           tls_integration udp_cmsg unix_socket url version wakeup websocket websocket_client \
@@ -1184,7 +1184,7 @@ POLLCOMP_ELIGIBLE ?= allocator alpn anon_pipe async cloexec completion_output ht
                         http_client_free_in_done http_client_happy_eyeballs http_client_pool http_client_alloc_sizes http_client_backpressure http_client_eof http_client_proxy http_client_stream \
                         http_connection http_cors http_multipart_stream http_overflow http_redirect \
                         http_request http_response http_router http_server_integration http_server_stats \
-                        http_split_request http_body_complete http_send_frame http_sse http_suspend_hangup http_tls peer_addr peer_cert proxy_protocol read_flow_control \
+                        http_split_request http_body_complete http_request_frame http_sse http_suspend_hangup http_tls peer_addr peer_cert proxy_protocol read_flow_control \
                         reject_drain resolver_cache sockaddr stream_single_shot thread_pool timeout \
                         timer tls tls_integration url version wakeup websocket websocket_client \
                         websocket_overflow websocket_client_peer websocket_split_frames
