@@ -283,6 +283,48 @@ Excluded, with the reason:
 | each event is one atomic loop-thread step; a worker only enqueues | review (`async.h`, execution context) |
 | the request parser stops at the end of the message it was given | review of `llhttp_parse`; not model evidence |
 
+## Tiers
+
+[`tiers.txt`](tiers.txt) splits the configs into the subset (`make check-tla-subset`, the fast tier
+CI runs on every pull request that does not run the full tier) and the full qualification (`make check-tla`, every config: run by CI
+when a change's scope requires it, nightly, on `release/**` pushes and on dispatch, and required
+before a release; [when CI runs which](../README.md#tiers)).
+The subset is a bounded subset of the full tier, never a substitute for it where it is required. `tiers.txt` lists each
+config with its measured runtime, what it shows and its bounds, the generated coverage matrix (each
+property: the subset and full-only configs that hold it or expect it violated), and each claim kept
+in the full tier only, with its reason. `tools/check_tla.sh` validates it before TLC runs
+([the rules](../README.md#tiers)).
+
+The subset (102 of the 159 configs) checks:
+
+- every safety invariant under every event model and TLS setting a full-tier config checks it under:
+  main in `Main_RP`, `Main_RT`, `Main_CP`, `Main_CT` (and `Main_No*`); the design in
+  `Fixed_Expire_RP`, `_CP`, `_CT`, `Fixed_Handles_R` (readiness with TLS) and `Fixed_Handles_C`; the
+  writers frame rule in `Fixed_Acquire_RP` and `Fixed_Acquire_CP`;
+- every negative control, by name, with its expected violation and trace steps: the design mutations
+  (`MC_Buggy_*`), the mutations of main's constants (`MC_Buggy_Main_*`), the open defects of main
+  (`MC_Defect_*`) and the limits (`MC_Limit_*`);
+- every design witness, main's `Witness_Reuse` and `Witness_SlotReused`, and the witnesses of what
+  `Main_No*` rule out (`Witness_NoD_*`, `Witness_Main8d50_*`);
+- every temporal property under readiness without TLS: `EligibleKept`, `NextRead`, `EligibleWant`,
+  `BodyEnds`, `SendEnds`.
+
+Only the full tier checks (57 configs):
+
+- liveness under completion and under readiness with TLS: `EligibleKept`, `NextRead` and
+  `EligibleWant` under RT, CP and CT, and the design's `SendEnds` under CP and CT (a ReuseSpec or
+  FairSpec run costs 10 to 35 s whatever its state count);
+- the reachability witnesses of main other than `Witness_Reuse` and `Witness_SlotReused` (22 witness
+  properties no subset config reaches have a full-only line);
+- `Fixed_Expire_RT`, whose claims `Fixed_Handles_R` makes in the subset;
+- the former defect configs kept as main holds whose run takes over 14 s (`MC_Main_BodyStaysBody_CP`,
+  `_CT`, `_RT`, `NextStaysNext_C`, `NoEarlyHead`, `NoInputLost`, `OneDispatch_C`, `PendingOwns`,
+  `RecvOwn_ext`, `RecvOwn_feed`, `ReuseFramed_C`, `TokenOwn`): `MC_Main_CP` / `_CT` / `_RT` make
+  their claims in the subset at smaller bounds.
+
+The per-config runtimes in `tiers.txt` are notes: the configs carried over from 8d5075f3 keep the
+times measured there, the configs added with the re-correspondence carry one run's wall time.
+
 ## Bounds and abstraction
 
 Two messages on the first connection, one (no body) on a second connection of the slot; the first

@@ -1,40 +1,263 @@
 name: TLA+ models
+# The TLA+ verification policy (verification/tla/README.md, "Tiers"):
+#
+# Every pull request, whatever it changes (no path filter), and every push to main:
+#   - the model-sync and source-correspondence gates (make check-tla-sync: every cited symbol exists,
+#     every modeled file matches its reviewed base or carries a recorded correspondence note);
+#   - the coverage-manifest validation (make check-tla-manifest, against the base commit's record);
+#   - the verification infrastructure self-tests (make check-tla-selftest: the runner, the marker and
+#     verdicts, the scope decision);
+#   - the fast verification tier: the bounded subset (tools/check_tla.sh --tier subset), unless the
+#     full tier runs instead (below).
+# The full tier is additionally required on a pull request (and run on a push to main) when the
+# scope decision (tools/tla_scope.sh, its rules justified there) says `full`: a TLA+ specification
+# changed; model configurations, properties, fairness assumptions or bounds changed; verification
+# tooling, this workflow or the tier definitions changed; the model-sync record or a correspondence
+# note changed; check-tla-sync reports a modeled file changed against the base commit's record (the
+# authoritative source-correspondence rule: the record, not a path list, decides whether production
+# code is modeled); a modeled-contract document changed; or a reviewer applied the `tla-full` label
+# for a production change that materially affects a modeled lifecycle through code no model names.
+# Documentation-only changes do not require the full tier unless they change a modeled contract.
+# Nightly: the complete (full) tier, negative controls and witnesses included. Release
+# qualification: the full tier on the exact candidate tree, on every push to a release/** branch and
+# on manual dispatch on a given ref (input tier, default full).
+#
+# The subset never substitutes for the full tier where the full tier is required. When the scope is
+# `full`, the full job runs and the subset job is skipped: the full tier runs every config, the
+# subset's included, so no coverage is lost. Each TLC job runs in its own
+# temporary directory, writes a completion marker only after every config produced a verdict, and
+# reports COMPLETE-PASS, FAILED or INCOMPLETE (timed out or cancelled) in its summary; an incomplete
+# run is never a success. ci.yml's static-analysis job also runs make check-tla-sync on every change.
+#
+# Required check: mark only the `tla-verdict` job (name "TLA+ verdict") required in branch
+# protection. It always runs, after gates, subset and full, and passes only when the gates succeeded
+# and the tier the scope requires ended COMPLETE-PASS, with the other tier skipped
+# (tools/tla_scope.sh --aggregate). A skipped tier is accepted only when the scope did not require it;
+# a cancelled or timed-out required tier is INCOMPLETE and fails it. The other jobs are not required
+# checks: GitHub counts a skipped required job as passing.
 on:
-  # Run TLC when a model, its tooling, this workflow, or the code the models cite can change. The
-  # dependency-free drift gate (make check-tla-sync) also runs on every change in ci.yml's
-  # static-analysis job, so a modeled file outside these globs is still caught.
   pull_request:
-    paths:
-      - 'verification/**'
-      - 'tools/check_tla*.sh'
-      - '.github/workflows/tla.yml'
-      - 'src/protocols/http/**'
-      - 'src/protocols/http2/**'
-      - 'include/keel/async.h'
-      - 'include/keel/http_server.h'
-      - 'include/keel/stream_detail.h'
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   push:
-    branches: [main]
-    paths:
-      - 'verification/**'
-      - 'tools/check_tla*.sh'
-      - '.github/workflows/tla.yml'
-      - 'src/protocols/http/**'
-      - 'src/protocols/http2/**'
-      - 'include/keel/async.h'
-      - 'include/keel/http_server.h'
-      - 'include/keel/stream_detail.h'
+    branches: [main, 'release/**']
+  schedule:
+    - cron: '23 2 * * *'
+  workflow_dispatch:
+    inputs:
+      tier:
+        description: 'Tier to run on the selected ref (full: the release qualification)'
+        type: choice
+        options: [full, subset]
+        default: full
 permissions:
   contents: read
 jobs:
-  tla:
-    name: TLA+ models (TLC + model sync)
+  gates:
+    name: TLA+ gates (model sync, correspondence, manifests, self-tests) and scope
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      tier: ${{ steps.scope.outputs.tier }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Model-sync gate (cited symbols exist; modeled files match the reviewed base)
+        with:
+          # A pull request checks out its merge commit; its first parent is the base it is tested on.
+          fetch-depth: 2
+      # The commit the change is measured against: a pull request's merge base side (the merge
+      # commit's first parent), a push's previous tip. None for a schedule, a dispatch, or a new
+      # branch: the scope is then full by event, and the coverage record is checked against itself.
+      - name: Base commit
+        id: base
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          base=""
+          case "$EVENT" in
+          pull_request) base=$(git rev-parse HEAD^1) ;;
+          push)
+            case "$BEFORE" in ''|0000000000000000000000000000000000000000) ;; *)
+              # A base that cannot be fetched fails the step: falling back to the committed coverage
+              # record would let a hand edit of it pass.
+              git fetch --no-tags --depth=1 origin "$BEFORE"
+              base=$BEFORE ;;
+            esac ;;
+          esac
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "base commit: ${base:-none}; head $(git rev-parse HEAD) tree $(git rev-parse 'HEAD^{tree}')"
+      - name: Model-sync and source-correspondence gate (cited symbols exist; modeled files match the reviewed base)
         run: make check-tla-sync
-      - name: TLC (pinned tla2tools v1.7.4, SHA-256 verified)
-        timeout-minutes: 15
-        run: make check-tla
+      - name: Verification infrastructure self-tests (manifest and coverage validation; runner, marker and verdicts; scope rules)
+        timeout-minutes: 10
+        run: make check-tla-selftest
+      # The coverage record (verification/tla/coverage.tsv) must be the record of the base commit
+      # merged with this change, so a demotion, a dropped config or a dropped property cannot be
+      # hidden by editing the record by hand: each needs its reasoned line in coverage-waivers.txt.
+      # No base record (the record does not exist there yet, or no base commit): the committed one.
+      - name: Base coverage record
+        env:
+          BASE: ${{ steps.base.outputs.base }}
+        run: |
+          out="$RUNNER_TEMP/coverage-base.tsv"
+          : > "$out"
+          [ -n "$BASE" ] || exit 0
+          if git cat-file -e "$BASE:verification/tla/coverage.tsv" 2>/dev/null; then
+            git show "$BASE:verification/tla/coverage.tsv" > "$out"
+          fi
+          echo "base record: $(grep -vc '^#' "$out" || true) lines from $BASE"
+      - name: Coverage-manifest validation (manifests and coverage record, against the base record)
+        env:
+          KEEL_TLA_COVERAGE_BASE: ${{ runner.temp }}/coverage-base.tsv
+        run: make check-tla-manifest
+      - name: Scope (does this change need the full tier?)
+        id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          BASE: ${{ steps.base.outputs.base }}
+          INPUT_TIER: ${{ inputs.tier }}
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          case "$EVENT:$REF" in
+          schedule:*) printf 'full\nreason: nightly: the complete tier, negative controls included\n' > "$RUNNER_TEMP/scope" ;;
+          workflow_dispatch:*)
+            case "$INPUT_TIER" in full|subset) ;; *) echo "unknown tier input '$INPUT_TIER'"; exit 1 ;; esac
+            printf '%s\nreason: manual dispatch on %s (tier input)\n' "$INPUT_TIER" "$REF" > "$RUNNER_TEMP/scope" ;;
+          push:refs/heads/release/*) printf 'full\nreason: release qualification: a push to %s\n' "$REF" > "$RUNNER_TEMP/scope" ;;
+          *)
+            if [ -n "$BASE" ]; then sh tools/tla_scope.sh --base "$BASE" --labels "$LABELS" > "$RUNNER_TEMP/scope"
+            else printf 'full\nreason: scope undecidable: no base commit\n' > "$RUNNER_TEMP/scope"; fi ;;
+          esac
+          tier=$(head -1 "$RUNNER_TEMP/scope")
+          case "$tier" in full|subset) ;; *) echo "the scope decision printed '$tier'"; cat "$RUNNER_TEMP/scope"; exit 1 ;; esac
+          echo "tier=$tier" >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/scope"
+          {
+            echo "### TLA+ scope: \`$tier\`"
+            echo
+            echo "Head \`$(git rev-parse HEAD)\` (tree \`$(git rev-parse 'HEAD^{tree}')\`), base \`${BASE:-none}\`."
+            echo
+            sed -n 's/^reason: /- /p' "$RUNNER_TEMP/scope"
+            echo
+            echo "Required tier: \`$tier\` (the other tier's job is skipped; tla-verdict checks the result)."
+
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # The fast verification tier: a pull request or push to main whose scope is subset, and a subset
+  # dispatch. A full scope (and nightly and release/**, always full) runs the full job instead.
+  subset:
+    name: TLA+ subset (fast verification tier)
+    needs: gates
+    if: needs.gates.outputs.tier == 'subset'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Run directory (this run's own temporary directory)
+        run: |
+          run="$RUNNER_TEMP/tla-subset-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir -p "$run/tmp"
+          { echo "TLA_RUN=$run"; echo "TMPDIR=$run/tmp"; echo "KEEL_TLA_LOGS=$run/failed"; echo "KEEL_TLA_DONE=$run/complete"; } >> "$GITHUB_ENV"
+      # The runner itself, not a make target, so that a Makefile edit cannot narrow what CI runs.
+      - name: TLC subset (pinned tla2tools v1.7.4, SHA-256 verified)
+        id: tlc
+        timeout-minutes: 20
+        shell: bash
+        run: sh tools/check_tla.sh --tier subset 2>&1 | tee "$TLA_RUN/tlc.out"
+      - name: Verdict (COMPLETE-PASS / FAILED / INCOMPLETE)
+        if: always()
+        env:
+          OUTCOME: ${{ steps.tlc.outcome }}
+        run: |
+          v=$(sh tools/check_tla.sh --verdict "$KEEL_TLA_DONE" subset "$OUTCOME") && rc=0 || rc=$?
+          echo "$v"
+          { echo "### TLA+ subset: $v"; echo; echo "Tree \`$(git rev-parse 'HEAD^{tree}')\` at \`$(git rev-parse HEAD)\`."; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+      - name: Keep the run directory (output, completion marker, failing configs' logs and traces)
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: tla-subset-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.TLA_RUN }}
+            !${{ env.TLA_RUN }}/tmp
+          if-no-files-found: warn
+
+  # The full tier: required when the scope says so, nightly, on release/** pushes and on a full
+  # dispatch. The TLC step's timeout is below the job's, so a run that overruns fails its step and
+  # the verdict step still runs and reports it INCOMPLETE; a cancelled job reports the same.
+  full:
+    name: TLA+ full tier (every config, negative controls included)
+    needs: gates
+    if: needs.gates.outputs.tier == 'full'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Run directory (this run's own temporary directory) and the exact tree
+        run: |
+          run="$RUNNER_TEMP/tla-full-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir -p "$run/tmp"
+          { echo "TLA_RUN=$run"; echo "TMPDIR=$run/tmp"; echo "KEEL_TLA_LOGS=$run/failed"; echo "KEEL_TLA_DONE=$run/complete"; } >> "$GITHUB_ENV"
+          echo "commit $(git rev-parse HEAD) tree $(git rev-parse 'HEAD^{tree}')" | tee "$run/tree"
+      # One job, the configs spread over the runner's CPUs: TLC_JOBS defaults to one TLC process per
+      # CPU, each with a heap sized so the processes fit in the RAM (verification/tla/README.md,
+      # "Running TLC in parallel"). The opening lines of the step's output show the tier, the job
+      # count, the heap, and the TLC and JDK versions. The runner itself, not a make target, so that a
+      # Makefile edit cannot narrow what CI runs.
+      - name: TLC full tier (every config; pinned tla2tools v1.7.4, SHA-256 verified)
+        id: tlc
+        timeout-minutes: 50
+        shell: bash
+        run: sh tools/check_tla.sh --tier full 2>&1 | tee "$TLA_RUN/tlc.out"
+      - name: Verdict (COMPLETE-PASS / FAILED / INCOMPLETE)
+        if: always()
+        env:
+          OUTCOME: ${{ steps.tlc.outcome }}
+        run: |
+          v=$(sh tools/check_tla.sh --verdict "$KEEL_TLA_DONE" full "$OUTCOME") && rc=0 || rc=$?
+          echo "$v"
+          ctl=$(awk -F '\t' '!/^#/ && $1 != "model" && $3 != "dropped" && $4 != "ok"' verification/tla/coverage.tsv | wc -l)
+          {
+            echo "### TLA+ full tier: $v"
+            echo
+            echo "$(cat "$TLA_RUN/tree" 2>/dev/null || echo 'tree unknown'); $ctl configs expect a violation (negative controls and witnesses)."
+            [ "$rc" -eq 0 ] || echo "A run without COMPLETE-PASS does not qualify this tree."
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+      - name: Keep the run directory (output, completion marker, failing configs' logs and traces)
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: tla-full-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.TLA_RUN }}
+            !${{ env.TLA_RUN }}/tmp
+          if-no-files-found: warn
+
+  # The single required check. It runs whatever happened before it (a failed or cancelled job
+  # included) and passes only when the gates succeeded and the tier the scope requires ended
+  # COMPLETE-PASS (its job succeeds only then), with the other tier skipped.
+  tla-verdict:
+    name: TLA+ verdict
+    needs: [gates, subset, full]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Aggregate (gates, scope, required tier)
+        env:
+          TIER: ${{ needs.gates.outputs.tier }}
+          GATES: ${{ needs.gates.result }}
+          SUBSET: ${{ needs.subset.result }}
+          FULL: ${{ needs.full.result }}
+        run: |
+          v=$(sh tools/tla_scope.sh --aggregate "$TIER" "$GATES" "$SUBSET" "$FULL") && rc=0 || rc=$?
+          echo "$v"
+          {
+            echo "### TLA+ verdict: $v"
+            echo
+            echo "Scope \`${TIER:-none}\`; gates \`$GATES\`, subset \`$SUBSET\`, full \`$FULL\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"

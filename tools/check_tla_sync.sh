@@ -22,6 +22,19 @@
 #   tools/check_tla_sync.sh --selftest            the selftest only
 #   tools/check_tla_sync.sh --record <model-dir> ['<path>=<reason>' ...]
 #                                                 re-record the base of verification/tla/<model-dir>
+#   tools/check_tla_sync.sh --changed-since <dir> report what changed against another commit's
+#                                                 records, <dir>/<model-dir>/model-sync.txt (CI passes
+#                                                 the base commit's): one line per model or file
+#                                                 the base record no longer vouches for:
+#                                                   new <model>            no base record
+#                                                   removed <model>        a base record, no spec here
+#                                                   changed <model> <path> the spec or a modeled file
+#                                                                          differs from the base
+#                                                                          record, or is modeled on
+#                                                                          one side only
+#                                                 Exit 0 whatever it reports (it is an input to the
+#                                                 TLA+ scope decision, tools/tla_scope.sh), 2 on a
+#                                                 usage error.
 # TLA_SYNC_ROOT overrides the repository root (the selftest uses it).
 set -eu
 
@@ -138,6 +151,36 @@ file $path $sum $note"
     echo "check-tla-sync: recorded ${rec#"$ROOT"/}"
 }
 
+# The record of the base commit against this tree: the same record and checksums the S2 check uses,
+# so the scope decision sees exactly the changes the gate would ask a re-record for.
+changed_since() {
+    base=$1
+    [ -d "$base" ] || { echo "check-tla-sync: --changed-since: $base is not a directory"; exit 2; }
+    for dir in "$ROOT"/verification/tla/*/; do
+        set -- "$dir"*.tla
+        [ -f "$1" ] || continue
+        spec=$1
+        model=$(basename "$dir")
+        brec="$base/$model/model-sync.txt"
+        if [ ! -f "$brec" ]; then echo "new $model"; continue; fi
+        [ "$(awk '$1 == "spec" {print $2 " " $3}' "$brec")" = "$(basename "$spec") $(sum_of "$spec")" ] ||
+            echo "changed $model verification/tla/$model/$(basename "$spec")"
+        { models_of "$spec" | awk '{print $1}'; awk '$1 == "file" {print $2}' "$brec"; } | sort -u |
+        while read -r path; do
+            want=$(awk -v p="$path" '$1 == "file" && $2 == p {print $3}' "$brec")
+            if [ -f "$ROOT/$path" ]; then got=$(sum_of "$ROOT/$path"); else got=absent; fi
+            models_of "$spec" | awk '{print $1}' | grep -qxF "$path" || got=unmodeled
+            [ "$want" = "$got" ] || echo "changed $model $path"
+        done
+    done
+    for brec in "$base"/*/model-sync.txt; do
+        [ -f "$brec" ] || continue
+        model=$(basename "$(dirname "$brec")")
+        set -- "$ROOT/verification/tla/$model/"*.tla
+        [ -f "$1" ] || echo "removed $model"
+    done
+}
+
 selftest() {
     t=$(mktemp -d "${TMPDIR:-/tmp}/tla_sync_selftest.XXXXXX")
     fail=0
@@ -173,6 +216,27 @@ selftest() {
     expect "clean after the spec update"     0 run --check-only
     printf 'file src/b.c 1-1 initial\n' >> "$t/verification/tla/m/model-sync.txt"
     expect "a recorded file the spec does not model" 1 run --check-only
+    # --changed-since: the records of a base against this tree.
+    sed '/src\/b\.c/d' "$t/verification/tla/m/model-sync.txt" > "$t/rec" && mv "$t/rec" "$t/verification/tla/m/model-sync.txt"
+    mkdir -p "$t/base/m"; cp "$t/verification/tla/m/model-sync.txt" "$t/base/m/"
+    since() { # $1 description, $2 the report wanted (lines joined by ;)
+        got=$(run --changed-since "$t/base" | tr '\n' ';')
+        [ "$got" = "$2" ] || { echo "check-tla-sync: SELF-TEST FAILED: --changed-since: $1: got '$got', want '$2'"; fail=1; }
+    }
+    since "nothing changed" ""
+    printf 'int kl_foo(void);\nint other2;\n' > "$t/src/a.c"
+    since "a modeled file changed" "changed m src/a.c;"
+    printf 'int kl_foo(void);\nint other;\n' > "$t/src/a.c"
+    printf '\\* edited again\n' >> "$t/verification/tla/m/M.tla"
+    since "the spec changed" "changed m verification/tla/m/M.tla;"
+    cp "$t/base/m/model-sync.txt" "$t/verification/tla/m/"
+    printf '%s\n' '---- MODULE M ----' '\* Models:' '\*   src/a.c: kl_foo' '\*   src/c.c: kl_baz' '\* End of models.' '\* edited' '====' \
+        > "$t/verification/tla/m/M.tla"
+    printf 'int kl_baz;\n' > "$t/src/c.c"
+    since "a file newly modeled" "changed m verification/tla/m/M.tla;changed m src/c.c;"
+    mkdir -p "$t/verification/tla/n" "$t/base/gone"; cp "$t/verification/tla/m/M.tla" "$t/verification/tla/n/N.tla"
+    : > "$t/base/gone/model-sync.txt"
+    since "a new model and a removed one" "changed m verification/tla/m/M.tla;changed m src/c.c;new n;removed gone;"
     rm -rf "$t"
     [ $fail -eq 0 ] || exit 1
 }
@@ -180,6 +244,7 @@ selftest() {
 case "${1:-}" in
 --record) shift; [ $# -ge 1 ] || { echo "usage: $SELF --record <model-dir> ['<path>=<reason>' ...]"; exit 2; }; record "$@"; exit 0 ;;
 --check-only) check_root; exit $? ;;
+--changed-since) [ $# -eq 2 ] || { echo "usage: $SELF --changed-since <dir of base records>"; exit 2; }; changed_since "$2"; exit 0 ;;
 --selftest) selftest; echo "check-tla-sync: selftest OK"; exit 0 ;;
 esac
 selftest

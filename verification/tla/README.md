@@ -5,13 +5,172 @@ the spec (`<Spec>.tla`), its TLC configs (`*.cfg`) and its reviewed base (`model
 
 | Target | What it does | Needs |
 | --- | --- | --- |
-| `make check-tla` | Runs TLC over every config. Each config's leading `\* expect:` line must hold: `ok` (completes, no error), `invariant <Name>` (exactly that invariant violated) or `temporal <Name>` (that one property violated). For a violation, every `\* trace:` token must name a step of the counterexample. A parse error, a tool failure, a timeout (`TLC_TIMEOUT`, default 600 s per config) or any other outcome fails it. | A JDK 11+ (`JAVA`). The first run needs network to fetch the jar. |
+| `make check-tla` (`check-tla-full`) | **The full qualification.** Runs TLC over every config of every model, negative controls and witnesses included. CI runs it on a pull request or push to `main` whose scope requires it, nightly, on every push to a `release/**` branch and on manual dispatch (see [Tiers](#tiers)). Required before a release. Each config's leading `\* expect:` line must hold: `ok` (completes, no error), `invariant <Name>` (exactly that invariant violated) or `temporal <Name>` (that one property violated). For a violation, every `\* trace:` token must name a step of the counterexample: a `State N:` step, or the step that closes a liveness lasso (`Back to state N:`). A parse error, a tool failure, a timeout (`TLC_TIMEOUT`, default 600 s per config) or any other outcome fails it. | A JDK 11+ (`JAVA`). The first run needs network to fetch the jar. |
+| `make check-tla-subset` | **The subset**, the fast verification tier: a bounded subset of the full tier, run by CI on every pull request and push to `main` that does not run the full tier, and for fast feedback while editing. Never a substitute for the full tier where that is required. A model with a `tiers.txt` manifest runs only its `subset` configs; a model without one runs every config. It does not check the claims the manifests list `full-only` (see [Tiers](#tiers)). Same per-config checks as `check-tla`. | As `check-tla` |
+| `make check-tla-manifest` | Validates the manifests and the coverage record without TLC (both TLC targets do this first; see [Tiers](#tiers)). | POSIX sh, awk |
+| `make check-tla-record` | Rewrites `coverage.tsv` and each `tiers.txt` coverage matrix from the configs, after a reviewed change. A tombstone still needs its line in `coverage-waivers.txt`. | POSIX sh, awk |
+| `make check-tla-scope` | Prints `full` or `subset`, with the reasons, for the change from `TLA_BASE` (default `origin/main`) to the working tree: whether it needs the full tier (see [Tiers](#tiers)). `TLA_LABELS` passes pull request labels. | POSIX sh, git |
+| `make check-tla-selftest` | Checks the manifest and coverage validation on generated fixtures (a demotion, a dropped config and property, an identity change, a TLS-keyed hold, a hand-edited record against its base, the property floor), then runs the checker over `tools/tla_fixtures/`, once with one job and once with four: a step that appears only in a lasso's `Back to state` line counts; a trace naming a step the counterexample lacks fails and its log is kept; each run parses TLC's standard modules from its own directory and runs `-workers 1 -fp 0 -seed 0`; the four runs overlap, and a fast config that finishes before a slow one still prints after it; a run writes its completion marker only after every config has a verdict, an interrupted run writes none, and `--verdict` reports COMPLETE-PASS, FAILED and INCOMPLETE. Then the scope decision's rules over prepared inputs and over a git fixture (`tools/tla_scope.sh --selftest`). | As `check-tla`, and git |
 | `make check-tla-sync` | Dependency-free drift gate (see below), with its selftest. | POSIX sh |
 
 TLC is `tla2tools.jar` **v1.7.4**, SHA-256
 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`. It is pinned in
 `tools/check_tla.sh` and verified on every run, whether it comes from `KEEL_TLA_JAR`, from the cache
-(`KEEL_TLA_CACHE`, default `~/.cache/keel-tla`), or from a fresh download.
+(`KEEL_TLA_CACHE`, default `~/.cache/keel-tla`), or from a fresh download. Every run is TLC
+`-workers 1 -fp 0 -seed 0`: one checking thread, a fixed fingerprint polynomial and a fixed seed (TLC
+picks both at random by default), so a config's outcome and state counts do not depend on the job
+count or the run. The opening lines of a run print the tier, the job count, the heap, and the TLC and
+JDK versions.
+
+## Tiers
+
+There are two tiers, and only one of them is a qualification.
+
+- **Full qualification** (`make check-tla`, `check-tla-full`, `--tier full`): every config of every
+  model, negative controls and witnesses included. It is the evidence a release rests on, and must
+  pass before a release.
+- **Subset**, the fast verification tier (`make check-tla-subset`, `--tier subset`): a bounded subset
+  of the full tier. Passing it says that the subset's configs got their expected outcomes, nothing
+  more. It never substitutes for the full tier where the full tier is required. A model's `tiers.txt`
+  names what the subset leaves to the full tier (`full-only` lines), with the reason.
+
+**When CI runs what** (`.github/workflows/tla.yml`):
+
+- **Every pull request**, whatever it changes (no path filter), and every push to `main`: the
+  model-sync and source-correspondence gates (`make check-tla-sync`), the coverage-manifest
+  validation against the base commit's record (`make check-tla-manifest`), the verification
+  infrastructure self-tests (`make check-tla-selftest`), and one TLC tier: the subset, or the full
+  tier when the scope requires it.
+- **The full tier instead of the subset**, on a pull request (and a push to `main`) when
+  [`tools/tla_scope.sh`](../../tools/tla_scope.sh) decides `full` (its rules, each justified there):
+  a TLA+ specification changes; model configurations, properties, fairness assumptions or bounds
+  change (they live in the `.tla` and `.cfg` files); the verification tooling, the workflow or the
+  tier definitions change (`tools/check_tla*.sh`, `tools/tla_scope.sh`, `tools/tla_fixtures/`,
+  `tla.yml`, the Makefile's TLA lines, `tiers.txt`, `coverage.tsv`, `coverage-waivers.txt`); the
+  model-sync record or a correspondence note changes; a modeled-contract document changes; or
+  production changes materially affect a modeled lifecycle or invalidate an existing correspondence
+  argument. For production code the source-correspondence mechanism is authoritative, not a path
+  filter: the scope asks `check_tla_sync.sh --changed-since` whether the spec or any file a
+  `Models:` block names differs from the base commit's `model-sync.txt`, and any difference requires
+  the full tier (a modeled file that changed also fails `check-tla-sync` until it is re-recorded with
+  a semantic correspondence note, which is itself a record change). A production change that affects
+  a modeled lifecycle through code no `Models:` block names is the reviewer's call: the `tla-full`
+  label requires the full tier.
+- **Documentation-only changes** do not require the full tier unless they change a modeled contract.
+  The documents that state one: every section of a `verification/**.md` except those `tla_scope.sh`
+  lists as doc-only (today: how to run TLC, how to use the sync gate, history, follow-ups), and the
+  contract documents the models check (`docs/contracts/async_lifecycle.md`,
+  `early_rejection_drain.md`, `streaming.md`, and any `docs/**.md` a model directory cites).
+- **Nightly**: the complete full tier, negative controls included.
+- **Release qualification**: the full tier on the exact candidate tree, on every push to a
+  `release/**` branch and on manual dispatch on a given ref (input `tier`, default `full`). The job
+  summary records the commit and tree hash.
+
+Each TLC job runs in its own temporary directory under `$RUNNER_TEMP` (its `TMPDIR`, failure logs and
+completion marker), kept as the job's artifact. The full job has a 60-minute timeout and its TLC step
+a 50-minute one, so an overrun fails the step and the final verdict step still runs. The runner
+writes its completion marker (`KEEL_TLA_DONE`) only after every config produced a verdict; a config
+without a verdict also fails the run itself. The verdict step (`check_tla.sh --verdict`, run whatever
+happened before it) writes one of these to the job summary and fails the job unless it is the first:
+
+- **COMPLETE-PASS**: every config of the tier produced a verdict and got its expected outcome.
+- **FAILED**: every config produced a verdict, and some did not get their expected outcome.
+- **INCOMPLETE (timed out or cancelled)**: no marker, or one that does not cover every config. A
+  timeout is an incomplete run, never a success.
+
+When the scope requires the full tier, the subset job is skipped: the full tier runs every config,
+the subset's included, so no coverage is lost, and the subset never stands in for the full tier.
+
+**The required check.** Mark only the `tla-verdict` job ("TLA+ verdict") required in branch
+protection. It runs after `gates`, `subset` and `full` whatever their outcome (`if: always()`) and
+passes only when the gates succeeded and the tier the scope requires ended COMPLETE-PASS (its job
+succeeds only then), with the other tier skipped (`tools/tla_scope.sh --aggregate`). A skipped tier
+is accepted only when the scope did not require it; a required tier that was cancelled or timed out
+is INCOMPLETE and fails the check. The other jobs are not marked required: GitHub counts a skipped
+required job as passing.
+
+Models without a `tiers.txt` (today `async_op`, `h2_linger`, `server_teardown`) run every config in
+both tiers. `http1_reuse/tiers.txt` places each config in `subset` or `full` and records its measured
+runtime; see [its Tiers section](http1_reuse/README.md#tiers) for what its subset leaves out.
+
+Before TLC runs, every invocation (and `make check-tla-manifest`) validates:
+
+1. **The manifest.** Every config is in exactly one tier. Every claim a config makes is made by a
+   subset config or stated `full-only <claim> <reason>`, and no full-only line is stale. A claim is
+   `holds <Prop>@<axes>` (an ok config checks `<Prop>` under that assignment of the manifest's `axes`
+   constants, `Model` and `Tls` for `http1_reuse`, so a hold under completion with TLS is its own
+   claim), `control <Config>` (a negative control, by name) or `reach <W_Prop>` (a witness). Whatever
+   the full-only lines say, every property some config holds must be held by a subset config, and
+   every property some control expects violated must be expected violated by a subset control. A
+   config that expects a violation other than a witness must be named `MC_Buggy_*`, `MC_Defect_*` or
+   `MC_Limit_*`, and a witness `*Witness*`. The coverage matrix block in `tiers.txt` (each property:
+   the subset and full-only configs that hold it or expect it violated) must be the one the configs
+   give.
+2. **The coverage record** [`coverage.tsv`](coverage.tsv): one row per config of every model, with
+   its tier, expected outcome, specification, axes and checked properties. It must equal the merge of
+   its base with the current configs. The base is the committed record, or `KEEL_TLA_COVERAGE_BASE`:
+   CI passes the record of the pull request's base commit (or the previous `main` commit), so the
+   record cannot be edited by hand to hide a change. The merge keeps a tombstone when a config leaves
+   the subset (`demoted`), when a config is removed (`dropped`), and when a config stops checking a
+   property (the `lost` column). Each tombstone needs its reasoned line in
+   [`coverage-waivers.txt`](coverage-waivers.txt) (`demoted|dropped <model>/<Config> <reason>`,
+   `lost <model>/<Config>:<Prop> <reason>`), and each line there needs its tombstone. A config's
+   expected outcome, specification and axes are its identity: changing them fails; add a config under
+   a new name and drop the old one.
+
+The record also keys each config's `\* trace:` steps (a change is an identity change). In a run over
+every model, a model whose directory or spec is gone is dropped row by row. What the record does not
+key: a config's bounds and its constants other than the axes; a bound change shows in the `.cfg` diff
+only, and the bounds written in `tiers.txt` are notes, not checked. A `holds` claim is keyed by
+`Model` and `Tls` only, not by the design variant (main or a `Fixed_*` design), and a `reach` claim by
+its witness property only: a config whose claims another subset config makes (same property, model
+and TLS setting) can sit in the full tier without a full-only line, as `Fixed_Expire_RT` and 11 main
+witnesses do today; the per-config record still catches it leaving the subset.
+
+"Required before a release" is a policy: the workflow runs the full tier on `release/**` pushes and on
+a dispatch, but no release target depends on a green full run. A failure on a push to `main` or
+nightly is reported after the merge.
+
+To change a tier: edit `tiers.txt` (and the `.cfg` files), run `make check-tla-record`, add the
+`coverage-waivers.txt` lines it asks for, and review the `coverage.tsv` diff with the change.
+
+## Running TLC in parallel
+
+The configs are independent, so both tiers run several TLC processes at once. Each one runs in its
+own working directory with its own `java.io.tmpdir`. TLC extracts its standard modules
+(`Naturals.tla`, ...) into that tmpdir, and two runs that share one (the default, `/tmp`) can overwrite
+each other's copy while the other is parsing it.
+
+| Knob | Default | Meaning |
+| --- | --- | --- |
+| `TLC_JOBS` (or `--jobs N`) | one per CPU, at most one per 1280 MB of 3/4 of the RAM, at most one per config | TLC processes at a time. `TLC_JOBS=1` runs them one by one. |
+| `TLC_HEAP_MB` | 3/4 of the RAM / jobs, less 256 MB, capped at 1/4 of the RAM. On Linux "the RAM" is `MemAvailable` when that is lower than `MemTotal` | Each process's `-Xmx`. |
+| `KEEL_TLA_LOGS` | a fresh `keel-tla-failed.*` directory under `$TMPDIR`, named in the output on a failure and removed when nothing failed | Where each failing config's directory is kept: its full `tlc.log`, its spec and cfg, and any trace file TLC wrote. |
+| `TLC_TIMEOUT` | 600 | Seconds per config. |
+
+Each verdict line ends with the config's wall time.
+
+**Output order.** Verdicts print in config order: models, then their configs, sorted bytewise. That
+order does not depend on which run finishes first. A verdict prints once every verdict before it has
+printed, and the classification of each config is exactly the sequential one. A run whose worker dies
+without a verdict counts as a failure, and any failure exits nonzero.
+
+**Sizing.** Each process runs TLC with `-workers 1`, which is one checking thread, plus the JVM's GC
+and JIT threads, mostly idle. So the CPU bound is one process per CPU. Memory is the other bound. A
+JVM's default heap is 1/4 of the RAM, so on a 16 GB machine four processes at their default could
+grow to 16 GB of heap together. Each process therefore gets an explicit heap that keeps the total
+inside 3/4 of the RAM, allowing 256 MB of JVM overhead each. On Linux the RAM counted is what is
+available, not the total: sized from the total on a host where other work held most of the memory,
+four heaps outgrew it and the kernel's OOM killer ended a run (exit 137). A smaller heap does not change results:
+TLC's fingerprint set and state queue spill to disk.
+
+The makespan is bounded by the slowest config, not by the total (`async_op/MC_Progress`, about 180 s
+on the host below).
+The measured times of both tiers are in [the http1_reuse Tiers section](http1_reuse/README.md#tiers).
+The GitHub workflow (`.github/workflows/tla.yml`) runs each tier as one job with the defaults: on
+`ubuntu-latest` for a public repository (4 vCPUs, 16 GB), that is 4 jobs with about a 2.7 GB heap
+each. It uploads the job's run directory (the output, the completion marker and `KEEL_TLA_LOGS`) as an
+artifact, whatever the outcome.
 
 ## Keeping a model in sync
 

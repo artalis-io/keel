@@ -1,0 +1,394 @@
+# verification/tla/http1_reuse/tiers.txt: the two tiers of Http1Reuse (tools/check_tla.sh).
+#
+#   make check-tla             the full qualification (also make check-tla-full): every config here.
+#                              Run by CI when a change's scope requires it, nightly, on release/**
+#                              pushes and on dispatch; required before a release.
+#   make check-tla-subset      the subset: the `subset` lines below. A bounded subset of the full
+#                              tier for fast feedback, run by CI on every pull request that does not
+#                              run the full tier. Passing it is not a qualification: it does not
+#                              check the claims listed full-only.
+#                              When CI runs which: verification/tla/README.md, "Tiers".
+#
+# Line kinds (read by tools/check_tla.sh, before TLC runs):
+#   axes <Const>...                       the constants a holds claim is keyed by
+#   subset|full <Config> <seconds> <kind>: <what it shows>; <spec> <Model><T=TLS|P=plain> body <MaxBody>/<MaxBody2> sus <MaxSus>
+#   full-only <claim> <reason>            a claim no subset config makes, kept in the full tier
+# A claim: holds <Prop>@Model=<R|C>,Tls=<TRUE|FALSE> (an ok config checks <Prop> under that event
+# model and TLS setting), control <Config> (a negative control, by name), reach <W_Prop> (a
+# reachability witness). The checker fails on a config in no tier, a listed config with no .cfg, a
+# claim made by no subset config and stated by no full-only line, a stale full-only line, a property
+# held (or expected violated) somewhere but by no subset config (no full-only line can waive that),
+# a control or witness misnamed, and a coverage matrix below that is not the one the configs give.
+# verification/tla/coverage.tsv records each config's tier, expected outcome and checked properties;
+# a config that leaves the subset, disappears or stops checking a property needs a reasoned line in
+# verification/tla/coverage-waivers.txt (see verification/tla/README.md).
+#
+# Runtimes: seconds per config, measured one config at a time (TLC -workers 1, -XX:+UseParallelGC),
+# TLC 1.7.4 (tla2tools sha256 936a2620...0e88), OpenJDK 27.0.1.1, Apple M1 Max, on the tree of
+# 6f2c1867, before -fp 0 -seed 0 (carried over unchanged; notes, not checked). Configs added with the
+# re-correspondence to main (MC_Main_No*, MC_Buggy_Main_*, the rewritten MC_Main_RP/RT/CP/CT) carry the
+# wall time of one run at -workers 4 on a Linux aarch64 host (notes, not checked). The measured tier
+# totals are in the "Tiers" section of README.md.
+#
+# What the local subset checks:
+#   - every safety invariant, wherever a full-tier config holds it, under the same event model and
+#     TLS setting: the main baseline under all four (Main_RP, Main_RT, Main_CP, Main_CT), the design
+#     (Fixed_Expire_RP/_CP/_CT, Fixed_Handles_R for readiness with TLS, Fixed_Handles_C) and the writers frame rule
+#     (Fixed_Acquire_RP/_CP, so WriteInFrame under completion too);
+#   - every negative control: every design mutation (MC_Buggy_*), every mutation of main's constants
+#     (MC_Buggy_Main_*), every open defect of main (MC_Defect_*: the two teardown properties) and every
+#     limit (MC_Limit_*), each by name with its expected violation and trace steps. Among them the
+#     non-vacuity of progress: MC_Buggy_NeverReuse and MC_Limit_EligibleWant fail EligibleWant;
+#   - what main no longer reaches (MC_Main_No*: a nested drive, a reuse with an op or a receive
+#     outstanding);
+#   - every design witness (MC_Fixed_Witness_*) and main's Witness_Reuse and Witness_SlotReused;
+#   - every temporal property under readiness without TLS (Model R, plain): EligibleKept, NextRead,
+#     EligibleWant, BodyEnds, SendEnds.
+# What only the full tier checks (the full-only lines at the end):
+#   - every liveness property under completion (Model C), and under readiness with TLS
+#     (EligibleKept, NextRead, EligibleWant under RT, CP, CT; SendEnds of the design under CP, CT).
+#     A ReuseSpec or FairSpec run costs 10 to 35 s whatever its state count;
+#   - the reachability witnesses of main other than Witness_Reuse and Witness_SlotReused (each
+#     witness property not also reached by a subset config has a full-only line below);
+#   - Fixed_Expire_RT, whose holds claims Fixed_Handles_R makes in the subset (another design).
+# Bounds are the configs' own: the subset adds no reduced-bound config and changes no bound.
+#
+# Never checked in either tier (a fact of the model, not of the tiers): From_async_answer,
+# From_async_suspend, From_error and TypeOK are held (Main_*) but no config expects them violated;
+# W_OutSend and ReleaseTwiceLegit are defined in the spec and checked by no config.
+
+axes Model Tls
+
+# Each property: the configs that hold it (ok) and the controls that expect it violated, in the
+# subset and in the full tier only. Witnesses are not listed.
+# ---- coverage matrix (generated by tools/check_tla.sh --record; checked on every run) ----
+#   AcquireInFrame
+#     holds  subset: Fixed_Acquire_CP Fixed_Acquire_RP Main_AcquireInFrame Main_CP Main_CT Main_RP Main_RT | full tier only: -
+#     fails  subset: Buggy_Main_NoSuspendFrame_AcquireInFrame Buggy_NoSuspendFrame_Acquire | full tier only: -
+#   BodyEnds
+#     holds  subset: Main_Live_Body | full tier only: -
+#     fails  subset: - | full tier only: -
+#   BodyStaysBody
+#     holds  subset: Fixed_Expire_CP Fixed_Expire_CT Fixed_Expire_RP Fixed_Handles_C Fixed_Handles_R Main_BodyStaysBody_R Main_CP Main_CT Main_RP Main_RT | full tier only: Fixed_Expire_RT Main_BodyStaysBody_CP Main_BodyStaysBody_CT Main_BodyStaysBody_RT
+#     fails  subset: Buggy_NoFraming_BodyStaysBody Limit_ParserGap | full tier only: -
+#   BodyWhole
+#     holds  subset: Fixed_Expire_CP Fixed_Expire_CT Fixed_Expire_RP Fixed_Handles_C Fixed_Handles_R Main_CP Main_CT Main_RP Main_RT | full tier only: Fixed_Expire_RT
+#     fails  subset: Buggy_OffPark_BodyWhole | full tier only: -
+#   CallbackOwn
+#     holds  subset: Fixed_Handles_C Fixed_Handles_R Main_CP Main_CT Main_RP Main_RT | full tier only: -
+#     fails  subset: Buggy_NoHandle_CallbackOwn Limit_CallbackOwn_req | full tier only: -
+#   DriveOnce
+#     holds  subset: Fixed_Expire_CP Fixed_Expire_CT Fixed_Expire_RP Fixed_Handles_C Fixed_Handles_R Main_CP Main_CT Main_RP Main_RT | full tier only: Fixed_Expire_RT
+#     fails  subset: Buggy_Main_NoD_DriveOnce Buggy_NoD_DriveOnce | full tier only: -
+#   EligibleKept
+#     holds  subset: Main_Live_EligibleKept_RP | full tier only: Main_Live_EligibleKept_CP Main_Live_EligibleKept_CT Main_Live_EligibleKept_RT
+#     fails  subset: - | full tier only: -
+#   EligibleWant
+#     holds  subset: Fixed_Live_RP | full tier only: Fixed_Live_CP Fixed_Live_CT Fixed_Live_RT
+#     fails  subset: Buggy_NeverReuse Limit_EligibleWant | full tier only: -
+#   FrameOwn
+#     holds  subset: Fixed_Expire_CP Fixed_Expire_CT Fixed_Expire_RP Fixed_Handles_C Fixed_Handles_R Main_CP Main_CT Main_RP Main_RT | full tier only: Fixed_Expire_RT
+#     fails  subset: Buggy_NoD_FrameOwn | full tier only: -
+#   From_async_answer
+#     holds  subset: Main_CP Main_CT Main_RP Main_RT | full tier only: -
+#     fails  subset: - | full tier only: -
+#   From_async_suspend
+#     holds  subset: Main_CP Main_CT Main_RP Main_RT | full tier only: -
+#     fails  subset: - | full tier only: -
+#   From_early
+#     holds  subset: Main_CP Main_CT Main_From_early Main_RP Main_RT | full tier only: -
+#     fails  subset: Buggy_Main_NoGuard_From_early | full tier only: -
+#   From_error
+#     holds  subset: Main_CP Main_CT Main_RP Main_RT | full tier only: -
+#     fails  subset: - | full tier only: -
+#   From_ext_send
+#     holds  subset: Main_CP Main_CT Main_From_ext_send Main_RP Main_RT | full tier only: -
+#     fails  subset: Buggy_Main_NoGuardWriteFrame_From_ext_send | full tier only: -
+#   From_ext_suspend
+#     holds  subset: Main_CP Main_CT Main_From_ext_suspend Main_RP Main_RT | full tier only: -
+#     fails  subset: Buggy_Main_NoGuardSuspendFrame_From_ext_suspend | full tier only: -
+#   From_fed_suspend
+#     holds  subset: Main_CP Main_CT Main_From_fed_suspend Main_RP Main_RT | full tier only: -
+#     fails  subset: Buggy_Main_NoGuard_From_fed_suspend | full tier only: -
+#   From_leftover_suspend
+#     holds  subset: Main_CP Main_CT Main_From_leftover_suspend Main_RP Main_RT | full tier only: -
+#     fails  subset: Buggy_Main_NoGuard_From_leftover_suspend | full tier only: -
+#   From_resumed_suspend
+#     holds  subset: Main_CP Main_CT Main_From_resumed_suspend Main_RP Main_RT | full tier only: -
+#     fails  subset: Buggy_Main_NoGuard_From_resumed_suspend | full tier only: -
+#   KeepOnce
+#     holds  subset: Fixed_Expire_CP Fixed_Expire_CT Fixed_Expire_RP Fixed_Handles_C Fixed_Handles_R Main_CP Main_CT Main_RP Main_RT | full tier only: Fixed_Expire_RT
+#     fails  subset: Buggy_Parse_KeepOnce | full tier only: -
+#   NextRead
+#     holds  subset: Main_Live_NextRead_RP | full tier only: Main_Live_NextRead_CP Main_Live_NextRead_CT Main_Live_NextRead_RT
+#     fails  subset: - | full tier only: -
+#   NextStaysNext
+#     holds  subset: Fixed_Expire_CP Fixed_Expire_CT Fixed_Expire_RP Fixed_Handles_C Fixed_Handles_R Main_CP Main_CT Main_NextStaysNext_R Main_RP Main_RT | full tier only: Fixed_Expire_RT Main_NextStaysNext_C
+#     fails  subset: Buggy_Parse_NextStaysNext | full tier only: -
+#   NoEarlyHead
+#     holds  subset: Fixed_Expire_CP Fixed_Expire_CT Fixed_Expire_RP Fixed_Handles_C Fixed_Handles_R Main_CP Main_CT Main_RP Main_RT | full tier only: Fixed_Expire_RT Main_NoEarlyHead
+#     fails  subset: Buggy_OffParse_NoEarlyHead | full tier only: -
+#   NoInputLost
+#     holds  subset: Fixed_Expire_CP Fixed_Expire_CT Fixed_Expire_RP Fixed_Handles_C Fixed_Handles_R Main_CP Main_CT Main_RP Main_RT | full tier only: Fixed_Expire_RT Main_NoInputLost
+#     fails  subset: Buggy_NoOver_NoInputLost Buggy_OffPark_NoInputLost | full tier only: -
+#   NoStartAfterRun
+#     holds  subset: Fixed_Expire_CP Fixed_Expire_CT Fixed_Expire_RP Fixed_Handles_C Fixed_Handles_R | full tier only: Fixed_Expire_RT
+#     fails  subset: Buggy_FreeOnly_AfterRun Defect_NoStartAfterRun_R | full tier only: -
+#   NoStartInFree
+#     holds  subset: Fixed_Expire_CP Fixed_Expire_CT Fixed_Expire_RP Fixed_Handles_C Fixed_Handles_R | full tier only: Fixed_Expire_RT
+#     fails  subset: Buggy_NoLive_InFree Defect_NoStartInFree_C Defect_NoStartInFree_R | full tier only: -
+#   NothingFedPastEnd
+#     holds  subset: Fixed_Expire_CP Fixed_Expire_CT Fixed_Expire_RP Fixed_Handles_C Fixed_Handles_R Main_CP Main_CT Main_RP Main_RT | full tier only: Fixed_Expire_RT
+#     fails  subset: Buggy_Flag_NothingFedPastEnd Buggy_Main_PastParse_NothingFedPastEnd | full tier only: -
+#   NotifyOnce
+#     holds  subset: Fixed_Expire_CP Fixed_Expire_CT Fixed_Expire_RP Fixed_Handles_C Fixed_Handles_R Main_CP Main_CT Main_RP Main_RT | full tier only: Fixed_Expire_RT
+#     fails  subset: Buggy_Parse_NotifyOnce | full tier only: -
+#   OneDispatch
+#     holds  subset: Fixed_Expire_CP Fixed_Expire_CT Fixed_Expire_RP Fixed_Handles_C Fixed_Handles_R Main_CP Main_CT Main_OneDispatch_R Main_RP Main_RT | full tier only: Fixed_Expire_RT Main_OneDispatch_C
+#     fails  subset: Buggy_FlagOnly_OneDispatch Buggy_Parse_OneDispatch | full tier only: -
+#   OneTerminal
+#     holds  subset: Fixed_Expire_CP Fixed_Expire_CT Fixed_Expire_RP Fixed_Handles_C Fixed_Handles_R Main_CP Main_CT Main_OneTerminal Main_RP Main_RT | full tier only: Fixed_Expire_RT
+#     fails  subset: Buggy_LateAwait_OneTerminal | full tier only: -
+#   PendingOwns
+#     holds  subset: Fixed_Expire_CP Fixed_Expire_CT Fixed_Expire_RP Fixed_Handles_C Fixed_Handles_R Main_CP Main_CT Main_RP Main_RT | full tier only: Fixed_Expire_RT Main_PendingOwns
+#     fails  subset: Buggy_OffParse_PendingOwns | full tier only: -
+#   PlainNotParked
+#     holds  subset: Fixed_Expire_CP Fixed_Expire_CT Fixed_Expire_RP Fixed_Handles_C Fixed_Handles_R Main_CP Main_CT Main_RP Main_RT | full tier only: Fixed_Expire_RT
+#     fails  subset: Buggy_Main_PlainAwait_PlainNotParked Buggy_PlainAwait_PlainNotParked | full tier only: -
+#   RecvOwn
+#     holds  subset: Fixed_Expire_CP Fixed_Expire_CT Fixed_Expire_RP Fixed_Handles_C Fixed_Handles_R Main_CP Main_CT Main_RP Main_RT | full tier only: Fixed_Expire_RT Main_RecvOwn_ext Main_RecvOwn_feed
+#     fails  subset: Buggy_NoPost_RecvOwn | full tier only: -
+#   ReleaseOnce
+#     holds  subset: Fixed_Expire_CP Fixed_Expire_CT Fixed_Expire_RP Fixed_Handles_C Fixed_Handles_R Main_CP Main_CT Main_RP Main_RT | full tier only: Fixed_Expire_RT
+#     fails  subset: Buggy_NoD_ReleaseOnce | full tier only: -
+#   ReuseFramed
+#     holds  subset: Fixed_Expire_CP Fixed_Expire_CT Fixed_Expire_RP Fixed_Handles_C Fixed_Handles_R Main_CP Main_CT Main_RP Main_RT Main_ReuseFramed_R | full tier only: Fixed_Expire_RT Main_ReuseFramed_C
+#     fails  subset: Buggy_Main_NoGuard_ReuseFramed Buggy_NoFraming_ReuseFramed | full tier only: -
+#   SendEnds
+#     holds  subset: Main_Answer_C Main_Live_Send | full tier only: Fixed_Answer_CP Fixed_Answer_CT
+#     fails  subset: Buggy_Main_NoWriteFrameBackstop_SendEnds | full tier only: -
+#   SendOwn
+#     holds  subset: Fixed_Expire_CP Fixed_Expire_CT Fixed_Expire_RP Fixed_Handles_C Fixed_Handles_R Main_CP Main_CT Main_RP Main_RT | full tier only: Fixed_Expire_RT
+#     fails  subset: Buggy_EarlyReuse_SendOwn | full tier only: -
+#   SlotOwn
+#     holds  subset: Fixed_Handles_C Fixed_Handles_R Main_CP Main_CT Main_RP Main_RT | full tier only: -
+#     fails  subset: Buggy_NoHandle_SlotOwn Limit_SlotOwn | full tier only: -
+#   TokenOwn
+#     holds  subset: Fixed_Expire_CP Fixed_Expire_CT Fixed_Expire_RP Fixed_Handles_C Fixed_Handles_R Main_CP Main_CT Main_RP Main_RT | full tier only: Fixed_Expire_RT Main_TokenOwn
+#     fails  subset: Buggy_LateAwait_TokenOwn Buggy_TokenBySlot_TokenOwn | full tier only: -
+#   TypeOK
+#     holds  subset: Fixed_Expire_CP Fixed_Expire_CT Fixed_Expire_RP Fixed_Handles_C Fixed_Handles_R Main_CP Main_CT Main_RP Main_RT | full tier only: Fixed_Expire_RT
+#     fails  subset: - | full tier only: -
+#   W_Nested
+#     holds  subset: Main_NoNestedDrive | full tier only: -
+#     fails  subset: - | full tier only: -
+#   W_NestedReuse
+#     holds  subset: Main_NoNestedReuse | full tier only: -
+#     fails  subset: - | full tier only: -
+#   W_OutOp
+#     holds  subset: Main_NoReuseWithOp | full tier only: -
+#     fails  subset: - | full tier only: -
+#   W_OutRecvSafe
+#     holds  subset: Main_NoReuseWithRecv | full tier only: -
+#     fails  subset: - | full tier only: -
+#   WriteInFrame
+#     holds  subset: Fixed_Acquire_CP Fixed_Acquire_RP Main_CP Main_CT Main_RP Main_RT | full tier only: -
+#     fails  subset: Buggy_Main_NoWriteFrame_WriteInFrame Buggy_NoW_Write | full tier only: -
+# ---- end of coverage matrix ----
+
+# ---- subset tier (local fast feedback; the full tier runs these too) ----
+subset MC_Buggy_EarlyReuse_SendOwn 1.0 mutation: fails SendOwn; Spec CP body 1/0 sus 1
+subset MC_Buggy_FlagOnly_OneDispatch 1.2 mutation: fails OneDispatch; Spec RP body 1/0 sus 1
+subset MC_Buggy_Flag_NothingFedPastEnd 1.2 mutation: fails NothingFedPastEnd; Spec RP body 1/0 sus 1
+subset MC_Buggy_FreeOnly_AfterRun 1.5 mutation: fails NoStartAfterRun; Spec RT body 1/0 sus 1
+subset MC_Buggy_LateAwait_OneTerminal 2.2 mutation: fails OneTerminal; Spec CP body 1/0 sus 1
+subset MC_Buggy_LateAwait_TokenOwn 2.3 mutation: fails TokenOwn; Spec CP body 1/0 sus 1
+subset MC_Buggy_Main_NoSuspendFrame_AcquireInFrame 1 mutation: fails AcquireInFrame; Spec RP body 1/0 sus 1
+subset MC_Buggy_Main_NoD_DriveOnce 1 mutation: fails DriveOnce; Spec CT body 1/0 sus 1
+subset MC_Buggy_Main_NoGuardSuspendFrame_From_ext_suspend 2 mutation: fails From_ext_suspend; Spec RP
+subset MC_Buggy_Main_NoGuardWriteFrame_From_ext_send 2 mutation: fails From_ext_send; Spec RP
+subset MC_Buggy_Main_NoGuard_From_early 2 mutation: fails From_early; Spec RP body 2/0 sus 1
+subset MC_Buggy_Main_NoGuard_From_fed_suspend 2 mutation: fails From_fed_suspend; Spec RP
+subset MC_Buggy_Main_NoGuard_From_leftover_suspend 2 mutation: fails From_leftover_suspend; Spec RP
+subset MC_Buggy_Main_NoGuard_From_resumed_suspend 2 mutation: fails From_resumed_suspend; Spec RP
+subset MC_Buggy_Main_NoGuard_ReuseFramed 1 mutation: fails ReuseFramed; Spec RP body 1/0 sus 1
+subset MC_Buggy_Main_NoWriteFrameBackstop_SendEnds 2 mutation: fails SendEnds; FairSpec CP
+subset MC_Buggy_Main_NoWriteFrame_WriteInFrame 1 mutation: fails WriteInFrame; Spec RP body 1/0 sus 1
+subset MC_Buggy_Main_PastParse_NothingFedPastEnd 1 mutation: fails NothingFedPastEnd; Spec RP body 1/0 sus 1
+subset MC_Buggy_Main_PlainAwait_PlainNotParked 1 mutation: fails PlainNotParked; Spec RP body 1/0 sus 1
+subset MC_Buggy_NeverReuse 3.9 mutation: fails EligibleWant; ReuseSpec RP body 1/0 sus 1
+subset MC_Buggy_NoSuspendFrame_Acquire 0.9 mutation: fails AcquireInFrame; Spec RP body 1/0 sus 1
+subset MC_Buggy_NoD_DriveOnce 1.4 mutation: fails DriveOnce; Spec CT body 1/0 sus 1
+subset MC_Buggy_NoD_FrameOwn 3.7 mutation: fails FrameOwn; Spec CT body 1/0 sus 1
+subset MC_Buggy_NoD_ReleaseOnce 3.6 mutation: fails ReleaseOnce; Spec CT body 1/0 sus 1
+subset MC_Buggy_NoFraming_BodyStaysBody 0.9 mutation: fails BodyStaysBody; Spec RP body 1/0 sus 1
+subset MC_Buggy_NoFraming_ReuseFramed 0.8 mutation: fails ReuseFramed; Spec RP body 1/0 sus 1
+subset MC_Buggy_NoHandle_CallbackOwn 1.0 mutation: fails CallbackOwn; Spec RP body 1/0 sus 1
+subset MC_Buggy_NoHandle_SlotOwn 1.3 mutation: fails SlotOwn; Spec RP body 1/0 sus 1
+subset MC_Buggy_NoLive_InFree 2.5 mutation: fails NoStartInFree; Spec RT body 1/0 sus 1
+subset MC_Buggy_NoOver_NoInputLost 0.8 mutation: fails NoInputLost; Spec RP body 1/0 sus 1
+subset MC_Buggy_NoPost_RecvOwn 1.4 mutation: fails RecvOwn; Spec CP body 1/0 sus 1
+subset MC_Buggy_NoW_Write 0.9 mutation: fails WriteInFrame; Spec RP body 1/0 sus 1
+subset MC_Buggy_OffPark_BodyWhole 1.9 mutation: fails BodyWhole; Spec CP body 1/0 sus 1
+subset MC_Buggy_OffPark_NoInputLost 2.0 mutation: fails NoInputLost; Spec CP body 1/0 sus 1
+subset MC_Buggy_OffParse_NoEarlyHead 1.1 mutation: fails NoEarlyHead; Spec CP body 1/0 sus 1
+subset MC_Buggy_OffParse_PendingOwns 1.1 mutation: fails PendingOwns; Spec CP body 1/0 sus 1
+subset MC_Buggy_Parse_KeepOnce 1.1 mutation: fails KeepOnce; Spec RP body 1/0 sus 1
+subset MC_Buggy_Parse_NextStaysNext 1.0 mutation: fails NextStaysNext; Spec RP body 1/0 sus 1
+subset MC_Buggy_Parse_NotifyOnce 0.9 mutation: fails NotifyOnce; Spec RP body 1/0 sus 1
+subset MC_Buggy_Parse_OneDispatch 1.1 mutation: fails OneDispatch; Spec RP body 1/0 sus 1
+subset MC_Buggy_PlainAwait_PlainNotParked 1.2 mutation: fails PlainNotParked; Spec RP body 1/0 sus 1
+subset MC_Buggy_TokenBySlot_TokenOwn 1.0 mutation: fails TokenOwn; Spec RP body 0/0 sus 2
+subset MC_Defect_NoStartAfterRun_R 1.0 defect (main): fails NoStartAfterRun; Spec RT body 0/0 sus 1
+subset MC_Defect_NoStartInFree_C 1.4 defect (main): fails NoStartInFree; Spec CT body 0/0 sus 1
+subset MC_Defect_NoStartInFree_R 1.2 defect (main): fails NoStartInFree; Spec RT body 0/0 sus 1
+subset MC_Fixed_Acquire_CP 7.7 safety (design): holds AcquireInFrame WriteInFrame; Spec CP body 1/0 sus 1
+subset MC_Fixed_Acquire_RP 4.0 safety (design): holds AcquireInFrame WriteInFrame; Spec RP body 1/0 sus 1
+subset MC_Fixed_Expire_CP 16.8 safety (design): holds TypeOK BodyStaysBody NextStaysNext BodyWhole NothingFedPastEnd NotifyOnce KeepOnce NoInputLost ReuseFramed NoEarlyHead TokenOwn RecvOwn FrameOwn DriveOnce ReleaseOnce SendOwn PendingOwns OneDispatch OneTerminal NoStartInFree NoStartAfterRun; Spec CP body 1/0 sus 1
+subset MC_Fixed_Expire_CT 21.8 safety (design): holds TypeOK BodyStaysBody NextStaysNext BodyWhole NothingFedPastEnd NotifyOnce KeepOnce NoInputLost ReuseFramed NoEarlyHead TokenOwn RecvOwn FrameOwn DriveOnce ReleaseOnce SendOwn PendingOwns OneDispatch OneTerminal NoStartInFree NoStartAfterRun; Spec CT body 1/0 sus 1
+subset MC_Fixed_Expire_RP 10.4 safety (design): holds TypeOK BodyStaysBody NextStaysNext BodyWhole NothingFedPastEnd NotifyOnce KeepOnce NoInputLost ReuseFramed NoEarlyHead TokenOwn RecvOwn FrameOwn DriveOnce ReleaseOnce SendOwn PendingOwns OneDispatch OneTerminal NoStartInFree NoStartAfterRun; Spec RP body 1/0 sus 1
+subset MC_Fixed_Handles_C 3.4 safety (design): holds TypeOK BodyStaysBody NextStaysNext BodyWhole NothingFedPastEnd NotifyOnce KeepOnce NoInputLost ReuseFramed NoEarlyHead TokenOwn RecvOwn FrameOwn DriveOnce ReleaseOnce SendOwn PendingOwns OneDispatch OneTerminal NoStartInFree NoStartAfterRun CallbackOwn SlotOwn; Spec CP body 1/0 sus 1
+subset MC_Fixed_Handles_R 3.4 safety (design): holds TypeOK BodyStaysBody NextStaysNext BodyWhole NothingFedPastEnd NotifyOnce KeepOnce NoInputLost ReuseFramed NoEarlyHead TokenOwn RecvOwn FrameOwn DriveOnce ReleaseOnce SendOwn PendingOwns OneDispatch OneTerminal NoStartInFree NoStartAfterRun CallbackOwn SlotOwn; Spec RT body 1/0 sus 1
+subset MC_Fixed_Live_RP 12.5 progress (design): holds EligibleWant; ReuseSpec RP body 1/0 sus 1
+subset MC_Fixed_Witness_AgainAstream 1.1 witness (design): fails W_AgainAstream; Spec CP body 2/0 sus 1
+subset MC_Fixed_Witness_AgainAsync 1.1 witness (design): fails W_AgainAsync; Spec RP body 2/0 sus 1
+subset MC_Fixed_Witness_AgainChunked 1.1 witness (design): fails W_AgainChunked; Spec CP body 2/0 sus 1
+subset MC_Fixed_Witness_AgainHeld 1.0 witness (design): fails W_AgainHeld; Spec RT body 2/0 sus 1
+subset MC_Fixed_Witness_AgainHeld_C 1.2 witness (design): fails W_AgainHeld; Spec CT body 2/0 sus 1
+subset MC_Fixed_Witness_AgainLength 1.0 witness (design): fails W_AgainLength; Spec RP body 2/0 sus 1
+subset MC_Fixed_Witness_AgainNoBody 1.2 witness (design): fails W_AgainNoBody; Spec CP body 2/0 sus 1
+subset MC_Fixed_Witness_AgainStream 1.0 witness (design): fails W_AgainStream; Spec RP body 2/0 sus 1
+subset MC_Fixed_Witness_AgainStreamed 1.1 witness (design): fails W_AgainStreamed; Spec CP body 2/0 sus 1
+subset MC_Fixed_Witness_DrainAnswered 1.1 witness (design): fails W_DrainAnswered; Spec CP body 2/0 sus 1
+subset MC_Fixed_Witness_OutRecvSafe 3.6 witness (design): fails W_OutRecvSafe; Spec CT body 1/0 sus 1
+subset MC_Fixed_Witness_OutWorkSafe 1.3 witness (design): fails W_OutWorkSafe; Spec CP body 2/0 sus 1
+subset MC_Fixed_Witness_ReuseHead 0.8 witness (design): fails W_ReuseHead; Spec RP body 2/0 sus 1
+subset MC_Fixed_Witness_SlotReused 1.4 witness (design): fails W_SlotReused; Spec CP body 2/0 sus 1
+subset MC_Limit_CallbackOwn_req 1.5 limit (main): fails CallbackOwn; Spec RP body 2/1 sus 2
+subset MC_Limit_EligibleWant 12.5 limit (main): fails EligibleWant; ReuseSpec RP body 1/0 sus 1
+subset MC_Limit_ParserGap 1.1 limit (main): fails BodyStaysBody; Spec RP body 2/0 sus 1
+subset MC_Limit_SlotOwn 1.0 limit (main): fails SlotOwn; Spec RP body 0/0 sus 1
+subset MC_Main_AcquireInFrame 12 safety: main holds the former defect AcquireInFrame; its own bounds and callers
+subset MC_Main_Answer_C 2 safety: main holds the former defect Answer_C; its own bounds and callers
+subset MC_Main_BodyStaysBody_R 12 safety: main holds the former defect BodyStaysBody_R; its own bounds and callers
+subset MC_Main_CP 11.0 safety (main): holds TypeOK NextStaysNext NoInputLost NoEarlyHead TokenOwn RecvOwn SendOwn CallbackOwn PendingOwns AcquireInFrame OneDispatch OneTerminal From_async_answer From_async_suspend From_error; Spec CP body 2/0 sus 1
+subset MC_Main_CT 14.7 safety (main): holds TypeOK NextStaysNext NoInputLost NoEarlyHead TokenOwn RecvOwn SendOwn CallbackOwn PendingOwns AcquireInFrame OneDispatch OneTerminal From_async_answer From_async_suspend From_error; Spec CT body 2/0 sus 1
+subset MC_Main_From_early 12 safety: main holds the former defect From_early; its own bounds and callers
+subset MC_Main_From_ext_send 11 safety: main holds the former defect From_ext_send; its own bounds and callers
+subset MC_Main_From_ext_suspend 12 safety: main holds the former defect From_ext_suspend; its own bounds and callers
+subset MC_Main_From_fed_suspend 11 safety: main holds the former defect From_fed_suspend; its own bounds and callers
+subset MC_Main_From_leftover_suspend 12 safety: main holds the former defect From_leftover_suspend; its own bounds and callers
+subset MC_Main_From_resumed_suspend 11 safety: main holds the former defect From_resumed_suspend; its own bounds and callers
+subset MC_Main_Live_Body 2.2 progress (main): holds BodyEnds; FairSpec RP body 1/0 sus 1
+subset MC_Main_Live_EligibleKept_RP 12.9 progress (main): holds EligibleKept; ReuseSpec RP body 1/0 sus 1
+subset MC_Main_Live_NextRead_RP 10.7 progress (main): holds NextRead; ReuseSpec RP body 1/0 sus 1
+subset MC_Main_Live_Send 2.5 progress (main): holds SendEnds; FairSpec RP body 1/0 sus 1
+subset MC_Main_NextStaysNext_R 13 safety: main holds the former defect NextStaysNext_R; its own bounds and callers
+subset MC_Main_NoNestedDrive 74 safety: no nested drive; Spec (as the former witness)
+subset MC_Main_NoNestedReuse 75 safety: no nested drive reaches a later request; Spec (as the former witness)
+subset MC_Main_NoReuseWithOp 44 safety: no reuse with a suspension pending; Spec (as the former witness)
+subset MC_Main_NoReuseWithRecv 4 safety: no reuse with a receive posted; Spec (as the former witness)
+subset MC_Main_OneDispatch_R 14 safety: main holds the former defect OneDispatch_R; its own bounds and callers
+subset MC_Main_OneTerminal 5 safety: main holds the former defect OneTerminal; its own bounds and callers
+subset MC_Main_RP 5.2 safety (main): holds TypeOK NextStaysNext NoInputLost NoEarlyHead TokenOwn RecvOwn SendOwn CallbackOwn PendingOwns AcquireInFrame OneDispatch OneTerminal From_async_answer From_async_suspend From_error; Spec RP body 2/0 sus 1
+subset MC_Main_RT 7.3 safety (main): holds TypeOK NextStaysNext NoInputLost NoEarlyHead TokenOwn RecvOwn SendOwn CallbackOwn PendingOwns AcquireInFrame OneDispatch OneTerminal From_async_answer From_async_suspend From_error; Spec RT body 2/0 sus 1
+subset MC_Main_ReuseFramed_R 12 safety: main holds the former defect ReuseFramed_R; its own bounds and callers
+subset MC_Witness_Main8d50_OutOp 45 witness: W_OutOp under the constants of 8d5075f3; Spec CP
+subset MC_Witness_Main8d50_OutRecvSafe 2 witness: W_OutRecvSafe under the constants of 8d5075f3; Spec CP
+subset MC_Witness_NoD_Nested 2 witness: W_Nested with D off; Spec CT
+subset MC_Witness_NoD_NestedReuse 2 witness: W_NestedReuse with D off; Spec CT
+subset MC_Witness_Reuse 0.8 witness (main): fails W_Reuse; Spec RP body 2/1 sus 2
+subset MC_Witness_SlotReused 2.5 witness (main): fails W_SlotReused; Spec CP body 2/1 sus 2
+
+# ---- full tier only (the full tier also runs every subset config) ----
+full MC_Fixed_Answer_CP 14.3 progress (design): holds SendEnds; FairSpec CP body 1/0 sus 1
+full MC_Fixed_Answer_CT 33.2 progress (design): holds SendEnds; FairSpec CT body 1/0 sus 1
+full MC_Fixed_Expire_RT 13.3 safety (design): holds TypeOK BodyStaysBody NextStaysNext BodyWhole NothingFedPastEnd NotifyOnce KeepOnce NoInputLost ReuseFramed NoEarlyHead TokenOwn RecvOwn FrameOwn DriveOnce ReleaseOnce SendOwn PendingOwns OneDispatch OneTerminal NoStartInFree NoStartAfterRun; Spec RT body 1/0 sus 1
+full MC_Fixed_Live_CP 16.6 progress (design): holds EligibleWant; ReuseSpec CP body 1/0 sus 1
+full MC_Fixed_Live_CT 21.4 progress (design): holds EligibleWant; ReuseSpec CT body 1/0 sus 1
+full MC_Fixed_Live_RT 29.6 progress (design): holds EligibleWant; ReuseSpec RT body 1/0 sus 1
+full MC_Main_BodyStaysBody_CP 24 safety: main holds the former defect BodyStaysBody_CP; its own bounds and callers
+full MC_Main_BodyStaysBody_CT 41 safety: main holds the former defect BodyStaysBody_CT; its own bounds and callers
+full MC_Main_BodyStaysBody_RT 21 safety: main holds the former defect BodyStaysBody_RT; its own bounds and callers
+full MC_Main_Live_EligibleKept_CP 16.9 progress (main): holds EligibleKept; ReuseSpec CP body 1/0 sus 1
+full MC_Main_Live_EligibleKept_CT 22.9 progress (main): holds EligibleKept; ReuseSpec CT body 1/0 sus 1
+full MC_Main_Live_EligibleKept_RT 35.4 progress (main): holds EligibleKept; ReuseSpec RT body 1/0 sus 1
+full MC_Main_Live_NextRead_CP 15.2 progress (main): holds NextRead; ReuseSpec CP body 1/0 sus 1
+full MC_Main_Live_NextRead_CT 15.0 progress (main): holds NextRead; ReuseSpec CT body 1/0 sus 1
+full MC_Main_Live_NextRead_RT 30.4 progress (main): holds NextRead; ReuseSpec RT body 1/0 sus 1
+full MC_Main_NextStaysNext_C 30 safety: main holds the former defect NextStaysNext_C; its own bounds and callers
+full MC_Main_NoEarlyHead 25 safety: main holds the former defect NoEarlyHead; its own bounds and callers
+full MC_Main_NoInputLost 24 safety: main holds the former defect NoInputLost; its own bounds and callers
+full MC_Main_OneDispatch_C 24 safety: main holds the former defect OneDispatch_C; its own bounds and callers
+full MC_Main_PendingOwns 24 safety: main holds the former defect PendingOwns; its own bounds and callers
+full MC_Main_RecvOwn_ext 24 safety: main holds the former defect RecvOwn_ext; its own bounds and callers
+full MC_Main_RecvOwn_feed 24 safety: main holds the former defect RecvOwn_feed; its own bounds and callers
+full MC_Main_ReuseFramed_C 24 safety: main holds the former defect ReuseFramed_C; its own bounds and callers
+full MC_Main_TokenOwn 24 safety: main holds the former defect TokenOwn; its own bounds and callers
+full MC_Witness_AgainAstream 1.2 witness (main): fails W_AgainAstream; Spec RP body 2/1 sus 2
+full MC_Witness_AgainAsync 2.5 witness (main): fails W_AgainAsync; Spec RP body 2/1 sus 2
+full MC_Witness_AgainChunked 1.3 witness (main): fails W_AgainChunked; Spec CP body 2/1 sus 2
+full MC_Witness_AgainHeld 1.2 witness (main): fails W_AgainHeld; Spec RT body 2/1 sus 2
+full MC_Witness_AgainLength 1.3 witness (main): fails W_AgainLength; Spec RP body 2/1 sus 2
+full MC_Witness_AgainNoBody 1.4 witness (main): fails W_AgainNoBody; Spec RP body 2/1 sus 2
+full MC_Witness_AgainStream 1.2 witness (main): fails W_AgainStream; Spec RP body 2/1 sus 2
+full MC_Witness_AgainStreamed 1.4 witness (main): fails W_AgainStreamed; Spec CP body 2/1 sus 2
+full MC_Witness_AnswerLate 0.9 witness (main): fails W_AnswerLate; Spec RP body 2/1 sus 2
+full MC_Witness_AnswerPending 0.9 witness (main): fails W_AnswerPending; Spec RP body 2/1 sus 2
+full MC_Witness_Discard 2.2 witness (main): fails W_Discard; Spec CP body 2/1 sus 2
+full MC_Witness_DoneStream 3.4 witness (main): fails W_DoneStream; Spec CP body 2/1 sus 2
+full MC_Witness_DrainAnswered 1.9 witness (main): fails W_DrainAnswered; Spec RP body 2/1 sus 2
+full MC_Witness_FreeAnswered 2.8 witness (main): fails W_FreeAnswered; Spec RP body 2/1 sus 2
+full MC_Witness_FreeHeld 3.4 witness (main): fails W_FreeHeld; Spec CT body 2/1 sus 2
+full MC_Witness_FreeSusp 2.6 witness (main): fails W_FreeSusp; Spec CP body 2/1 sus 2
+full MC_Witness_HeldNext 1.2 witness (main): fails W_HeldNext; Spec RT body 2/1 sus 2
+full MC_Witness_Kept 1.0 witness (main): fails W_Kept; Spec RP body 2/1 sus 2
+full MC_Witness_KeptResumed 1.3 witness (main): fails W_KeptResumed; Spec RP body 2/1 sus 2
+full MC_Witness_LateToken 1.2 witness (main): fails W_LateToken; Spec RP body 2/1 sus 2
+full MC_Witness_OutWorkSafe 2.3 witness (main): fails W_OutWorkSafe; Spec CP body 2/1 sus 2
+full MC_Witness_Overrun 0.8 witness (main): fails W_Overrun; Spec RP body 2/1 sus 2
+full MC_Witness_PausedBody 0.8 witness (main): fails W_PausedBody; Spec RP body 2/1 sus 2
+full MC_Witness_RecvOffPhase 1.0 witness (main): fails W_RecvOffPhase; Spec CP body 2/1 sus 2
+full MC_Witness_ReuseAfterSusp 1.5 witness (main): fails W_ReuseAfterSusp; Spec RP body 2/1 sus 2
+full MC_Witness_ReuseAsync 1.1 witness (main): fails W_ReuseAsync; Spec CP body 2/1 sus 2
+full MC_Witness_ReuseBody 0.9 witness (main): fails W_ReuseBody; Spec RP body 2/1 sus 2
+full MC_Witness_ReuseChunked 0.8 witness (main): fails W_ReuseChunked; Spec RP body 2/1 sus 2
+full MC_Witness_ReuseHead 0.9 witness (main): fails W_ReuseHead; Spec RP body 2/1 sus 2
+full MC_Witness_ReuseStreamed 0.9 witness (main): fails W_ReuseStreamed; Spec RP body 2/1 sus 2
+full MC_Witness_SecondDone 2.3 witness (main): fails W_SecondDone; Spec CP body 2/1 sus 2
+full MC_Witness_SlotWaits 0.9 witness (main): fails W_SlotWaits; Spec CP body 2/1 sus 2
+full MC_Witness_SuspInSecond 1.1 witness (main): fails W_SuspInSecond; Spec RP body 2/1 sus 2
+
+# ---- claims kept in the full tier only ----
+full-only holds EligibleKept@Model=C,Tls=FALSE completion-model reuse progress of main (Main_Live_EligibleKept_CP); a ReuseSpec run costs 10 to 35 s whatever its state count; the subset checks EligibleKept under R plain
+full-only holds EligibleKept@Model=C,Tls=TRUE completion-model reuse progress of main with TLS (Main_Live_EligibleKept_CT); as above
+full-only holds EligibleKept@Model=R,Tls=TRUE readiness reuse progress of main with TLS (Main_Live_EligibleKept_RT, the slowest ReuseSpec run); as above
+full-only holds EligibleWant@Model=C,Tls=FALSE completion-model reuse progress of the design (Fixed_Live_CP); the subset checks EligibleWant under R plain, and its two controls
+full-only holds EligibleWant@Model=C,Tls=TRUE completion-model reuse progress of the design with TLS (Fixed_Live_CT); as above
+full-only holds EligibleWant@Model=R,Tls=TRUE readiness reuse progress of the design with TLS (Fixed_Live_RT); as above
+full-only holds NextRead@Model=C,Tls=FALSE completion-model next-read progress of main (Main_Live_NextRead_CP); the subset checks NextRead under R plain
+full-only holds NextRead@Model=C,Tls=TRUE completion-model next-read progress of main with TLS (Main_Live_NextRead_CT); as above
+full-only holds NextRead@Model=R,Tls=TRUE readiness next-read progress of main with TLS (Main_Live_NextRead_RT); as above
+full-only holds SendEnds@Model=C,Tls=TRUE the design bounds the answer on completion with TLS (Fixed_Answer_CT, the slowest FairSpec run); as above
+full-only reach W_AnswerLate a reachability witness of main only (Witness_AnswerLate); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused
+full-only reach W_AnswerPending a reachability witness of main only (Witness_AnswerPending); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused
+full-only reach W_Discard a reachability witness of main only (Witness_Discard); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused
+full-only reach W_DoneStream a reachability witness of main only (Witness_DoneStream); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused
+full-only reach W_FreeAnswered a reachability witness of main only (Witness_FreeAnswered); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused
+full-only reach W_FreeHeld a reachability witness of main only (Witness_FreeHeld); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused
+full-only reach W_FreeSusp a reachability witness of main only (Witness_FreeSusp); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused
+full-only reach W_HeldNext a reachability witness of main only (Witness_HeldNext); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused
+full-only reach W_Kept a reachability witness of main only (Witness_Kept); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused
+full-only reach W_KeptResumed a reachability witness of main only (Witness_KeptResumed); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused
+full-only reach W_LateToken a reachability witness of main only (Witness_LateToken); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused
+full-only reach W_Overrun a reachability witness of main only (Witness_Overrun); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused
+full-only reach W_PausedBody a reachability witness of main only (Witness_PausedBody); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused
+full-only reach W_RecvOffPhase a reachability witness of main only (Witness_RecvOffPhase); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused
+full-only reach W_ReuseAfterSusp a reachability witness of main only (Witness_ReuseAfterSusp); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused
+full-only reach W_ReuseAsync a reachability witness of main only (Witness_ReuseAsync); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused
+full-only reach W_ReuseBody a reachability witness of main only (Witness_ReuseBody); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused
+full-only reach W_ReuseChunked a reachability witness of main only (Witness_ReuseChunked); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused
+full-only reach W_ReuseStreamed a reachability witness of main only (Witness_ReuseStreamed); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused
+full-only reach W_SecondDone a reachability witness of main only (Witness_SecondDone); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused
+full-only reach W_SlotWaits a reachability witness of main only (Witness_SlotWaits); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused
+full-only reach W_SuspInSecond a reachability witness of main only (Witness_SuspInSecond); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused

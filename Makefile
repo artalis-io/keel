@@ -1763,13 +1763,52 @@ check-alloc-align:
 
 # TLA+ models (verification/tla/README.md). check-tla runs TLC (the pinned tla2tools.jar, SHA-256
 # verified, cached under ~/.cache/keel-tla, fetched on first use) over every model config and checks
-# each against the outcome it declares: the fixed configs complete with no error, each *_Buggy* and
-# witness config violates exactly its named property with its triggering steps in the trace. Needs a
-# JDK 11+. check-tla-sync is the dependency-free drift gate: every symbol a spec's Models: block
-# cites still exists, and no modeled file changed since its reviewed base (verification/tla/*/
-# model-sync.txt) without the spec or a recorded "model unchanged" reason. Self-tested.
+# each against the outcome it declares: the fixed configs complete with no error, each negative
+# control (MC_Buggy_*, MC_Defect_*, MC_Limit_*) and witness config violates exactly its named property
+# with its triggering steps in the trace. Needs a JDK 11+. Two tiers (tools/check_tla.sh); when CI runs
+# which is the policy in verification/tla/README.md ("Tiers"):
+#   check-tla (= check-tla-full)  the full qualification: every config, negative controls included.
+#                                 CI runs it on a pull request or push to main whose scope needs it
+#                                 (check-tla-scope), nightly, on release/** branches and on demand;
+#                                 required before a release (policy: no release target depends on it).
+#   check-tla-subset              a bounded subset of the full tier for fast feedback, run by CI on
+#                                 every pull request whose scope does not need the full tier (which
+#                                 then runs instead): for a model with a tiers.txt manifest only its
+#                                 `subset` configs. Not a qualification, and never a substitute for the
+#                                 full tier where that is required: the claims tiers.txt lists
+#                                 full-only are not checked.
+#   check-tla-scope               which tier a change needs: `full` or `subset` with the reasons, for the
+#                                 change from TLA_BASE (default origin/main) to this working tree
+#                                 (tools/tla_scope.sh; TLA_LABELS passes pull request labels).
+# Both first validate the manifests and the coverage record (verification/tla/coverage.tsv) without
+# TLC; check-tla-manifest does only that (no JDK). check-tla-record rewrites the record after a
+# reviewed change. TLC_JOBS processes run at once (default: one per CPU, capped by RAM); each is TLC
+# -workers 1 -fp 0 -seed 0, so the results do not depend on it. check-tla-sync is the
+# dependency-free drift gate: every symbol a spec's Models: block cites still exists, and no modeled
+# file changed since its reviewed base (verification/tla/*/model-sync.txt) without the spec or a
+# recorded "model unchanged" reason. Self-tested.
 check-tla:
-	@sh tools/check_tla.sh
+	@sh tools/check_tla.sh --tier full
+
+check-tla-full: check-tla
+
+check-tla-subset:
+	@sh tools/check_tla.sh --tier subset
+
+check-tla-manifest:
+	@sh tools/check_tla.sh --check-manifest
+
+check-tla-record:
+	@sh tools/check_tla.sh --record
+
+check-tla-selftest:
+	@sh tools/check_tla.sh --selftest
+	@sh tools/tla_scope.sh --selftest
+
+TLA_BASE ?= origin/main
+TLA_LABELS ?=
+check-tla-scope:
+	@sh tools/tla_scope.sh --base '$(TLA_BASE)' --labels '$(TLA_LABELS)'
 
 check-tla-sync:
 	@sh tools/check_tla_sync.sh
@@ -2938,7 +2977,7 @@ uefi-dgram-gate:
 	if [ "$$got" -eq 0 ]; then echo "  SKIP: no PE arch compiled (no false green)"; exit 0; fi; \
 	echo "== uefi-dgram-gate OK ($$got/$$want arch(es): datagram [tcp4+udp4+event_efi] + TCP-only [tcp4+event_efi]) =="
 
-.PHONY: check-backend-isolation check-state-dispatch check-state-dispatch-selftest check-tla check-tla-sync check-tla-sync-selftest FORCE version-sync check-version-drift release check-release-artifacts check-release-artifacts-strict check-workflows rc-validate check-install check-installed-consumer check-public-headers check-public-coverage check-allocator-boundaries check-sockaddr-neutral check-tier1-boundary check-pipe-seam check-no-dgram-life check-cloexec check-doc-refs check-test-layout check-no-kludp check-no-httplegacy check-substrate-purity check-protocol-no-integration check-integration-seam check-protocol-home check-old-layout check-no-milestones check-no-em-dash check-no-eventloop-fd check-no-fsnode-in-protocols check-site freestanding-headers freestanding-lib freestanding-lib-dgram freestanding-dgram freestanding-dgram-link freestanding-lib-dns freestanding-dns freestanding-dns-link freestanding-dns-harness uefi-dgram-gate freestanding-lib-selfcontained freestanding-lib-server freestanding-lib-server-selfcontained freestanding-lib-dns-selfcontained freestanding-lib-dgram-selfcontained freestanding-link freestanding-harness
+.PHONY: check-backend-isolation check-state-dispatch check-state-dispatch-selftest check-tla check-tla-full check-tla-subset check-tla-manifest check-tla-record check-tla-selftest check-tla-scope check-tla-sync check-tla-sync-selftest FORCE version-sync check-version-drift release check-release-artifacts check-release-artifacts-strict check-workflows rc-validate check-install check-installed-consumer check-public-headers check-public-coverage check-allocator-boundaries check-sockaddr-neutral check-tier1-boundary check-pipe-seam check-no-dgram-life check-cloexec check-doc-refs check-test-layout check-no-kludp check-no-httplegacy check-substrate-purity check-protocol-no-integration check-integration-seam check-protocol-home check-old-layout check-no-milestones check-no-em-dash check-no-eventloop-fd check-no-fsnode-in-protocols check-site freestanding-headers freestanding-lib freestanding-lib-dgram freestanding-dgram freestanding-dgram-link freestanding-lib-dns freestanding-dns freestanding-dns-link freestanding-dns-harness uefi-dgram-gate freestanding-lib-selfcontained freestanding-lib-server freestanding-lib-server-selfcontained freestanding-lib-dns-selfcontained freestanding-lib-dgram-selfcontained freestanding-link freestanding-harness
 .PHONY: all test clean examples debug debug-test analyze cppcheck fuzz fuzz-replay docs smoke \
         smoke-tcp smoke-dns install uninstall coverage bench bench-build \
         smoke-completion-inject smoke-completion-inject-asan

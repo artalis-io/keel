@@ -1,5 +1,5 @@
 #!/bin/sh
-# tools/check_tla.sh - run every TLA+ model under verification/tla/ with TLC and check each config
+# tools/check_tla.sh - run the TLA+ models under verification/tla/ with TLC and check each config
 # against the outcome it declares (verification/tla/README.md).
 #
 # Each model is a directory verification/tla/<model>/ holding one <Spec>.tla and its *.cfg files.
@@ -9,14 +9,90 @@
 #   \* expect: temporal <Name>       - TLC reports a temporal violation (exit 13); the cfg must check
 #                                      exactly that one PROPERTY and no invariant
 #   \* trace: <tok> <tok> ...        - every token (an action name, or (A|B) alternatives) appears as a
-#                                      step of the counterexample
+#                                      step of the counterexample: a "State N:" step, or the step that
+#                                      closes a liveness lasso ("Back to state N:")
 # Anything else fails: a parse error, a tool failure, a timeout, a violation of another property, a
-# missing trace step, a config without an expect line.
+# missing trace step, a config without an expect line, a config whose run left no verdict.
+#
+# Tiers. --tier full (the default) is the full qualification: every config of every model, negative
+# controls and witnesses included. --tier subset is a bounded subset of the full tier for fast
+# feedback, never a substitute for it where the full tier is required. For a model with a tiers.txt
+# manifest it runs the configs listed `subset`; a model without a manifest runs every config in both
+# tiers. Which tier CI runs when is the policy in verification/tla/README.md ("Tiers"): on a pull
+# request the full tier when tools/tla_scope.sh says so (its superset of the subset's configs then
+# replaces the subset run), else the subset; the full tier nightly, on release branches and on
+# demand. Before TLC runs, every invocation checks
+# (validate_manifest, check_coverage):
+#   - the manifest: every config in exactly one tier; every claim a config makes is made by a subset
+#     config or named `full-only` with a reason; no stale full-only line. A claim is
+#       holds <Prop>@<axes>   an ok config checks <Prop> under that assignment of the manifest's
+#                             `axes` constants (default Model Tls), e.g. holds TypeOK@Model=C,Tls=TRUE
+#       control <Config>      a negative control (MC_Buggy_*, MC_Defect_*, MC_Limit_*), by name; its
+#                             expected outcome is pinned by the coverage record below
+#       reach <W_Prop>        a reachability witness
+#     and, whatever the full-only lines say: every property some config holds is held by a subset
+#     config, and every property some control expects violated is expected violated in the subset.
+#     A control must be named MC_Buggy_/MC_Defect_/MC_Limit_ and a witness must be named *Witness*;
+#   - the coverage record verification/tla/coverage.tsv (every config of every model: tier, expected
+#     outcome, specification, axes, checked properties). It must equal the merge of its base with the
+#     current configs. The base is the committed record, or $KEEL_TLA_COVERAGE_BASE (CI passes the
+#     record of the base commit). The merge keeps tombstones: a config that left the subset
+#     (`demoted`), a config that is gone (`dropped`), a property a config no longer checks (`lost`).
+#     Each tombstone needs a line `demoted|dropped <model>/<Config> <reason>` or
+#     `lost <model>/<Config>:<Prop> <reason>` in verification/tla/coverage-waivers.txt, and each
+#     such line needs its tombstone. A config's expected outcome, specification and axes are its
+#     identity: changing them fails (add a config under a new name and drop the old one instead);
+#   - the coverage matrix block of each tiers.txt matches the configs.
+#
+# Usage: tools/check_tla.sh [--tier subset|full] [--jobs N] [--model <dir>]... [--list | --record | --check-manifest]
+#        tools/check_tla.sh --selftest
+#   --jobs N   TLC processes at a time (else $TLC_JOBS, else the default below)
+#   --model    restrict to verification/tla/<dir> (repeatable)
+#   --list     validate, print the selected configs; no TLC, no JDK needed
+#   --check-manifest  validate only, and print the size of each tier (no TLC, no JDK needed)
+#   --record   rewrite coverage.tsv and the tiers.txt coverage matrices from the configs (then
+#              validate); a tombstone still needs its waiver line
+#
+# Completion marker. KEEL_TLA_DONE names a file a TLC run writes last, and only when every selected
+# config produced a verdict (ok or FAIL): "tier <t>", "configs <n>", "verdicts <n>", "failed <k>",
+# "result OK|FAILED". The file is removed first, so a marker left by an earlier run never counts. A run
+# that is interrupted (a signal, a step or job timeout, a cancelled job) or whose worker died with a
+# config unrun writes none. A config whose run left no verdict fails the run either way.
+#        tools/check_tla.sh --verdict <marker> <tier> <outcome>
+# turns a marker into the verdict CI reports: COMPLETE-PASS (every config of <tier> has its verdict,
+# none failed, and the runner's step <outcome> is success), FAILED (every config has its verdict and
+# some failed, or the step failed after a complete run), or INCOMPLETE (no marker, a malformed one,
+# one for another tier, or a step that did not end in success or failure: timed out or cancelled).
+# It exits 0 for COMPLETE-PASS only: an incomplete run is never a success.
 #
 # TLC is the pinned tla2tools.jar below, taken from $KEEL_TLA_JAR, or a cache ($KEEL_TLA_CACHE,
 # default ~/.cache/keel-tla), downloaded there when missing; its SHA-256 is verified either way.
 # Needs a JDK 11+ (`java`, or $JAVA). TLC_TIMEOUT (seconds, default 600) bounds each config through
 # timeout(1) or gtimeout, and the run fails if neither exists (TLC_TIMEOUT=0: no bound, explicitly).
+# Every TLC run is `-workers 1 -fp 0 -seed 0`: one checking thread, a fixed fingerprint polynomial
+# and a fixed seed, so a config's outcome and state counts do not depend on the job count or the run.
+#
+# The configs are independent, so they run concurrently, each in its own working directory with its
+# own java.io.tmpdir:
+#   TLC_JOBS     TLC processes at a time. Default: one per CPU (each runs `-workers 1`, one checking
+#                thread, plus the JVM's GC and JIT threads), at most one per 1280 MB of 3/4 of the
+#                RAM, and at most the number of configs.
+#   TLC_HEAP_MB  each process's heap (-Xmx). Default: 3/4 of the RAM (on Linux the available RAM) split across the jobs, less
+#                256 MB of JVM overhead each, and never above the JVM's own default (1/4 of the RAM),
+#                so the jobs together stay inside the machine.
+#   KEEL_TLA_LOGS  where a failing config's directory (its full TLC log, and any trace file TLC
+#                wrote) is kept. Default: a fresh directory, named when something fails.
+# The verdicts print in config order (models, then their configs, sorted bytewise) whatever order the
+# runs finish in: each prints once it and every verdict before it are in.
+#
+# --selftest checks the manifest and coverage validation on generated fixtures (no TLC), then runs
+# this checker over the fixtures in tools/tla_fixtures/ (not KEEL models), with one job and with four,
+# and checks that a trace step seen only in a lasso's "Back to state" line counts, that a trace naming
+# a step the counterexample lacks fails and keeps its log, that each run parses TLC's standard modules
+# from its private tmpdir, that the four runs overlap, and that a fast config finishing before a slow
+# one still prints after it. KEEL_TLA_MODELS overrides the directory of models (default
+# verification/tla); KEEL_TLA_SCHEDLOG names a file that gets a "start <model>/<config>" and an
+# "end <model>/<config>" line per run (for the self-test).
 set -eu
 
 TLA_VERSION=1.7.4
@@ -24,7 +100,648 @@ TLA_SHA256=936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
 TLA_URL="https://github.com/tlaplus/tlaplus/releases/download/v$TLA_VERSION/tla2tools.jar"
 JAVA=${JAVA:-java}
 TLC_TIMEOUT=${TLC_TIMEOUT:-600}
+TLC_JOBS=${TLC_JOBS:-}
+TLC_HEAP_MB=${TLC_HEAP_MB:-}
+KEEL_TLA_LOGS=${KEEL_TLA_LOGS:-}
+KEEL_TLA_SCHEDLOG=${KEEL_TLA_SCHEDLOG:-}
+KEEL_TLA_COVERAGE_BASE=${KEEL_TLA_COVERAGE_BASE:-}
+KEEL_TLA_DONE=${KEEL_TLA_DONE:-}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+MODELS=${KEEL_TLA_MODELS:-$ROOT/verification/tla}
+COVERAGE="$MODELS/coverage.tsv"
+WAIVERS="$MODELS/coverage-waivers.txt"
+MATRIX_BEGIN='# ---- coverage matrix (generated by tools/check_tla.sh --record; checked on every run) ----'
+MATRIX_END='# ---- end of coverage matrix ----'
+
+# verdict_of <marker> <tier> <step outcome>: print the run's verdict; status 0 for COMPLETE-PASS only.
+verdict_of() {
+    vm=$1; vt=$2; vo=$3
+    if [ ! -f "$vm" ]; then
+        echo "INCOMPLETE (timed out or cancelled): no completion marker; not every $vt-tier config produced a verdict (runner step: ${vo:-unknown})"
+        return 1
+    fi
+    vfield() { awk -v k="$1" '$1 == k { print $2; exit }' "$vm"; }
+    mt=$(vfield tier); mc=$(vfield configs); mv=$(vfield verdicts); mf=$(vfield failed); mr=$(vfield result)
+    ok=1
+    for x in "$mc" "$mv" "$mf"; do case $x in ''|*[!0-9]*) ok=0 ;; esac; done
+    case "$mr" in OK|FAILED) ;; *) ok=0 ;; esac
+    [ "$ok" -eq 0 ] || { [ "$mc" -gt 0 ] && [ "$mv" -eq "$mc" ] && [ "$mf" -le "$mc" ]; } || ok=0
+    if [ "$ok" -eq 0 ]; then
+        echo "INCOMPLETE (timed out or cancelled): the completion marker is malformed or not every config has a verdict ($(tr '\n' ' ' < "$vm"))"
+        return 1
+    fi
+    if [ "$mt" != "$vt" ]; then
+        echo "INCOMPLETE (timed out or cancelled): the completion marker is for the $mt tier, not $vt"
+        return 1
+    fi
+    case "$vo" in
+    success|failure) ;;
+    *) echo "INCOMPLETE (timed out or cancelled): the runner step ended '${vo:-unknown}' after writing its marker"; return 1 ;;
+    esac
+    if [ "$mr" = OK ] && [ "$mf" -eq 0 ] && [ "$vo" = success ]; then
+        echo "COMPLETE-PASS: all $mc configs of the $mt tier produced a verdict and got their expected outcome"
+        return 0
+    fi
+    if [ "$mr" = OK ] && [ "$mf" -eq 0 ]; then
+        echo "FAILED: all $mc configs of the $mt tier passed, but the runner step failed"
+    else
+        echo "FAILED: $mf of $mc configs of the $mt tier did not get their expected outcome (every config produced a verdict)"
+    fi
+    return 1
+}
+if [ "${1:-}" = --verdict ]; then
+    [ $# -eq 4 ] || { echo "usage: check_tla.sh --verdict <marker> <tier> <step outcome>"; exit 2; }
+    verdict_of "$2" "$3" "$4"
+    exit $?
+fi
+
+if [ "${1:-}" = --selftest ]; then
+    st=$(mktemp -d "${TMPDIR:-/tmp}/keel-tla-selftest.XXXXXX")
+    trap 'rm -rf "$st"' EXIT
+    trap 'exit 130' INT TERM
+    fail=0
+
+    # ---- manifest and coverage validation (no TLC) ----
+    # A tiered model m: two ok configs on two axis assignments, a control, a witness.
+    v="$st/v"
+    mkcfg() { # <file> <expect> <Model> <Tls> <checks...>
+        f=$1; e=$2; mo=$3; tl=$4; shift 4
+        { printf '%s\n' "\\* expect: $e"; case $e in ok) ;; *) printf '%s\n' '\* trace: Go' ;; esac
+          printf '%s\n' 'SPECIFICATION Spec' 'CONSTANTS' "  Model = \"$mo\"" "  Tls = $tl" '  N = 1' \
+              "INVARIANTS $*" 'CHECK_DEADLOCK FALSE'; } > "$f"
+    }
+    mkfix() {
+        rm -rf "$v"; mkdir -p "$v/m"
+        : > "$v/m/M.tla"
+        mkcfg "$v/m/MC_Safe_A.cfg" ok R TRUE P Q
+        mkcfg "$v/m/MC_Safe_B.cfg" ok C FALSE P
+        mkcfg "$v/m/MC_Buggy_P.cfg" 'invariant P' R TRUE P
+        mkcfg "$v/m/MC_Witness_X.cfg" 'invariant W_X' R TRUE W_X
+        { echo 'axes Model Tls'
+          echo 'subset MC_Safe_A 1 safety'
+          echo 'full MC_Safe_B 1 safety'
+          echo 'subset MC_Buggy_P 1 mutation'
+          echo 'subset MC_Witness_X 1 witness'
+          echo 'full-only holds P@Model=C,Tls=FALSE the C/plain twin, for the self-test'
+          echo "$MATRIX_BEGIN"; echo "$MATRIX_END"; } > "$v/m/tiers.txt"
+        : > "$v/coverage-waivers.txt"
+        KEEL_TLA_MODELS="$v" sh "$0" --record > "$st/rec.out" 2>&1 \
+            || { echo "check-tla selftest: FAIL: the fixture did not record"; sed 's/^/    /' "$st/rec.out"; fail=1; }
+    }
+    # vcase <name> <want: ok|fail> <grep pattern of the output or ''>; runs --list
+    vcase() {
+        out=$(KEEL_TLA_MODELS="$v" sh "$0" --list 2>&1) && rc=0 || rc=$?
+        if [ "$2" = ok ] && [ $rc -ne 0 ]; then
+            echo "check-tla selftest: FAIL ($1): the validation failed"; printf '%s\n' "$out" | sed 's/^/    /'; fail=1
+        elif [ "$2" = fail ] && [ $rc -eq 0 ]; then
+            echo "check-tla selftest: FAIL ($1): the validation passed"; printf '%s\n' "$out" | sed 's/^/    /'; fail=1
+        elif [ -n "$3" ] && ! printf '%s\n' "$out" | grep -q -- "$3"; then
+            echo "check-tla selftest: FAIL ($1): no '$3' in the output"; printf '%s\n' "$out" | sed 's/^/    /'; fail=1
+        fi
+    }
+    sub_tier() { # <config> <tier>: move a config to a tier in the fixture manifest
+        sed "s/^[a-z]* $1 /$2 $1 /" "$v/m/tiers.txt" > "$v/m/tiers.new" && mv "$v/m/tiers.new" "$v/m/tiers.txt"
+    }
+    mkfix; vcase baseline ok ''
+    grep -q '^#   P$' "$v/m/tiers.txt" || { echo "check-tla selftest: FAIL: no coverage matrix recorded"; fail=1; }
+    mkfix; sub_tier MC_Buggy_P full
+    echo 'full-only control MC_Buggy_P waived, for the self-test' >> "$v/m/tiers.txt"
+    vcase 'a control left the subset' fail 'no subset config expects P violated'
+    mkfix; sub_tier MC_Witness_X full
+    echo 'full-only reach W_X waived, for the self-test' >> "$v/m/tiers.txt"
+    vcase 'a demotion, not recorded' fail 'coverage.tsv is not the record'
+    KEEL_TLA_MODELS="$v" sh "$0" --record > /dev/null 2>&1 \
+        && { echo "check-tla selftest: FAIL: a demotion without a waiver recorded cleanly"; fail=1; }
+    vcase 'a demotion without a waiver' fail 'demoted m/MC_Witness_X needs a line'
+    echo 'demoted m/MC_Witness_X for the self-test' >> "$v/coverage-waivers.txt"
+    vcase 'a demotion with its waiver' ok ''
+    cp "$v/coverage.tsv" "$st/base.tsv"
+    sed '/^demoted /d' "$v/coverage-waivers.txt" > "$st/w" && cp "$st/w" "$v/coverage-waivers.txt"
+    vcase 'a waiver removed after recording' fail 'demoted m/MC_Witness_X needs a line'
+    echo 'demoted m/MC_Witness_X for the self-test' >> "$v/coverage-waivers.txt"
+    # A hand edit that hides the tombstone (and drops its waiver) passes against the committed
+    # record alone, and is caught against the base record (what CI passes).
+    sed 's/	demoted	/	full	/' "$v/coverage.tsv" > "$st/c" && cp "$st/c" "$v/coverage.tsv"
+    sed '/^demoted /d' "$v/coverage-waivers.txt" > "$st/w" && cp "$st/w" "$v/coverage-waivers.txt"
+    vcase 'a hand-edited record, no base' ok ''
+    out=$(KEEL_TLA_COVERAGE_BASE="$st/base.tsv" KEEL_TLA_MODELS="$v" sh "$0" --list 2>&1) && rc=0 || rc=$?
+    if [ $rc -eq 0 ] || ! printf '%s\n' "$out" | grep -q 'merged onto the base record'; then
+        echo "check-tla selftest: FAIL: a hand-edited record was not caught against its base"
+        printf '%s\n' "$out" | sed 's/^/    /'; fail=1
+    fi
+    mkfix; mkcfg "$v/m/MC_Safe_A.cfg" ok R TRUE P
+    vcase 'a property dropped from a config, not recorded' fail 'coverage.tsv is not the record'
+    KEEL_TLA_MODELS="$v" sh "$0" --record > /dev/null 2>&1 || true
+    vcase 'a property dropped without a waiver' fail 'lost m/MC_Safe_A:Q needs a line'
+    echo 'lost m/MC_Safe_A:Q for the self-test' >> "$v/coverage-waivers.txt"
+    vcase 'a dropped property with its waiver' ok ''
+    mkfix; rm "$v/m/MC_Witness_X.cfg"; sed '/MC_Witness_X/d' "$v/m/tiers.txt" > "$v/m/t" && mv "$v/m/t" "$v/m/tiers.txt"
+    KEEL_TLA_MODELS="$v" sh "$0" --record > /dev/null 2>&1 || true
+    vcase 'a config removed without a waiver' fail 'dropped m/MC_Witness_X needs a line'
+    mkfix; sed '/^full-only holds P@Model=C,Tls=FALSE/d' "$v/m/tiers.txt" > "$v/m/t" && mv "$v/m/t" "$v/m/tiers.txt"
+    vcase 'a TLS/plain hold kept in the full tier silently' fail "holds P@Model=C,Tls=FALSE' is made by no subset config"
+    mkfix; mkcfg "$v/m/MC_Buggy_P.cfg" 'invariant Q' R TRUE Q
+    vcase 'a control whose expected outcome changed' fail 'identity'
+    mkfix; mkcfg "$v/m/MC_Safe_B.cfg" ok C TRUE P
+    vcase 'a config whose axes changed' fail 'identity'
+    mkfix; mkcfg "$v/m/MC_Buggy_Q.cfg" ok R TRUE P; echo 'subset MC_Buggy_Q 1 x' >> "$v/m/tiers.txt"
+    KEEL_TLA_MODELS="$v" sh "$0" --record > /dev/null 2>&1 || true
+    vcase 'a control named config that expects ok' fail 'is named as a negative control'
+    mkfix; sed 's/^\\\* trace: Go$/\\* trace: Other/' "$v/m/MC_Buggy_P.cfg" > "$v/m/c" && mv "$v/m/c" "$v/m/MC_Buggy_P.cfg"
+    vcase 'a control whose trace steps changed' fail 'identity'
+    mkfix; echo 'full-only reach W_X stale, for the self-test' >> "$v/m/tiers.txt"
+    vcase 'a stale full-only line' fail 'is stale'
+    mkfix; mkcfg "$v/m/MC_Reach_Y.cfg" 'invariant W_Y' R TRUE W_Y; echo 'subset MC_Reach_Y 1 x' >> "$v/m/tiers.txt"
+    KEEL_TLA_MODELS="$v" sh "$0" --record > /dev/null 2>&1 || true
+    vcase 'a witness not named *Witness*' fail 'not named \*Witness\*'
+    # A whole model removed (its directory, or only its spec) is dropped row by row, not skipped.
+    mkfix; cp -R "$v/m" "$v/m2"; KEEL_TLA_MODELS="$v" sh "$0" --record > /dev/null 2>&1
+    rm -rf "$v/m2"
+    vcase 'a model removed' fail 'dropped m2/MC_Safe_A needs a line'
+    mkfix; cp -R "$v/m" "$v/m2"; KEEL_TLA_MODELS="$v" sh "$0" --record > /dev/null 2>&1; rm "$v/m2/M.tla"
+    vcase 'a model whose spec was removed' fail 'dropped m2/MC_Safe_A needs a line'
+    rm -rf "$v/m2"
+    mkfix; sub_tier MC_Safe_A full; echo 'full-only holds P@Model=R,Tls=TRUE x' >> "$v/m/tiers.txt"
+    echo 'full-only holds Q@Model=R,Tls=TRUE x' >> "$v/m/tiers.txt"
+    vcase 'the last subset hold of a property waived' fail 'no subset config holds P'
+
+    # ---- the TLC runner over tools/tla_fixtures/ ----
+    for j in 1 4; do
+        mkdir "$st/logs$j"
+        echo 'stale' > "$st/done$j"
+        out=$(KEEL_TLA_MODELS="$ROOT/tools/tla_fixtures" TLC_JOBS=$j KEEL_TLA_LOGS="$st/logs$j" \
+              KEEL_TLA_SCHEDLOG="$st/sched$j" KEEL_TLA_DONE="$st/done$j" sh "$0" 2>&1) && rc=0 || rc=$?
+        printf '%s\n' "$out" > "$st/out$j"
+        printf '%s\n' "$out" | grep -q '^check-tla: ok   lasso/MC_Lasso: ' \
+            || { echo "check-tla selftest: FAIL (jobs $j): the lasso's cycle-closing step (Back to state) was not accepted"; fail=1; }
+        printf '%s\n' "$out" | grep -q '^check-tla: FAIL lasso/MC_Lasso_MissingStep: trace lacks a Nope step' \
+            || { echo "check-tla selftest: FAIL (jobs $j): a trace step the counterexample lacks was not rejected"; fail=1; }
+        [ "$rc" -ne 0 ] || { echo "check-tla selftest: FAIL (jobs $j): the run with a failing fixture exited 0"; fail=1; }
+        [ -s "$st/logs$j/lasso-MC_Lasso_MissingStep/tlc.log" ] \
+            || { echo "check-tla selftest: FAIL (jobs $j): the failing config's TLC log was not kept"; fail=1; }
+        # The race a shared java.io.tmpdir allows is rare, so check its cause, not its symptom: TLC
+        # parsed its standard modules from the run's own directory.
+        grep -q '^Parsing file .*/run/[0-9]*/tmp/Naturals\.tla$' "$st/logs$j/lasso-MC_Lasso_MissingStep/tlc.log" \
+            || { echo "check-tla selftest: FAIL (jobs $j): TLC did not read its standard modules from the run's private tmpdir"; fail=1; }
+        grep -q '^Running breadth-first search Model-Checking with fp 0 and seed 0 with 1 worker' \
+            "$st/logs$j/lasso-MC_Lasso_MissingStep/tlc.log" \
+            || { echo "check-tla selftest: FAIL (jobs $j): TLC did not run with -workers 1 -fp 0 -seed 0"; fail=1; }
+        [ ! -e "$st/logs$j/lasso-MC_Lasso" ] \
+            || { echo "check-tla selftest: FAIL (jobs $j): a passing config's directory was kept"; fail=1; }
+        # A complete run with a failing config: the marker says so, and the verdict is FAILED.
+        [ "$(tr '\n' ' ' < "$st/done$j" 2>/dev/null | sed 's/ elapsed .*//')" = 'tier full configs 4 verdicts 4 failed 1 result FAILED' ] \
+            || { echo "check-tla selftest: FAIL (jobs $j): the completion marker is not 'every config has a verdict, one failed'"; fail=1; }
+        v=$(sh "$0" --verdict "$st/done$j" full failure) && vrc=0 || vrc=$?
+        case "$vrc $v" in "1 FAILED: 1 of 4 "*) ;; *)
+            echo "check-tla selftest: FAIL (jobs $j): a complete run with a failure gave '$v' (status $vrc)"; fail=1 ;; esac
+        # The verdicts in the order printed, as "<model>/<config> <verdict>".
+        printf '%s\n' "$out" | sed -En 's/^check-tla: (ok|FAIL) +([^:]+):.*/\2 \1/p' > "$st/order$j"
+    done
+    want='lasso/MC_Lasso ok
+lasso/MC_Lasso_MissingStep FAIL
+order/MC_A_Slow ok
+order/MC_B_Fast ok'
+    for j in 1 4; do
+        [ "$(cat "$st/order$j")" = "$want" ] \
+            || { echo "check-tla selftest: FAIL (jobs $j): the verdicts are not in config order"; fail=1; }
+    done
+    # With four jobs every fixture starts before any ends, and the fast config ends before the slow
+    # one, so the order check above held against the finish order.
+    first_end=$(grep -n '^end ' "$st/sched4" | head -1 | cut -d: -f1)
+    starts=$(head -n "$((${first_end:-1} - 1))" "$st/sched4" | grep -c '^start ' || true)
+    [ "$starts" -eq 4 ] \
+        || { echo "check-tla selftest: FAIL (jobs 4): the four fixtures did not run concurrently"; fail=1; }
+    a=$(grep -n '^end order/MC_A_Slow$' "$st/sched4" | cut -d: -f1)
+    b=$(grep -n '^end order/MC_B_Fast$' "$st/sched4" | cut -d: -f1)
+    [ -n "$a" ] && [ -n "$b" ] && [ "$b" -lt "$a" ] \
+        || { echo "check-tla selftest: FAIL (jobs 4): MC_B_Fast did not finish before MC_A_Slow, so the order check proved nothing"; fail=1; }
+
+    # An interrupted run (what a step timeout or a cancelled job does) fails and writes no marker, and
+    # a marker left by an earlier run is gone.
+    echo 'tier full' > "$st/done-int"
+    KEEL_TLA_MODELS="$ROOT/tools/tla_fixtures" TLC_JOBS=1 KEEL_TLA_LOGS="$st/logs-int" \
+        KEEL_TLA_SCHEDLOG="$st/sched-int" KEEL_TLA_DONE="$st/done-int" sh "$0" > "$st/out-int" 2>&1 &
+    ipid=$!
+    k=0
+    while [ $k -lt 120 ] && ! grep -q '^start ' "$st/sched-int" 2>/dev/null; do sleep 1; k=$((k + 1)); done
+    kill -TERM "$ipid" 2>/dev/null || true
+    wait "$ipid" && irc=0 || irc=$?
+    [ "$irc" -ne 0 ] || { echo "check-tla selftest: FAIL: an interrupted run exited 0"; fail=1; }
+    [ ! -e "$st/done-int" ] || { echo "check-tla selftest: FAIL: an interrupted run left a completion marker"; fail=1; }
+    v=$(sh "$0" --verdict "$st/done-int" full cancelled) && vrc=0 || vrc=$?
+    case "$vrc $v" in "1 INCOMPLETE (timed out or cancelled): no completion marker"*) ;; *)
+        echo "check-tla selftest: FAIL: an interrupted run gave '$v' (status $vrc)"; fail=1 ;; esac
+    # The verdict of a marker (no TLC).
+    vcheck() { # <description> <marker text or -> <tier> <outcome> <want status> <want verdict prefix>
+        if [ "$2" = - ]; then rm -f "$st/m"; else printf '%s\n' "$2" | tr ';' '\n' > "$st/m"; fi
+        v=$(sh "$0" --verdict "$st/m" "$3" "$4") && vrc=0 || vrc=$?
+        case "$vrc $v" in "$5 $6"*) ;; *)
+            echo "check-tla selftest: FAIL (verdict: $1): got '$v' (status $vrc), want status $5 and '$6...'"; fail=1 ;; esac
+    }
+    okm='tier full;configs 4;verdicts 4;failed 0;result OK'
+    vcheck 'complete and passing'    "$okm" full success   0 'COMPLETE-PASS'
+    vcheck 'no marker, timed out'    -      full failure   1 'INCOMPLETE (timed out or cancelled): no completion marker'
+    vcheck 'no marker, step success' -      full success   1 'INCOMPLETE'
+    vcheck 'cancelled after marker'  "$okm" full cancelled 1 'INCOMPLETE'
+    vcheck 'another tier'            'tier subset;configs 4;verdicts 4;failed 0;result OK' full success 1 'INCOMPLETE'
+    vcheck 'a missing verdict'       'tier full;configs 4;verdicts 3;failed 0;result OK' full success 1 'INCOMPLETE'
+    vcheck 'a truncated marker'      'tier full;configs 4' full success 1 'INCOMPLETE'
+    vcheck 'complete, step failed'   "$okm" full failure   1 'FAILED'
+    vcheck 'complete with failures'  'tier full;configs 4;verdicts 4;failed 2;result FAILED' full failure 1 'FAILED: 2 of 4'
+    if [ $fail -ne 0 ]; then
+        for j in 1 4; do
+            [ -f "$st/out$j" ] || continue
+            echo "  jobs $j:"
+            sed 's/^/    /' "$st/out$j"
+            [ ! -f "$st/sched$j" ] || sed 's/^/    sched: /' "$st/sched$j"
+        done
+        exit 1
+    fi
+    echo "check-tla selftest: OK (manifest and coverage validation: demotion, dropped config, property and"
+    echo "  model, identity and trace change, stale full-only, naming, TLS axis, hand-edited record, property"
+    echo "  floor; lasso step accepted; a missing"
+    echo "  step rejected and its log kept; private tmpdirs; four concurrent runs printed in config order;"
+    echo "  a completion marker only after every verdict, none from an interrupted run; COMPLETE-PASS,"
+    echo "  FAILED and INCOMPLETE verdicts)"
+    exit 0
+fi
+
+tier=full
+models=""
+allmodels=1
+mode=run
+while [ $# -gt 0 ]; do
+    case "$1" in
+    --tier) tier=${2:-}; shift 2 ;;
+    --jobs) TLC_JOBS=${2:-}; shift 2 ;;
+    --model) models="$models ${2:-}"; allmodels=0; shift 2 ;;
+    --list) mode=list; shift ;;
+    --record) mode=record; shift ;;
+    --check-manifest) mode=manifest; shift ;;
+    *) echo "check-tla: unknown argument $1 (usage: check_tla.sh [--tier subset|full] [--jobs N] [--model <dir>]... [--list | --record | --check-manifest] | --selftest)"; exit 2 ;;
+    esac
+done
+case "$tier" in subset|full) ;; *) echo "check-tla: --tier must be subset or full"; exit 2 ;; esac
+# A marker from an earlier run must not vouch for this one (see "Completion marker" above).
+if [ "$mode" = run ] && [ -n "$KEEL_TLA_DONE" ]; then
+    rm -f "$KEEL_TLA_DONE" "$KEEL_TLA_DONE.tmp"
+    [ ! -e "$KEEL_TLA_DONE" ] || { echo "check-tla: FAILED: cannot remove the old completion marker $KEEL_TLA_DONE"; exit 1; }
+fi
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/keel-tla.XXXXXX")
+pids=""
+madelogs=""
+stop() {
+    # shellcheck disable=SC2086
+    [ -z "$pids" ] || kill $pids 2>/dev/null || true
+    wait 2>/dev/null || true
+}
+# A failure-log directory this run made is removed again when nothing was kept in it.
+trap 'stop; rm -rf "$work"; [ -z "$madelogs" ] || rmdir "$madelogs" 2>/dev/null || true' EXIT
+trap 'exit 130' INT TERM
+
+saved_lc_all=${LC_ALL-}
+LC_ALL=C
+export LC_ALL
+
+# facts_of <cfg> <axes>: "<expect>\t<spec>\t<axes>\t<checks>\t<trace>" of one config. <axes> is the
+# comma-separated assignment of the named constants the config sets ("-" when none), <checks> the
+# sorted invariants and properties it checks.
+facts_of() {
+    awk -v axes="$2" '
+        BEGIN { na = split(axes, A, " ") }
+        /^\\\*/ {
+            if (expect == "" && $0 ~ /^\\\* expect: /) { expect = $0; sub(/^\\\* expect: */, "", expect) }
+            if (trace == "" && $0 ~ /^\\\* trace: /) { trace = $0; sub(/^\\\* trace: */, "", trace) }
+            next
+        }
+        /^SPECIFICATION/ { spec = $2; next }
+        /^(INVARIANTS?|PROPERT(Y|IES))([ \t]|$)/ { for (i = 2; i <= NF; i++) chk[$i] = 1; next }
+        {
+            line = $0; sub(/^CONSTANTS?[ \t]*/, "", line)
+            if (line ~ /^[ \t]*[A-Za-z_][A-Za-z0-9_]*[ \t]*=/) {
+                k = line; sub(/^[ \t]*/, "", k); sub(/[ \t]*=.*/, "", k)
+                val = line; sub(/^[^=]*=[ \t]*/, "", val); gsub(/["\t ]/, "", val); V[k] = val
+            }
+        }
+        END {
+            ax = ""
+            for (i = 1; i <= na; i++) if (A[i] in V) ax = ax (ax == "" ? "" : ",") A[i] "=" V[A[i]]
+            n = 0; for (c in chk) L[++n] = c
+            for (i = 2; i <= n; i++) { t = L[i]; for (j = i - 1; j >= 1 && L[j] > t; j--) L[j + 1] = L[j]; L[j + 1] = t }
+            cs = ""; for (i = 1; i <= n; i++) cs = cs (i > 1 ? " " : "") L[i]
+            printf "%s\t%s\t%s\t%s\t%s\n", (expect == "" ? "-" : expect), (spec == "" ? "-" : spec), \
+                (ax == "" ? "-" : ax), (cs == "" ? "-" : cs), (trace == "" ? "-" : trace)
+        }' "$1"
+}
+
+# Every config of every selected model, in config order, as one line of $work/facts:
+#   <model> <config> <tier> <expect> <spec> <axes> <checks> <trace>    (tab-separated)
+# and its run task in $work/run/<n>/.task when the selected tier runs it.
+bad=0
+n=0
+: > "$work/facts"
+: > "$work/sel"
+mkdir "$work/run" "$work/res" "$work/claim" "$work/done"
+for dir in "$MODELS"/*/; do
+    model=$(basename "$dir")
+    if [ -n "$models" ]; then
+        case " $models " in *" $model "*) ;; *) continue ;; esac
+    fi
+    set -- "$dir"*.tla
+    [ -f "$1" ] || continue
+    if [ $# -ne 1 ]; then echo "check-tla: FAILED: $dir holds more than one spec"; bad=1; continue; fi
+    spec=$1
+    echo "$model" >> "$work/sel"
+    manifest=""
+    axes="Model Tls"
+    if [ -f "$dir/tiers.txt" ]; then
+        manifest="$dir/tiers.txt"
+        a=$(awk '$1 == "axes" { $1 = ""; sub(/^ /, ""); print; exit }' "$manifest")
+        [ -z "$a" ] || axes=$a
+    fi
+    for cfg in "$dir"*.cfg; do
+        [ -f "$cfg" ] || continue
+        name=$(basename "$cfg" .cfg)
+        # Property names are read from the keyword's own line; a list on continuation lines would be
+        # recorded as no checks, so a property dropped from it would leave no tombstone.
+        if grep -Eq '^(INVARIANTS?|PROPERT(Y|IES))[[:space:]]*$' "$cfg"; then
+            echo "check-tla: FAILED: $model/$name.cfg: write its INVARIANT(S)/PROPERT(Y|IES) names on the keyword's line"
+            bad=1
+        fi
+        t=subset
+        if [ -n "$manifest" ]; then
+            t=$(awk -v c="$name" '($1 == "subset" || $1 == "full") && $2 == c { print $1; exit }' "$manifest")
+            [ -n "$t" ] || t=none
+        fi
+        printf '%s\t%s\t%s\t%s\n' "$model" "$name" "$t" "$(facts_of "$cfg" "$axes")" >> "$work/facts"
+        if [ "$tier" = full ] || [ "$t" = subset ]; then
+            n=$((n + 1))
+            mkdir "$work/run/$n"
+            cp "$spec" "$cfg" "$work/run/$n/"
+            printf '%s\n%s\n%s\n' "$model" "$name" "$(basename "$spec" .tla)" > "$work/run/$n/.task"
+        fi
+    done
+done
+
+# matrix_of <model>: the coverage matrix of a tiered model, as tiers.txt comment lines.
+matrix_of() {
+    awk -F '\t' -v m="$1" '
+        $1 != m { next }
+        {
+            c = $2; sub(/^MC_/, "", c); sub_ = ($3 == "subset")
+            if ($4 == "ok") { split($7, P, " "); for (i in P) { prop[P[i]] = 1; add(P[i], "holds", sub_, c) } }
+            else if ($4 !~ / W_/) { split($4, E, " "); prop[E[2]] = 1; add(E[2], "fails", sub_, c) }
+        }
+        function add(p, k, s, c,   key) {
+            key = p SUBSEP k SUBSEP s
+            L[key] = (key in L) ? L[key] " " c : c
+        }
+        function srt(s,   n, X, i, j, t, o) {
+            n = split(s, X, " ")
+            for (i = 2; i <= n; i++) { t = X[i]; for (j = i - 1; j >= 1 && X[j] > t; j--) X[j + 1] = X[j]; X[j + 1] = t }
+            o = ""; for (i = 1; i <= n; i++) o = o (i > 1 ? " " : "") X[i]
+            return (o == "" ? "-" : o)
+        }
+        END {
+            n = 0; for (p in prop) Q[++n] = p
+            for (i = 2; i <= n; i++) { t = Q[i]; for (j = i - 1; j >= 1 && Q[j] > t; j--) Q[j + 1] = Q[j]; Q[j + 1] = t }
+            for (i = 1; i <= n; i++) {
+                p = Q[i]
+                print "#   " p
+                print "#     holds  subset: " srt(L[p, "holds", 1]) " | full tier only: " srt(L[p, "holds", 0])
+                print "#     fails  subset: " srt(L[p, "fails", 1]) " | full tier only: " srt(L[p, "fails", 0])
+            }
+        }' "$work/facts"
+}
+
+# validate_manifest <model dir>: see the header.
+validate_manifest() {
+    d=$1; m="$d/tiers.txt"; model=$(basename "$d")
+    awk -F '\t' -v m="$model" '$1 == m' "$work/facts" > "$work/mfacts"
+    awk -v model="$model" '
+        function err(s) { print "check-tla: FAILED: " model ": " s; bad = 1 }
+        FNR == NR {
+            if ($0 ~ /^[ \t]*(#|$)/ || $1 == "axes") next
+            if ($1 == "subset" || $1 == "full") {
+                if (NF < 2) { err("tiers.txt:" FNR ": no config"); next }
+                if ($2 in tier) err("tiers.txt lists " $2 " twice")
+                tier[$2] = $1; next
+            }
+            if ($1 == "full-only") {
+                if (NF < 4) { err("tiers.txt:" FNR ": full-only needs a claim and a reason"); next }
+                c = $2 " " $3
+                if (c in waived) err("tiers.txt states full-only " c " twice")
+                waived[c] = 1; next
+            }
+            err("tiers.txt:" FNR ": unknown line kind " $1); next
+        }
+        {
+            # A facts line is tab-separated (a field may hold spaces): split it explicitly.
+            split($0, F, "\t"); cfg = F[2]; expect = F[4]; axes = F[6]; checks = F[7]; present[cfg] = 1
+            if (!(cfg in tier)) { err(cfg ".cfg is in no tier of tiers.txt"); next }
+            s = (tier[cfg] == "subset")
+            wit = (expect ~ /^(invariant|temporal) W_/)
+            ctl = (expect != "ok" && !wit)
+            if (ctl != (cfg ~ /^MC_(Buggy|Defect|Limit)_/))
+                err(cfg (ctl ? " expects a violation (" expect ") but is not named as a negative control (MC_Buggy_/MC_Defect_/MC_Limit_)" \
+                             : " is named as a negative control but expects " expect))
+            if (wit != (cfg ~ /Witness/))
+                err(cfg (wit ? " is a witness (" expect ") not named *Witness*" : " is named as a witness but expects " expect))
+            if (expect == "ok") {
+                n = split(checks, P, " ")
+                for (i = 1; i <= n; i++) {
+                    c = "holds " P[i] "@" axes; all[c] = 1; if (s) sub_[c] = 1
+                    held[P[i]] = 1; if (s) heldsub[P[i]] = 1
+                }
+            } else if (wit) {
+                split(expect, E, " "); c = "reach " E[2]; all[c] = 1; if (s) sub_[c] = 1
+            } else {
+                c = "control " cfg; all[c] = 1; if (s) sub_[c] = 1
+                split(expect, E, " "); viol[E[2]] = 1; if (s) violsub[E[2]] = 1
+            }
+        }
+        END {
+            for (c in tier) if (!(c in present)) err("tiers.txt lists " c ", which has no .cfg")
+            for (c in all) if (!(c in sub_) && !(c in waived))
+                err("the claim '\''" c "'\'' is made by no subset config; add one, or state it in tiers.txt as full-only " c " <reason>")
+            for (c in waived) if (!(c in all) || (c in sub_))
+                err("tiers.txt: full-only " c " is stale (a subset config makes it, or no config does)")
+            for (p in held) if (!(p in heldsub))
+                err("no subset config holds " p " (some config does; a full-only line cannot waive the last one)")
+            for (p in viol) if (!(p in violsub))
+                err("no subset config expects " p " violated (some control does; a full-only line cannot waive the last one)")
+            exit bad
+        }' "$m" "$work/mfacts" > "$work/merr" && rc=0 || rc=$?
+    sort "$work/merr"
+    # The coverage matrix block must be the one the configs give.
+    matrix_of "$model" > "$work/matrix"
+    awk -v b="$MATRIX_BEGIN" -v e="$MATRIX_END" '$0 == e { f = 0 } f { print } $0 == b { f = 1; seen = 1 } END { exit !seen }' \
+        "$m" > "$work/matrix.have" || { echo "check-tla: FAILED: $model/tiers.txt has no coverage matrix block"; rc=1; }
+    if ! cmp -s "$work/matrix" "$work/matrix.have"; then
+        if [ "$mode" != record ]; then
+            echo "check-tla: FAILED: $model/tiers.txt: the coverage matrix is not the one the configs give; run tools/check_tla.sh --record"
+            diff "$work/matrix.have" "$work/matrix" | sed 's/^/    /' | head -20
+            rc=1
+        fi
+    fi
+    return $rc
+}
+
+# merge_coverage <base>: the coverage record of the selected models merged onto <base> (see the
+# header), on stdout; identity errors in $work/cov.err.
+merge_coverage() {
+    : > "$work/cov.err"
+    awk -F '\t' -v OFS='\t' -v errf="$work/cov.err" -v self="$work/sel" -v base="$1" -v all="$allmodels" '
+        BEGIN {
+            while ((getline s < self) > 0) sel[s] = 1
+            # The base is read here, not as a file operand: an empty first operand would make
+            # FNR == NR hold for the second one.
+            while ((getline s < base) > 0) {
+                nf = split(s, F, "\t")
+                if (s ~ /^#/ || s == "" || (F[1] == "model" && F[2] == "config")) continue
+                k = F[1] SUBSEP F[2]; B[k] = s; bt[k] = F[3]; be[k] = F[4]; bs[k] = F[5]; ba[k] = F[6]
+                bc[k] = F[7]; bl[k] = (nf >= 8 ? F[8] : "-"); btr[k] = (nf >= 9 ? F[9] : "-")
+            }
+        }
+        {
+            k = $1 SUBSEP $2; C[k] = 1; t = $3; lost = "-"
+            if ((k in B) && bt[k] != "dropped") {
+                if (be[k] != $4 || bs[k] != $5 || ba[k] != $6 || btr[k] != $8)
+                    print "check-tla: FAILED: " $1 "/" $2 " changed its identity (expect, specification, axes or trace steps): recorded \"" \
+                        be[k] " | " bs[k] " | " ba[k] " | " btr[k] "\", now \"" $4 " | " $5 " | " $6 " | " $8 "\". Add a config under a new name and drop this one" > errf
+                if (t == "full" && (bt[k] == "subset" || bt[k] == "demoted")) t = "demoted"
+                split("", cur); split("", ls)
+                n = split($7, X, " "); for (i = 1; i <= n; i++) cur[X[i]] = 1
+                n = split(bc[k], X, " "); for (i = 1; i <= n; i++) if (X[i] != "-" && !(X[i] in cur)) ls[X[i]] = 1
+                n = split(bl[k], X, " "); for (i = 1; i <= n; i++) if (X[i] != "-" && !(X[i] in cur)) ls[X[i]] = 1
+                n = 0; for (p in ls) Y[++n] = p
+                for (i = 2; i <= n; i++) { s = Y[i]; for (j = i - 1; j >= 1 && Y[j] > s; j--) Y[j + 1] = Y[j]; Y[j + 1] = s }
+                lost = ""; for (i = 1; i <= n; i++) lost = lost (i > 1 ? " " : "") Y[i]
+                if (lost == "") lost = "-"
+            }
+            print $1, $2, t, $4, $5, $6, $7, lost, $8
+        }
+        END {
+            for (k in B) {
+                if (k in C) continue
+                split(k, kk, SUBSEP)
+                if ((!all && !(kk[1] in sel)) || bt[k] == "dropped") { print B[k]; continue }
+                print kk[1], kk[2], "dropped", be[k], bs[k], ba[k], bc[k], bl[k], btr[k]
+            }
+        }' "$work/facts" | sort
+}
+
+check_coverage() {
+    cbad=0
+    if [ -n "$KEEL_TLA_COVERAGE_BASE" ] && [ -s "$KEEL_TLA_COVERAGE_BASE" ]; then base=$KEEL_TLA_COVERAGE_BASE
+    elif [ -f "$COVERAGE" ]; then base=$COVERAGE
+    else base=/dev/null; fi
+    merge_coverage "$base" > "$work/cov.want"
+    if [ -s "$work/cov.err" ]; then cat "$work/cov.err"; cbad=1; fi
+    if [ "$mode" = record ]; then
+        { echo "# ${COVERAGE#"$ROOT"/}: the coverage record of every TLA+ config (tools/check_tla.sh)."
+          echo "# Generated by tools/check_tla.sh --record; never edit by hand. Each row: model, config, tier"
+          echo "# (subset | full | demoted: full tier only, was in the subset | dropped: no longer exists),"
+          echo "# expected outcome, specification, axes, checked properties, lost properties, trace steps. Each demoted,"
+          echo "# dropped and lost entry is explained in coverage-waivers.txt."
+          printf 'model\tconfig\ttier\texpect\tspec\taxes\tchecks\tlost\ttrace\n'
+          cat "$work/cov.want"; } > "$COVERAGE"
+        echo "check-tla: recorded ${COVERAGE#"$ROOT"/}"
+    fi
+    # Compared (and tombstones taken) over the selected models only.
+    # A run over every model (no --model) compares every row: a model whose directory is gone is
+    # dropped, row by row, not skipped.
+    selonly() { awk -F '\t' -v self="$work/sel" -v all="$allmodels" 'BEGIN { while ((getline s < self) > 0) S[s] = 1 } all || ($1 in S)'; }
+    selonly < "$work/cov.want" > "$work/cov.want.sel"
+    { grep -v '^#' "$COVERAGE" 2>/dev/null || true; } | sed 1d | selonly | sort > "$work/cov.have"
+    mv "$work/cov.want.sel" "$work/cov.want"
+    if ! cmp -s "$work/cov.want" "$work/cov.have"; then
+        if [ "$base" = "$COVERAGE" ] || [ "$base" = /dev/null ]; then
+            echo "check-tla: FAILED: coverage.tsv is not the record of the current configs; review the change and run tools/check_tla.sh --record"
+        else
+            echo "check-tla: FAILED: coverage.tsv is not the record of the current configs merged onto the base record $base"
+        fi
+        diff "$work/cov.have" "$work/cov.want" | sed 's/^/    /' | head -30
+        cbad=1
+    fi
+    # Every tombstone has its waiver line, every waiver line its tombstone.
+    awk -F '\t' '{
+            if ($3 == "demoted") print "demoted " $1 "/" $2
+            if ($3 == "dropped") print "dropped " $1 "/" $2
+            n = split($8, X, " "); for (i = 1; i <= n; i++) if (X[i] != "-") print "lost " $1 "/" $2 ":" X[i]
+        }' "$work/cov.want" | sort -u > "$work/tomb"
+    if [ -f "$WAIVERS" ]; then
+        awk -v sel="$work/sel" -v all="$allmodels" '
+            BEGIN { while ((getline s < sel) > 0) S[s] = 1 }
+            /^[ \t]*(#|$)/ { next }
+            { m = $2; sub(/\/.*/, "", m) }
+            !all && !(m in S) { next }
+            NF < 3 || ($1 != "demoted" && $1 != "dropped" && $1 != "lost") {
+                print "BAD " NR; next }
+            { print $1 " " $2 }' "$WAIVERS" | sort > "$work/waived"
+    else
+        : > "$work/waived"
+    fi
+    for l in $(sed -n 's/^BAD //p' "$work/waived"); do
+        echo "check-tla: FAILED: coverage-waivers.txt:$l: want demoted|dropped <model>/<Config> <reason> or lost <model>/<Config>:<Prop> <reason>"
+        cbad=1
+    done
+    sed '/^BAD /d' "$work/waived" > "$work/waived.ok"
+    comm -23 "$work/tomb" "$work/waived.ok" | while read -r k t; do
+        echo "check-tla: FAILED: $k $t needs a line in coverage-waivers.txt: $k $t <reason>"
+    done | tee "$work/unwaived"
+    [ ! -s "$work/unwaived" ] || cbad=1
+    comm -13 "$work/tomb" "$work/waived.ok" | while read -r k t; do
+        echo "check-tla: FAILED: coverage-waivers.txt: $k $t is stale (the record has no such entry)"
+    done | tee "$work/stalew"
+    [ ! -s "$work/stalew" ] || cbad=1
+    return $cbad
+}
+
+if [ "$mode" = record ]; then
+    # Rewrite each tiered model's matrix block before validating.
+    for model in $(cat "$work/sel"); do
+        m="$MODELS/$model/tiers.txt"
+        [ -f "$m" ] || continue
+        matrix_of "$model" > "$work/matrix"
+        awk -v b="$MATRIX_BEGIN" -v e="$MATRIX_END" -v mf="$work/matrix" '
+            $0 == b { print; while ((getline l < mf) > 0) print l; skip = 1; next }
+            $0 == e { skip = 0 }
+            !skip { print }' "$m" > "$work/tiers.new" && cat "$work/tiers.new" > "$m"
+    done
+fi
+for model in $(cat "$work/sel"); do
+    [ -f "$MODELS/$model/tiers.txt" ] || continue
+    validate_manifest "$MODELS/$model/" || bad=1
+done
+check_coverage || bad=1
+if [ -n "$saved_lc_all" ]; then LC_ALL=$saved_lc_all; else unset LC_ALL; fi
+if [ "$tier" = subset ]; then tdesc="subset tier (a bounded subset of the full qualification for fast feedback, not a qualification)"
+else tdesc="full qualification tier"; fi
+[ "$bad" -eq 0 ] || { echo "check-tla: FAILED (manifest or coverage record)"; exit 1; }
+[ "$mode" != record ] || { echo "check-tla: coverage record and matrices consistent"; exit 0; }
+if [ "$mode" = manifest ]; then
+    echo "check-tla: manifests, coverage record and matrices OK: $(awk -F '\t' '$3 == "subset"' "$work/facts" | wc -l | tr -d ' ') configs in the subset, $(wc -l < "$work/facts" | tr -d ' ') in the full tier"
+    exit 0
+fi
+[ $n -gt 0 ] || { echo "check-tla: FAILED: no model configs found"; exit 1; }
+# The full tier is the qualification: it runs every config the coverage record lists as present (any tier
+# but dropped), whatever a manifest says.
+if [ "$tier" = full ]; then
+    nrec=$(awk -F '\t' '$3 != "dropped"' "$work/cov.want" | wc -l | tr -d ' ')
+    [ "$n" -eq "$nrec" ] || { echo "check-tla: FAILED: the full tier selected $n configs, the coverage record lists $nrec"; exit 1; }
+fi
+if [ "$mode" = list ]; then
+    i=1
+    while [ $i -le $n ]; do
+        { read -r model; read -r name; } < "$work/run/$i/.task"
+        echo "$model/$name"
+        i=$((i + 1))
+    done
+    echo "check-tla: $n configs in the $tdesc"
+    exit 0
+fi
 
 sha256_of() {
     if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'
@@ -58,6 +775,7 @@ if ! "$JAVA" -version >/dev/null 2>&1; then
     echo "check-tla: FAILED: no working JDK ($JAVA -version failed); set JAVA"
     exit 1
 fi
+jver=$("$JAVA" -version 2>&1 | head -1)
 # The per-config bound needs timeout(1) (GNU coreutils; `gtimeout` from Homebrew coreutils on macOS).
 # Without one the run fails rather than go unbounded, unless TLC_TIMEOUT=0 asks for no bound.
 if [ "$TLC_TIMEOUT" = 0 ]; then TO=""
@@ -69,73 +787,216 @@ else
     exit 1
 fi
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/keel-tla.XXXXXX")
-trap 'rm -rf "$work"' EXIT INT TERM
-bad=0
-n=0
-for dir in "$ROOT"/verification/tla/*/; do
-    set -- "$dir"*.tla
-    [ -f "$1" ] || continue
-    if [ $# -ne 1 ]; then echo "check-tla: FAILED: $dir holds more than one spec"; bad=1; continue; fi
-    spec=$(basename "$1" .tla)
-    model=$(basename "$dir")
-    for cfg in "$dir"*.cfg; do
-        [ -f "$cfg" ] || continue
-        n=$((n + 1))
-        name=$(basename "$cfg" .cfg)
-        expect=$(sed -n 's/^\\\* expect: *//p' "$cfg" | head -1)
-        trace=$(sed -n 's/^\\\* trace: *//p' "$cfg" | head -1)
-        run="$work/$model-$name"
-        mkdir -p "$run"
-        cp "$1" "$cfg" "$run/"
-        log="$run/tlc.log"
-        set +e
-        (cd "$run" && $TO "$JAVA" -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers 1 \
-            -metadir "$run/states" -config "$name.cfg" "$spec.tla") > "$log" 2>&1
-        rc=$?
-        set -e
-        states=$(grep -Eo '[0-9,]+ distinct states found' "$log" | tail -1 | sed 's/ distinct.*//')
-        why=""
-        case "$expect" in
-        ok)
-            [ $rc -eq 0 ] || why="exit $rc, want 0"
-            [ -n "$why" ] || grep -q 'Model checking completed. No error has been found.' "$log" \
-                || why="no completion line"
-            [ -n "$why" ] || ! grep -q '^Error' "$log" || why="an error was reported" ;;
-        "invariant "*)
-            prop=${expect#invariant }
-            [ $rc -eq 12 ] || why="exit $rc, want 12 (a safety violation)"
-            [ -n "$why" ] || grep -q "^Error: Invariant $prop is violated" "$log" \
-                || why="not a violation of $prop"
-            [ -n "$why" ] || [ "$(grep -c '^Error: Invariant .* is violated' "$log")" -eq 1 ] \
-                || why="more than one invariant reported" ;;
-        "temporal "*)
-            prop=${expect#temporal }
-            [ $rc -eq 13 ] || why="exit $rc, want 13 (a liveness violation)"
-            [ -n "$why" ] || grep -q '^Error: Temporal properties were violated' "$log" \
-                || why="no temporal violation reported"
-            [ -n "$why" ] || { grep -Eq "^PROPERT(Y|IES) +$prop *$" "$cfg" && \
-                               ! grep -Eq '^INVARIANTS?\b' "$cfg"; } \
-                || why="the cfg must check exactly PROPERTY $prop and no invariant" ;;
-        *)
-            why="no '\\* expect:' line" ;;
-        esac
-        if [ -z "$why" ] && [ "$expect" != ok ]; then
-            [ -n "$trace" ] || why="no '\\* trace:' line for an expected violation"
-            for tok in $trace; do
-                alt=$(printf '%s' "$tok" | tr -d '()')
-                grep -Eq "^State [0-9]+: <($alt)[ (]" "$log" || { why="trace lacks a $tok step"; break; }
-            done
+is_count() { case $1 in ''|*[!0-9]*) return 1 ;; *) [ "$1" -gt 0 ] ;; esac; }
+
+# The CPUs this process may use: its affinity mask (nproc), else the online count; then a cgroup v2
+# quota (a container's --cpus) when that is lower.
+cpu_count() {
+    c=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null \
+        || /usr/sbin/sysctl -n hw.ncpu 2>/dev/null || echo 1)
+    is_count "$c" || c=1
+    if [ -r /sys/fs/cgroup/cpu.max ]; then
+        q=""; p=""
+        read -r q p < /sys/fs/cgroup/cpu.max || true
+        if is_count "$q" && is_count "$p"; then
+            [ $(( (q + p - 1) / p )) -ge "$c" ] || c=$(( (q + p - 1) / p ))
         fi
-        if [ -n "$why" ]; then
-            echo "check-tla: FAIL $model/$name: $why (expect: $expect); TLC log:"
+    fi
+    echo "$c"
+}
+
+# The memory in MB the runs may use (0 when unknown): on Linux the available memory (MemAvailable,
+# else MemTotal), elsewhere the physical memory; then a cgroup v2 limit when that is lower. Sizing from
+# the total on a host where other work holds most of the RAM let N heaps outgrow it: the kernel's OOM
+# killer ended a TLC run (exit 137).
+mem_mb() {
+    m=0
+    if [ -r /proc/meminfo ]; then
+        m=$(awk '/^MemTotal:/ { t = int($2 / 1024) } /^MemAvailable:/ { a = int($2 / 1024) }
+                 END { print (a > 0 && a < t) ? a : t }' /proc/meminfo)
+    elif b=$(sysctl -n hw.memsize 2>/dev/null || /usr/sbin/sysctl -n hw.memsize 2>/dev/null) \
+         && is_count "$b"; then m=$((b / 1048576)); fi
+    is_count "$m" || m=0
+    if [ -r /sys/fs/cgroup/memory.max ]; then
+        l=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max)
+        if is_count "$l" && { [ "$m" -eq 0 ] || [ $((l / 1048576)) -lt "$m" ]; }; then m=$((l / 1048576)); fi
+    fi
+    echo "$m"
+}
+
+# Concurrency and heap (see the header).
+ncpu=$(cpu_count)
+ram=$(mem_mb)
+if [ -n "$TLC_JOBS" ]; then
+    is_count "$TLC_JOBS" || { echo "check-tla: FAILED: TLC_JOBS (--jobs) $TLC_JOBS is not a positive count"; exit 1; }
+    jobs=$TLC_JOBS
+else
+    jobs=$ncpu
+    if [ "$ram" -gt 0 ] && [ "$jobs" -gt $((ram * 3 / 4 / 1280)) ]; then jobs=$((ram * 3 / 4 / 1280)); fi
+    [ "$jobs" -ge 1 ] || jobs=1
+fi
+[ "$jobs" -le "$n" ] || jobs=$n
+if [ -n "$TLC_HEAP_MB" ]; then
+    is_count "$TLC_HEAP_MB" || { echo "check-tla: FAILED: TLC_HEAP_MB=$TLC_HEAP_MB is not a positive count"; exit 1; }
+    heap=$TLC_HEAP_MB
+elif [ "$ram" -gt 0 ]; then
+    heap=$((ram * 3 / 4 / jobs - 256))
+    [ "$heap" -le $((ram / 4)) ] || heap=$((ram / 4))
+    [ "$heap" -ge 256 ] || heap=256
+else
+    heap=""                                   # the RAM is unknown: the JVM's default
+fi
+if [ -n "$heap" ]; then heapdesc="${heap} MB heap"; else heapdesc="the JVM's default heap"; fi
+echo "check-tla: $tdesc: $n configs, $jobs at a time, each TLC -workers 1 -fp 0 -seed 0 with $heapdesc ($ncpu CPUs, $ram MB usable RAM)"
+echo "check-tla: tla2tools v$TLA_VERSION (sha256 verified), $jver"
+
+if [ -n "$KEEL_TLA_LOGS" ]; then logs=$KEEL_TLA_LOGS; mkdir -p "$logs"
+else logs=$(mktemp -d "${TMPDIR:-/tmp}/keel-tla-failed.XXXXXX"); madelogs=$logs; fi
+logs=$(cd "$logs" && pwd)
+
+# Seconds since the epoch, to the centisecond where perl is there (Time::HiRes is core), else whole.
+now() { perl -MTime::HiRes=time -e 'printf "%.2f", time' 2>/dev/null || date +%s; }
+
+sched() { [ -z "$KEEL_TLA_SCHEDLOG" ] || printf '%s\n' "$*" >> "$KEEL_TLA_SCHEDLOG"; }
+
+# Run config $1 and leave its verdict in $work/res/$1: a first line "ok" or "FAIL", then the lines to
+# print. It is written under a temporary name and renamed, so the printer never reads half of one.
+run_one() {
+    i=$1
+    run="$work/run/$i"
+    { read -r model; read -r name; read -r spec; } < "$run/.task"
+    cfg="$run/$name.cfg"
+    expect=$(sed -n 's/^\\\* expect: *//p' "$cfg" | head -1)
+    trace=$(sed -n 's/^\\\* trace: *//p' "$cfg" | head -1)
+    log="$run/tlc.log"
+    sched "start $model/$name"
+    t0=$(now)
+    # In the background so that the worker's TERM trap can stop it (a trap waits for a foreground
+    # command to end); `exec` makes $tlc the timeout (or java) process itself. The private
+    # java.io.tmpdir matters: TLC extracts its standard modules (Naturals.tla, ...) there, and two
+    # runs sharing one (the default, /tmp) overwrite each other's copy while the other parses it.
+    mkdir "$run/tmp"
+    # shellcheck disable=SC2086
+    (cd "$run" && exec $TO "$JAVA" -XX:+UseParallelGC ${heap:+-Xmx${heap}m} -Djava.io.tmpdir="$run/tmp" \
+        -cp "$jar" tlc2.TLC -workers 1 -fp 0 -seed 0 -metadir "$run/states" -config "$name.cfg" "$spec.tla") \
+        > "$log" 2>&1 &
+    tlc=$!
+    wait "$tlc"
+    rc=$?
+    tlc=""
+    secs=$(awk -v a="$t0" -v b="$(now)" 'BEGIN { printf "%.1f", b - a }')
+    sched "end $model/$name"
+    states=$(grep -Eo '[0-9,]+ distinct states found' "$log" | tail -1 | sed 's/ distinct.*//')
+    why=""
+    case "$expect" in
+    ok)
+        [ $rc -eq 0 ] || why="exit $rc, want 0"
+        [ -n "$why" ] || grep -q 'Model checking completed. No error has been found.' "$log" \
+            || why="no completion line"
+        [ -n "$why" ] || ! grep -q '^Error' "$log" || why="an error was reported" ;;
+    "invariant "*)
+        prop=${expect#invariant }
+        [ $rc -eq 12 ] || why="exit $rc, want 12 (a safety violation)"
+        [ -n "$why" ] || grep -q "^Error: Invariant $prop is violated" "$log" \
+            || why="not a violation of $prop"
+        [ -n "$why" ] || [ "$(grep -c '^Error: Invariant .* is violated' "$log")" -eq 1 ] \
+            || why="more than one invariant reported" ;;
+    "temporal "*)
+        prop=${expect#temporal }
+        [ $rc -eq 13 ] || why="exit $rc, want 13 (a liveness violation)"
+        [ -n "$why" ] || grep -q '^Error: Temporal properties were violated' "$log" \
+            || why="no temporal violation reported"
+        [ -n "$why" ] || { grep -Eq "^PROPERT(Y|IES) +$prop *$" "$cfg" && \
+                           ! grep -Eq '^INVARIANTS?\b' "$cfg"; } \
+            || why="the cfg must check exactly PROPERTY $prop and no invariant" ;;
+    *)
+        why="no '\\* expect:' line" ;;
+    esac
+    if [ -z "$why" ] && [ "$expect" != ok ]; then
+        [ -n "$trace" ] || why="no '\\* trace:' line for an expected violation"
+        for tok in $trace; do
+            alt=$(printf '%s' "$tok" | tr -d '()')
+            grep -Eq "^(State|Back to state) [0-9]+: <($alt)[ (]" "$log" \
+                || { why="trace lacks a $tok step"; break; }
+        done
+    fi
+    rm -rf "$run/states" "$run/tmp"              # TLC's scratch, not evidence
+    if [ -n "$why" ]; then
+        kept="$logs/$model-$name"
+        rm -rf "$kept"
+        cp -R "$run" "$kept" || kept="(not kept: the copy failed)"
+        {
+            echo FAIL
+            echo "check-tla: FAIL $model/$name: $why (expect: $expect); TLC log (full: $kept/tlc.log):"
             sed 's/^/    /' "$log" | tail -40
-            bad=1
-        else
-            echo "check-tla: ok   $model/$name: $expect${states:+, $states distinct states}"
-        fi
+        } > "$work/res/$i.tmp"
+    else
+        {
+            echo ok
+            echo "check-tla: ok   $model/$name: $expect${states:+, $states distinct states}, ${secs}s"
+        } > "$work/res/$i.tmp"
+    fi
+    mv "$work/res/$i.tmp" "$work/res/$i"
+}
+
+# A worker claims the next unclaimed config (mkdir is atomic) until none is left. It runs without
+# errexit: a step that fails yields a FAIL verdict or no verdict, and no verdict is a failure too.
+worker() {
+    set +e
+    tlc=""
+    trap '[ -z "$tlc" ] || kill "$tlc" 2>/dev/null; exit 1' TERM
+    k=1
+    while [ $k -le $n ]; do
+        if mkdir "$work/claim/$k" 2>/dev/null; then run_one $k; fi
+        k=$((k + 1))
     done
+}
+
+start=$(now)
+w=1
+while [ $w -le "$jobs" ]; do
+    # The marker in $work/done appears however the worker's loop ends, so the printer below never
+    # waits for a verdict a dead worker will not write.
+    { worker; : > "$work/done/$w"; } &
+    pids="$pids $!"
+    w=$((w + 1))
 done
-[ $n -gt 0 ] || { echo "check-tla: FAILED: no model configs found"; exit 1; }
-if [ $bad -ne 0 ]; then echo "check-tla: FAILED"; exit 1; fi
-echo "check-tla: OK ($n configs, tla2tools v$TLA_VERSION sha256 verified)"
+
+# Print each verdict in config order, once it and every verdict before it are in.
+nbad=0
+nnov=0
+i=1
+while [ $i -le $n ]; do
+    if [ -f "$work/res/$i" ]; then
+        [ "$(head -1 "$work/res/$i")" = ok ] || { bad=1; nbad=$((nbad + 1)); }
+        sed 1d "$work/res/$i"
+        i=$((i + 1))
+        continue
+    fi
+    set -- "$work/done"/*
+    if [ -e "$1" ]; then ndone=$#; else ndone=0; fi
+    if [ "$ndone" -ge "$jobs" ] && [ ! -f "$work/res/$i" ]; then
+        { read -r model; read -r name; } < "$work/run/$i/.task"
+        echo "check-tla: FAIL $model/$name: its run left no verdict (the worker running it failed)"
+        bad=1; nbad=$((nbad + 1)); nnov=$((nnov + 1))
+        i=$((i + 1))
+        continue
+    fi
+    sleep 1
+done
+wait
+pids=""
+elapsed=$(awk -v a="$start" -v b="$(now)" 'BEGIN { printf "%.1f", b - a }')
+if [ -z "$KEEL_TLA_LOGS" ] && [ $bad -ne 0 ]; then
+    echo "check-tla: the failing configs' directories are kept in $logs"
+fi
+# The completion marker, last, and only when every config produced a verdict: a run with a config
+# that left none is incomplete, and fails above whatever the marker would say.
+if [ -n "$KEEL_TLA_DONE" ] && [ "$nnov" -eq 0 ]; then
+    if [ $bad -ne 0 ]; then result=FAILED; else result=OK; fi
+    printf 'tier %s\nconfigs %s\nverdicts %s\nfailed %s\nresult %s\nelapsed %s\n' \
+        "$tier" "$n" "$n" "$nbad" "$result" "$elapsed" > "$KEEL_TLA_DONE.tmp"
+    mv "$KEEL_TLA_DONE.tmp" "$KEEL_TLA_DONE"
+fi
+if [ $bad -ne 0 ]; then echo "check-tla: FAILED ($nbad of $n configs in the $tdesc; ${elapsed}s with $jobs jobs)"; exit 1; fi
+echo "check-tla: OK ($n configs, $tdesc, ${elapsed}s with $jobs jobs, tla2tools v$TLA_VERSION sha256 verified)"

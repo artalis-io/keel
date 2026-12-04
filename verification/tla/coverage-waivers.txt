@@ -1,0 +1,40 @@
+# verification/tla/coverage-waivers.txt: the reason for every coverage loss the record keeps
+# (tools/check_tla.sh; verification/tla/README.md, "Tiers").
+#
+# verification/tla/coverage.tsv keeps a tombstone when a config leaves the local subset (demoted), when a
+# config is removed (dropped), and when a config stops checking a property (lost). Each tombstone
+# needs exactly one line here, and each line here needs its tombstone:
+#   demoted <model>/<Config> <reason>
+#   dropped <model>/<Config> <reason>
+#   lost <model>/<Config>:<Prop> <reason>
+# A line is removed only together with its tombstone: the config is back in the subset, or checks the
+# property again.
+dropped http1_reuse/MC_Defect_AcquireInFrame holds on main (the frame rules and the body rules of 28591cc7 and after): kept as the ok config MC_Main_AcquireInFrame with the same bounds and callers under main's constants
+dropped http1_reuse/MC_Defect_Answer_C holds on main (the frame rules and the body rules of 28591cc7 and after): kept as the ok config MC_Main_Answer_C with the same bounds and callers under main's constants
+dropped http1_reuse/MC_Defect_BodyStaysBody_CP holds on main (the frame rules and the body rules of 28591cc7 and after): kept as the ok config MC_Main_BodyStaysBody_CP with the same bounds and callers under main's constants
+dropped http1_reuse/MC_Defect_BodyStaysBody_CT holds on main (the frame rules and the body rules of 28591cc7 and after): kept as the ok config MC_Main_BodyStaysBody_CT with the same bounds and callers under main's constants
+dropped http1_reuse/MC_Defect_BodyStaysBody_R holds on main (the frame rules and the body rules of 28591cc7 and after): kept as the ok config MC_Main_BodyStaysBody_R with the same bounds and callers under main's constants
+dropped http1_reuse/MC_Defect_BodyStaysBody_RT holds on main (the frame rules and the body rules of 28591cc7 and after): kept as the ok config MC_Main_BodyStaysBody_RT with the same bounds and callers under main's constants
+dropped http1_reuse/MC_Defect_From_early holds on main (the frame rules and the body rules of 28591cc7 and after): kept as the ok config MC_Main_From_early with the same bounds and callers under main's constants
+dropped http1_reuse/MC_Defect_From_ext_send holds on main (the frame rules and the body rules of 28591cc7 and after): kept as the ok config MC_Main_From_ext_send with the same bounds and callers under main's constants
+dropped http1_reuse/MC_Defect_From_ext_suspend holds on main (the frame rules and the body rules of 28591cc7 and after): kept as the ok config MC_Main_From_ext_suspend with the same bounds and callers under main's constants
+dropped http1_reuse/MC_Defect_From_fed_suspend holds on main (the frame rules and the body rules of 28591cc7 and after): kept as the ok config MC_Main_From_fed_suspend with the same bounds and callers under main's constants
+dropped http1_reuse/MC_Defect_From_leftover_suspend holds on main (the frame rules and the body rules of 28591cc7 and after): kept as the ok config MC_Main_From_leftover_suspend with the same bounds and callers under main's constants
+dropped http1_reuse/MC_Defect_From_resumed_suspend holds on main (the frame rules and the body rules of 28591cc7 and after): kept as the ok config MC_Main_From_resumed_suspend with the same bounds and callers under main's constants
+dropped http1_reuse/MC_Defect_NextStaysNext_C holds on main (the frame rules and the body rules of 28591cc7 and after): kept as the ok config MC_Main_NextStaysNext_C with the same bounds and callers under main's constants
+dropped http1_reuse/MC_Defect_NextStaysNext_R holds on main (the frame rules and the body rules of 28591cc7 and after): kept as the ok config MC_Main_NextStaysNext_R with the same bounds and callers under main's constants
+dropped http1_reuse/MC_Defect_NoEarlyHead holds on main (the frame rules and the body rules of 28591cc7 and after): kept as the ok config MC_Main_NoEarlyHead with the same bounds and callers under main's constants
+dropped http1_reuse/MC_Defect_NoInputLost holds on main (the frame rules and the body rules of 28591cc7 and after): kept as the ok config MC_Main_NoInputLost with the same bounds and callers under main's constants
+dropped http1_reuse/MC_Defect_OneDispatch_C holds on main (the frame rules and the body rules of 28591cc7 and after): kept as the ok config MC_Main_OneDispatch_C with the same bounds and callers under main's constants
+dropped http1_reuse/MC_Defect_OneDispatch_R holds on main (the frame rules and the body rules of 28591cc7 and after): kept as the ok config MC_Main_OneDispatch_R with the same bounds and callers under main's constants
+dropped http1_reuse/MC_Defect_OneTerminal holds on main (the frame rules and the body rules of 28591cc7 and after): kept as the ok config MC_Main_OneTerminal with the same bounds and callers under main's constants
+dropped http1_reuse/MC_Defect_PendingOwns holds on main (the frame rules and the body rules of 28591cc7 and after): kept as the ok config MC_Main_PendingOwns with the same bounds and callers under main's constants
+dropped http1_reuse/MC_Defect_RecvOwn_ext holds on main (the frame rules and the body rules of 28591cc7 and after): kept as the ok config MC_Main_RecvOwn_ext with the same bounds and callers under main's constants
+dropped http1_reuse/MC_Defect_RecvOwn_feed holds on main (the frame rules and the body rules of 28591cc7 and after): kept as the ok config MC_Main_RecvOwn_feed with the same bounds and callers under main's constants
+dropped http1_reuse/MC_Defect_ReuseFramed_C holds on main (the frame rules and the body rules of 28591cc7 and after): kept as the ok config MC_Main_ReuseFramed_C with the same bounds and callers under main's constants
+dropped http1_reuse/MC_Defect_ReuseFramed_R holds on main (the frame rules and the body rules of 28591cc7 and after): kept as the ok config MC_Main_ReuseFramed_R with the same bounds and callers under main's constants
+dropped http1_reuse/MC_Defect_TokenOwn holds on main (the frame rules and the body rules of 28591cc7 and after): kept as the ok config MC_Main_TokenOwn with the same bounds and callers under main's constants
+dropped http1_reuse/MC_Witness_Nested unreachable on main (D): checked held by MC_Main_NoNestedDrive; still reached with D off by MC_Witness_NoD_Nested
+dropped http1_reuse/MC_Witness_NestedReuse unreachable on main (D): checked held by MC_Main_NoNestedReuse; still reached with D off by MC_Witness_NoD_NestedReuse
+dropped http1_reuse/MC_Witness_OutOp unreachable on main: checked held by MC_Main_NoReuseWithOp; still reached under the constants of 8d5075f3 by MC_Witness_Main8d50_OutOp
+dropped http1_reuse/MC_Witness_OutRecvSafe unreachable on main: checked held by MC_Main_NoReuseWithRecv; still reached under the constants of 8d5075f3 by MC_Witness_Main8d50_OutRecvSafe
