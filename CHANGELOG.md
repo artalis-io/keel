@@ -609,6 +609,61 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   and best effort on readiness. The teardown order and what these callbacks may do are documented
   on `kl_http_server_free`.
 
+## [3.6.1]
+
+Patch release. No public API or ABI change: a drop-in replacement for 3.6.0.
+
+### Fixed
+
+- **A streaming request whose body is complete waits for its answer without reading.** On a
+  `kl_http_server_route_streaming_async` or `_streaming` route whose reader got `on_complete` and whose
+  application answers later, the reader gets nothing more but its destroy, and the connection reads
+  no input until the answer is out. On a kept-alive connection the next request is then served; input
+  read together with the body's end ends keep-alive (the answer says `Connection: close`). A streaming
+  request that declares no body and whose handler awaits one waits the same way.
+- On a completion loop, a request head is parsed only between requests; body bytes that arrive while
+  a request is suspended are delivered to a resume that awaits the body.
+- On a completion loop, a connection that times out with no operation posted releases its slot.
+- **`kl_http_request_send_response` and `kl_http_request_await_body` take effect only from a frame
+  that drives the request:** its handler, a body reader's callback, an op's `on_resume`, or a thread
+  that frame handed its execution context to. Anywhere else (a timer, a watcher, a thread-pool
+  `done_fn`, a request whose connection has moved on) the call does nothing, which is the "no useful
+  effect" the 3.6 documentation stated. Signatures are unchanged.
+- **`kl_http_request_await_body` does nothing on a route that is not a streaming route**, in any state
+  and whether or not the request declares a body: that route's body was read before its handler ran,
+  so the request is answered as it stands. This is the "no useful effect outside a streaming handler"
+  the 3.6 documentation stated.
+- **A connection carries another request only once the previous request's message has ended.** A
+  request answered before all of its body was read (for instance one suspended part way through its
+  body and answered without awaiting the rest) now ends its connection after the answer, through the
+  bounded post-response drain, as an early rejection does.
+
+### Changed
+
+- **Waiting for that answer, a connection watches only what its loop reports unasked.** The client's
+  half-close no longer ends such a request: it is answered. A client that vanished is noticed at the
+  answer or at the deadline, and on epoll and poll also by their hang-up report; `kl_async_suspend`
+  watches the hang-up as its policy says, as before. A request never answered nor suspended still ends
+  at its deadline (`read_timeout_ms`, or `body_timeout_ms`) with a 408, on readiness and completion
+  loops alike; a suspended one is bounded only by its op's own deadline and the hang-up policy, and one
+  with no deadline has no bound while its client stays connected. Input
+  still unread when the connection then ends (the 408, or an answer that says `Connection: close`) may
+  make the operating system reset it, and the client may not receive that last answer.
+- On a completion loop, `kl_http_request_resume_body` called from a body callback while the bytes read
+  with the request head are delivered no longer posts a receive itself: the driver posts it after the
+  delivery, as it already did for later reads.
+
+### Known limitations
+
+- **`kl_async_suspend` keeps its 3.6.0 contract and is outside this release's assurance.** The frame
+  rule above covers the request writers only: `kl_async_suspend` is not restricted to a frame that
+  drives the request, and a suspension made from anywhere else (a timer, a watcher, a thread-pool
+  `done_fn`) is not covered by the guarantees of this release. Suspend a connection only from the
+  handler, or a body reader's callback, of the request it suspends.
+- After an early answer, a peer that resumes sending once the post-response drain has found nothing
+  more to read may still have its connection reset, as documented in
+  `docs/contracts/early_rejection_drain.md` ("a peer that resumes sending after an empty queue").
+
 ## [3.6.0]
 
 Minor release that makes Keel's HTTP server usable as a streaming gateway. A streamed response, plain
