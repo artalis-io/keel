@@ -92,6 +92,9 @@ e2e: $(LIB)
 	$(CC) $(CFLAGS) -o tests/e2e_h2_stream_control tests/e2e_h2_stream_control.c \
 	  -L. -lkeel_http2_nghttp2 -L$(KEEL_ROOT) -lkeel $(NGHTTP2_LIBS) -lpthread
 	./tests/e2e_h2_stream_control
+	$(CC) $(CFLAGS) -o tests/e2e_h2_stream_fail tests/e2e_h2_stream_fail.c \
+	  -L. -lkeel_http2_nghttp2 -L$(KEEL_ROOT) -lkeel $(NGHTTP2_LIBS) -lpthread
+	./tests/e2e_h2_stream_fail
 	$(CC) $(CFLAGS) -o tests/e2e_h2_drain_linger tests/e2e_h2_drain_linger.c \
 	  -L. -lkeel_http2_nghttp2 -L$(KEEL_ROOT) -lkeel $(NGHTTP2_LIBS) -lpthread
 	./tests/e2e_h2_drain_linger

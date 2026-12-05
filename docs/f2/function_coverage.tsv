@@ -336,6 +336,7 @@ kl_http_compress_stream_try_end	http_compress.h	direct-assertion	tests/protocols
 kl_http_compress_stream_try_write	http_compress.h	direct-assertion	tests/protocols/http/test_compress_bounded.c:150 (ACCEPTED + one flushed chunk; WOULD_BLOCK/TOO_LARGE feed nothing; ERROR paths)
 kl_http_response_stream_on_close	http_response.h	direct-assertion	tests/protocols/http/test_http_response.c:1469 ASSERT_EQ(0,kl_http_response_stream_on_close(...)) returns its result
 kl_http_response_stream_abort	http_response.h	direct-assertion	tests/protocols/http/test_http_response.c:1540 ASSERT_EQ(0,kl_http_response_stream_abort(...)); then -1 again, ERROR writes, -1 end
+kl_http_response_stream_fail	http_response.h	direct-assertion	tests/protocols/http/test_http_response.c:1640 ASSERT_EQ(0,kl_http_response_stream_fail(...)); then 0 again, ERROR writes, -1 end; refusals byte-identical
 kl_async_conn	async.h	direct-assertion	tests/protocols/http/test_http_async.c:1726 (live token yields its connection; a stale token yields NULL)
 kl_async_suspended	async.h	direct-assertion	tests/protocols/http/test_http_async.c:1745 (1 while pending, 0 after its terminal)
 kl_http_server_exec_transfer_in	http_server.h	direct-assertion	tests/protocols/http/test_http_async.c:2416 (cross-thread hand-off completes and restores the owner; KEEL_DEBUG death tests for misuse)

@@ -1319,7 +1319,7 @@ UTEST(stream_termination, a_first_begin_and_a_head_begin_still_work) {
 /* ── A stream sink (an HTTP/2 stream's response): body bytes go to the sink, unframed ──────────── */
 
 typedef struct {
-    int begins, ends, fail_begin, aborts;
+    int begins, ends, fail_begin, aborts, fails;
     char buf[256];
     size_t len, taken;          /* taken: bytes the "transport" pulled (pending = len - taken) */
     int last_bounded;
@@ -1346,7 +1346,9 @@ static int fs_abort(void *ctx) {
     f->len = f->taken = 0;                        /* the buffer is dropped */
     return 0;
 }
-static const KlHttpStreamSink fake_sink = { fs_begin, fs_write, fs_end, fs_pending, fs_abort };
+static void fs_fail(void *ctx) { FakeSink *f = ctx; f->fails++; }
+static const KlHttpStreamSink fake_sink = { fs_begin, fs_write, fs_end, fs_pending, fs_abort,
+                                            fs_fail };
 
 static int g_close_calls, g_close_completed;
 static void on_sink_close(void *ctx, int completed) {
@@ -1553,6 +1555,403 @@ UTEST(response, stream_abort_terminates_a_sink_stream_once) {
     kl_http_response_stream_closed(&res, 0);        /* the transport reports the reset */
     ASSERT_EQ(1, g_close_calls);
     ASSERT_EQ(0, g_close_completed);
+    kl_http_response_free(&res);
+}
+
+/* ── kl_http_response_stream_fail ──────────────────────────────────────────────────────────────── */
+
+/* Refusals change nothing: NULL, a response with no stream, a buffered body, an ended stream, and a
+ * sink stream not begun. */
+UTEST(stream_fail, refusals_change_nothing) {
+    ASSERT_EQ(-1, kl_http_response_stream_fail(NULL));
+    KlAllocator a = kl_allocator_default();
+    KlHttpResponse res;
+    ASSERT_EQ(0, kl_http_response_init(&res, &a));
+    ASSERT_EQ(-1, kl_http_response_stream_fail(&res));                 /* no stream */
+    ASSERT_EQ(KL_HTTP_BODY_NONE, res.body_mode);
+    ASSERT_EQ(0, res.stream_error);
+    ASSERT_EQ(0, kl_http_response_json(&res, 200, "{}", 2));
+    ASSERT_EQ(-1, kl_http_response_stream_fail(&res));                 /* a buffered body */
+    ASSERT_EQ(KL_HTTP_BODY_BUFFER, res.body_mode);
+    ASSERT_EQ(0, res.stream_error);
+    kl_http_response_free(&res);
+
+    Gate t;                                                             /* a buffered body, sent */
+    memset(&t, 0, sizeof t);
+    t.provider = (KlSocketProvider){ .ops = &g_gate_ops, .context = &t.g };
+    t.ev.loop.ops = &g_gate_ev;
+    t.ev.sockets = &t.provider;
+    t.alloc = kl_allocator_default();
+    ASSERT_EQ(0, kl_http_response_init(&t.res, &t.alloc));
+    t.res.conn_fd = 1;
+    t.res.ctx = &t.ev;
+    t.g.open = 1;
+    ASSERT_EQ(0, kl_http_response_json(&t.res, 200, "{}", 2));
+    (void)kl_http_response_send(&t.res);
+    ASSERT_EQ(1, t.res.headers_sent);
+    ASSERT_EQ(-1, kl_http_response_stream_fail(&t.res));
+    ASSERT_EQ(0, t.res.stream_error);
+    ASSERT_EQ(KL_HTTP_BODY_BUFFER, t.res.body_mode);
+    kl_http_response_free(&t.res);
+
+    ASSERT_EQ(0, gate_begin(&t, 4096));                                 /* an ended stream */
+    t.g.open = 1;
+    ASSERT_EQ(KL_HTTP_STREAM_ACCEPTED, kl_http_response_stream_try_write(&t.res, "abc", 3));
+    ASSERT_EQ(0, kl_http_response_end_stream(&t.res));
+    ASSERT_EQ(-1, kl_http_response_stream_fail(&t.res));
+    ASSERT_EQ(1, t.res.stream_ended);
+    ASSERT_EQ(0, t.res.stream_error);
+    ASSERT_EQ(0, memcmp(t.g.wire, "3\r\nabc\r\n0\r\n\r\n", t.g.wire_len));   /* terminator kept */
+    kl_http_response_free(&t.res);
+
+    FakeSink f;                                       /* a sink response, no stream: the body check */
+    sink_res(&res, &a, &f);
+    ASSERT_EQ(-1, kl_http_response_stream_fail(&res));
+    ASSERT_EQ(0, f.fails);
+    kl_http_response_free(&res);
+
+    sink_res(&res, &a, &f);                           /* a sink stream whose begin was refused */
+    f.fail_begin = 1;
+    KlHttpResponseWriteFn w; void *wc;
+    ASSERT_EQ(-1, kl_http_response_begin_stream(&res, 200, &w, &wc));
+    ASSERT_EQ(KL_HTTP_BODY_STREAM, res.body_mode);
+    ASSERT_EQ(0, res.headers_sent);
+    ASSERT_EQ(-1, kl_http_response_stream_fail(&res));
+    ASSERT_EQ(0, f.fails);
+    ASSERT_EQ(0, res.stream_error);
+    kl_http_response_free(&res);
+}
+
+/* HTTP/1.1: a begun stream with a write waiting on the edge. The call fails it as Keel's own failures
+ * do: no callback from inside it, the edge disarmed (and never fired after), later writes ERROR, the
+ * end refused - and it is idempotent. Nothing reaches the wire after it, terminator included. */
+UTEST(stream_fail, http11_fails_once_without_a_callback) {
+    Gate t;
+    ASSERT_EQ(0, gate_begin(&t, 64));
+    char fill[64];
+    memset(fill, 'f', sizeof fill);
+    KlHttpStreamStatus st;
+    do st = kl_http_response_stream_try_write(&t.res, fill, 32);
+    while (st == KL_HTTP_STREAM_ACCEPTED);
+    ASSERT_EQ(KL_HTTP_STREAM_WOULD_BLOCK, st);
+    ASSERT_EQ(1, t.res.stream_writable_armed);
+    size_t before = t.g.wire_len;
+
+    ASSERT_EQ(0, kl_http_response_stream_fail(&t.res));
+    ASSERT_EQ(0, t.fired);                                              /* nothing ran inside it */
+    ASSERT_EQ(0, t.res.stream_writable_armed);                          /* the edge is disarmed */
+    ASSERT_EQ(1, t.res.stream_error);
+    ASSERT_EQ(0, kl_http_response_stream_fail(&t.res));                 /* idempotent */
+    ASSERT_EQ(KL_HTTP_STREAM_ERROR, kl_http_response_stream_try_write(&t.res, "x", 1));
+    ASSERT_EQ(-1, kl_http_response_end_stream(&t.res));                 /* it can never complete */
+    gate_progress(&t);                                                  /* room again */
+    ASSERT_EQ(0, t.fired);                                              /* no edge after it */
+    ASSERT_TRUE(t.g.wire_len >= before);                                /* accepted bytes may flow */
+    ASSERT_TRUE(t.g.wire_len < 5 ||
+                memcmp(t.g.wire + t.g.wire_len - 5, "0\r\n\r\n", 5) != 0);   /* no terminator */
+    ASSERT_EQ(0, kl_http_response_stream_fail(&t.res));
+    kl_http_response_free(&t.res);
+}
+
+/* A head that could not be written is not a stream to fail: a begin refused by a real allocation
+ * failure (the Transfer-Encoding header) leaves a stream body with no head out, and the call refuses
+ * it and changes nothing - the response can still be answered as an error response. */
+static int g_fail_realloc;
+static void *fa_malloc(void *c, size_t n) { (void)c; return malloc(n); }
+static void *fa_realloc(void *c, void *p, size_t o, size_t n) {
+    (void)c; (void)o;
+    return g_fail_realloc ? NULL : realloc(p, n);
+}
+static void fa_free(void *c, void *p, size_t n) { (void)c; (void)n; free(p); }
+UTEST(stream_fail, a_head_refused_by_an_allocation_failure_is_not_failed) {
+    Gate t;
+    memset(&t, 0, sizeof t);
+    t.provider = (KlSocketProvider){ .ops = &g_gate_ops, .context = &t.g };
+    t.ev.loop.ops = &g_gate_ev;
+    t.ev.sockets = &t.provider;
+    t.alloc = (KlAllocator){ .malloc = fa_malloc, .realloc = fa_realloc, .free = fa_free };
+    ASSERT_EQ(0, kl_http_response_init(&t.res, &t.alloc));
+    t.res.conn_fd = 1;
+    t.res.ctx = &t.ev;
+    t.g.open = 1;
+    /* Fill the header buffer exactly: the next header needs it to grow. */
+    size_t room = t.res.hdr_cap - t.res.hdr_len - (sizeof "X-Pad: \r\n" - 1);
+    char *pad = malloc(room + 1);
+    ASSERT_TRUE(pad != NULL);
+    memset(pad, 'p', room);
+    pad[room] = '\0';
+    ASSERT_EQ(0, kl_http_response_header(&t.res, "X-Pad", pad));
+    free(pad);
+    ASSERT_EQ(t.res.hdr_cap, t.res.hdr_len);
+    g_fail_realloc = 1;
+    KlHttpResponseWriteFn w; void *wc;
+    ASSERT_EQ(-1, kl_http_response_begin_stream(&t.res, 200, &w, &wc));
+    g_fail_realloc = 0;
+    ASSERT_EQ(KL_HTTP_BODY_STREAM, t.res.body_mode);                    /* the state Keel leaves */
+    ASSERT_EQ(0, t.res.headers_sent);
+    ASSERT_EQ((size_t)0, t.g.wire_len);
+
+    ASSERT_EQ(-1, kl_http_response_stream_fail(&t.res));
+    ASSERT_EQ(0, t.res.stream_error);                                   /* unchanged */
+    ASSERT_EQ(KL_HTTP_BODY_STREAM, t.res.body_mode);
+    ASSERT_EQ(0, t.res.headers_sent);
+    kl_http_response_free(&t.res);
+}
+
+/* A response with no wire (an HTTP/1.1 target missing): its begin fails after it became a stream;
+ * the call refuses that too. */
+UTEST(stream_fail, a_begin_without_a_wire_is_not_failed) {
+    KlAllocator a = kl_allocator_default();
+    KlHttpResponse res;
+    ASSERT_EQ(0, kl_http_response_init(&res, &a));
+    res.conn_fd = KL_INVALID_SOCKET;
+    KlHttpResponseWriteFn w; void *wc;
+    ASSERT_EQ(-1, kl_http_response_begin_stream(&res, 200, &w, &wc));
+    ASSERT_EQ(KL_HTTP_BODY_STREAM, res.body_mode);
+    ASSERT_EQ(-1, kl_http_response_stream_fail(&res));
+    ASSERT_EQ(0, res.stream_error);
+    kl_http_response_free(&res);
+}
+
+/* A sink stream (HTTP/2's shape): the sink is told once, keeps what it buffered (a failure is not an
+ * abort), no edge or close notification runs from inside the call, and a second call does not tell
+ * the sink again. */
+UTEST(stream_fail, a_sink_stream_is_failed_through_its_sink_once) {
+    KlAllocator a = kl_allocator_default();
+    KlHttpResponse res;
+    FakeSink f;
+    sink_res(&res, &a, &f);
+    KlHttpResponseWriteFn w; void *wc;
+    ASSERT_EQ(0, kl_http_response_begin_stream(&res, 200, &w, &wc));
+    ASSERT_EQ(0, kl_http_response_stream_on_close(&res, on_sink_close, NULL));
+    ASSERT_EQ(0, kl_http_response_stream_on_writable(&res, on_sink_edge, NULL));
+    char fill[64];
+    memset(fill, 'a', sizeof(fill));
+    ASSERT_EQ(KL_HTTP_STREAM_ACCEPTED, kl_http_response_stream_try_write(&res, fill, 64));
+    ASSERT_EQ(KL_HTTP_STREAM_WOULD_BLOCK, kl_http_response_stream_try_write(&res, "a", 1));
+    g_close_calls = 0; g_sink_edges = 0;
+
+    ASSERT_EQ(0, kl_http_response_stream_fail(&res));
+    ASSERT_EQ(1, f.fails);
+    ASSERT_EQ(0, f.aborts);
+    ASSERT_EQ((size_t)64, kl_http_response_stream_pending(&res));       /* not dropped */
+    ASSERT_EQ(0, g_close_calls);
+    ASSERT_EQ(0, g_sink_edges);
+    ASSERT_EQ(0, kl_http_response_stream_fail(&res));
+    ASSERT_EQ(1, f.fails);                                              /* told once */
+    ASSERT_EQ(KL_HTTP_STREAM_ERROR, kl_http_response_stream_try_write(&res, "a", 1));
+    ASSERT_EQ(-1, w(wc, "a", 1));
+    ASSERT_EQ(-1, kl_http_response_end_stream(&res));
+    ASSERT_EQ(0, f.ends);
+    f.taken = 64;
+    kl_http_response_stream_progress(&res);
+    ASSERT_EQ(0, g_sink_edges);
+    kl_http_response_stream_closed(&res, 0);                            /* the transport's reset */
+    ASSERT_EQ(1, g_close_calls);
+    ASSERT_EQ(0, g_close_completed);
+    kl_http_response_free(&res);
+}
+
+/* A refusal changes nothing at all: the whole response is byte-identical after it, for every state
+ * the stream writes do not treat as a begun, live stream (they answer CLOSED there) and for a HEAD
+ * stream (no body to fail). */
+static int fail_refused_unchanged(KlHttpResponse *res) {
+    KlHttpResponse before;
+    memcpy(&before, res, sizeof before);
+    int rc = kl_http_response_stream_fail(res);
+    return rc == -1 && memcmp(&before, res, sizeof before) == 0;
+}
+UTEST(stream_fail, every_refusal_leaves_the_response_byte_identical) {
+    KlAllocator a = kl_allocator_default();
+    KlHttpResponse res;
+    ASSERT_EQ(0, kl_http_response_init(&res, &a));
+    ASSERT_TRUE(fail_refused_unchanged(&res));                          /* not a stream */
+    ASSERT_EQ(0, kl_http_response_json(&res, 200, "{}", 2));
+    ASSERT_TRUE(fail_refused_unchanged(&res));                          /* a buffered body */
+    kl_http_response_free(&res);
+
+    Gate t;
+    ASSERT_EQ(0, gate_begin(&t, 4096));                                 /* a reset response */
+    t.g.open = 1;
+    ASSERT_EQ(KL_HTTP_STREAM_ACCEPTED, kl_http_response_stream_try_write(&t.res, "abc", 3));
+    kl_http_response_reset(&t.res);
+    ASSERT_EQ(KL_HTTP_STREAM_CLOSED, kl_http_response_stream_try_write(&t.res, "x", 1));
+    ASSERT_TRUE(fail_refused_unchanged(&t.res));
+    kl_http_response_free(&t.res);
+    ASSERT_TRUE(fail_refused_unchanged(&t.res));                        /* released, storage valid */
+
+    ASSERT_EQ(0, gate_begin(&t, 4096));                                 /* ended, terminator held */
+    ASSERT_EQ(KL_HTTP_STREAM_ACCEPTED, kl_http_response_stream_try_write(&t.res, "abc", 3));
+    ASSERT_EQ(0, kl_http_response_end_stream(&t.res));
+    ASSERT_TRUE(kl_drain_buffered(&t.res.drain) > 0);
+    ASSERT_TRUE(fail_refused_unchanged(&t.res));
+    t.g.open = 1;
+    (void)kl_drain_flush(&t.res.drain);
+    ASSERT_EQ(0, memcmp(t.g.wire, "3\r\nabc\r\n0\r\n\r\n", t.g.wire_len));
+    kl_http_response_free(&t.res);
+
+    memset(&t, 0, sizeof t);                                            /* a HEAD stream */
+    t.provider = (KlSocketProvider){ .ops = &g_gate_ops, .context = &t.g };
+    t.ev.loop.ops = &g_gate_ev;
+    t.ev.sockets = &t.provider;
+    t.alloc = kl_allocator_default();
+    ASSERT_EQ(0, kl_http_response_init(&t.res, &t.alloc));
+    t.res.conn_fd = 1;
+    t.res.ctx = &t.ev;
+    t.res.head_request = 1;
+    t.g.open = 1;
+    KlHttpResponseWriteFn w; void *wc;
+    ASSERT_EQ(0, kl_http_response_begin_stream(&t.res, 200, &w, &wc));
+    ASSERT_EQ(1, t.res.headers_sent);
+    ASSERT_TRUE(fail_refused_unchanged(&t.res));
+    ASSERT_EQ(0, kl_http_response_end_stream(&t.res));
+    kl_http_response_free(&t.res);
+
+    FakeSink f;                                                         /* sink: head not out */
+    sink_res(&res, &a, &f);
+    f.fail_begin = 1;
+    ASSERT_EQ(-1, kl_http_response_begin_stream(&res, 200, &w, &wc));
+    ASSERT_TRUE(fail_refused_unchanged(&res));
+    ASSERT_EQ(0, f.fails);
+    kl_http_response_free(&res);
+
+    sink_res(&res, &a, &f);                                             /* sink: closed by peer */
+    ASSERT_EQ(0, kl_http_response_begin_stream(&res, 200, &w, &wc));
+    res.stream_ended = 1;                                               /* as h2_stream_closed seals */
+    kl_http_response_stream_closed(&res, 0);
+    ASSERT_TRUE(fail_refused_unchanged(&res));
+    ASSERT_EQ(0, f.fails);
+    kl_http_response_free(&res);
+
+    /* sink: sealed with its edge still armed, its close not yet notified. A connection going away
+     * seals every stream before it notifies any (h2_streams_release_all), so another stream's close
+     * notification can reach this one in that state: refused, the armed edge left as it is. */
+    sink_res(&res, &a, &f);
+    ASSERT_EQ(0, kl_http_response_begin_stream(&res, 200, &w, &wc));
+    ASSERT_EQ(0, kl_http_response_stream_on_writable(&res, on_sink_edge, NULL));
+    char sfill[64];
+    memset(sfill, 's', sizeof sfill);
+    ASSERT_EQ(KL_HTTP_STREAM_ACCEPTED, kl_http_response_stream_try_write(&res, sfill, 64));
+    ASSERT_EQ(KL_HTTP_STREAM_WOULD_BLOCK, kl_http_response_stream_try_write(&res, "s", 1));
+    ASSERT_EQ(1, res.stream_writable_armed);
+    res.stream_ended = 1;                                               /* sealed, not yet closed */
+    ASSERT_TRUE(fail_refused_unchanged(&res));
+    ASSERT_EQ(1, res.stream_writable_armed);
+    ASSERT_EQ(0, f.fails);
+    kl_http_response_stream_closed(&res, 0);
+    kl_http_response_free(&res);
+
+    sink_res(&res, &a, &f);                                             /* sink: a buffered body */
+    ASSERT_EQ(0, kl_http_response_json(&res, 200, "{}", 2));
+    ASSERT_TRUE(fail_refused_unchanged(&res));
+    ASSERT_EQ(0, f.fails);
+    kl_http_response_free(&res);
+}
+
+/* Idempotent: once failed (by the call, by Keel's own failure, or by an abort) the call answers 0 and
+ * the response is byte-identical after it; the sink is not told again. */
+UTEST(stream_fail, an_already_failed_stream_answers_0_unchanged) {
+    Gate t;
+    ASSERT_EQ(0, gate_begin(&t, 4096));
+    t.g.open = 1;
+    ASSERT_EQ(KL_HTTP_STREAM_ERROR, kl_http_response_stream_try_writev(&t.res, NULL, 1));   /* Keel's */
+    ASSERT_EQ(1, t.res.stream_error);
+    KlHttpResponse before;
+    memcpy(&before, &t.res, sizeof before);
+    ASSERT_EQ(0, kl_http_response_stream_fail(&t.res));
+    ASSERT_EQ(0, memcmp(&before, &t.res, sizeof before));
+    kl_http_response_free(&t.res);
+
+    KlAllocator a = kl_allocator_default();
+    KlHttpResponse res;
+    FakeSink f;
+    sink_res(&res, &a, &f);
+    KlHttpResponseWriteFn w; void *wc;
+    ASSERT_EQ(0, kl_http_response_begin_stream(&res, 200, &w, &wc));
+    ASSERT_EQ(0, kl_http_response_stream_abort(&res));
+    memcpy(&before, &res, sizeof before);
+    ASSERT_EQ(0, kl_http_response_stream_fail(&res));
+    ASSERT_EQ(0, memcmp(&before, &res, sizeof before));
+    ASSERT_EQ(0, f.fails);
+    kl_http_response_free(&res);
+}
+
+/* The call acts on the response it is given and on nothing else: a second live stream (another
+ * connection's response) is byte-identical after it and still writes and ends. */
+UTEST(stream_fail, acts_only_on_its_own_response) {
+    Gate a1, b1;
+    ASSERT_EQ(0, gate_begin(&a1, 4096));
+    ASSERT_EQ(0, gate_begin(&b1, 4096));
+    a1.g.open = b1.g.open = 1;
+    ASSERT_EQ(KL_HTTP_STREAM_ACCEPTED, kl_http_response_stream_try_write(&a1.res, "aa", 2));
+    ASSERT_EQ(KL_HTTP_STREAM_ACCEPTED, kl_http_response_stream_try_write(&b1.res, "bb", 2));
+    KlHttpResponse before;
+    memcpy(&before, &b1.res, sizeof before);
+    ASSERT_EQ(0, kl_http_response_stream_fail(&a1.res));
+    ASSERT_EQ(0, memcmp(&before, &b1.res, sizeof before));
+    ASSERT_EQ(KL_HTTP_STREAM_ERROR, kl_http_response_stream_try_write(&a1.res, "a", 1));
+    ASSERT_EQ(KL_HTTP_STREAM_ACCEPTED, kl_http_response_stream_try_write(&b1.res, "b", 1));
+    ASSERT_EQ(0, kl_http_response_end_stream(&b1.res));
+    (void)kl_drain_flush(&b1.res.drain);
+    ASSERT_EQ(0, memcmp(b1.g.wire + b1.g.wire_len - 5, "0\r\n\r\n", 5));
+    kl_http_response_free(&a1.res);
+    kl_http_response_free(&b1.res);
+
+    KlAllocator a = kl_allocator_default();                             /* sinks: only its own told */
+    KlHttpResponse r1, r2;
+    FakeSink f1, f2;
+    sink_res(&r1, &a, &f1);
+    sink_res(&r2, &a, &f2);
+    KlHttpResponseWriteFn w; void *wc;
+    ASSERT_EQ(0, kl_http_response_begin_stream(&r1, 200, &w, &wc));
+    ASSERT_EQ(0, kl_http_response_begin_stream(&r2, 200, &w, &wc));
+    ASSERT_EQ(0, kl_http_response_stream_fail(&r1));
+    ASSERT_EQ(1, f1.fails);
+    ASSERT_EQ(0, f2.fails);
+    ASSERT_EQ(0, r2.stream_error);
+    kl_http_response_free(&r1);
+    kl_http_response_free(&r2);
+}
+
+/* Nothing runs from inside the call: not the drain's on_drain (even with the drain emptied), not the
+ * writable edge, not the close notification; and nothing reaches the wire from it. */
+static int g_sf_drains;
+static void sf_on_drain(void *ctx) { (void)ctx; g_sf_drains++; }
+UTEST(stream_fail, no_callback_and_no_byte_from_inside_the_call) {
+    Gate t;
+    ASSERT_EQ(0, gate_begin(&t, 64));
+    char fill[32];
+    memset(fill, 'f', sizeof fill);
+    KlHttpStreamStatus st;
+    do st = kl_http_response_stream_try_write(&t.res, fill, sizeof fill);
+    while (st == KL_HTTP_STREAM_ACCEPTED);
+    ASSERT_EQ(KL_HTTP_STREAM_WOULD_BLOCK, st);
+    g_sf_drains = 0;
+    kl_drain_on_drain(&t.res.drain, sf_on_drain, NULL);
+    t.g.open = 1;                                   /* the socket could take it all: still nothing */
+    size_t wire = t.g.wire_len;
+    size_t buffered = kl_drain_buffered(&t.res.drain);
+    ASSERT_EQ(0, kl_http_response_stream_fail(&t.res));
+    ASSERT_EQ(0, t.fired);
+    ASSERT_EQ(0, g_sf_drains);
+    ASSERT_EQ(wire, t.g.wire_len);                  /* it sends nothing */
+    ASSERT_EQ(buffered, kl_drain_buffered(&t.res.drain));   /* and drops nothing */
+    kl_http_response_free(&t.res);
+
+    KlAllocator a = kl_allocator_default();
+    KlHttpResponse res;
+    FakeSink f;
+    sink_res(&res, &a, &f);
+    KlHttpResponseWriteFn w; void *wc;
+    ASSERT_EQ(0, kl_http_response_begin_stream(&res, 200, &w, &wc));
+    ASSERT_EQ(0, kl_http_response_stream_on_close(&res, on_sink_close, NULL));
+    g_close_calls = 0;
+    ASSERT_EQ(0, kl_http_response_stream_fail(&res));
+    ASSERT_EQ(0, g_close_calls);
+    ASSERT_EQ(0, f.ends);
+    ASSERT_EQ(0, f.aborts);
+    kl_http_response_stream_closed(&res, 0);
+    ASSERT_EQ(1, g_close_calls);
     kl_http_response_free(&res);
 }
 

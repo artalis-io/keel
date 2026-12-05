@@ -5194,6 +5194,124 @@ UTEST(h2, abort_resets_only_its_stream_without_a_writable_edge) {
     ASSERT_EQ(1, g_sclose_calls[0]);
 }
 
+/* kl_http_response_stream_fail on an HTTP/2 stream: the stream is reset as for a write it could not
+ * buffer (INTERNAL_ERROR), from the next flush, once; nothing runs inside the call; the stream can
+ * never complete; its sibling is untouched. */
+UTEST(h2, stream_fail_resets_only_its_stream_with_internal_error_once) {
+    StreamRig r;
+    rig_open(&r);
+    kl_http_router_add(&test_router, "GET", "/s", streaming_handler, NULL, NULL);
+    kl_http2_server_upgrade(&r.conn, &test_router, &test_h2_cfg, NULL, 0);
+    for (uint32_t id = 1; id <= 3; id += 2) {
+        ASSERT_EQ(0, r.mock.callbacks.on_request(r.mock.cb_user_data, id, "GET", 3, "/s", 2,
+                                                 NULL, 0, NULL, NULL, NULL, NULL, 0));
+        ASSERT_EQ(0, r.mock.callbacks.on_stream_end(r.mock.cb_user_data, id));
+    }
+    ASSERT_EQ(2, g_nsres);
+
+    ASSERT_EQ(0, kl_http_response_stream_fail(g_sres[0]));
+    ASSERT_EQ(0, g_sclose_calls[0]);                 /* never from inside the call */
+    ASSERT_EQ(0, r.mock.reset_count);                /* the reset goes out with the next flush */
+    ASSERT_EQ(0, kl_http_response_stream_fail(g_sres[0]));   /* idempotent */
+    ASSERT_EQ(KL_HTTP_STREAM_ERROR, kl_http_response_stream_try_write(g_sres[0], "x", 1));
+    ASSERT_EQ(-1, kl_http_response_end_stream(g_sres[0]));
+
+    ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
+    ASSERT_EQ(1, r.mock.reset_count);
+    ASSERT_EQ(1u, r.mock.last_reset_id);
+    ASSERT_EQ(2u, r.mock.last_reset_code);           /* INTERNAL_ERROR, as Keel's own failure */
+    ASSERT_EQ(0, kl_http_response_stream_fail(g_sres[0]));
+    ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
+    ASSERT_EQ(1, r.mock.reset_count);                /* reset once */
+
+    r.mock.callbacks.on_stream_reset(r.mock.cb_user_data, 1, 2);
+    ASSERT_EQ(1, g_sclose_calls[0]);
+    ASSERT_EQ(0, g_sclose_completed[0]);
+    ASSERT_EQ(0, g_sclose_calls[1]);
+    char buf[16];
+    int eof = 0;
+    ASSERT_EQ((kl_ssize_t)2, rig_pull(&r, 3, buf, sizeof(buf), &eof));   /* the sibling's data */
+    ASSERT_EQ(0, eof);
+    ASSERT_EQ(0, kl_http_response_end_stream(g_sres[1]));                /* and it completes */
+    rig_close(&r);
+}
+
+/* kl_http_response_stream_fail on an HTTP/2 response that is not a stream (a buffered answer, from
+ * its handler): refused, the response byte-identical, nothing reset, the answer sent as built. */
+static int g_h2sf_rc = 99, g_h2sf_same = -1;
+static void json_then_fail_handler(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)req; (void)ud;
+    handler_called++;
+    (void)kl_http_response_json(res, 200, "{}", 2);
+    KlHttpResponse before;
+    memcpy(&before, res, sizeof before);
+    g_h2sf_rc = kl_http_response_stream_fail(res);
+    g_h2sf_same = memcmp(&before, res, sizeof before) == 0;
+}
+UTEST(h2, stream_fail_refuses_a_response_that_is_not_a_stream) {
+    StreamRig r;
+    rig_open(&r);
+    g_h2sf_rc = 99; g_h2sf_same = -1;
+    kl_http_router_add(&test_router, "GET", "/j", json_then_fail_handler, NULL, NULL);
+    kl_http2_server_upgrade(&r.conn, &test_router, &test_h2_cfg, NULL, 0);
+    ASSERT_EQ(0, r.mock.callbacks.on_request(r.mock.cb_user_data, 1, "GET", 3, "/j", 2,
+                                             NULL, 0, NULL, NULL, NULL, NULL, 0));
+    ASSERT_EQ(0, r.mock.callbacks.on_stream_end(r.mock.cb_user_data, 1));
+    ASSERT_EQ(1, handler_called);
+    ASSERT_EQ(-1, g_h2sf_rc);
+    ASSERT_EQ(1, g_h2sf_same);
+    ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
+    ASSERT_EQ(0, r.mock.reset_count);
+    ASSERT_EQ(200, r.mock.last_status);
+    rig_close(&r);
+}
+
+/* After the producer's authority ended (the client reset the stream; the close notification is its
+ * terminal signal): the call is refused, from inside that notification too, nothing reset by it. */
+static int g_h2sf_in_close_rc = 99;
+static void sclose_then_fail(void *ctx, int completed) {
+    sclose(ctx, completed);
+    g_h2sf_in_close_rc = kl_http_response_stream_fail(g_sres[(int)(intptr_t)ctx]);
+}
+UTEST(h2, stream_fail_is_refused_once_the_stream_closed) {
+    StreamRig r;
+    rig_open(&r);
+    g_h2sf_in_close_rc = 99;
+    kl_http_router_add(&test_router, "GET", "/s", streaming_handler, NULL, NULL);
+    kl_http2_server_upgrade(&r.conn, &test_router, &test_h2_cfg, NULL, 0);
+    ASSERT_EQ(0, r.mock.callbacks.on_request(r.mock.cb_user_data, 1, "GET", 3, "/s", 2,
+                                             NULL, 0, NULL, NULL, NULL, NULL, 0));
+    ASSERT_EQ(0, r.mock.callbacks.on_stream_end(r.mock.cb_user_data, 1));
+    ASSERT_EQ(1, g_nsres);
+    ASSERT_EQ(0, kl_http_response_stream_on_close(g_sres[0], sclose_then_fail, (void *)(intptr_t)0));
+    r.mock.callbacks.on_stream_reset(r.mock.cb_user_data, 1, 8);        /* the client's CANCEL */
+    ASSERT_EQ(1, g_sclose_calls[0]);
+    ASSERT_EQ(0, g_sclose_completed[0]);
+    ASSERT_EQ(-1, g_h2sf_in_close_rc);
+    ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
+    ASSERT_EQ(0, r.mock.reset_count);                                   /* nothing sent by it */
+    rig_close(&r);
+    ASSERT_EQ(1, g_sclose_calls[0]);
+}
+
+/* kl_http_response_stream_fail on an HTTP/2 HEAD stream: refused (no body; HEADERS carried
+ * END_STREAM), nothing reset. */
+UTEST(h2, stream_fail_refuses_a_head_stream) {
+    StreamRig r;
+    rig_open(&r);
+    kl_http_router_add(&test_router, "HEAD", "/s", streaming_handler, NULL, NULL);
+    kl_http2_server_upgrade(&r.conn, &test_router, &test_h2_cfg, NULL, 0);
+    ASSERT_EQ(0, r.mock.callbacks.on_request(r.mock.cb_user_data, 1, "HEAD", 4, "/s", 2,
+                                             NULL, 0, NULL, NULL, NULL, NULL, 0));
+    ASSERT_EQ(0, r.mock.callbacks.on_stream_end(r.mock.cb_user_data, 1));
+    ASSERT_EQ(1, g_nsres);
+    ASSERT_EQ(-1, kl_http_response_stream_fail(g_sres[0]));
+    ASSERT_EQ(0, g_sres[0]->stream_error);
+    ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
+    ASSERT_EQ(0, r.mock.reset_count);
+    rig_close(&r);
+}
+
 /* A body refused after the response began streaming (over the limit): a 413 can no longer be sent,
  * so the stream is reset; the reader gets on_error once, and the request's end runs nothing. */
 UTEST(h2, a_body_refused_on_a_begun_stream_resets_it) {

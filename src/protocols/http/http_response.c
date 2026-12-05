@@ -960,6 +960,18 @@ int kl_http_response_stream_abort(KlHttpResponse *res) {
     return 0;
 }
 
+int kl_http_response_stream_fail(KlHttpResponse *res) {
+    if (!res || res->body_mode != KL_HTTP_BODY_STREAM) return -1;
+    if (res->stream_error) return 0;             /* failed already: idempotent */
+    /* Ended, a HEAD response (it carries no body: Keel's own failures cannot reach it, and its
+     * response is complete once the head is out), or no head out yet. */
+    if (res->stream_ended || res->head_request || !res->headers_sent) return -1;
+    if (res->stream_sink && res->stream_sink->fail) res->stream_sink->fail(res->stream_sink_ctx);
+    res->stream_error = 1;                       /* the state Keel's own failures set */
+    res->stream_writable_armed = 0;              /* no edge after it (stream_progress checks too) */
+    return 0;
+}
+
 void kl_http_response_stream_progress(KlHttpResponse *res) {
     if (!res || !res->stream_writable_armed || !res->stream_writable_fn) return;
     if (res->stream_error || res->stream_ended || res->body_mode != KL_HTTP_BODY_STREAM) {

@@ -439,6 +439,70 @@ int kl_http_response_stream_on_close(KlHttpResponse *res, KlHttpStreamCloseFn fn
 int kl_http_response_stream_abort(KlHttpResponse *res);
 
 /**
+ * @brief Fail a begun streamed response: its body is truncated.
+ *
+ * For a producer that must abandon a stream whose head is out, for a reason Keel cannot see (its
+ * own work failed after the head, a write of its own could not be completed). It puts the response
+ * in the failed state Keel's response-layer failures leave (a codec failure on a compressed
+ * stream, a write refused as invalid), and the handling of that state applies. On HTTP/2 it also
+ * tells the stream's sink, which a response-layer failure does not, and the sink resets the stream:
+ * - every later write answers KL_HTTP_STREAM_ERROR (the writer from kl_http_response_begin_stream()
+ *   returns -1) and kl_http_response_end_stream() returns -1, so the stream can never complete;
+ * - an armed writable edge is disarmed and never fires (no callback runs from inside this call);
+ * - on HTTP/1.1, when the response is handed back to Keel (the handler returns, or the producer
+ *   completes the op that suspended the connection) the connection ends: no terminating chunk is
+ *   written and it is never kept alive. Until then, accepted bytes may keep flowing to the client.
+ *   The client receives some prefix of the accepted bytes - possibly none (the head itself may still
+ *   be buffered), possibly cut inside a chunk - or a reset; never the terminating chunk. A readiness
+ *   loop drops what is still buffered at the handover; a completion loop delivers what it queued;
+ * - on HTTP/2 the sink resets the stream (RST_STREAM INTERNAL_ERROR) at the next flush, as it does
+ *   for a write it could not buffer; its buffered bytes are not dropped first (that is
+ *   kl_http_response_stream_abort(), which resets with CANCEL). The connection and its other streams
+ *   are unaffected, and the close notification (kl_http_response_stream_on_close()) fires once,
+ *   with completed 0, from the loop.
+ *
+ * Unlike a transport or allocation failure inside Keel's outbound buffer, which ends the connection
+ * itself and cancels a pending suspension (on_cancel), this call cancels nothing: a pending
+ * suspension stays the producer's, and the producer completes it (or Keel cancels it later for its
+ * own reasons, a hang-up for instance). It sends nothing, completes no op and does not change the
+ * connection's state; the response stays the producer's. kl_http_response_stream_open() still
+ * answers 1 (open is not writable). A compressed stream over it (http_compress.h) fails its next
+ * write; its codec is released by the producer as usual. After this call the producer must not set
+ * a body or a status on the response.
+ *
+ * It is not an error response: a response whose head has not gone out is not failed (it can still
+ * be answered, with kl_http_response_error() for instance) and the call refuses it.
+ *
+ * Checks, in this order:
+ * - NULL, or a body that is not a stream: -1;
+ * - the stream already failed: 0, nothing changed (the call is idempotent). That includes a stream
+ *   Keel failed itself (even one whose head write failed in Keel's buffer) and one terminated by
+ *   kl_http_response_stream_abort(). The sink is not told then, so on HTTP/2 a 0 for a stream that
+ *   was already failed promises no reset beyond what that earlier failure caused;
+ * - the stream is over: -1. kl_http_response_end_stream() succeeded (its terminating chunk is
+ *   committed), or, on HTTP/2, the stream was closed (reset by the peer, or the connection went);
+ * - a HEAD response: -1 (it has no body to fail; its response is complete once the head is out);
+ * - its head has not gone out: -1.
+ * A refusal changes nothing. The checks are the stream writes' own: a stream the writes answer ERROR
+ * is failed already (0), one they answer CLOSED (not begun, its head not out, ended, closed, reset or
+ * released) is refused; a HEAD stream, which the writes take as a no-op, has no body to fail.
+ *
+ * Authority: exactly that of the stream writes it terminates (the writer from
+ * kl_http_response_begin_stream(), kl_http_response_stream_try_write() / _try_writev(),
+ * kl_http_response_end_stream()), with no mechanism of its own. Like them it checks only the
+ * response's state, never where it is called from: it may be called on a response wherever, and
+ * only wherever, those writes may be called on it, as their contract documents (async.h, "Three
+ * authorities"; docs/contracts/streaming.md, "Producing later: suspend", "Lifetime", and for HTTP/2
+ * "Producing later: no suspend" and "Termination: the close notification"). Keeping to that is the
+ * caller's obligation, as it is for the writes. It makes no other request call callable and extends
+ * no lifetime: where the writes may no longer use a response pointer, neither may this call.
+ * Loop thread only.
+ *
+ * @return 0 when the stream is failed (by this call or before), -1 when refused.
+ */
+int kl_http_response_stream_fail(KlHttpResponse *res);
+
+/**
  * @brief Flush headers + body to the connection fd.
  *
  * Only for a response bound to an HTTP/1.1 write target (its own connection fd or TLS session).

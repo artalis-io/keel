@@ -414,12 +414,21 @@ static int h2_sink_abort(void *ctx) {
     return 0;
 }
 
+/* The producer failed the response (kl_http_response_stream_fail): the stream is reset as for a
+ * write that could not be buffered (h2_stream_fail), from the next flush. */
+static void h2_sink_fail(void *ctx) {
+    KlHttp2ServerStream *s = ctx;
+    if (!s->in_use || !s->streaming || s->reset_due) return;
+    (void)h2_stream_fail(s);
+}
+
 static const KlHttpStreamSink h2_stream_sink = {
     .begin = h2_sink_begin,
     .write = h2_sink_write,
     .end = h2_sink_end,
     .pending = h2_sink_pending,
     .abort = h2_sink_abort,
+    .fail = h2_sink_fail,
 };
 
 /* The session pulls a streamed body (from inside its flush). */

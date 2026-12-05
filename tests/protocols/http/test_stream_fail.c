@@ -1,0 +1,739 @@
+/*
+ * test_stream_fail.c: kl_http_response_stream_fail on a live HTTP/1.1 server, every loop (readiness
+ * here, completion on the pollcomp / io_uring / IOCP lanes), plaintext and TLS.
+ *
+ * A failed stream is not an abandoned one. Abandoning an unended stream already gets no terminating
+ * chunk and no reuse, so every case here is built so that a call that did nothing would show:
+ *   - the end refused after the failure (a no-op lets the end write its terminator, and the
+ *     connection is reused);
+ *   - output backed up at the handover (a failed stream closes at once on a readiness loop; an
+ *     abandoned one is sent out first);
+ *   - a body rejected after the failure (a failed stream is not finished; an abandoned one is);
+ *   - an ended stream refused (the terminator still goes out and the connection is reused);
+ *   - the writable edge disarmed and never fired, the suspension still the producer's, and nothing
+ *     run from inside the call;
+ *   - a suspension cancelled after the failure (the client goes away; the server is freed) ends
+ *     once, through on_cancel.
+ *
+ * Every authority the stream writes have is covered: the handler, on_resume, a timer reaching the
+ * response through kl_async_conn(token) while suspended, and the response's on_drain after the
+ * handover. No callback of any kind (writable edge, on_drain, on_resume / on_cancel, the request
+ * body reader) runs from inside the call: each one counts itself if it does.
+ */
+#include "utest.h"
+#include <keel/keel.h>
+#include <keel/tls.h>
+#include "net_compat.h"
+#include "mock_tls.h"
+#include "http_conn_internal.h"   /* white-box: the server-side socket, to shrink its send buffer */
+#include "platform_thread.h"
+#include "event_caps.h"
+#include "kl_atomic.h"
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static KlHttpServer g_srv;
+static KlPlatThread g_tid;
+static void server_thread_fn(void *arg) { kl_http_server_run((KlHttpServer *)arg); }
+
+static void handle_hello(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
+    (void)req; (void)ctx;
+    kl_http_response_json(res, 200, "{\"ok\":true}", 11);
+}
+
+static int connect_rcvbuf(int port, int rcvbuf) {
+    int fd = (int)socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    if (rcvbuf > 0)
+        (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, (const char *)&rcvbuf, sizeof rcvbuf);
+    struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port) };
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        kl_test_closesock(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void shrink_sndbuf(KlSocketHandle h) {
+    int sb = 4096;
+#if defined(_WIN32)
+    (void)setsockopt((SOCKET)h, SOL_SOCKET, SO_SNDBUF, (const char *)&sb, sizeof sb);
+#else
+    (void)setsockopt((int)h, SOL_SOCKET, SO_SNDBUF, (const char *)&sb, sizeof sb);
+#endif
+}
+
+static const char *find(const char *buf, size_t n, const char *pat) {
+    size_t m = strlen(pat);
+    for (size_t i = 0; i + m <= n; i++)
+        if (memcmp(buf + i, pat, m) == 0) return buf + i;
+    return NULL;
+}
+
+/* ── The wire as a client reads it ───────────────────────────────────────────────────────────── */
+
+#define WIRE_CAP (16u * 1024u * 1024u)
+
+typedef struct {
+    char  *wire;
+    size_t len;
+    int    closed;      /* an orderly FIN */
+    int    reset;       /* a read failed */
+} Wire;
+
+/* Read until the peer closes or nothing arrives for `idle_ms`. */
+static void read_all(int fd, Wire *w, int idle_ms) {
+    while (!w->closed && !w->reset && w->len < WIRE_CAP) {
+        if (kl_test_poll1(fd, 0, idle_ms) <= 0) break;
+        kl_ssize_t n = kl_test_sockread(fd, w->wire + w->len, WIRE_CAP - w->len);
+        if (n == 0) { w->closed = 1; break; }
+        if (n < 0) { w->reset = 1; break; }
+        w->len += (size_t)n;
+    }
+}
+
+/* The first response: its head length, and its chunked body decoded as far as it goes. *terminated:
+ * the terminating chunk is there; *next: the offset just past it (0 if not terminated); *bad: not a
+ * well-formed prefix. Every decoded byte must be `fill`. */
+typedef struct { size_t head, body, next; int terminated, bad, has_head; } Decoded;
+static Decoded decode_first(const Wire *w, char fill) {
+    Decoded d = {0};
+    const char *e = find(w->wire, w->len, "\r\n\r\n");
+    if (!e) return d;
+    d.has_head = 1;
+    d.head = (size_t)(e - w->wire) + 4;
+    size_t pos = d.head;
+    for (;;) {
+        const char *le = find(w->wire + pos, w->len - pos, "\r\n");
+        if (!le) {                                           /* inside a size line, or the end */
+            size_t tail = w->len - pos;
+            for (size_t i = 0; i < tail; i++) {
+                char c = w->wire[pos + i];
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+                    d.bad = 1;
+            }
+            return d;
+        }
+        size_t sz = 0;
+        for (const char *q = w->wire + pos; q < le; q++) {
+            int v;
+            if (*q >= '0' && *q <= '9') v = *q - '0';
+            else if (*q >= 'a' && *q <= 'f') v = *q - 'a' + 10;
+            else if (*q >= 'A' && *q <= 'F') v = *q - 'A' + 10;
+            else { d.bad = 1; return d; }
+            sz = sz * 16 + (size_t)v;
+        }
+        pos = (size_t)(le - w->wire) + 2;
+        if (sz == 0) {
+            if (w->len - pos >= 2 && memcmp(w->wire + pos, "\r\n", 2) == 0) {
+                d.terminated = 1;
+                d.next = pos + 2;
+            }
+            return d;
+        }
+        size_t have = w->len - pos < sz ? w->len - pos : sz;      /* cut inside a chunk: a prefix */
+        for (size_t i = 0; i < have; i++)
+            if (w->wire[pos + i] != fill) { d.bad = 1; return d; }
+        d.body += have;
+        if (have < sz) return d;
+        pos += sz;
+        if (w->len - pos < 2) return d;
+        if (memcmp(w->wire + pos, "\r\n", 2) != 0) { d.bad = 1; return d; }
+        pos += 2;
+    }
+}
+
+/* ── The producer ────────────────────────────────────────────────────────────────────────────── */
+
+enum {
+    P_INFRAME,      /* begin, write, fail, (end), return: all inside the handler */
+    P_ENDED,        /* begin, write, end, then fail: refused */
+    P_SUSPENDED,    /* begin, suspend; from a timer: write until it blocks, arm the edge, fail,
+                     * complete the op */
+    P_REJECT,       /* POST: begin, write until it blocks, fail, then await a body the reader refuses */
+    P_CANCEL,       /* begin, suspend; from a timer: fail and leave the op pending (the client goes
+                     * away, or the server is freed) */
+    P_RESUME,       /* begin, write, suspend; a timer completes the op; on_resume fails, returns */
+    P_ON_DRAIN,     /* begin, suspend; from a timer: write 2 MiB, install on_drain, complete the op;
+                     * on_drain (after the handover) fails, then tries to end */
+    P_BEGIN_OOF,    /* suspend without a stream; a timer begins it through the token (a header, the
+                     * begin, a chunk); a second timer fails it through the token, completes the op */
+};
+
+#define CHUNK (16 * 1024)
+static char g_fill[CHUNK];
+
+typedef struct {
+    int mode;
+    KlAsyncOp op;
+    KlAsyncToken tok;
+    KlHttpResponse *res;
+    KlHttpResponseWriteFn w;
+    void *wc;
+    int fail_rc, fail_rc2;
+    int end_rc;
+    KlHttpStreamStatus late;
+    int armed_before, armed_after;
+    int edges_during, edges;   /* writable-edge calls: during the fail call, ever */
+    int suspended_after;       /* the suspension was still the producer's after the call */
+    size_t accepted;           /* body bytes Keel accepted before the failure */
+    int resumed, cancelled;
+    int drains_during;         /* on_drain calls from inside the fail call */
+    int drain_pending;         /* output was still buffered at the handover (P_ON_DRAIN premise) */
+    int moved_before_fail;     /* P_BEGIN_OOF: nothing pending when it failed (the watch moved it) */
+    int oof_ticks;
+    int held_after_begin;      /* P_BEGIN_OOF premise: output waited in Keel's buffer */
+    int failed;
+} Prod;
+static Prod g_p;
+
+/* Set only while the call runs: any callback that sees it ran from inside the call. */
+static int g_in_fail, g_cb_during;
+static void cb_mark(void) { if (g_in_fail) g_cb_during++; }
+
+static int stream_fail(KlHttpResponse *res) {
+    g_in_fail = 1;
+    int rc = kl_http_response_stream_fail(res);
+    g_in_fail = 0;
+    return rc;
+}
+
+static void on_edge(void *ctx) { (void)ctx; cb_mark(); g_p.edges++; }
+
+/* Write until the stream's capacity refuses, then arm the edge. */
+static void write_until_blocked(void) {
+    for (int i = 0; i < 4096; i++) {
+        KlHttpStreamStatus st = kl_http_response_stream_try_write(g_p.res, g_fill, CHUNK);
+        if (st == KL_HTTP_STREAM_WOULD_BLOCK) break;
+        if (st != KL_HTTP_STREAM_ACCEPTED) { g_p.failed = 1; return; }
+        g_p.accepted += CHUNK;
+    }
+    (void)kl_http_response_stream_on_writable(g_p.res, on_edge, NULL);
+    g_p.armed_before = g_p.res->stream_writable_armed;
+}
+
+static void fail_now(void) {
+    int e0 = g_p.edges;
+    g_p.fail_rc = stream_fail(g_p.res);
+    g_p.edges_during = g_p.edges - e0;
+    g_p.armed_after = g_p.res->stream_writable_armed;
+    g_p.fail_rc2 = stream_fail(g_p.res);
+    g_p.end_rc = kl_http_response_end_stream(g_p.res);
+    g_p.late = kl_http_response_stream_try_write(g_p.res, "late", 4);
+}
+
+static int g_cancel_ready;                   /* the timer failed the stream (cancel cases) */
+static int g_drains;                         /* on_drain calls */
+static void on_drain_fail(void *ctx) {
+    (void)ctx;
+    cb_mark();
+    if (g_drains++ || g_p.mode != P_ON_DRAIN) return;   /* once, and only where it is the test */
+    fail_now();
+}
+static void on_resume(KlAsyncOp *op, void *ud) {
+    (void)op; (void)ud;
+    cb_mark();
+    g_p.resumed++;
+    if (g_p.mode == P_RESUME) {
+        KlHttpConn *c = kl_async_conn(&g_srv, g_p.tok);
+        g_p.suspended_after = c == NULL;     /* resumed: the suspension is over */
+        fail_now();                          /* the response is used in the resume's own frame */
+    }
+}
+static void on_cancel(KlAsyncOp *op, void *ud) { (void)op; (void)ud; cb_mark(); g_p.cancelled++; }
+
+static void timer_fire(void *ud);
+static void timer_fire_oof_fail(void *ud) {
+    (void)ud;
+    KlHttpConn *c = kl_async_conn(&g_srv, g_p.tok);
+    if (!c) { g_p.failed = 1; return; }
+    g_p.res = kl_http_conn_response(c);      /* fetched again through the pending suspension */
+    /* Wait (bounded) until the suspended connection moved everything accepted out of frame. */
+    if (kl_http_response_stream_pending(g_p.res) > 0 && ++g_p.oof_ticks < 500) {
+        (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 10, timer_fire_oof_fail, NULL);
+        return;
+    }
+    g_p.moved_before_fail = kl_http_response_stream_pending(g_p.res) == 0;
+    fail_now();
+    g_p.suspended_after = kl_async_conn(&g_srv, g_p.tok) == c;
+    kl_async_complete(&g_srv, g_p.tok);
+}
+
+static void timer_fire(void *ud) {
+    (void)ud;
+    KlHttpConn *c = kl_async_conn(&g_srv, g_p.tok);
+    if (!c) { g_p.failed = 1; return; }
+    g_p.res = &c->res;                       /* fetched through the pending suspension */
+    if (g_p.mode == P_BEGIN_OOF) {           /* begun out of frame, through the token */
+        KlHttpResponse *r = kl_http_conn_response(c);
+        if (kl_http_response_header(r, "X-Begun", "timer") < 0 ||
+            kl_http_response_begin_stream(r, 200, &g_p.w, &g_p.wc) < 0) { g_p.failed = 1; return; }
+        /* Up to one capacity's worth, past the shrunk socket buffer: the rest waits in Keel's. */
+        for (int i = 0; i < 16; i++) {
+            KlHttpStreamStatus st = kl_http_response_stream_try_write(r, g_fill, CHUNK);
+            if (st == KL_HTTP_STREAM_WOULD_BLOCK) break;
+            if (st != KL_HTTP_STREAM_ACCEPTED) { g_p.failed = 1; return; }
+            g_p.accepted += CHUNK;
+        }
+        g_p.held_after_begin = kl_http_response_stream_pending(r) > 0;
+        /* the head and the body go out through the suspended stream's write watch meanwhile */
+        (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 20, timer_fire_oof_fail, NULL);
+        return;
+    }
+    if (g_p.mode == P_SUSPENDED) {
+        write_until_blocked();
+        kl_drain_on_drain(&g_p.res->drain, on_drain_fail, NULL);   /* must not run from the call */
+        g_drains = 0;
+        fail_now();
+        g_p.drains_during = g_drains;
+        g_p.suspended_after = kl_async_conn(&g_srv, g_p.tok) == c;
+        kl_async_complete(&g_srv, g_p.tok);
+    } else if (g_p.mode == P_RESUME) {
+        kl_async_complete(&g_srv, g_p.tok);
+    } else if (g_p.mode == P_ON_DRAIN) {
+        /* 2 MiB through the writer: past any socket buffer and past a completion queue's bound, so
+         * the outbound buffer still holds output at the handover on every loop. */
+        for (int i = 0; i < 128; i++) {
+            if (g_p.w(g_p.wc, g_fill, CHUNK) < 0) { g_p.failed = 1; break; }
+            g_p.accepted += CHUNK;
+        }
+        g_p.drain_pending = kl_drain_pending(&g_p.res->drain);
+        kl_drain_on_drain(&g_p.res->drain, on_drain_fail, NULL);
+        kl_async_complete(&g_srv, g_p.tok);  /* the handover: on_drain runs after it */
+    } else {                                 /* P_CANCEL */
+        g_p.fail_rc = stream_fail(g_p.res);
+        g_p.suspended_after = kl_async_conn(&g_srv, g_p.tok) == c;
+        kl_atomic_store_int(&g_cancel_ready, 1);
+    }
+}
+
+static void handle_s(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
+    (void)ctx;
+    shrink_sndbuf(kl_http_request_conn(req)->stream.fd);
+    g_p.res = res;
+    if (g_p.mode != P_BEGIN_OOF &&
+        kl_http_response_begin_stream(res, 200, &g_p.w, &g_p.wc) < 0) { g_p.failed = 1; return; }
+    switch (g_p.mode) {
+    case P_INFRAME:
+        if (kl_http_response_stream_try_write(res, g_fill, CHUNK) != KL_HTTP_STREAM_ACCEPTED)
+            g_p.failed = 1;
+        g_p.accepted = CHUNK;
+        fail_now();
+        break;
+    case P_ENDED:
+        if (kl_http_response_stream_try_write(res, g_fill, CHUNK) != KL_HTTP_STREAM_ACCEPTED)
+            g_p.failed = 1;
+        g_p.accepted = CHUNK;
+        g_p.end_rc = kl_http_response_end_stream(res);
+        g_p.fail_rc = stream_fail(res);
+        break;
+    case P_RESUME:
+        if (kl_http_response_stream_try_write(res, g_fill, CHUNK) != KL_HTTP_STREAM_ACCEPTED)
+            g_p.failed = 1;
+        g_p.accepted = CHUNK;
+        /* fall through */
+    case P_SUSPENDED:
+    case P_CANCEL:
+    case P_ON_DRAIN:
+    case P_BEGIN_OOF:
+        g_p.op = (KlAsyncOp){ .on_resume = on_resume, .on_cancel = on_cancel };
+        if (kl_async_suspend(&g_srv, kl_http_request_conn(req), &g_p.op, &g_p.tok) < 0) {
+            g_p.failed = 1;
+            return;
+        }
+        (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 20, timer_fire, NULL);
+        break;
+    default:
+        break;
+    }
+}
+
+/* The request body reader of /reject: refuses past 8 bytes; each callback checks it did not run
+ * from inside the fail call. */
+typedef struct { KlHttpBodyReader base; size_t got; } CapReader;
+static CapReader g_reader;
+static int cap_on_data(KlHttpBodyReader *self, const char *data, size_t len) {
+    (void)data; cb_mark();
+    CapReader *r = (CapReader *)self;
+    r->got += len;
+    return r->got > 8 ? -1 : 0;
+}
+static void cap_on_complete(KlHttpBodyReader *self) { (void)self; cb_mark(); }
+static void cap_on_error(KlHttpBodyReader *self) { (void)self; cb_mark(); }
+static void cap_destroy(KlHttpBodyReader *self) { (void)self; cb_mark(); }
+static KlHttpBodyReader *cap_reader(KlAllocator *a, const KlHttpRequest *req, void *ud) {
+    (void)a; (void)req; (void)ud;
+    memset(&g_reader, 0, sizeof g_reader);
+    g_reader.base.on_data = cap_on_data;
+    g_reader.base.on_complete = cap_on_complete;
+    g_reader.base.on_error = cap_on_error;
+    g_reader.base.destroy = cap_destroy;
+    return &g_reader.base;
+}
+
+/* POST: the stream is failed with output backed up, then the handler awaits a body its reader
+ * refuses (an 8-byte cap): the rejection must not finish a failed stream. */
+static void handle_reject(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
+    (void)ctx;
+    shrink_sndbuf(kl_http_request_conn(req)->stream.fd);
+    g_p.res = res;
+    if (kl_http_response_begin_stream(res, 200, &g_p.w, &g_p.wc) < 0) { g_p.failed = 1; return; }
+    write_until_blocked();
+    fail_now();
+    kl_http_request_await_body(req);
+}
+
+static int server_start(size_t capacity, int tls) {
+    static KlTlsConfig tls_cfg = { .ctx = NULL, .factory = mock_tls_create };
+    KlHttpServerConfig cfg = { .port = 0, .max_connections = 4, .stream_capacity = capacity,
+                               .tls = tls ? &tls_cfg : NULL };
+    if (kl_http_server_init(&g_srv, &cfg) < 0) return -1;
+    kl_http_server_route(&g_srv, "GET", "/s", handle_s, NULL, NULL);
+    kl_http_server_route(&g_srv, "HEAD", "/s", handle_s, NULL, NULL);
+    kl_http_server_route(&g_srv, "GET", "/hello", handle_hello, NULL, NULL);
+    kl_http_server_route_streaming_async(&g_srv, "POST", "/reject", handle_reject, NULL,
+                                         cap_reader);
+    kl_plat_thread_create(&g_tid, server_thread_fn, &g_srv);
+    for (int i = 0; i < 200 && kl_http_server_bound_port(&g_srv) == 0; i++) kl_test_sleep_ms(10);
+    return kl_http_server_bound_port(&g_srv);
+}
+static void server_stop(void) {
+    kl_http_server_stop(&g_srv);
+    kl_plat_thread_join(&g_tid);
+    kl_http_server_free(&g_srv);
+}
+
+static void prod_reset(int mode) {
+    memset(&g_p, 0, sizeof g_p);
+    g_in_fail = 0;
+    g_cb_during = 0;
+    g_drains = 0;
+    kl_atomic_store_int(&g_cancel_ready, 0);
+    g_p.mode = mode;
+    memset(g_fill, 'F', sizeof g_fill);
+}
+
+/* One request on a keep-alive connection, `stall_ms` without reading, then read to the close (or
+ * idle); then, if the connection is still open, GET /hello on it. *second: that answer arrived. */
+static void exchange(int port, const char *rq, size_t rqlen, const char *body, int stall_ms,
+                     Wire *w, int *second) {
+    memset(w, 0, sizeof *w);
+    *second = 0;
+    w->wire = malloc(WIRE_CAP);
+    int fd = connect_rcvbuf(port, 8192);
+    if (fd < 0 || !w->wire) return;
+    (void)kl_test_sockwrite(fd, rq, rqlen);
+    if (body) { kl_test_sleep_ms(100); (void)kl_test_sockwrite(fd, body, strlen(body)); }
+    if (stall_ms) kl_test_sleep_ms(stall_ms);
+    read_all(fd, w, 1500);
+    if (!w->closed && !w->reset) {
+        size_t before = w->len;
+        const char *rq2 = "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n";
+        (void)kl_test_sockwrite(fd, rq2, strlen(rq2));
+        read_all(fd, w, 1500);
+        *second = find(w->wire + before, w->len - before, "{\"ok\":true}") != NULL;
+    }
+    kl_test_closesock(fd);
+}
+
+static int completion_loop(void) {
+    return (kl_event_caps(&g_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
+}
+
+/* ── Cases ───────────────────────────────────────────────────────────────────────────────────── */
+
+/* Failed inside the handler: the end is refused, so no terminator, and the connection is not reused
+ * (with the call a no-op the end succeeds, the terminator goes out and the connection is reused). */
+static void inframe_case(int *utest_result, int tls) {
+    prod_reset(P_INFRAME);
+    int port = server_start(256u * 1024u, tls);
+    ASSERT_GT(port, 0);
+    Wire w;
+    int second;
+    const char *rq = "GET /s HTTP/1.1\r\nHost: x\r\n\r\n";
+    exchange(port, rq, strlen(rq), NULL, 0, &w, &second);
+    server_stop();
+    Decoded d = decode_first(&w, 'F');
+    printf("  wire %zu, body %zu, terminated %d, closed %d, reset %d, second %d\n", w.len, d.body,
+           d.terminated, w.closed, w.reset, second);
+    EXPECT_FALSE(g_p.failed);
+    EXPECT_FALSE(d.bad);
+    EXPECT_TRUE(d.body <= g_p.accepted);                 /* a prefix of what was accepted */
+    EXPECT_EQ(g_p.fail_rc, 0);
+    EXPECT_EQ(g_p.fail_rc2, 0);                          /* idempotent */
+    EXPECT_EQ(g_p.end_rc, -1);                           /* it can never complete */
+    EXPECT_EQ(g_p.late, KL_HTTP_STREAM_ERROR);
+    EXPECT_FALSE(d.terminated);
+    EXPECT_TRUE(w.closed || w.reset);
+    EXPECT_FALSE(second);                                /* never reused */
+    EXPECT_EQ(g_cb_during, 0);
+    free(w.wire);
+}
+UTEST(stream_fail, failed_in_the_handler_never_completes) { inframe_case(utest_result, 0); }
+UTEST(stream_fail, failed_in_the_handler_never_completes_tls) { inframe_case(utest_result, 1); }
+
+/* An ended stream is refused: the response and the connection are untouched. */
+static void ended_case(int *utest_result, int tls) {
+    prod_reset(P_ENDED);
+    int port = server_start(256u * 1024u, tls);
+    ASSERT_GT(port, 0);
+    Wire w;
+    int second;
+    const char *rq = "GET /s HTTP/1.1\r\nHost: x\r\n\r\n";
+    exchange(port, rq, strlen(rq), NULL, 0, &w, &second);
+    server_stop();
+    Decoded d = decode_first(&w, 'F');
+    EXPECT_FALSE(g_p.failed);
+    EXPECT_EQ(g_p.end_rc, 0);
+    EXPECT_EQ(g_p.fail_rc, -1);
+    EXPECT_TRUE(d.terminated);
+    EXPECT_EQ(d.body, (size_t)CHUNK);
+    EXPECT_TRUE(second);                                 /* reused, the next answer right after */
+    free(w.wire);
+}
+UTEST(stream_fail, an_ended_stream_is_refused_and_kept) { ended_case(utest_result, 0); }
+UTEST(stream_fail, an_ended_stream_is_refused_and_kept_tls) { ended_case(utest_result, 1); }
+
+/* Suspended, output backed up, the edge armed: the call runs nothing, disarms the edge, leaves the
+ * suspension the producer's; then the completion ends the connection. A readiness loop closes at the
+ * handover without sending what is buffered (control: an abandoned stream is sent out first); a
+ * completion loop delivers what it queued. Either way: a prefix, no terminator, no reuse, the edge
+ * never fired, on_resume once. */
+static void suspended_case(int *utest_result, int tls) {
+    prod_reset(P_SUSPENDED);
+    int port = server_start(256u * 1024u, tls);
+    ASSERT_GT(port, 0);
+    int completion = completion_loop();
+    Wire w;
+    int second;
+    const char *rq = "GET /s HTTP/1.1\r\nHost: x\r\n\r\n";
+    exchange(port, rq, strlen(rq), NULL, 400, &w, &second);
+    server_stop();
+    Decoded d = decode_first(&w, 'F');
+    printf("  %s: accepted %zu, delivered %zu, terminated %d, closed %d, reset %d, edges %d\n",
+           completion ? "completion" : "readiness", g_p.accepted, d.body, d.terminated, w.closed,
+           w.reset, g_p.edges);
+    EXPECT_FALSE(g_p.failed);
+    EXPECT_GT(g_p.accepted, (size_t)0);
+    EXPECT_EQ(g_p.armed_before, 1);
+    EXPECT_EQ(g_p.fail_rc, 0);
+    EXPECT_EQ(g_p.edges_during, 0);                      /* nothing ran inside the call */
+    EXPECT_EQ(g_p.armed_after, 0);                       /* disarmed */
+    EXPECT_EQ(g_p.fail_rc2, 0);
+    EXPECT_EQ(g_p.end_rc, -1);
+    EXPECT_EQ(g_p.late, KL_HTTP_STREAM_ERROR);
+    EXPECT_TRUE(g_p.suspended_after);                    /* still the producer's */
+    EXPECT_EQ(g_p.resumed, 1);
+    EXPECT_EQ(g_p.cancelled, 0);
+    EXPECT_EQ(g_p.edges, 0);                             /* never fired */
+    EXPECT_EQ(g_p.drains_during, 0);                     /* on_drain did not run from the call */
+    EXPECT_EQ(g_cb_during, 0);
+    EXPECT_FALSE(d.bad);
+    EXPECT_FALSE(d.terminated);
+    EXPECT_TRUE(d.body <= g_p.accepted);
+    EXPECT_TRUE(w.closed || w.reset);
+    EXPECT_FALSE(second);
+    if (!completion) EXPECT_TRUE(d.body < g_p.accepted);   /* the buffered rest was not sent */
+    free(w.wire);
+}
+UTEST(stream_fail, suspended_with_output_backed_up) { suspended_case(utest_result, 0); }
+UTEST(stream_fail, suspended_with_output_backed_up_tls) { suspended_case(utest_result, 1); }
+
+/* A body rejected after the failure does not finish the failed stream (control: an abandoned stream
+ * is finished first on a readiness loop). */
+static void reject_case(int *utest_result, int tls) {
+    prod_reset(P_REJECT);
+    int port = server_start(256u * 1024u, tls);
+    ASSERT_GT(port, 0);
+    int completion = completion_loop();
+    Wire w;
+    int second;
+    const char *rq = "POST /reject HTTP/1.1\r\nHost: x\r\nContent-Length: 64\r\n\r\n";
+    exchange(port, rq, strlen(rq),
+             "0123456789012345678901234567890123456789012345678901234567890123", 400, &w, &second);
+    server_stop();
+    Decoded d = decode_first(&w, 'F');
+    printf("  %s: accepted %zu, delivered %zu, terminated %d, closed %d, reset %d\n",
+           completion ? "completion" : "readiness", g_p.accepted, d.body, d.terminated, w.closed,
+           w.reset);
+    EXPECT_FALSE(g_p.failed);
+    EXPECT_EQ(g_p.fail_rc, 0);
+    EXPECT_FALSE(d.bad);
+    EXPECT_FALSE(d.terminated);
+    EXPECT_TRUE(d.body <= g_p.accepted);
+    EXPECT_TRUE(w.closed || w.reset);
+    EXPECT_FALSE(second);
+    EXPECT_TRUE(find(w.wire, w.len, " 413 ") == NULL);  /* no rejection inside the body */
+    EXPECT_EQ(g_cb_during, 0);                           /* the reader included */
+    if (!completion) EXPECT_TRUE(d.body < g_p.accepted);
+    free(w.wire);
+}
+UTEST(stream_fail, a_body_rejected_after_the_failure_does_not_finish_it) { reject_case(utest_result, 0); }
+UTEST(stream_fail, a_body_rejected_after_the_failure_does_not_finish_it_tls) { reject_case(utest_result, 1); }
+
+/* Failed from on_resume (the resumed op's own frame): as in the handler. The suspension is over
+ * (kl_async_conn answers NULL), the end is refused, no terminator, no reuse. */
+static void resume_case(int *utest_result, int tls) {
+    prod_reset(P_RESUME);
+    int port = server_start(256u * 1024u, tls);
+    ASSERT_GT(port, 0);
+    Wire w;
+    int second;
+    const char *rq = "GET /s HTTP/1.1\r\nHost: x\r\n\r\n";
+    exchange(port, rq, strlen(rq), NULL, 0, &w, &second);
+    server_stop();
+    Decoded d = decode_first(&w, 'F');
+    printf("  wire %zu, body %zu, terminated %d, closed %d, reset %d, second %d\n", w.len, d.body,
+           d.terminated, w.closed, w.reset, second);
+    EXPECT_FALSE(g_p.failed);
+    EXPECT_EQ(g_p.resumed, 1);
+    EXPECT_EQ(g_p.cancelled, 0);
+    EXPECT_TRUE(g_p.suspended_after);
+    EXPECT_EQ(g_p.fail_rc, 0);
+    EXPECT_EQ(g_p.fail_rc2, 0);
+    EXPECT_EQ(g_p.end_rc, -1);
+    EXPECT_EQ(g_p.late, KL_HTTP_STREAM_ERROR);
+    EXPECT_FALSE(d.bad);
+    EXPECT_TRUE(d.body <= g_p.accepted);
+    EXPECT_FALSE(d.terminated);
+    EXPECT_TRUE(w.closed || w.reset);
+    EXPECT_FALSE(second);
+    EXPECT_EQ(g_cb_during, 0);
+    free(w.wire);
+}
+UTEST(stream_fail, failed_from_on_resume_never_completes) { resume_case(utest_result, 0); }
+UTEST(stream_fail, failed_from_on_resume_never_completes_tls) { resume_case(utest_result, 1); }
+
+/* Failed from the response's on_drain after the handover (the op completed with output still
+ * buffered; on_drain may still write this response): the end it then tries is refused, so no
+ * terminator and no reuse (with the call a no-op that end succeeds and the connection is reused). */
+static void on_drain_case(int *utest_result, int tls) {
+    prod_reset(P_ON_DRAIN);
+    int port = server_start(8u * 1024u * 1024u, tls);   /* the writer is fatal at its buffer's cap */
+    ASSERT_GT(port, 0);
+    int completion = completion_loop();
+    Wire w;
+    int second;
+    const char *rq = "GET /s HTTP/1.1\r\nHost: x\r\n\r\n";
+    exchange(port, rq, strlen(rq), NULL, 400, &w, &second);
+    server_stop();
+    Decoded d = decode_first(&w, 'F');
+    printf("  %s: accepted %zu, delivered %zu, pending at handover %d, drains %d, terminated %d, "
+           "closed %d, reset %d, second %d\n", completion ? "completion" : "readiness",
+           g_p.accepted, d.body, g_p.drain_pending, g_drains, d.terminated, w.closed, w.reset,
+           second);
+    EXPECT_FALSE(g_p.failed);
+    EXPECT_TRUE(g_p.drain_pending);                      /* premise: on_drain follows the handover */
+    EXPECT_GE(g_drains, 1);
+    EXPECT_EQ(g_p.fail_rc, 0);
+    EXPECT_EQ(g_p.fail_rc2, 0);
+    EXPECT_EQ(g_p.end_rc, -1);
+    EXPECT_EQ(g_p.late, KL_HTTP_STREAM_ERROR);
+    EXPECT_FALSE(d.bad);
+    EXPECT_TRUE(d.body <= g_p.accepted);
+    EXPECT_FALSE(d.terminated);
+    EXPECT_TRUE(w.closed || w.reset);
+    EXPECT_FALSE(second);
+    EXPECT_EQ(g_cb_during, 0);
+    free(w.wire);
+}
+UTEST(stream_fail, failed_from_on_drain_after_the_handover) { on_drain_case(utest_result, 0); }
+UTEST(stream_fail, failed_from_on_drain_after_the_handover_tls) { on_drain_case(utest_result, 1); }
+
+/* A stream begun out of frame (a timer, through the token, while suspended: a header, the begin on
+ * kl_http_conn_response and writes past the socket's room), its output moved by the suspended
+ * connection, then failed through the token from a later timer once nothing is pending: exactly as a
+ * stream begun in the handler. Everything accepted before the failure arrives, then the connection
+ * closes: no terminating chunk, no reuse; later writes answer ERROR and the end is refused. */
+static void begin_oof_case(int *utest_result, int tls) {
+    prod_reset(P_BEGIN_OOF);
+    int port = server_start(256u * 1024u, tls);
+    ASSERT_GT(port, 0);
+    int completion = completion_loop();
+    Wire w;
+    int second;
+    const char *rq = "GET /s HTTP/1.1\r\nHost: x\r\n\r\n";
+    /* The client reads nothing for 400 ms: the timer's writes fill the socket and the rest is held
+     * in Keel's buffer, whatever the loopback's speed. */
+    exchange(port, rq, strlen(rq), NULL, 400, &w, &second);
+    server_stop();
+    Decoded d = decode_first(&w, 'F');
+    printf("  %s: head %d (X-Begun %d), accepted %zu, body %zu, moved %d (%d ticks), terminated %d, "
+           "closed %d, reset %d, second %d\n", completion ? "completion" : "readiness", d.has_head,
+           find(w.wire, w.len, "X-Begun: timer") != NULL, g_p.accepted, d.body, g_p.moved_before_fail,
+           g_p.oof_ticks, d.terminated, w.closed, w.reset, second);
+    EXPECT_FALSE(g_p.failed);
+    EXPECT_TRUE(d.has_head);                             /* the begin reached the wire */
+    EXPECT_TRUE(find(w.wire, w.len, "X-Begun: timer") != NULL);
+    EXPECT_TRUE(g_p.held_after_begin);                   /* premise: held for the watch to move */
+    EXPECT_TRUE(g_p.moved_before_fail);                  /* moved while suspended */
+    EXPECT_EQ(d.body, g_p.accepted);                     /* all of it delivered before the close */
+    EXPECT_EQ(g_p.fail_rc, 0);
+    EXPECT_EQ(g_p.fail_rc2, 0);
+    EXPECT_EQ(g_p.end_rc, -1);
+    EXPECT_EQ(g_p.late, KL_HTTP_STREAM_ERROR);
+    EXPECT_EQ(g_p.edges_during, 0);
+    EXPECT_TRUE(g_p.suspended_after);
+    EXPECT_EQ(g_p.resumed, 1);
+    EXPECT_EQ(g_p.cancelled, 0);
+    EXPECT_FALSE(d.bad);
+    EXPECT_TRUE(d.body <= g_p.accepted);
+    EXPECT_FALSE(d.terminated);
+    EXPECT_TRUE(w.closed || w.reset);
+    EXPECT_FALSE(second);
+    EXPECT_EQ(g_cb_during, 0);
+    free(w.wire);
+}
+UTEST(stream_fail, begun_out_of_frame_through_the_token_then_failed) { begin_oof_case(utest_result, 0); }
+UTEST(stream_fail, begun_out_of_frame_through_the_token_then_failed_tls) { begin_oof_case(utest_result, 1); }
+
+/* HEAD: a stream with no body is not failed (Keel's own failures cannot reach it): refused, nothing
+ * changed - its end still succeeds and the connection is reused. */
+UTEST(stream_fail, a_head_stream_is_refused) {
+    prod_reset(P_INFRAME);
+    int port = server_start(256u * 1024u, 0);
+    ASSERT_GT(port, 0);
+    Wire w;
+    int second;
+    const char *rq = "HEAD /s HTTP/1.1\r\nHost: x\r\n\r\n";
+    exchange(port, rq, strlen(rq), NULL, 0, &w, &second);
+    server_stop();
+    EXPECT_EQ(g_p.fail_rc, -1);
+    EXPECT_EQ(g_p.fail_rc2, -1);
+    EXPECT_EQ(g_p.end_rc, 0);
+    EXPECT_TRUE(second);
+    free(w.wire);
+}
+
+/* A failed stream's suspension still ends exactly once when the client goes away or the server is
+ * freed: on_cancel, never on_resume. */
+static void cancel_case(int *utest_result, int client_leaves) {
+    prod_reset(P_CANCEL);
+    int port = server_start(256u * 1024u, 0);
+    ASSERT_GT(port, 0);
+    int fd = connect_rcvbuf(port, 8192);
+    ASSERT_TRUE(fd >= 0);
+    const char *rq = "GET /s HTTP/1.1\r\nHost: x\r\n\r\n";
+    (void)kl_test_sockwrite(fd, rq, strlen(rq));
+    for (int i = 0; i < 500 && !kl_atomic_load_int(&g_cancel_ready); i++)
+        kl_test_sleep_ms(10);                            /* begun, suspended, failed */
+    ASSERT_TRUE(kl_atomic_load_int(&g_cancel_ready));
+    if (client_leaves) {
+        kl_test_closesock(fd);
+        kl_test_sleep_ms(300);
+    }
+    server_stop();
+    if (!client_leaves) kl_test_closesock(fd);
+    EXPECT_FALSE(g_p.failed);
+    EXPECT_EQ(g_p.fail_rc, 0);
+    EXPECT_TRUE(g_p.suspended_after);
+    EXPECT_EQ(g_p.resumed, 0);
+    EXPECT_EQ(g_p.cancelled, 1);
+    EXPECT_EQ(g_cb_during, 0);
+}
+UTEST(stream_fail, the_client_leaving_after_the_failure_cancels_once) { cancel_case(utest_result, 1); }
+UTEST(stream_fail, freeing_the_server_after_the_failure_cancels_once) { cancel_case(utest_result, 0); }
+
+UTEST_MAIN();

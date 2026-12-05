@@ -128,6 +128,10 @@ typedef struct KlHttpStreamSink {
     /* The producer gives up: drop what is buffered and reset the stream; its close notification
      * follows from the loop. 0, or -1 when the stream is not open. May be NULL (no abort). */
     int    (*abort)(void *ctx);
+    /* The response failed (kl_http_response_stream_fail): fail the stream as the sink fails it
+     * itself after a write it could not take. Nothing is called back from inside it. May be NULL
+     * (the response's own state is all there is). */
+    void   (*fail)(void *ctx);
 } KlHttpStreamSink;
 
 /* The close notification: fire it once and clear it (the HTTP/2 stream is being released). */

@@ -160,6 +160,22 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ### Added
 
+- **`kl_http_response_stream_fail()` fails a begun stream on purpose.** A producer abandoning a
+  stream whose head is out (its own work failed, a write of its own could not be completed) set
+  `KlHttpResponse.stream_error` itself. The call puts the response in the failed state of Keel's
+  response-layer failures (a codec failure, an invalid write) and that state's handling applies:
+  writes answer `ERROR`, the end is refused, an armed writable edge is disarmed, nothing runs from
+  inside it, and a pending suspension is not cancelled (the producer completes it); HTTP/1.1 ends
+  the connection at the handover with no terminating chunk and no reuse. On HTTP/2 the call also
+  tells the stream sink (a response-layer failure does not), which resets the stream
+  (`INTERNAL_ERROR`) at the next flush. Idempotent (an already-failed or aborted stream answers 0,
+  without telling the sink, so it promises no further reset);
+  refused, nothing changed, for no response, a body that is not a stream, a stream that is over, a
+  HEAD response and a stream whose head has not gone out. Its authority is the stream writes' own
+  (callable where they are, a caller obligation as for them). The stream sink gains an
+  optional `fail` op (HTTP/2 implements it). See `docs/contracts/streaming.md`, "Failing a stream on
+  purpose".
+
 - **The server loop's execution context, and an annotation for handing it to another thread.**
   Every `kl_async_*` call requires the loop's execution context. That is either the thread running
   `kl_http_server_run`, or a thread that thread has handed control to through a synchronizing

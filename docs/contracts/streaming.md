@@ -355,6 +355,58 @@ chunks. `on_data` returns `0` to continue or `-1` to **abort** (→ 413 / connec
 A conn that stays paused is **not** exempt from the idle-read timeout: an indefinitely paused
 consumer is eventually timed out (backpressure/slowloris defense).
 
+## Failing a stream on purpose (`kl_http_response_stream_fail`)
+
+A producer that must abandon a stream whose head is out, for a reason Keel cannot see (its own work
+failed after the head; a write of its own could not be completed), fails it with
+`kl_http_response_stream_fail`. It puts the response in the failed state Keel's response-layer
+failures leave (a codec failure, a write refused as invalid) and the handling of that state applies.
+On HTTP/2 it also tells the stream's sink, which a response-layer failure does not, and the sink
+resets the stream. Unlike a transport or allocation failure inside the outbound buffer, which ends the
+connection and cancels a pending suspension itself, it cancels nothing: the suspension stays the
+producer's to complete.
+
+- *Effect.* Writes answer `ERROR` (sticky) and the end is refused, so the stream can never complete;
+  an armed writable edge is disarmed and never fires. Nothing runs from inside the call, nothing is
+  sent by it, no op is completed or cancelled and the connection's state does not change: the
+  response stays the producer's.
+- *HTTP/1.1.* At the handover (the handler returns, or the op holding the connection completes) the
+  connection ends with no terminating chunk and is never kept alive. Until then accepted bytes may
+  keep flowing. The client gets some prefix of the accepted bytes (possibly none, possibly cut
+  inside a chunk) or a reset; never the terminator. A readiness loop drops what is still buffered at
+  the handover; a completion loop delivers what it queued.
+- *HTTP/2.* The sink resets the stream (`RST_STREAM` `INTERNAL_ERROR`) from the next flush, as it
+  does for a write it could not buffer; its buffered bytes are not dropped first (that is
+  `kl_http_response_stream_abort`, which resets with `CANCEL`). The close notification fires once,
+  with `completed` 0. The connection and its other streams are unaffected.
+- *Refused, nothing changed* (-1): no response; a body that is not a stream; a stream that is
+  over (ended, its terminator committed, or on HTTP/2 closed by the peer or the connection); a HEAD
+  response (no body to fail); a stream whose head has not gone out - a response with no head out
+  is not a failed stream but one that can still be answered (an error response, for instance).
+  Already failed (by this call, by Keel, or terminated by `kl_http_response_stream_abort`): 0,
+  nothing changed, so the call is idempotent. The sink is not told then: on HTTP/2 a 0 for a stream
+  that was already failed promises no reset beyond what that earlier failure caused.
+- *Checks.* The stream writes' own: where they answer `ERROR` the stream already failed (0); where
+  they answer `CLOSED` (not begun, head not out, ended, closed, reset or released) it is refused; a
+  HEAD stream, which they take as a no-op, has no body to fail.
+- *Authority.* Exactly that of the stream writes it terminates (the writer from
+  `kl_http_response_begin_stream`, `kl_http_response_stream_try_write[v]`,
+  `kl_http_response_end_stream`), with no mechanism of its own. Like them it checks the response's
+  state, never where it is called from: it may be called on a response wherever, and only wherever,
+  those writes may be called on it, as their contract documents (`async.h`, "Three authorities";
+  "Producing later: suspend" and "Lifetime" above; for HTTP/2, "Producing later: no suspend" and
+  "Termination: the close notification"). Keeping to that is the caller's obligation, as it is for
+  the writes. It makes no other request call callable and extends no lifetime: where the writes may
+  no longer use a response pointer, neither may this call.
+- *Tests.* `test_http_response.c` (`stream_fail.*`: refusals byte-identical, idempotency, one
+  response only, no callback from the call), `test_http2.c` (`h2.stream_fail_*`), `test_stream_fail.c`
+  (a live server, plaintext and TLS, every loop: from the handler, `on_resume`, a timer through
+  `kl_async_conn`, `on_drain` after the handover, and a stream begun out of frame through
+  `kl_async_conn` then failed through it), and
+  `integrations/http2/nghttp2/tests/e2e_h2_stream_fail.c` (a real HTTP/2 client: the producer fails
+  its stream from a timer, with output pending and idle, RST_STREAM `INTERNAL_ERROR`, the sibling
+  stream completes).
+
 ## Termination (both sides): exactly one terminal outcome
 
 - **orderly finish**: response fully sent / body fully read → `on_complete`.
