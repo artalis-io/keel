@@ -1030,7 +1030,7 @@ void kl_http_request_resume_body(const KlHttpRequest *req) {
     KlHttpConn *c = req ? kl_http_request_conn(req) : NULL;
     if (!c || !c->stream.read_paused) return;                /* idempotent */
     c->stream.read_paused = 0;
-    if (kl_http_conn_awaits_answer(c)) return;               /* no body left to read */
+    if (kl_http_conn_awaits_answer(c) && !c->body_complete_owed) return;   /* nothing left to deliver */
     if (kl_event_caps(&c->stream.ctx->loop) & KL_EVENT_CAP_COMPLETION) {
         kl_http_comp_post_read(c);                    /* completion: kept bytes, then the body recv */
         return;
@@ -1044,7 +1044,7 @@ void kl_http_request_resume_body(const KlHttpRequest *req) {
      * them now unless a frame driving the connection is on the stack (it feeds them when it returns:
      * an op's on_resume, through kl_async_complete), or the server is being freed (nothing is driven
      * then; the connection is released with the rest). */
-    if (c->body_kept && c->dispatch_depth == 0 &&
+    if ((c->body_kept || c->body_complete_owed) && c->dispatch_depth == 0 &&
         !c->free_cancel_pass) {
         kl_async_drive_readiness((KlHttpServer *)((char *)c->stream.ctx - offsetof(KlHttpServer, ev)), c, 1);
         return;

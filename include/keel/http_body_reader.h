@@ -30,6 +30,18 @@ typedef struct KlHttpRequest KlHttpRequest;
  * stands. A resume that asks for the body (refused) and builds no answer gets the refusal's own
  * status (413, or 500 where the head could not be copied) instead of an empty 200. Where the 100 Continue could not be written, the connection itself is lost.
  *
+ * Once an on_data has suspended the connection (kl_async_suspend), selected an answer
+ * (kl_http_request_send_response) or paused the read (kl_http_request_pause_body), the reader gets
+ * no further on_data and no on_complete until the suspension's on_resume awaits the body or the
+ * read is resumed (since 3.6.2), also when the rest of the body, or its end, was read with that
+ * chunk: it is kept and delivered then, once, in order, and an error in it (malformed framing, a
+ * refusal by a later on_data) reaches on_error only then. An on_data that itself returns -1 refuses
+ * the body at once: its on_error follows in that call, and a suspension it started stands
+ * (async.h). An answer selected in on_data ends body processing: its reader gets no on_complete,
+ * only destroy, and the answer says Connection: close. The end of the body is held this way by
+ * Keel's chunked decoding and by the built-in request parser (kl_http1_request_parser_llhttp); a
+ * custom KlHttp1RequestParser that calls on_complete itself calls it when it chooses.
+ *
  * Append-only vtable (see docs/contracts/compatibility.md): implementers
  * zero-initialize and recompile per major version. All four ops (on_data,
  * on_complete, on_error, destroy) are required; core calls each. New ops are

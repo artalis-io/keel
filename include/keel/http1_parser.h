@@ -31,6 +31,11 @@ typedef struct KlHttp1RequestParser KlHttp1RequestParser;
  * Append-only vtable (see docs/contracts/compatibility.md): implementers
  * zero-initialize and recompile per major version. All three ops (parse, reset,
  * destroy) are required; core calls each. New ops are appended after destroy.
+ *
+ * A Content-Length body's bytes are given to parse(), which hands them to req->body_reader. The
+ * built-in llhttp parser reports the body's end to the connection, which runs on_complete when body
+ * delivery may continue (http_body_reader.h). A custom parser that calls on_complete itself is not
+ * covered by that deferral.
  */
 struct KlHttp1RequestParser {
     KlHttp1ParseResult (*parse)(KlHttp1RequestParser *self, KlHttpRequest *req,

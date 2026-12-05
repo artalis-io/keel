@@ -675,6 +675,14 @@ rearm_listen:
              * the reader had on_complete). One captured before the body completed, by an earlier
              * event of this batch, says nothing: wait on. */
             if (kl_http_conn_awaits_answer(c)) {
+                /* One whose on_complete is still owed (the read paused) had none: it gets its
+                 * on_error, as any body read that ends does. */
+                if (event_unasked[i] && c->body_complete_owed && c->req.body_reader) {
+                    c->body_complete_owed = 0;
+                    KlHttpConn *outer = kl_http_conn_frame_enter(c);
+                    c->req.body_reader->on_error(c->req.body_reader);
+                    kl_http_conn_frame_leave(c, outer);
+                }
                 new_state = event_unasked[i] ? KL_HTTP_CONN_CLOSED : KL_HTTP_CONN_READING_BODY;
                 goto transition;
             }

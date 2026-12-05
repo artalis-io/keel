@@ -399,6 +399,14 @@ void kl_async_complete(KlHttpServer *s, KlAsyncOp *op) {
     if (conn->state == KL_HTTP_CONN_SUSPENDED)
         return;
 
+    /* A resume that awaited the body whose on_complete is owed (the on_data that ended the body
+     * suspended): that on_complete runs now, after on_resume and before the refused-body fallback
+     * below, so an answer it selects is the one sent. Not inside a frame already driving the
+     * connection (it delivers it when it returns), and not ahead of kept body bytes (the drive feeds
+     * those first, then delivers it). */
+    if (conn->state == KL_HTTP_CONN_READING_BODY && conn->dispatch_depth == 0 && !conn->body_kept)
+        (void)kl_http_conn_deliver_owed(conn);
+
     /* A body the server refused while the request was suspended, or before: a resume that asked for
      * it (refused) and built no answer gets the refusal's own status, not an empty 200. */
     if (conn->state == KL_HTTP_CONN_PROCESSING)

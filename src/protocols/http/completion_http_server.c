@@ -1569,7 +1569,7 @@ void kl_http_comp_post_read(struct KlHttpConn *c) {
         return;
     /* Body bytes kept while the read was paused (or a feed stopped) go to the body core first: they
      * are already off the connection, so no receive brings them. Not while the server is freed. */
-    if (c->body_kept) {
+    if (c->body_kept || c->body_complete_owed) {   /* and an owed on_complete after them */
         if (!c->free_cancel_pass) comp_feed_kept(server_of_ctx(c->stream.ctx), c);
         return;
     }

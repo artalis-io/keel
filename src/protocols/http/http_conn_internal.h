@@ -171,6 +171,13 @@ struct KlHttpConn {
      * anything more is read: when the connection resumes into READING_BODY, or the read is un-paused
      * (kl_http_conn_resume_body). 0 = none. */
     size_t   body_kept;
+    /* The body's framing ended (request_body_complete) while body delivery was stopped (a reader
+     * callback suspended, answered or paused): the reader's on_complete is owed, and delivered once
+     * after any kept bytes, by the resume that awaits the body or the un-pause
+     * (kl_http_conn_resume_body). A body that then ends in an error, or a parked connection whose
+     * client leaves, gets on_error instead; a cancelled suspension or a release drops it (the reader
+     * gets its destroy). Opaque connection state: no public layout changes. */
+    int      body_complete_owed;
     uint64_t drain_deadline_ms;   /* DRAINING: absolute deadline (0 = not draining) */
     size_t   drain_budget;        /* DRAINING: remaining byte budget */
     size_t   reject_drain_max_bytes;   /* per-conn copy of the server config */
@@ -401,6 +408,10 @@ static inline int kl_http_conn_awaits_answer(const KlHttpConn *c) {
  * READING_BODY means read on (unless the bytes were kept again). Any other entry state is returned
  * unchanged. */
 KlHttpConnState kl_http_conn_resume_body(KlHttpConn *c);
+/* Deliver an owed on_complete (body_complete_owed) in a frame of the connection, once: only in
+ * READING_BODY, not paused, not during the free's cancel pass; a plain route's handler then runs.
+ * Returns the next state. */
+KlHttpConnState kl_http_conn_deliver_owed(KlHttpConn *c);
 /* After a resume: answer a refused body that the application did not answer (see body_error_status). */
 void kl_http_conn_answer_refused_body(KlHttpConn *c);
 

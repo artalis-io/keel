@@ -254,7 +254,19 @@ chunks. `on_data` returns `0` to continue or `-1` to **abort** (→ 413 / connec
   chunked body read together, its terminal chunk, the rest of a TLS record, that last receive). Such
   input is kept in the read buffer, in order, and fed first on the resume. The same holds for a
   suspension from `on_data` (until `on_resume` awaits the body) and for an answer `on_data` selects
-  (the rest reaches no callback).
+  (the rest reaches no callback; the answer says `Connection: close`). The end of the body is held
+  the same way: when the bytes that end it (a Content-Length body's last bytes, a chunked body's
+  terminal chunk) reach the reader with or after the `on_data` that suspended or paused,
+  `on_complete` is owed and runs once, after anything kept, when `on_resume` awaits the body or the
+  read is resumed; after an answer selected in `on_data` the reader gets only its `destroy`. A body
+  error in bytes kept this way is found when they are fed; an `on_data` that itself refuses the body
+  (returns -1) gets its `on_error` at once, and a suspension it started stands (`async.h`). While
+  `on_complete` is owed a client that leaves cancels a suspension (`on_cancel`, the reader gets only
+  its `destroy`); a paused body's client is seen leaving as before: a reset on epoll and poll at once
+  (`on_error`, then `destroy`); the end of input (a FIN), on every backend, and a reset on kqueue and
+  the completion loops by the read deadline (a 408, then only `destroy`). Covered for Keel's chunked
+  decoding and the built-in request parser; a custom `KlHttp1RequestParser` that calls
+  `on_complete` itself is not.
 - *resume*: `kl_http_request_resume_body(req)`: re-enable reading. Idempotent (a no-op unless a pause is
   in effect). Input kept while paused goes to the reader first; then readiness re-arms READ and
   completion posts a fresh recv (`kl_http_comp_post_read`).
