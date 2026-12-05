@@ -1618,4 +1618,86 @@ UTEST(response, a_file_larger_than_the_send_paths_count_is_refused_at_its_head) 
     ASSERT_TRUE(strstr(fit_buf, "Content-Length: 4096\r\n") != NULL);
 }
 
+/* ── A handler's own Connection: close, as the head is assembled ───────────────────────────────
+ * kl_http_response_build_iovec on a kept-alive response whose handler set the Connection fields
+ * below: the head carries them and, only when one lists the close option (a case-insensitive token
+ * of the comma-separated list, RFC 9110 section 7.6.1), no Connection: keep-alive, and the
+ * response notes that the connection ends (close_notice, which the connection layer acts on). */
+typedef struct {
+    char head[1024];
+    int  keep_alive_lines;   /* "Connection: keep-alive" lines in the head */
+    int  connection_lines;   /* every Connection line */
+    int  close_notice;
+    int  keep_alive;
+} AcHead;
+
+static void ac_build(int *utest_result, const char *const *values, int n, AcHead *out) {
+    KlAllocator a = kl_allocator_default();
+    KlHttpResponse res;
+    ASSERT_EQ(kl_http_response_init(&res, &a), 0);
+    res.keep_alive = 1;
+    for (int i = 0; i < n; i++)
+        ASSERT_EQ(kl_http_response_header(&res, "Connection", values[i]), 0);
+    kl_http_response_json(&res, 200, "{}", 2);
+    char cl_buf[48];
+    KlIoVec iov[7];
+    size_t total = 0;
+    int cnt = kl_http_response_build_iovec(&res, iov, 7, cl_buf, sizeof cl_buf, &total);
+    ASSERT_GT(cnt, 0);
+    memset(out, 0, sizeof *out);
+    size_t off = 0;
+    for (int i = 0; i < cnt; i++) {
+        ASSERT_LT(off + iov[i].len, sizeof out->head);
+        memcpy(out->head + off, iov[i].base, iov[i].len);
+        off += iov[i].len;
+    }
+    ASSERT_EQ(off, total);
+    for (const char *p = out->head; (p = strstr(p, "\r\nConnection:")) != NULL; p += 2) {
+        out->connection_lines++;
+        if (strncmp(p, "\r\nConnection: keep-alive\r\n", 26) == 0) out->keep_alive_lines++;
+    }
+    out->close_notice = res.close_notice;
+    out->keep_alive = res.keep_alive;
+    kl_http_response_free(&res);
+}
+
+static void ac_expect(int *utest_result, const char *const *values, int n, int closes) {
+    AcHead h;
+    memset(&h, 0, sizeof h);
+    ac_build(utest_result, values, n, &h);
+    if (*utest_result) return;   /* the build itself failed (reported there) */
+    EXPECT_EQ(h.close_notice, closes);
+    EXPECT_EQ(h.keep_alive, !closes);
+    EXPECT_EQ(h.keep_alive_lines, closes ? 0 : 1);
+    EXPECT_EQ(h.connection_lines, n + (closes ? 0 : 1));   /* the handler's own, nothing else */
+}
+
+UTEST(response_app_close, close_in_the_second_of_two_fields) {
+    const char *v[] = { "upgrade", "close" };
+    ac_expect(utest_result, v, 2, 1);
+}
+UTEST(response_app_close, close_in_the_first_of_two_fields) {
+    const char *v[] = { "Close", "x-foo" };
+    ac_expect(utest_result, v, 2, 1);
+}
+UTEST(response_app_close, empty_list_elements) {
+    const char *v[] = { ",,close," };
+    ac_expect(utest_result, v, 1, 1);
+}
+UTEST(response_app_close, leading_and_trailing_ows_with_tabs) {
+    const char *v[] = { "\t foo \t,\t CLOSE\t " };
+    ac_expect(utest_result, v, 1, 1);
+}
+UTEST(response_app_close, a_quoted_close_is_not_the_option) {
+    const char *v[] = { "\"close\"" };
+    ac_expect(utest_result, v, 1, 0);
+}
+UTEST(response_app_close, a_token_containing_close_is_not_the_option) {
+    const char *v[] = { "closed, x-close, close-ish" };
+    ac_expect(utest_result, v, 1, 0);
+}
+UTEST(response_app_close, no_connection_field_keeps_alive) {
+    ac_expect(utest_result, NULL, 0, 0);
+}
+
 UTEST_MAIN();

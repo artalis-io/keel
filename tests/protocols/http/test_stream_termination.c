@@ -609,6 +609,8 @@ static int      g_cfg_read_to, g_cfg_body_to;
 static int      g_cfg_max_conns;
 static const KlEventProvider *g_cfg_provider;
 static void handle_where(KlHttpRequest *req, KlHttpResponse *res, void *ctx);
+static void handle_app_close(KlHttpRequest *req, KlHttpResponse *res, void *ctx);
+enum { AC_BUFFER, AC_STREAM, AC_FILE, AC_LATE };
 
 /* The pool is loop-owned: the probe reads it on the loop thread with each stats snapshot. */
 static KlTestStatsProbe g_probe;
@@ -636,6 +638,12 @@ static int server_start(size_t capacity, int tls) {
     kl_http_server_route(&g_srv, "GET", "/inline", handle_inline, NULL, NULL);
     kl_http_server_route(&g_srv, "GET", "/stale", handle_stale, NULL, NULL);
     kl_http_server_route(&g_srv, "GET", "/where/:id", handle_where, NULL, NULL);
+    kl_http_server_route(&g_srv, "GET", "/ac/buf", handle_app_close, (void *)(size_t)AC_BUFFER, NULL);
+    kl_http_server_route(&g_srv, "GET", "/ac/stream", handle_app_close, (void *)(size_t)AC_STREAM, NULL);
+    kl_http_server_route(&g_srv, "GET", "/ac/late", handle_app_close, (void *)(size_t)AC_LATE, NULL);
+#if !defined(_WIN32)
+    kl_http_server_route(&g_srv, "GET", "/ac/file", handle_app_close, (void *)(size_t)AC_FILE, NULL);
+#endif
     kl_http_server_route_streaming_async(&g_srv, "POST", "/await", handle_answer_then_await,
                                          (void *)(size_t)8, kl_http_body_reader_buffer);
     kl_http_server_route_streaming_async(&g_srv, "POST", "/await2", handle_big_then_await,
@@ -1892,6 +1900,269 @@ UTEST(stream_termination, a_stale_event_does_not_act_on_a_connection_reusing_its
     expect_pool_sound(utest_result);
     server_stop();
     kl_atomic_store_int(&g_batch_mode, BATCH_PASS);
+}
+
+/* ── A handler's own Connection: close ───────────────────────────────────────────────────────── */
+
+/* The application selects the close policy itself: a response whose own Connection header lists
+ * the close option (any case, anywhere in the token list) is the connection's last. Its head
+ * carries exactly that one Connection field (no keep-alive beside it), and the connection closes
+ * after it in order (a FIN, never a reset), so the next request is not served. Buffered, file and
+ * streamed responses, HEAD and HTTP/1.0, plaintext and TLS, on every loop. A Connection header
+ * without close and no header at all keep the connection as before. */
+
+static const char *g_ac_value;   /* the handler's Connection value; NULL: it sets none */
+#if !defined(_WIN32)
+static char g_ac_path[512];
+#define AC_FILE_BODY "FILEBODY"
+#endif
+
+static void handle_app_close(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
+    (void)req;
+    int mode = (int)(size_t)ctx;
+    if (g_ac_value && mode != AC_LATE)
+        (void)kl_http_response_header(res, "Connection", g_ac_value);
+    if (mode == AC_STREAM || mode == AC_LATE) {
+        KlHttpResponseWriteFn w;
+        void *wc;
+        if (kl_http_response_begin_stream(res, 200, &w, &wc) < 0) return;
+        /* The head is out: a Connection header now is too late to change anything. */
+        if (mode == AC_LATE && g_ac_value)
+            (void)kl_http_response_header(res, "Connection", g_ac_value);
+        (void)w(wc, "STREAMED", 8);
+        (void)kl_http_response_end_stream(res);
+        return;
+    }
+#if !defined(_WIN32)
+    if (mode == AC_FILE) {
+        int fd = open(g_ac_path, O_RDONLY);
+        if (fd < 0) return;
+        kl_http_response_status(res, 200);
+        kl_http_response_file(res, fd, sizeof AC_FILE_BODY - 1);
+        return;
+    }
+#endif
+    kl_http_response_json(res, 200, "{\"ok\":true}", 11);
+}
+
+#if !defined(_WIN32)
+static int ac_file_create(void) {
+    const char *dir = getenv("TMPDIR");
+    if (!dir || !*dir) dir = "/tmp";
+    snprintf(g_ac_path, sizeof g_ac_path, "%s/keel_st_appclose_XXXXXX", dir);
+    int fd = mkstemp(g_ac_path);
+    if (fd < 0) return -1;
+    ssize_t n = write(fd, AC_FILE_BODY, sizeof AC_FILE_BODY - 1);
+    close(fd);
+    return n == (ssize_t)(sizeof AC_FILE_BODY - 1) ? 0 : -1;
+}
+#endif
+
+/* The Connection fields of the head at buf[0..hlen): how many, and the first one's value. */
+static int ac_connection_fields(const char *buf, size_t hlen, char *first, size_t cap) {
+    int count = 0;
+    first[0] = '\0';
+    for (size_t i = 0; i + 13 <= hlen; i++) {
+        if (!has_header(buf + i, 13, "\r\nConnection:")) continue;
+        if (count++ == 0) {
+            size_t v = i + 13;
+            while (v < hlen && buf[v] == ' ') v++;
+            size_t k = 0;
+            while (v < hlen && buf[v] != '\r' && k + 1 < cap) first[k++] = buf[v++];
+            first[k] = '\0';
+        }
+    }
+    return count;
+}
+
+typedef struct {
+    const char *path;
+    const char *value;      /* the handler's Connection value, or NULL */
+    const char *method;     /* "GET" or "HEAD" */
+    const char *version;    /* "HTTP/1.1" or "HTTP/1.0" */
+    const char *req_extra;  /* more request header lines, or "" */
+    int pipelined;          /* the next request in the same write */
+    int tls;
+} AcCase;
+
+/* Expectations: `fields` Connection fields, the first one `first` (NULL: no check), `closes`:
+ * the connection ends after the first response (else the next request is answered on it). */
+static void app_close_case(int *utest_result, const AcCase *c, int fields, const char *first,
+                           int closes, const char *body) {
+#if !defined(_WIN32)
+    if (strcmp(c->path, "/ac/file") == 0) ASSERT_EQ(ac_file_create(), 0);
+#endif
+    g_ac_value = c->value;
+    int port = server_start(0, c->tls);
+    ASSERT_GT(port, 0);
+    Pair p;
+    memset(&p, 0, sizeof p);
+    p.wire = malloc(WIRE_CAP);
+    p.body = malloc(BODY_CAP);
+    int head = strcmp(c->method, "HEAD") == 0;
+    char conn_first[128] = "";
+    int nfields = -1;
+    int fd = connect_rcvbuf(port, 0);
+    if (fd >= 0 && p.wire && p.body) {
+        char rq[512];
+        snprintf(rq, sizeof rq, "%s %s %s\r\nHost: x\r\n%s\r\n%s", c->method, c->path, c->version,
+                 c->req_extra, c->pipelined ? GET_HELLO : "");
+        (void)kl_test_sockwrite(fd, rq, strlen(rq));
+        g_head = head;
+        p.first_len = read_response(fd, &p, 0, p.body, &p.body_len, &p.first_close, 3000);
+        g_head = 0;
+        if (p.first_len > 0) {
+            const char *e = find(p.wire, (size_t)p.first_len, "\r\n\r\n");
+            if (e) nfields = ac_connection_fields(p.wire, (size_t)(e - p.wire) + 2, conn_first,
+                                                  sizeof conn_first);
+        }
+        if (p.first_len > 0 && !closes && !c->pipelined) {
+            (void)kl_test_sockwrite(fd, GET_HELLO, sizeof GET_HELLO - 1);
+            size_t blen2 = 0;
+            p.second_len = read_response(fd, &p, (size_t)p.first_len, NULL, &blen2, NULL, 3000);
+        }
+        if (closes) read_to_close(fd, &p, 3000);   /* the close must come, not a hang */
+        kl_test_closesock(fd);
+    }
+    server_stop();
+    g_ac_value = NULL;
+#if !defined(_WIN32)
+    if (strcmp(c->path, "/ac/file") == 0) unlink(g_ac_path);
+#endif
+    printf("  %s %s %s (Connection %s%s%s): %d field(s), first \"%s\"; wire %zu, first %ld, "
+           "second %ld, closed %d, reset %d\n", c->method, c->path, c->version,
+           c->value ? "\"" : "", c->value ? c->value : "none", c->value ? "\"" : "", nfields,
+           conn_first, p.wire_len, p.first_len, p.second_len, p.closed, p.reset);
+    ASSERT_TRUE(fd >= 0);
+    ASSERT_GT(p.first_len, 0L);                       /* the response, complete */
+    EXPECT_EQ(nfields, fields);
+    if (first) EXPECT_STREQ(conn_first, first);
+    if (body) EXPECT_TRUE(find(p.body, p.body_len, body) != NULL);
+    EXPECT_FALSE(p.reset);                            /* an orderly end: the response stands */
+    if (closes) {
+        EXPECT_TRUE(p.closed);                        /* the connection ends after it */
+        EXPECT_EQ(p.wire_len, (size_t)p.first_len);   /* and nothing else is served on it */
+    } else if (c->pipelined) {
+        EXPECT_EQ(p.wire_len, (size_t)p.first_len);
+    } else {
+        ASSERT_TWO_RESPONSES(p);                      /* reused: the next request is answered */
+    }
+    pair_free(&p);
+}
+
+#define AC(path_, value_) (AcCase){ .path = (path_), .value = (value_), .method = "GET", \
+                                    .version = "HTTP/1.1", .req_extra = "" }
+
+static void ac_close_case(int *utest_result, AcCase c, const char *body) {
+    app_close_case(utest_result, &c, 1, c.value, 1, body);
+}
+
+UTEST(app_close, buffered) {
+    ac_close_case(utest_result, AC("/ac/buf", "close"), "{\"ok\":true}");
+}
+UTEST(app_close, buffered_tls) {
+    AcCase c = AC("/ac/buf", "close");
+    c.tls = 1;
+    ac_close_case(utest_result, c, "{\"ok\":true}");
+}
+UTEST(app_close, buffered_token_list_any_case) {
+    ac_close_case(utest_result, AC("/ac/buf", "Close, foo"), "{\"ok\":true}");
+}
+UTEST(app_close, buffered_token_list_close_last) {
+    ac_close_case(utest_result, AC("/ac/buf", "foo ,\tCLOSE"), "{\"ok\":true}");
+}
+UTEST(app_close, buffered_pipelined_next_not_served) {
+    AcCase c = AC("/ac/buf", "Close, foo");
+    c.pipelined = 1;
+    ac_close_case(utest_result, c, "{\"ok\":true}");
+}
+UTEST(app_close, streamed) {
+    ac_close_case(utest_result, AC("/ac/stream", "close"), "STREAMED");
+}
+UTEST(app_close, streamed_tls) {
+    AcCase c = AC("/ac/stream", "Close, foo");
+    c.tls = 1;
+    ac_close_case(utest_result, c, "STREAMED");
+}
+UTEST(app_close, streamed_pipelined_next_not_served) {
+    AcCase c = AC("/ac/stream", "close");
+    c.pipelined = 1;
+    ac_close_case(utest_result, c, "STREAMED");
+}
+UTEST(app_close, head) {
+    AcCase c = AC("/ac/buf", "close");
+    c.method = "HEAD";
+    ac_close_case(utest_result, c, NULL);
+}
+UTEST(app_close, head_tls) {
+    AcCase c = AC("/ac/buf", "Close, foo");
+    c.method = "HEAD";
+    c.tls = 1;
+    ac_close_case(utest_result, c, NULL);
+}
+#if !defined(_WIN32)
+UTEST(app_close, file) {
+    ac_close_case(utest_result, AC("/ac/file", "close"), AC_FILE_BODY);
+}
+UTEST(app_close, file_tls) {
+    AcCase c = AC("/ac/file", "Close, foo");
+    c.tls = 1;
+    ac_close_case(utest_result, c, AC_FILE_BODY);
+}
+UTEST(app_close, file_head) {
+    AcCase c = AC("/ac/file", "close");
+    c.method = "HEAD";
+    ac_close_case(utest_result, c, NULL);
+}
+#endif
+/* HTTP/1.0 is not persistent by default: it closed before and still does, with the one field. */
+UTEST(app_close, http10) {
+    AcCase c = AC("/ac/buf", "close");
+    c.version = "HTTP/1.0";
+    ac_close_case(utest_result, c, "{\"ok\":true}");
+}
+/* An HTTP/1.0 client that asked for keep-alive: the handler's close wins, with no keep-alive. */
+UTEST(app_close, http10_keep_alive_request) {
+    AcCase c = AC("/ac/buf", "close");
+    c.version = "HTTP/1.0";
+    c.req_extra = "Connection: keep-alive\r\n";
+    ac_close_case(utest_result, c, "{\"ok\":true}");
+}
+
+/* Unchanged: no handler header (one keep-alive field, the connection reused), a Connection header
+ * without the close option (kept beside the keep-alive the server adds, the connection reused), a
+ * token that only contains "close", and a close added after a streamed head went out. */
+UTEST(app_close, no_header_keeps_alive) {
+    AcCase c = AC("/ac/buf", NULL);
+    app_close_case(utest_result, &c, 1, "keep-alive", 0, "{\"ok\":true}");
+}
+UTEST(app_close, no_header_keeps_alive_tls) {
+    AcCase c = AC("/ac/buf", NULL);
+    c.tls = 1;
+    app_close_case(utest_result, &c, 1, "keep-alive", 0, "{\"ok\":true}");
+}
+UTEST(app_close, streamed_no_header_reused) {
+    AcCase c = AC("/ac/stream", NULL);
+    app_close_case(utest_result, &c, 0, NULL, 0, "STREAMED");
+}
+UTEST(app_close, header_without_close_keeps_alive) {
+    AcCase c = AC("/ac/buf", "upgrade");
+    app_close_case(utest_result, &c, 2, "upgrade", 0, "{\"ok\":true}");
+}
+UTEST(app_close, a_token_containing_close_is_not_close) {
+    AcCase c = AC("/ac/buf", "closed, x-close");
+    app_close_case(utest_result, &c, 2, "closed, x-close", 0, "{\"ok\":true}");
+}
+UTEST(app_close, streamed_header_without_close_reused) {
+    AcCase c = AC("/ac/stream", "upgrade");
+    app_close_case(utest_result, &c, 1, "upgrade", 0, "STREAMED");
+}
+/* The reuse decision is the head's: the connection does not re-read the response's headers when it
+ * finishes (conn_send_complete acts on close_notice, noted as the head was assembled). This does not
+ * exercise the committed-head guard in res_head_app_close, which no current path reaches. */
+UTEST(app_close, close_after_the_streamed_head_changes_nothing) {
+    AcCase c = AC("/ac/late", "close");
+    app_close_case(utest_result, &c, 0, NULL, 0, "STREAMED");
 }
 
 UTEST_MAIN();

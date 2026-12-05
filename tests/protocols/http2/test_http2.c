@@ -3496,6 +3496,48 @@ UTEST(h2, connection_specific_response_headers_are_not_sent) {
     ASSERT_EQ(kept, 1);
 }
 
+/* A handler's own Connection: close is connection-specific too: HTTP/2 does not send it, and it does
+ * not end the session (the next stream is answered on it, no GOAWAY). Only HTTP/1.x heads act on it. */
+static void conn_close_handler(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)req; (void)ud;
+    kl_http_response_status(res, 200);
+    kl_http_response_header(res, "Connection", "close");
+    kl_http_response_header(res, "X-Kept", "1");
+    (void)kl_http_response_body_copy(res, "ok", 2);
+}
+UTEST(h2, a_handler_connection_close_is_not_sent_and_keeps_the_session) {
+    test_setup();
+    MockH2Session mock; mock_init(&mock); g_mock_session = &mock;
+    int pfd[2]; ASSERT_EQ(kl_test_socketpair(pfd), 0);
+    KlHttpConn conn; memset(&conn, 0, sizeof(conn));
+    conn.stream.fd = pfd[1]; conn.stream.alloc = &test_alloc;
+    kl_http_router_add(&test_router, "GET", "/cc", conn_close_handler, NULL, NULL);
+    kl_http2_server_upgrade(&conn, &test_router, &test_h2_cfg, NULL, 0);
+    int conn_fields = 0, kept = 0;
+    uint32_t answered[2] = { 0, 0 };
+    for (int k = 0; k < 2; k++) {
+        uint32_t id = k == 0 ? 1u : 3u;
+        mock.callbacks.on_request(mock.cb_user_data, id, "GET", 3, "/cc", 3, NULL, 0, NULL, NULL,
+                                  NULL, NULL, 0);
+        (void)mock.callbacks.on_stream_end(mock.cb_user_data, id);
+        answered[k] = mock.last_stream_id;
+        for (int i = 0; i < mock.last_num_headers && i < 16; i++) {
+            if (ieq(mock.last_hdr_names[i], "connection")) conn_fields++;
+            if (ieq(mock.last_hdr_names[i], "x-kept")) kept++;
+        }
+    }
+    int shutdowns = mock.shutdown_count;
+    kl_http2_server_cleanup(&conn);
+    kl_test_closesock(pfd[0]);
+    kl_test_closesock(pfd[1]);
+    test_teardown();
+    EXPECT_EQ(conn_fields, 0);
+    EXPECT_EQ(kept, 2);
+    EXPECT_EQ(answered[0], 1u);
+    EXPECT_EQ(answered[1], 3u);                   /* the session goes on */
+    EXPECT_EQ(shutdowns, 0);
+}
+
 /* A session that refuses the settings (nghttp2 rejects an out-of-range value, or more settings than
  * the adapter takes) is asked before the 101, so the request is still answered over HTTP/1.1. The
  * 101 went out first, and the refusal then closed the connection with no response at all. */

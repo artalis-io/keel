@@ -507,23 +507,65 @@ static int stream_writev_all(const KlSocketProvider *p, KlSocketHandle fd, KlTls
 static const char kl_keepalive_hdr[] = "Connection: keep-alive\r\n";
 static const char kl_close_hdr[] = "Connection: close\r\n";
 
-/* The handler (or middleware) set a Connection header itself. */
-static int res_has_connection_header(const KlHttpResponse *res) {
+/* The handler's (or middleware's) own Connection header: RES_CONN_SET when it set one, plus
+ * RES_CONN_CLOSE when a value lists the "close" option. The field is a comma-separated list of
+ * case-insensitive tokens with optional whitespace around each, and may appear more than once (RFC
+ * 9110 section 7.6.1). Every line is "name: value\r\n" (kl_http_response_header). */
+enum { RES_CONN_SET = 1, RES_CONN_CLOSE = 2 };
+static int res_connection_header(const KlHttpResponse *res) {
     static const char name[] = "connection:";
     const size_t n = sizeof(name) - 1;
+    int found = 0;
     size_t i = 0;
     while (i + n <= res->hdr_len) {   /* each header line starts at 0 or after a '\n' */
-        if (kl_ascii_strncasecmp(res->hdr_buf + i, name, n) == 0) return 1;
-        while (i < res->hdr_len && res->hdr_buf[i] != '\n') i++;
-        i++;
+        size_t eol = i;
+        while (eol < res->hdr_len && res->hdr_buf[eol] != '\n') eol++;
+        if (kl_ascii_strncasecmp(res->hdr_buf + i, name, n) == 0) {
+            found |= RES_CONN_SET;
+            size_t p = i + n;
+            while (p < eol) {
+                while (p < eol && (res->hdr_buf[p] == ' ' || res->hdr_buf[p] == '\t' ||
+                                   res->hdr_buf[p] == ',' || res->hdr_buf[p] == '\r')) p++;
+                size_t t = p;
+                while (p < eol && res->hdr_buf[p] != ',' && res->hdr_buf[p] != ' ' &&
+                       res->hdr_buf[p] != '\t' && res->hdr_buf[p] != '\r') p++;
+                if (p - t == 5 && kl_ascii_strncasecmp(res->hdr_buf + t, "close", 5) == 0)
+                    found |= RES_CONN_CLOSE;
+            }
+        }
+        i = eol + 1;
     }
-    return 0;
+    return found;
 }
 
-/* Say Connection: close in the head: the server closes after this response for its own reason (a
- * graceful drain) and the handler did not already say what happens to the connection. */
+/* Say Connection: close in the head: the connection closes after this response (res.close_notice)
+ * and the handler did not already say what happens to it with its own Connection header. Set by the
+ * server for its own reasons (a graceful drain in conn_init_response, a pipelined request in
+ * conn_note_overrun, stray input past the body in kl_http_conn_stray_input: http_connection.c), and by res_head_app_close for the handler's own close, where
+ * the handler's field is the one the head carries. */
 static int res_close_notice(const KlHttpResponse *res) {
-    return res->close_notice && !res->keep_alive && !res_has_connection_header(res);
+    return res->close_notice && !res->keep_alive && !res_connection_header(res);
+}
+
+/* The handler selected Connection: close itself: this response is the connection's last. Decided
+ * where an HTTP/1.1 head is assembled, before any byte of it is out, so it is what the head says
+ * (a header added once the head is committed changes nothing). The head then carries no
+ * Connection: keep-alive beside the handler's close (res.keep_alive off) and no second Connection
+ * line (res_close_notice defers to the handler's), and res.close_notice tells the connection not to
+ * reuse it (kl_http_conn_send_complete ends keep-alive, then the usual drain and close). A
+ * Connection header without the close option leaves the head as it was (keep-alive is still
+ * announced beside it). An HTTP/2 stream's head never comes here (its sink, or h2_submit_response,
+ * which drops connection-specific fields).
+ * Each head runs this once, before any of it is committed. The committed-head guard is defensive:
+ * it keeps a later rebuild of a head that is already (partly) out (kl_http_response_build_iovec
+ * measuring a committed response) from changing the layout or the reuse decision, should a header
+ * have been added after the head went out. No current path reaches it with a changed header. */
+static void res_head_app_close(KlHttpResponse *res) {
+    if (res->headers_sent || res->send_offset > 0) return;
+    if (res_connection_header(res) & RES_CONN_CLOSE) {
+        res->keep_alive = 0;
+        res->close_notice = 1;
+    }
 }
 
 /* Assemble the buffered-response wire bytes into iov: the single source of truth
@@ -541,6 +583,7 @@ int kl_http_response_build_iovec(KlHttpResponse *res, KlIoVec *iov, int cap,
         return -1;
     if (is_file && !res_file_size_ok(res))
         return -1;
+    res_head_app_close(res);
 
     KlStatusLine sl = status_line_for(res->status);
     size_t clen = is_file ? (size_t)res->file_size : res->body_len;
@@ -638,6 +681,7 @@ int kl_http_response_send_driven(KlHttpResponse *res) {
     if (res->body_mode == KL_HTTP_BODY_FILE && res->stream_error) return -1;
 
     if (!res->headers_sent) {
+        res_head_app_close(res);
         KlStatusLine sl = status_line_for(res->status);
 
         char cl_buf[48];
@@ -1169,6 +1213,7 @@ int kl_http_response_begin_stream(KlHttpResponse *res, int status,
     if (!res->drain_enabled && res->alloc)
         (void)kl_http_response_enable_drain(res, res->alloc, kl_http_response_stream_capacity(res));
 
+    res_head_app_close(res);
     KlStatusLine sl = status_line_for(res->status);
 
     KlIoVec iov[4];

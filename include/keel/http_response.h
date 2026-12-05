@@ -70,9 +70,12 @@ typedef struct KlHttpResponse {
     struct KlEventCtx *ctx; /**< Back-pointer to event ctx (for ctx->sockets;
                                  bound with conn_fd, preserved across reset) */
     /* Appended after 3.5.0. */
-    int close_notice;       /**< Internal: the connection closes after this response for a server
-                                 reason (a graceful drain); the head says Connection: close unless
-                                 the handler set a Connection header itself. Set by the server. */
+    int close_notice;       /**< Internal: the connection closes after this response, for a server
+                                 reason (a graceful drain; the head then says Connection: close
+                                 unless the handler set a Connection header itself) or because the
+                                 handler's own Connection header lists close (noted when the head is
+                                 assembled; no keep-alive is announced beside it). Set by the
+                                 server and the head's assembly. */
 
     /* Appended after 3.5.0: bounded streaming (kl_http_response_stream_try_writev). Set by the
      * server or by these functions; do not touch. */

@@ -460,8 +460,9 @@ static int conn_server_draining(const KlHttpConn *c) {
  * immutable. A buffered head carries its Connection line from res.keep_alive (and res.close_notice),
  * and a partial send resumes at send_offset within that layout: changing either after the first byte
  * went out drops or duplicates bytes on the wire. So the decision to close the connection after this
- * response is the request's (req.keep_alive, which alone decides reuse: conn_send_complete), and the
- * response's representation follows it only while nothing of the head is out. headers_sent is set
+ * response is the request's (req.keep_alive, which with res.close_notice decides reuse in
+ * conn_send_complete: close_notice also carries a handler's own Connection: close, noted when its
+ * head is assembled), and the response's representation follows it only while nothing of the head is out. headers_sent is set
  * by the first write of any part of a head (a partial buffered send included); send_offset covers a
  * buffered send by itself. */
 static int conn_head_committed(const KlHttpConn *c) {
@@ -1453,6 +1454,10 @@ static KlHttpConnState conn_send_complete(KlHttpConn *c) {
      * body was read (a suspended request answered without awaiting the rest) ends with its
      * connection, through the drain below. */
     if (!kl_http_conn_body_done(c))
+        conn_end_keepalive(c);
+    /* Its head said the connection closes: a server reason, or the handler's own Connection: close,
+     * which the head's assembly turned into close_notice (http_response.c, res_head_app_close). */
+    if (c->res.close_notice)
         conn_end_keepalive(c);
     /* A response begun before a graceful drain started still ends its connection. */
     if (conn_server_draining(c))

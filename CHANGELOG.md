@@ -248,6 +248,19 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ### Fixed
 
+- **A handler's own `Connection: close` now closes the connection.** A response whose
+  application-set `Connection` header lists the `close` option (case-insensitive, anywhere in a
+  comma-separated list, in any `Connection` field) is the connection's last on HTTP/1.x: buffered,
+  file and streamed responses, HEAD included. Before, Keel served the next request on the same
+  connection, and on a buffered or file response it also appended `Connection: keep-alive` beside
+  the handler's field (two contradictory `Connection` fields). The decision is taken as the head is assembled, so a header added after
+  the head went out changes nothing; the connection then ends through the usual drain and close. A
+  `Connection` header without `close` is unchanged (`Connection: keep-alive` is still added beside
+  it), and HTTP/2 is unchanged (connection-specific fields are not sent there). An HTTP/1.0 client that
+  sends `Connection: keep-alive` while the handler sets close now gets the handler's close alone (no
+  `Connection: keep-alive`) and the connection is not reused; other HTTP/1.0 requests were already
+  not persistent and are unchanged.
+
 - **`kl_http_request_await_body` is also refused (-1, nothing changed) outside a frame that drives
   the request's connection**, as `kl_http_request_send_response` is: one rule now covers both request
   writers. Outside such a frame (a timer, a watcher, a thread pool's `done_fn`, `on_deadline`,

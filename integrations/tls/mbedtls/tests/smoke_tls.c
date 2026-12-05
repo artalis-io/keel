@@ -63,7 +63,76 @@ static void handle_ok(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
     kl_http_response_json(res, 200, SMOKE_BODY, sizeof(SMOKE_BODY) - 1);
 }
 
+/* The handler selects the close policy itself: the head carries its Connection field alone. */
+static void handle_close(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
+    (void)req; (void)ctx;
+    kl_http_response_header(res, "Connection", "Close, foo");
+    kl_http_response_json(res, 200, SMOKE_BODY, sizeof(SMOKE_BODY) - 1);
+}
+
 static KlHttpServer g_srv;
+
+static int is_connection(const char *name) {
+    static const char want[] = "connection";
+    for (size_t i = 0; i < sizeof want; i++) {
+        char c = name[i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        if (c != want[i]) return 0;
+    }
+    return 1;
+}
+
+/* One HTTPS GET of `path`; for /close, also count the response's Connection fields. Returns 1 when
+ * the body is SMOKE_BODY (and, for /close, the only Connection field is the handler's). */
+static int smoke_get(KlAllocator *alloc, const char *path, int *last_rc, int *last_status,
+                     size_t *last_len, int *last_err, int *conn_fields) {
+    KlTlsCtx *cli_ctx = kl_tls_mbedtls_client_ctx_create_insecure(alloc);
+    if (!cli_ctx) return 0;
+    KlTlsConfig cli_tls = {
+        .ctx = cli_ctx, .factory = kl_tls_mbedtls_create,
+        .ctx_destroy = kl_tls_mbedtls_ctx_destroy,
+    };
+    KlHttpClientConfig ccfg = { .timeout_ms = 2000, .tls = &cli_tls };
+    KlHttpClientResponse resp;
+    memset(&resp, 0, sizeof(resp));
+    char url[64];
+    snprintf(url, sizeof(url), "https://127.0.0.1:%d%s", SMOKE_PORT, path);
+    int ok = 0;
+    /* /close goes through a sync pool: the pooled request asks for keep-alive, so the server would
+     * otherwise announce it beside the handler's field. */
+    KlHttpClientPool pool;
+    int pooled = conn_fields != NULL && kl_http_client_pool_init(&pool, NULL, alloc, NULL) == 0;
+    if (conn_fields && !pooled) { kl_tls_mbedtls_ctx_destroy(cli_ctx); return 0; }
+    *last_rc = pooled
+        ? kl_http_client_request_pooled(&pool, alloc, &ccfg, "GET", url, NULL, 0, NULL, 0, &resp)
+        : kl_http_client_request(alloc, &ccfg, "GET", url, NULL, 0, NULL, 0, &resp);
+    if (*last_rc == 0) {
+        *last_status = resp.status;
+        *last_len = resp.body_len;
+        ok = (resp.status == 200 &&
+              resp.body_len == sizeof(SMOKE_BODY) - 1 &&
+              resp.body && memcmp(resp.body, SMOKE_BODY, sizeof(SMOKE_BODY) - 1) == 0);
+        if (conn_fields) {
+            int n = 0, close_only = 1;
+            for (int i = 0; i < resp.num_headers; i++) {
+                if (!is_connection(resp.headers[i].name)) continue;
+                n++;
+                if (strcmp(resp.headers[i].value, "Close, foo") != 0) close_only = 0;
+            }
+            *conn_fields = n;
+            ok = ok && n == 1 && close_only;
+        }
+        kl_http_client_response_free(&resp);
+    } else {
+        *last_err = (int)resp.error;
+    }
+    if (pooled) {
+        ok = ok && kl_http_client_pool_idle_count(&pool) == 0;   /* not kept for reuse */
+        kl_http_client_pool_free(&pool);
+    }
+    kl_tls_mbedtls_ctx_destroy(cli_ctx);
+    return ok;
+}
 
 static void *server_thread(void *arg) {
     (void)arg;
@@ -100,6 +169,7 @@ int main(void) {
         return 1;
     }
     kl_http_server_route(&g_srv, "GET", "/", handle_ok, NULL, NULL);
+    kl_http_server_route(&g_srv, "GET", "/close", handle_close, NULL, NULL);
 
 #ifdef SMOKE_TLS_COMPLETION
     /* Guard: this gate is meaningless unless the loop really is completion: fail loudly if built
@@ -124,31 +194,14 @@ int main(void) {
     size_t last_len = 0;
     for (int i = 0; i < 50 && !ok; i++) {
         nap_ms(50);
-        KlTlsCtx *cli_ctx = kl_tls_mbedtls_client_ctx_create_insecure(&alloc);
-        if (!cli_ctx) continue;
-        KlTlsConfig cli_tls = {
-            .ctx = cli_ctx, .factory = kl_tls_mbedtls_create,
-            .ctx_destroy = kl_tls_mbedtls_ctx_destroy,
-        };
-        KlHttpClientConfig ccfg = { .timeout_ms = 2000, .tls = &cli_tls };
-        KlHttpClientResponse resp;
-        memset(&resp, 0, sizeof(resp));
-        char url[48];
-        snprintf(url, sizeof(url), "https://127.0.0.1:%d/", SMOKE_PORT);
-        last_rc = kl_http_client_request(&alloc, &ccfg, "GET", url,
-                                    NULL, 0, NULL, 0, &resp);
-        if (last_rc == 0) {
-            last_status = resp.status;
-            last_len = resp.body_len;
-            ok = (resp.status == 200 &&
-                  resp.body_len == sizeof(SMOKE_BODY) - 1 &&
-                  resp.body && memcmp(resp.body, SMOKE_BODY, sizeof(SMOKE_BODY) - 1) == 0);
-            kl_http_client_response_free(&resp);
-        } else {
-            last_err = (int)resp.error;
-        }
-        kl_tls_mbedtls_ctx_destroy(cli_ctx);
+        ok = smoke_get(&alloc, "/", &last_rc, &last_status, &last_len, &last_err, NULL);
     }
+    /* A handler's own Connection: close over real TLS: exactly that one Connection field, no
+     * Connection: keep-alive beside it. */
+    int conn_fields = -1, close_ok = 0;
+    if (ok)
+        close_ok = smoke_get(&alloc, "/close", &last_rc, &last_status, &last_len, &last_err,
+                             &conn_fields);
 
     kl_http_server_stop(&g_srv);
     pthread_join(th, NULL);
@@ -157,6 +210,11 @@ int main(void) {
     if (!ok) {
         fprintf(stderr, "smoke-tls: HTTPS roundtrip FAILED (rc=%d status=%d body_len=%zu err=%d)\n",
                 last_rc, last_status, last_len, last_err);
+        return 1;
+    }
+    if (!close_ok) {
+        fprintf(stderr, "smoke-tls: handler Connection: close FAILED (rc=%d status=%d "
+                "Connection fields=%d)\n", last_rc, last_status, conn_fields);
         return 1;
     }
 #ifdef SMOKE_TLS_COMPLETION
