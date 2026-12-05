@@ -84,8 +84,9 @@ enum { R_PLAIN, R_RESUME_ON_ERROR, R_PAUSE_ON_DATA, R_SUSPEND_ON_ERROR, R_SEND_O
        /* on_error suspends; its on_resume: asks for the body only / selects only status 200 / does
         * nothing / asks for the body and selects only status 200 */
        R_RESUME_AWAIT_ONLY, R_RESUME_BARE_200, R_RESUME_NOTHING, R_RESUME_AWAIT_BARE_200,
-       R_RESUME_AWAIT_RESUSPEND };   /* asks for the body, then waits on more work (cancelled) */
-#define SUSPENDS_IN_ON_ERROR(m) ((m) == R_SUSPEND_AWAIT_ON_ERROR || (m) >= R_RESUME_AWAIT_ONLY)
+       R_RESUME_AWAIT_RESUSPEND,
+       R_HEAD_COPY };                     /* the copy of the head fails; on_error tries to act */   /* asks for the body, then waits on more work (cancelled) */
+#define SUSPENDS_IN_ON_ERROR(m) ((m) == R_SUSPEND_AWAIT_ON_ERROR || ((m) >= R_RESUME_AWAIT_ONLY && (m) <= R_RESUME_AWAIT_RESUSPEND))
 static KlAsyncOp g_op;
 static KlAsyncToken g_tok;
 static int g_suspend_rc, g_send_rc, g_on_cancel, g_on_resume;
@@ -94,6 +95,12 @@ static int g_resumed;                  /* atomic: on_resume ran (read by the cli
 static void op_cancel(KlAsyncOp *op, void *ud) { (void)op; (void)ud; g_on_cancel++; }
 static int g_mode;
 static const KlHttpRequest *g_req;     /* the request the reader belongs to */
+/* An allocator whose next allocation can be made to fail (the copy of the request head). */
+static int g_fail_next;
+static void *fa_malloc(void *u, size_t n) { (void)u; if (g_fail_next) { g_fail_next = 0; return NULL; } return malloc(n); }
+static void *fa_realloc(void *u, void *p, size_t o, size_t n) { (void)u; (void)o; return realloc(p, n); }
+static void fa_free(void *u, void *p, size_t n) { (void)u; (void)n; free(p); }
+static KlAllocator g_falloc = { .malloc = fa_malloc, .realloc = fa_realloc, .free = fa_free };
 static KlAsyncOp g_op2;
 static KlAsyncToken g_tok2;
 static int g_flag_at_create = -1;      /* the slot's await_refused when a reader is made */
@@ -159,6 +166,12 @@ static void cr_on_error(KlHttpBodyReader *self) {
         g_suspend_rc = kl_async_suspend(&g_srv, kl_http_request_conn(g_req), &g_op, &g_tok);
         if (g_suspend_rc == 0 && SUSPENDS_IN_ON_ERROR(g_mode))   /* resume it a little later */
             (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 20, op_complete_timer, NULL);
+    } else if (g_mode == R_HEAD_COPY) {      /* no handler has run: neither may act */
+        memset(&g_op, 0, sizeof g_op);
+        g_op.on_cancel = op_cancel;
+        g_suspend_rc = kl_async_suspend(&g_srv, kl_http_request_conn(g_req), &g_op, &g_tok);
+        kl_http_response_json(res, 422, "{}", 2);
+        g_send_resp_rc = kl_http_request_send_response(g_req);
     } else if (g_mode == R_SEND_ON_ERROR) {
         kl_http_response_json(res, 503, "{}", 2);
         g_send_rc = kl_http_response_send(res);
@@ -199,6 +212,7 @@ static KlHttpBodyReader *count_reader(KlAllocator *alloc, const KlHttpRequest *r
     g_r.base = (KlHttpBodyReader){ .on_data = cr_on_data, .on_complete = cr_on_complete,
                                    .on_error = cr_on_error, .destroy = cr_destroy };
     g_r.created++;
+    if (g_mode == R_HEAD_COPY) g_fail_next = 1;   /* the copy of the head, next */
     return &g_r.base;
 }
 
@@ -237,7 +251,8 @@ static int server_start(void) {
     memset(g_await_first_rc, 0, sizeof g_await_first_rc);
     memset(g_await_first_seen, 0, sizeof g_await_first_seen);
     KlHttpServerConfig cfg = { .port = 0, .max_connections = g_max_conns,
-                               .read_timeout_ms = TIMEOUT_MS, .body_timeout_ms = TIMEOUT_MS };
+                               .read_timeout_ms = TIMEOUT_MS, .body_timeout_ms = TIMEOUT_MS,
+                               .alloc = &g_falloc };
     if (kl_http_server_init(&g_srv, &cfg) < 0) return -1;
     kl_http_server_route(&g_srv, "POST", "/plain", handle_plain, NULL, count_reader);
     kl_http_server_route_streaming_async(&g_srv, "POST", "/await", handle_await, NULL,
@@ -545,6 +560,36 @@ UTEST(body_truncated, refused_ask_is_cleared_by_cancellation_and_slot_reuse) {
     EXPECT_EQ(-1, await_rc);
     EXPECT_EQ(1, cancels);               /* the second op was cancelled */
     EXPECT_EQ(0, g_flag_at_create);      /* the next request starts with no refused ask */
+}
+
+/* The copy of the request head fails on a streaming-async route, before its handler runs: the reader
+ * gets its one on_error, from which neither a suspension nor an answer is accepted (the request is not
+ * being handled yet), and the server answers 500. */
+UTEST(body_truncated, head_copy_failed_before_the_handler_is_answered_500) {
+    g_mode = R_HEAD_COPY;
+    g_got_len = 0;
+    g_got[0] = '\0';
+    int port = server_start();
+    ASSERT_GT(port, 0);
+    int fd = connect_to(port);
+    ASSERT_GE(fd, 0);
+    const char *m = "POST /await HTTP/1.1\r\nHost: x\r\nContent-Length: 16\r\n\r\n01234567";
+    ASSERT_EQ(0, send_all(fd, m, strlen(m)));
+    kl_test_sleep_ms(100);
+    half_close(fd);
+    read_to_close(fd, 3000);
+    kl_test_closesock(fd);
+    EXPECT_TRUE(wait_idle(5000));
+    server_stop();
+    g_fail_next = 0;
+    EXPECT_EQ(1, g_r.created);
+    EXPECT_EQ(1, g_r.errors);
+    EXPECT_EQ(1, g_r.destroys);
+    EXPECT_EQ(0, g_r.completes);
+    EXPECT_EQ(-1, g_suspend_rc);
+    EXPECT_EQ(-1, g_send_resp_rc);
+    EXPECT_EQ(0, g_on_cancel);
+    EXPECT_EQ(0, strncmp(g_got, "HTTP/1.1 500", 12));
 }
 
 /* The mark that a body ended in an error belongs to its request. The server has one slot: the first

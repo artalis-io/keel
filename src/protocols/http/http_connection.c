@@ -1092,14 +1092,10 @@ static KlHttpConnState conn_dispatch_request_body(KlHttpConn *c, KlHttpRouter *r
              * copy can still end it the documented way. */
             if (conn_preserve_head(c) < 0) {
                 conn_body_error(c, 500);
-                /* Honour what the on_error left, as the other head-copy site does (the request is
-                 * still in its head phase here, so the writers and kl_async_suspend refuse it by its
-                 * state, and the 500 is what follows today). */
-                if (c->state == KL_HTTP_CONN_SENDING || c->state == KL_HTTP_CONN_CLOSED ||
-                    c->state == KL_HTTP_CONN_SUSPENDED) {
-                    conn_end_keepalive(c);
-                    return c->state;
-                }
+                /* No handler has run yet: the request is not being handled, so its on_error can
+                 * neither answer it (kl_http_request_send_response) nor suspend it
+                 * (kl_async_suspend), and the connection is still in its head phase. The server
+                 * answers. */
                 return kl_http_conn_reject_final(c, kl_500_response, sizeof(kl_500_response) - 1);
             }
             /* The body phase starts here, for a handler that suspends as much as for one that
