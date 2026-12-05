@@ -43,10 +43,11 @@ static void cleanup_test_server(KlHttpServer *s) {
     kl_http_conn_pool_free(&s->pool);
 }
 
-/* These unit tests drive a connection by hand, with no server loop and so no frame driving it.
- * kl_async_suspend is accepted only inside such a frame (the handler, a body callback, an
- * on_resume): suspend as from one, the way a handler would. */
+/* These unit tests drive a connection by hand, with no server loop and so no frame driving it and no
+ * request being handled. kl_async_suspend is accepted only inside such a frame (the handler, a body
+ * callback, an on_resume) of a connection handling a request: suspend as from its handler. */
 static int frame_suspend(KlHttpServer *s, KlHttpConn *c, KlAsyncOp *op) {
+    if (c->state == KL_HTTP_CONN_READING) c->state = KL_HTTP_CONN_PROCESSING;   /* as its handler finds it */
     KlHttpConn *outer = kl_http_conn_frame_enter(c);
     int rc = kl_async_suspend(s, c, op);
     kl_http_conn_frame_leave(c, outer);
@@ -925,11 +926,33 @@ UTEST(async, resuspend_after_terminal_is_pending) {
     kl_async_complete(&s, &op);
     ASSERT_EQ(actx.resume_called, 1);
     ASSERT_TRUE(op._terminal == 1);
-    /* Reuse the same op struct for a new suspension (conn is back to PROCESSING). */
-    ASSERT_EQ(frame_suspend(&s, c, &op), 0);
+    /* Reuse the same op struct for a new suspension. On a readiness loop the answer went out and the
+     * connection waits for its next request, whose handler suspends it. On a completion loop the
+     * answer is still being sent (no loop runs here), and a connection sending its answer is not
+     * handling a request, so it cannot be suspended: the op is reused on another connection. */
+    int fds2[2] = { -1, -1 };
+    KlHttpConn *c2 = c;
+    if (c->state != KL_HTTP_CONN_READING) {
+        ASSERT_EQ(kl_test_socketpair(fds2), 0);
+        set_nonblocking(fds2[0]); set_nonblocking(fds2[1]);
+        c2 = kl_http_conn_acquire(&s.pool, fds2[1]);
+        ASSERT_TRUE(c2 != NULL);
+        ASSERT_EQ(kl_event_add(&s.ev.loop, fds2[1], KL_EVENT_READ, c2), 0);
+        c2->res.alloc = &s.alloc_storage;
+        ASSERT_EQ(kl_http_response_init(&c2->res, c2->res.alloc), 0);
+        kl_http_response_json(&c2->res, 200, "{}", 2);
+        c2->res.conn_fd = fds2[1];
+        c2->req.keep_alive = 1;
+    }
+    ASSERT_EQ(frame_suspend(&s, c2, &op), 0);
     ASSERT_TRUE(op._terminal == 0);             /* suspend re-armed it */
     kl_async_complete(&s, &op);
     ASSERT_EQ(actx.resume_called, 2);           /* fired again on reuse */
+    if (c2 != c) {
+        c2->stream.fd = -1;
+        kl_test_closesock(fds2[0]);
+        kl_test_closesock(fds2[1]);
+    }
     RFC_TERMINAL_TEARDOWN();
 }
 

@@ -82,8 +82,14 @@ struct KlAsyncOp {
  * Mark the work's context dead where the request ends without the op (its on_cancel,
  * the reader's on_error or destroy) and do not complete it then.
  *
- * Also refused (-1, nothing changed): an argument is NULL, or @p conn is already
- * suspended.
+ * Also refused (-1, nothing changed), each since 3.6.2 unless noted: an argument is NULL
+ * (as before); @p conn is not one of @p s's connections; @p conn is not handling a
+ * request: only the handler's frame, or, on a streaming route, a body reader's callback
+ * or an on_resume while the body is being read, qualify (already suspended, between
+ * requests, sending, draining or closed are refused, and so are a plain route's body
+ * callbacks and post-body middleware, which run before the request is answered on
+ * their own); or @p op is still pending on @p s. An op pending on another server is not
+ * detected: passing a pending op to any server remains a caller error.
  *
  * @param s    Server instance.
  * @param conn Connection to suspend.

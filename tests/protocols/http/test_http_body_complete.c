@@ -115,6 +115,7 @@ static void build_answer(KlHttpConn *c) {
 static void answer_timer(void *ud);
 static void suspend_now(void);
 static int g_awaited;
+static int g_defer_to_handler;                 /* on_complete could not suspend: the handler does */
 static void op_resume(KlAsyncOp *op, void *ud) {
     (void)ud;
     if (g_c->answer == A_SUSPEND_MID) {        /* suspended with the body still coming: read on */
@@ -274,6 +275,11 @@ static void rd_on_complete(KlHttpBodyReader *self) {
          * timer can no longer suspend it), and completed from answer_timer. */
         if (g_c->answer == A_RESUME_INSIDE || g_c->answer == A_RESUME_INSIDE_SUSPEND) kl_http_request_resume_body(g_req);
         suspend_now();
+        if (g_r.suspend_rc != 0) {             /* a streaming route's body read with its head ends */
+            g_defer_to_handler = 1;            /* before its handler runs: that frame suspends */
+            T_STORE(g_complete, 1);
+            return;
+        }
         if (g_c->answer == A_RESUME_THEN_TIMER)
             (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), ANSWER_MS / 4, resume_timer, NULL);
         (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), ANSWER_MS, answer_timer, NULL);
@@ -302,6 +308,12 @@ static void up_handler(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
     (void)res; (void)ud;
     g_r.handler++;
     kl_http_request_await_body(req);
+    if (g_defer_to_handler) {                  /* the body ended before this handler ran */
+        g_defer_to_handler = 0;
+        suspend_now();
+        (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), ANSWER_MS, answer_timer, NULL);
+        return;
+    }
     if (g_c->framing == F_NONE) {              /* no reader: the handler plays its part */
         g_req = req;
         g_conn = kl_http_request_conn(req);
@@ -430,6 +442,7 @@ static Result run_case(Case c) {
     T_STORE(g_answered, 0);
     T_STORE(g_destroyed, 0);
     g_awaited = 0;
+    g_defer_to_handler = 0;
     T_STORE(g_port, 0);
     T_STORE(g_started, 0);
     T_STORE(g_mem, 0);

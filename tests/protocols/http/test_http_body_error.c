@@ -8,9 +8,10 @@
  * that cannot be allocated (streaming-async and streaming routes), and a 100 Continue that cannot be
  * written. The reader's on_error suspends (kl_async_suspend), as an application that answers later
  * does; the resume answers and also asks for the rest of the body. The client then sends more input.
- * The contract: one on_error, one destroy, nothing delivered to the reader after it; the suspension
- * is accepted as in 3.6.0 and its answer reaches the client (body processing ended, the request did
- * not). Where the connection itself is lost (the 100 Continue), the op is cancelled instead.
+ * The contract: one on_error, one destroy, nothing delivered to the reader after it; where the
+ * request is being handled the suspension is accepted and its answer reaches the client (body
+ * processing ended, the request did not). Before any handler runs (the 100 Continue, the copy of the
+ * head on a streaming-async route) the suspension is refused (3.6.2) and the server answers or closes.
  *
  * Every case runs with a counting reader, the built-in KlHttpBufReader and the multipart reader (the
  * built-in ones wrapped so the same on_error behaviour is added on top of their own).
@@ -426,9 +427,13 @@ UTEST(body_error, head_copy_failed_streaming_async) {
         ASSERT_EQ(0, run_case(&c, rd));
         EXPECT_EQ(1, g_arm_failed);
         EXPECT_ONE_ON_ERROR();
-        EXPECT_SUSPEND_ANSWERED();
+        /* No handler has run: the request is not being handled yet, so on_error cannot suspend it
+         * (kl_async_suspend, 3.6.2). It is refused, changes nothing, and the server answers 500. */
+        EXPECT_EQ(-1, g_suspend_rc);
+        EXPECT_EQ(0, g_on_resume);
+        EXPECT_EQ(0, g_on_cancel);
         EXPECT_EQ(0, g_datas);
-        EXPECT_TRUE(strstr(g_resp, " 500 ") == NULL);   /* no 500 written under the answer */
+        EXPECT_TRUE(strstr(g_resp, " 500 ") != NULL);
     }
 }
 
@@ -463,9 +468,11 @@ UTEST(body_error, continue_failed) {
             continue;
         }
         EXPECT_ONE_ON_ERROR();
-        EXPECT_EQ(0, g_suspend_rc);       /* accepted, then the connection is lost: */
+        /* Before any handler runs the request is not being handled: the suspension is refused
+         * (3.6.2), and the connection, which cannot carry a response any more, is closed. */
+        EXPECT_EQ(-1, g_suspend_rc);
         EXPECT_EQ(0, g_on_resume);
-        EXPECT_EQ(1, g_on_cancel);        /* the op is cancelled (it died while suspended) */
+        EXPECT_EQ(0, g_on_cancel);
         EXPECT_EQ(0, g_datas);
     }
 }

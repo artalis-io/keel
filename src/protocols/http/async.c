@@ -263,9 +263,35 @@ void kl_async_sweep_deadlines(KlHttpServer *s, uint64_t now) {
 
 /* ── KlAsyncOp ─────────────────────────────────────────────────────── */
 
+/* @p c is one of @p s's pool slots (compared as addresses, never dereferenced otherwise). */
+static int async_server_owns(const KlHttpServer *s, const KlHttpConn *c) {
+    if (!s->pool.conns || s->pool.capacity <= 0) return 0;
+    uintptr_t base = (uintptr_t)s->pool.conns, at = (uintptr_t)c;
+    if (at < base) return 0;
+    uintptr_t off = at - base;
+    return off % sizeof(KlHttpConn) == 0 && off / sizeof(KlHttpConn) < (uintptr_t)s->pool.capacity;
+}
+
+/* @p op is pending on this server: still on its list of active ops. */
+static int async_op_pending(const KlHttpServer *s, const KlAsyncOp *op) {
+    for (const KlAsyncOp *o = s->async_ops; o; o = o->next)
+        if (o == op) return 1;
+    return 0;
+}
+
 int kl_async_suspend(KlHttpServer *s, KlHttpConn *conn, KlAsyncOp *op) {
+    /* Every refusal comes before any state changes. */
     if (!s || !conn || !op) return -1;
-    if (conn->state == KL_HTTP_CONN_SUSPENDED) return -1;
+    if (!async_server_owns(s, conn)) return -1;     /* not one of this server's connections */
+    /* Only while the connection is handling a request: the handler (PROCESSING), or, on a streaming
+     * route, a body reader's callback or a resume awaiting the body (READING_BODY). Only the
+     * streaming body paths look for a suspension after a body callback; on a plain route the dispatch
+     * goes on to the handler (or the refusal's answer) and answers the request while the op stays
+     * pending, and its later complete would act on whatever the connection does next. Between
+     * requests, sending, draining, closed or already suspended, there is no request to suspend. */
+    if (conn->state != KL_HTTP_CONN_PROCESSING &&
+        !(conn->state == KL_HTTP_CONN_READING_BODY && conn->route && conn->route->streaming_handler))
+        return -1;
     /* And only from inside a frame that drives this connection: the same authority as the request
      * writers (kl_http_conn_in_driving_frame, read by request_writer_conn too). Outside every
      * driving frame nothing that drives the connection sees the suspension or the resume: a
@@ -274,6 +300,9 @@ int kl_async_suspend(KlHttpServer *s, KlHttpConn *conn, KlAsyncOp *op) {
      * pass (free_cancel_pass): its terminal callbacks run outside every frame, the loop runs no
      * further tick, and the same pass cancels a suspension started there. */
     if (!kl_http_conn_in_driving_frame(conn) && !conn->free_cancel_pass) return -1;
+    /* An op still pending (on this server's list) is not started again: relinking it would corrupt
+     * the list and leave its first connection parked with no terminal. */
+    if (async_op_pending(s, op)) return -1;
 
     /* Remove client FD from event loop */
     kl_event_del(&s->ev.loop, conn->stream.fd);

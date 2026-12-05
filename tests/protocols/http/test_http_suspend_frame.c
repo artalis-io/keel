@@ -34,8 +34,9 @@ enum {
     M_TIMER, M_WATCHER, M_DONE_FN, M_DEADLINE, M_CANCEL, M_FOREIGN, M_FREE_DESTROY,
     /* accepted */
     M_HANDLER, M_HANDOFF, M_CHAIN, M_ON_DATA, M_ON_COMPLETE, M_ON_ERROR, M_FREE,
-    /* nested frames: Y's handler completes Z's op inline */
-    M_NESTED_KEPT, M_NESTED_OWN
+    M_NESTED_KEPT, M_NESTED_OWN,   /* nested frames: Y's handler completes Z's op inline */
+    /* refused: the connection is not handling a request, the op is pending, another server */
+    M_PLAIN_COMPLETE, M_PLAIN_ERROR, M_SENDING, M_PENDING, M_FOREIGN_SERVER, M_STALE, M_PLAIN_DESTROY
 };
 
 static KlHttpServer g_srv;
@@ -63,6 +64,10 @@ static int g_stats_suspended;   /* kl_http_server_stats right after a refused ca
 static int g_state_kept;        /* the op a refused call was given is untouched */
 
 static void server_thread_fn(void *arg) { kl_http_server_run((KlHttpServer *)arg); }
+static int g_slots = 4;
+static KlHttpServer g_srv2;      /* another server, initialised but never run */
+static int g_srv2_up;
+static int g_stale_resumes;      /* the stale op's on_resume ran (it answers "client-A") */
 
 /* ---- a refused call changes nothing ---- */
 static void note_refusal_kept(KlAsyncOp *op) {
@@ -117,6 +122,12 @@ static int rd_on_data(KlHttpBodyReader *s, const char *d, size_t n) {
 static void rd_on_complete(KlHttpBodyReader *s) {
     (void)s;
     g_completes++;
+    if (g_mode == M_SENDING) {                /* answered from this frame: no longer handling it */
+        kl_http_response_json(kl_http_conn_response(g_conn_b), 200, "\"sent\"", 6);
+        kl_http_request_send_response(g_req_b);
+        g_rc = suspend_b();
+        return;
+    }
     if (g_mode == M_ON_COMPLETE) {
         g_rc = suspend_b();
         if (g_rc == 0) (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 20, complete_b_timer, NULL);
@@ -251,6 +262,11 @@ static void handle_a(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
         if (g_rc == 0) (void)kl_timer_add(ev, 20, complete_a_timer, &g_op_a);
         return;
     }
+    case M_PENDING:   /* suspended until C has tried to take its op */
+        suspend_a(0);
+        if (g_rc == 0) (void)kl_timer_add(ev, 150, complete_a_timer, &g_op_a);
+        g_rc = 99;
+        return;
     case M_HANDLER:
     case M_CHAIN:
         suspend_a(0);
@@ -311,6 +327,97 @@ static void handle_y(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
     kl_async_complete(&g_srv, &g_op_z);       /* complete another connection's op inline */
 }
 
+/* ---- a plain route with a reader: its body callbacks run before its handler ---- */
+static KlAsyncOp g_op_p;
+static const KlHttpRequest *g_req_p;
+static void op_p_resume(KlAsyncOp *op, void *ud) {
+    (void)ud; g_resumes++;
+    kl_http_response_json(kl_http_conn_response(op->conn), 200, "\"late\"", 6);
+}
+static void op_p_cancel(KlAsyncOp *op, void *ud) { (void)op; (void)ud; g_cancels_b++; }
+static void complete_p_timer(void *ud) { (void)ud; kl_async_complete(&g_srv, &g_op_p); }
+static int suspend_p(void) {
+    memset(&g_op_p, 0, sizeof g_op_p);
+    g_op_p.on_resume = op_p_resume;
+    g_op_p.on_cancel = op_p_cancel;
+    g_tried++;
+    int rc = kl_async_suspend(&g_srv, kl_http_request_conn(g_req_p), &g_op_p);
+    if (rc == 0) (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 20, complete_p_timer, NULL);
+    else note_refusal_kept(&g_op_p);
+    return rc;
+}
+static KlHttpBodyReader g_rp;
+static int p_on_data(KlHttpBodyReader *r, const char *d, size_t n) { (void)r; (void)d; g_body += n; return 0; }
+static void p_on_complete(KlHttpBodyReader *r) { (void)r; g_completes++; if (g_mode == M_PLAIN_COMPLETE) g_rc = suspend_p(); }
+static void p_on_error(KlHttpBodyReader *r) { (void)r; g_errors++; if (g_mode == M_PLAIN_ERROR) g_rc = suspend_p(); }
+static void p_destroy(KlHttpBodyReader *r) { (void)r; g_destroys++; if (g_mode == M_PLAIN_DESTROY) g_rc = suspend_p(); }
+static KlHttpBodyReader *make_p_reader(KlAllocator *alloc, const KlHttpRequest *req, void *ud) {
+    (void)alloc; (void)ud;
+    g_req_p = req;
+    g_rp = (KlHttpBodyReader){ .on_data = p_on_data, .on_complete = p_on_complete,
+                               .on_error = p_on_error, .destroy = p_destroy };
+    return &g_rp;
+}
+static void handle_p(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)req; (void)ud;
+    kl_http_response_json(res, 200, "\"plain\"", 7);
+}
+
+/* ---- another request's handler: an op still pending on A, or another server ---- */
+static KlAsyncOp g_op_f;
+static void handle_c(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)ud;
+    if (g_mode == M_PENDING) {             /* g_op_a is still pending on A */
+        g_tried++;
+        g_rc = kl_async_suspend(&g_srv, kl_http_request_conn(req), &g_op_a);
+        g_state_kept = (g_op_a.conn == g_conn_a);
+    } else if (g_mode == M_FOREIGN_SERVER) {   /* this connection, but given to another server */
+        memset(&g_op_f, 0, sizeof g_op_f);
+        g_tried++;
+        g_rc = kl_async_suspend(&g_srv2, kl_http_request_conn(req), &g_op_f);
+        if (g_rc != 0) note_refusal_kept(&g_op_f);
+    }
+    kl_http_response_json(res, 200, "\"c\"", 3);
+}
+
+/* ---- a stale pointer: the application keeps A's KlHttpConn * and answers from a done_fn the way
+ * 3.6.1 described (suspend there, complete at once). A has left by then; its slot may serve B. ---- */
+static KlHttpConn *g_stale;
+static KlAsyncOp g_op_s;
+static void op_s_resume(KlAsyncOp *op, void *ud) {
+    (void)ud; g_stale_resumes++;
+    kl_http_response_json(kl_http_conn_response(op->conn), 200, "\"client-A\"", 10);
+}
+static void stale_work(void *ud) { (void)ud; kl_test_sleep_ms(150); }
+static void stale_done(void *ud) {
+    (void)ud;
+    memset(&g_op_s, 0, sizeof g_op_s);
+    g_op_s.on_resume = op_s_resume;
+    g_tried++;
+    g_rc = kl_async_suspend(&g_srv, g_stale, &g_op_s);
+    if (g_rc == 0) kl_async_complete(&g_srv, &g_op_s);
+}
+static void handle_u(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)res; (void)ud;
+    g_stale = kl_http_request_conn(req);
+    KlWorkItem it = { .work_fn = stale_work, .done_fn = stale_done, .user_data = NULL };
+    (void)kl_thread_pool_submit(g_pool, &it);
+    kl_http_request_await_body(req);
+}
+static int u_on_data(KlHttpBodyReader *r, const char *d, size_t n) { (void)r; (void)d; (void)n; return 0; }
+static void u_noop(KlHttpBodyReader *r) { (void)r; }
+static KlHttpBodyReader g_ru;
+static KlHttpBodyReader *make_u_reader(KlAllocator *alloc, const KlHttpRequest *req, void *ud) {
+    (void)alloc; (void)req; (void)ud;
+    g_ru = (KlHttpBodyReader){ .on_data = u_on_data, .on_complete = u_noop, .on_error = u_noop,
+                               .destroy = u_noop };
+    return &g_ru;
+}
+static void handle_hello(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)req; (void)ud;
+    kl_http_response_json(res, 200, "\"hello-B\"", 9);
+}
+
 /* ---- harness ---- */
 static int server_start(int mode) {
     g_mode = mode;
@@ -324,7 +431,10 @@ static int server_start(int mode) {
     g_req_a = g_req_b = NULL;
     g_pool = NULL;
     g_wk_open = 0;
-    KlHttpServerConfig cfg = { .port = 0, .max_connections = 4,
+    g_stale = NULL;
+    g_stale_resumes = 0;
+    g_srv2_up = 0;
+    KlHttpServerConfig cfg = { .port = 0, .max_connections = g_slots,
                                .read_timeout_ms = 3000, .body_timeout_ms = 3000 };
     if (kl_http_server_init(&g_srv, &cfg) < 0) return -1;
     kl_http_server_route_streaming_async(&g_srv, "POST", "/b", handle_b, NULL, make_reader);
@@ -332,7 +442,16 @@ static int server_start(int mode) {
     kl_http_server_route(&g_srv, "GET", "/z", handle_z, NULL, NULL);
     kl_http_server_route(&g_srv, "GET", "/x", handle_x, NULL, NULL);
     kl_http_server_route(&g_srv, "GET", "/y", handle_y, NULL, NULL);
-    if (mode == M_DONE_FN) {
+    kl_http_server_route(&g_srv, "POST", "/p", handle_p, NULL, make_p_reader);
+    kl_http_server_route(&g_srv, "GET", "/c", handle_c, NULL, NULL);
+    kl_http_server_route_streaming_async(&g_srv, "POST", "/u", handle_u, NULL, make_u_reader);
+    kl_http_server_route(&g_srv, "GET", "/hello", handle_hello, NULL, NULL);
+    if (mode == M_FOREIGN_SERVER) {
+        KlHttpServerConfig c2 = { .port = 0, .max_connections = 2 };
+        if (kl_http_server_init(&g_srv2, &c2) < 0) return -1;
+        g_srv2_up = 1;
+    }
+    if (mode == M_DONE_FN || mode == M_STALE) {
         KlThreadPoolConfig pc = { .num_workers = 1 };
         g_pool = kl_thread_pool_create(kl_http_server_event_ctx(&g_srv), &pc);
         if (!g_pool) return -1;
@@ -350,6 +469,7 @@ static void server_end(void) {
     g_in_free = 1;
     kl_http_server_free(&g_srv);
     g_in_free = 0;
+    if (g_srv2_up) { kl_http_server_free(&g_srv2); g_srv2_up = 0; }
     if (g_wk_open) { kl_wakeup_close(&g_wk); g_wk_open = 0; }
 }
 
@@ -661,13 +781,179 @@ UTEST(suspend_frame, the_frees_on_cancel_may_suspend_another_connection) {
     EXPECT_EQ(0, g_resumes);
 }
 
-/* ===== nested frames: the innermost frame decides ===== */
+/* ===== refused where the connection is not handling a request, the op is pending, or the
+ * connection belongs to another server (each inside a frame that drives the connection) ===== */
 
-static int count_in(const char *hay, const char *needle) {
+static int count_of(const char *hay, const char *needle) {
     int n = 0;
     for (const char *p = hay; (p = strstr(p, needle)) != NULL; p += strlen(needle)) n++;
     return n;
 }
+static int exchange(int port, const char *req, const char *want, char *resp, size_t cap) {
+    KlSocketHandle fd = connect_port(port);
+    if (fd == KL_INVALID_SOCKET) return 0;
+    (void)send_all(fd, req);
+    int ok = read_until(fd, want, 1500, resp, cap);
+    kl_test_sleep_ms(150);                   /* anything that would follow it */
+    size_t got = strlen(resp);
+    (void)read_until(fd, "\x01", 200, resp + got, cap - got);
+    kl_test_closesock(fd);
+    return ok;
+}
+
+/* A plain route's on_complete runs before its handler, which answers the request: a suspension there
+ * would leave an op whose later answer follows the handler's on the wire. Refused; one answer. */
+UTEST(suspend_frame, a_plain_routes_on_complete_cannot_suspend) {
+    int port = server_start(M_PLAIN_COMPLETE);
+    ASSERT_GT(port, 0);
+    char resp[2048];
+    int ok = exchange(port, "POST /p HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nabcd", "plain",
+                      resp, sizeof resp);
+    server_end();
+    EXPECT_TRUE(ok);
+    EXPECT_REFUSED_UNCHANGED();
+    EXPECT_EQ(1, g_completes);
+    EXPECT_EQ(0, g_resumes);
+    EXPECT_EQ(1, count_of(resp, "HTTP/1.1 "));
+    EXPECT_EQ(0, count_of(resp, "late"));
+}
+
+/* A plain route's on_error: the server answers the refusal (413); a suspension there would never be
+ * answered. Refused; the 413 alone. */
+UTEST(suspend_frame, a_plain_routes_on_error_cannot_suspend) {
+    int port = server_start(M_PLAIN_ERROR);
+    ASSERT_GT(port, 0);
+    char resp[2048];
+    KlSocketHandle fd = connect_port(port);
+    ASSERT_TRUE(fd != KL_INVALID_SOCKET);
+    (void)send_all(fd, "POST /p HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n");
+    kl_test_sleep_ms(60);
+    (void)send_all(fd, "zz\r\n");
+    int ok = read_until(fd, " 413 ", 1500, resp, sizeof resp);
+    kl_test_closesock(fd);
+    server_end();
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(1, g_errors);
+    EXPECT_REFUSED_UNCHANGED();
+    EXPECT_EQ(0, g_resumes);
+    EXPECT_EQ(0, count_of(resp, "late"));
+}
+
+/* Answered (kl_http_request_send_response) in the same frame: the request is being sent, no longer
+ * handled. Refused; the answer goes out once. */
+UTEST(suspend_frame, an_answered_request_cannot_be_suspended) {
+    int port = server_start(M_SENDING);
+    ASSERT_GT(port, 0);
+    char resp[2048];
+    int ok = exchange(port, B_HEAD "0123456789", "sent", resp, sizeof resp);
+    server_end();
+    EXPECT_TRUE(ok);
+    EXPECT_REFUSED_UNCHANGED();
+    EXPECT_EQ(1, count_of(resp, "HTTP/1.1 "));
+}
+
+/* A body reader's destroy runs as its request ends (here: once the answer is out). Refused; the
+ * request was answered once. */
+UTEST(suspend_frame, a_readers_destroy_cannot_suspend) {
+    int port = server_start(M_PLAIN_DESTROY);
+    ASSERT_GT(port, 0);
+    char resp[2048];
+    int ok = exchange(port, "POST /p HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nabcd", "plain",
+                      resp, sizeof resp);
+    server_end();
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(1, g_destroys);
+    EXPECT_REFUSED_UNCHANGED();
+    EXPECT_EQ(0, g_resumes);
+    EXPECT_EQ(1, count_of(resp, "HTTP/1.1 "));
+    EXPECT_EQ(0, count_of(resp, "late"));
+}
+
+static void c_request(int port) {
+    char resp[1024];
+    g_a_ok = exchange(port, "GET /c HTTP/1.1\r\nHost: x\r\n\r\n", "\"c\"", resp, sizeof resp);
+}
+/* An op still pending on A cannot be given to C (another connection, in C's own handler). Refused;
+ * A's suspension is untouched and A is answered when its op completes; C is answered at once. */
+UTEST(suspend_frame, an_op_still_pending_cannot_suspend_another_connection) {
+    int port = server_start(M_HANDLER);
+    ASSERT_GT(port, 0);
+    g_mode = M_PENDING;                       /* A's handler suspends (as M_HANDLER), C tries again */
+    KlSocketHandle a = connect_port(port);
+    ASSERT_TRUE(a != KL_INVALID_SOCKET);
+    (void)send_all(a, A_REQ);
+    kl_test_sleep_ms(5);
+    c_request(port);
+    char ra[1024];
+    int ok_a = read_until(a, "a resumed", 1500, ra, sizeof ra);
+    kl_test_closesock(a);
+    server_end();
+    EXPECT_EQ(1, g_tried);
+    EXPECT_EQ(-1, g_rc);
+    EXPECT_EQ(1, g_state_kept);
+    EXPECT_TRUE(g_a_ok);
+    EXPECT_TRUE(ok_a);
+    EXPECT_EQ(1, g_resumes);
+}
+
+/* A connection handed to another server's kl_async_suspend (that server is set up, not running).
+ * Refused; the connection is answered by its own server. */
+UTEST(suspend_frame, another_servers_suspend_is_refused) {
+    int port = server_start(M_FOREIGN_SERVER);
+    ASSERT_GT(port, 0);
+    c_request(port);
+    server_end();
+    EXPECT_TRUE(g_a_ok);
+    EXPECT_REFUSED_UNCHANGED();
+    EXPECT_EQ(0, g_stats_suspended);
+}
+
+/* The stale pointer: A uploads part of a body and leaves; B is then served from the same slot (one
+ * slot) or another (four). The done_fn's suspend of A's kept pointer is refused, so nothing of A's
+ * answer reaches B, idle after its own request or in the middle of its own upload. */
+static int g_b_uploading;
+static void stale_case(int *utest_result, int slots, int uploading) {
+    g_slots = slots;
+    g_b_uploading = uploading;
+    int port = server_start(M_STALE);
+    g_slots = 4;
+    ASSERT_GT(port, 0);
+    KlSocketHandle a = connect_port(port);
+    ASSERT_TRUE(a != KL_INVALID_SOCKET);
+    (void)send_all(a, "POST /u HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n12345");
+    kl_test_sleep_ms(50);
+    kl_test_closesock(a);                     /* A leaves before its answer */
+    kl_test_sleep_ms(50);
+    KlSocketHandle b = connect_port(port);
+    ASSERT_TRUE(b != KL_INVALID_SOCKET);
+    char rb[4096];
+    if (uploading) {
+        char head[256];
+        snprintf(head, sizeof head, "%s%s", B_HEAD, "01234");
+        (void)send_all(b, head);
+        (void)read_until(b, "\x01", 400, rb, sizeof rb);   /* past A's work */
+        size_t got = strlen(rb);
+        (void)send_all(b, "56789");
+        (void)read_until(b, "got=10", 1500, rb + got, sizeof rb - got);
+    } else {
+        (void)send_all(b, "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n");
+        (void)read_until(b, "\x01", 500, rb, sizeof rb);   /* its answer, and past A's work */
+    }
+    kl_test_closesock(b);
+    server_end();
+    EXPECT_EQ(1, g_tried);
+    EXPECT_EQ(-1, g_rc);
+    EXPECT_EQ(0, g_stale_resumes);
+    EXPECT_EQ(0, count_of(rb, "client-A"));
+    EXPECT_EQ(1, count_of(rb, uploading ? "got=10" : "hello-B"));
+}
+UTEST(suspend_frame, a_stale_pointer_cannot_suspend_an_idle_connection_one_slot) { stale_case(utest_result, 1, 0); }
+UTEST(suspend_frame, a_stale_pointer_cannot_suspend_an_idle_connection_four_slots) { stale_case(utest_result, 4, 0); }
+UTEST(suspend_frame, a_stale_pointer_cannot_suspend_an_upload_one_slot) { stale_case(utest_result, 1, 1); }
+UTEST(suspend_frame, a_stale_pointer_cannot_suspend_an_upload_four_slots) { stale_case(utest_result, 4, 1); }
+
+/* ===== nested frames: the innermost frame decides ===== */
+
 /* Z waits on an op; X is answered and leaves, its pointer kept; Y is served from X's slot, and Y's
  * handler completes Z's op inline, so Z's on_resume runs on top of Y's handler. */
 static void nested_round(int port, char *ry, size_t cy, char *rz, size_t cz) {
@@ -700,10 +986,10 @@ UTEST(suspend_frame, a_frame_nested_on_another_connections_frame_cannot_suspend_
     EXPECT_TRUE(g_kept == g_conn_y);          /* the slot was reused: the scenario holds */
     EXPECT_EQ(-1, g_rc_nested);
     EXPECT_EQ(0, g_kept_resumed);
-    EXPECT_EQ(1, count_in(ry, "HTTP/1.1 "));
-    EXPECT_EQ(1, count_in(ry, "y-answer"));
-    EXPECT_EQ(0, count_in(ry, "for-X"));
-    EXPECT_EQ(1, count_in(rz, "for-Z"));
+    EXPECT_EQ(1, count_of(ry, "HTTP/1.1 "));
+    EXPECT_EQ(1, count_of(ry, "y-answer"));
+    EXPECT_EQ(0, count_of(ry, "for-X"));
+    EXPECT_EQ(1, count_of(rz, "for-Z"));
 }
 
 /* The same nesting, where Z's on_resume suspends its own connection again: accepted (the innermost
@@ -717,8 +1003,8 @@ UTEST(suspend_frame, an_on_resume_nested_on_another_connections_frame_may_suspen
     server_end();
     EXPECT_EQ(0, g_rc_nested);
     EXPECT_EQ(2, g_resumes);
-    EXPECT_EQ(1, count_in(ry, "y-answer"));
-    EXPECT_EQ(1, count_in(rz, "for-Z-late"));
+    EXPECT_EQ(1, count_of(ry, "y-answer"));
+    EXPECT_EQ(1, count_of(rz, "for-Z-late"));
 }
 
 UTEST_MAIN()
