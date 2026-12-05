@@ -155,3 +155,13 @@ void kl_dgram_slots_release(KlDgramSlots *s, KlDgramSlot *slot) {
     slot->in_use = 0;
     s->freelist[s->free_n++] = idx;
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. Kept at the end of
+ * the file, with its include, so no line above moves (line numbers reach the code via assert). */
+#include "alloc_align_internal.h"
+KL_ALLOC_ALIGN_ASSERT_(KlDgramSlot);
+KL_ALLOC_ALIGN_ASSERT_(size_t);
+
+/* The free-list follows the slot array at the next multiple of sizeof(size_t) (sz_align_up masks,
+ * so the multiple must be a power of two). */
+_Static_assert((sizeof(size_t) & (sizeof(size_t) - 1)) == 0, "sizeof(size_t) must be a power of two");

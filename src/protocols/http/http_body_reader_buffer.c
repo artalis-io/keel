@@ -80,3 +80,8 @@ KlHttpBodyReader *kl_http_body_reader_buffer(KlAllocator *alloc, const KlHttpReq
 
     return &br->base;
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. Kept at the end of
+ * the file, with its include, so no line above moves (line numbers reach the code via assert). */
+#include "../../alloc_align_internal.h"
+KL_ALLOC_ALIGN_ASSERT_(KlHttpBufReader);

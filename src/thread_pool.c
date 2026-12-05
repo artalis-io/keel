@@ -319,3 +319,10 @@ void kl_thread_pool_free(KlThreadPool *pool)
     kl_free(alloc, pool->work_queue, (size_t)pool->work_cap * sizeof(KlWorkItem));
     kl_free(alloc, pool, sizeof(KlThreadPool));
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. Kept at the end of
+ * the file, with its include, so no line above moves (line numbers reach the code via assert). */
+#include "alloc_align_internal.h"
+KL_ALLOC_ALIGN_ASSERT_(KlPlatThread);
+KL_ALLOC_ALIGN_ASSERT_(KlThreadPool);
+KL_ALLOC_ALIGN_ASSERT_(KlWorkItem);

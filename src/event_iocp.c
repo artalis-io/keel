@@ -1922,3 +1922,13 @@ static const KlCompletionOps iocp_completion_ops = {
 };
 
 const KlCompletionOps *kl_comp_ops_builtin(void) { return &iocp_completion_ops; }
+
+/* Every object type this file places in memory obtained from a KlAllocator. Kept at the end of
+ * the file, with its include, so no line above moves (line numbers reach the code via assert). */
+#include "alloc_align_internal.h"
+KL_ALLOC_ALIGN_ASSERT_(KlIocpAccept);
+KL_ALLOC_ALIGN_ASSERT_(KlIocpAssoc);
+KL_ALLOC_ALIGN_ASSERT_(KlIocpConnect);
+KL_ALLOC_ALIGN_ASSERT_(KlIocpOp);
+KL_ALLOC_ALIGN_ASSERT_(KlIocpState);
+KL_ALLOC_ALIGN_ASSERT_(KlIocpWatch);

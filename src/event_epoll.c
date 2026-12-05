@@ -112,3 +112,8 @@ const struct KlSocketProvider *kl_event_native_provider_builtin(const KlEventLoo
     (void)loop;
     return NULL;
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. Kept at the end of
+ * the file, with its include, so no line above moves (line numbers reach the code via assert). */
+#include "alloc_align_internal.h"
+KL_ALLOC_ALIGN_ASSERT_(KlEpollState);

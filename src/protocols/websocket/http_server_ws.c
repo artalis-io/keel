@@ -868,3 +868,8 @@ int kl_http_server_ws_upgrade(KlHttpServer *s, const char *pattern, KlWsServerCo
     s->router.routes[s->router.count - 1].ws_config = config;
     return 0;
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. Kept at the end of
+ * the file, with its include, so no line above moves (line numbers reach the code via assert). */
+#include "../../alloc_align_internal.h"
+KL_ALLOC_ALIGN_ASSERT_(KlWsServerConn);

@@ -963,3 +963,9 @@ void kl_http2_server_hooks_install(void) {
     kl_http2_server_hooks_set(&kl_http2_server_hooks_table);
 }
 
+
+/* Every object type this file places in memory obtained from a KlAllocator. Kept at the end of
+ * the file, with its include, so no line above moves (line numbers reach the code via assert). */
+#include "../../alloc_align_internal.h"
+KL_ALLOC_ALIGN_ASSERT_(KlHttp2ServerConn);
+KL_ALLOC_ALIGN_ASSERT_(KlHttp2ServerStream);

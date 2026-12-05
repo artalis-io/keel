@@ -65,3 +65,8 @@ void kl_comp_life_mark_dead(KlCompLife *l) {
 void *kl_comp_life_target(const KlCompLife *l) {
     return (l && l->live) ? l->target : NULL;
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. Kept at the end of
+ * the file, with its include, so no line above moves (line numbers reach the code via assert). */
+#include "alloc_align_internal.h"
+KL_ALLOC_ALIGN_ASSERT_(KlCompLife);

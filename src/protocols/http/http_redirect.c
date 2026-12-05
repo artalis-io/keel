@@ -726,3 +726,9 @@ void kl_http_redirect_free(KlHttpRedirectClient *rc)
 
     kl_free(alloc, rc, sizeof(KlHttpRedirectClient));
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. Kept at the end of
+ * the file, with its include, so no line above moves (line numbers reach the code via assert). */
+#include "../../alloc_align_internal.h"
+KL_ALLOC_ALIGN_ASSERT_(KlHttpClientHeader);
+KL_ALLOC_ALIGN_ASSERT_(KlHttpRedirectClient);

@@ -1804,3 +1804,9 @@ KlResolver *kl_dns_resolver_create_sp(KlEventCtx *ctx, const KlSocketProvider *s
 KlResolver *kl_dns_resolver_create(KlEventCtx *ctx, const KlDnsResolverConfig *cfg) {
     return kl_dns_resolver_create_slots(ctx, cfg, 0);   /* 0 = default outbound-slot count */
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. Kept at the end of
+ * the file, with its include, so no line above moves (line numbers reach the code via assert). */
+#include "../../alloc_align_internal.h"
+KL_ALLOC_ALIGN_ASSERT_(KlDnsReq);
+KL_ALLOC_ALIGN_ASSERT_(KlDnsResolver);

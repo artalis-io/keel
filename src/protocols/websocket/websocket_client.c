@@ -1354,3 +1354,8 @@ static void wsc_free_now(KlWsClientConn *ws)
     KlAllocator *alloc = ws->alloc;
     kl_free(alloc, ws, sizeof(KlWsClientConn));
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. Kept at the end of
+ * the file, with its include, so no line above moves (line numbers reach the code via assert). */
+#include "../../alloc_align_internal.h"
+KL_ALLOC_ALIGN_ASSERT_(KlWsClientConn);

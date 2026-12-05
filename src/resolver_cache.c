@@ -383,3 +383,10 @@ int kl_resolver_cache_count(const KlResolver *resolver)
     const KlResolverCache *c = (const KlResolverCache *)resolver;
     return c->count;
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. Kept at the end of
+ * the file, with its include, so no line above moves (line numbers reach the code via assert). */
+#include "alloc_align_internal.h"
+KL_ALLOC_ALIGN_ASSERT_(KlResCacheEntry);
+KL_ALLOC_ALIGN_ASSERT_(KlResCacheReq);
+KL_ALLOC_ALIGN_ASSERT_(KlResolverCache);

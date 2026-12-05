@@ -669,3 +669,20 @@ const KlDatagramOps kl_socket_posix_dgram_ops = {
     .send_batch       = NULL,
 #endif
 };
+
+/* Every object type this file places in memory obtained from a KlAllocator. Kept at the end of
+ * the file, with its include, so no line above moves (line numbers reach the code via assert). */
+#include "alloc_align_internal.h"
+KL_ALLOC_ALIGN_ASSERT_(struct cmsghdr);
+KL_ALLOC_ALIGN_ASSERT_(struct iovec);
+KL_ALLOC_ALIGN_ASSERT_(struct sockaddr_storage);
+#if defined(__linux__)
+KL_ALLOC_ALIGN_ASSERT_(DgramRxBatch);
+KL_ALLOC_ALIGN_ASSERT_(DgramTxBatch);
+KL_ALLOC_ALIGN_ASSERT_(struct mmsghdr);
+#endif
+
+/* A batch's control area is one block of n buffers of ctrl_sz bytes, each read and written through
+ * typed struct cmsghdr accesses: every buffer must start on a cmsghdr boundary. */
+_Static_assert(DGRAM_RX_CMSG_SPACE % _Alignof(struct cmsghdr) == 0, "RX control stride must keep cmsghdr alignment");
+_Static_assert(DGRAM_TX_CMSG_SPACE % _Alignof(struct cmsghdr) == 0, "TX control stride must keep cmsghdr alignment");

@@ -489,3 +489,8 @@ int kl_http_client_pool_host_count(const KlHttpClientPool *pool, const char *hos
     }
     return count;
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. Kept at the end of
+ * the file, with its include, so no line above moves (line numbers reach the code via assert). */
+#include "../../alloc_align_internal.h"
+KL_ALLOC_ALIGN_ASSERT_(KlHttpClientPoolEntry);

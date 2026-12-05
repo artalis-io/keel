@@ -905,3 +905,13 @@ static const KlEventOps pollcomp_event_ops = {
 static const KlEventProvider pollcomp_event_provider = { &pollcomp_event_ops, "pollcomp" };
 
 const KlEventProvider *kl_event_provider_pollcomp(void) { return &pollcomp_event_provider; }
+
+/* Every object type this file places in memory obtained from a KlAllocator. Kept at the end of
+ * the file, with its include, so no line above moves (line numbers reach the code via assert). */
+#include "alloc_align_internal.h"
+KL_ALLOC_ALIGN_ASSERT_(KlPcOp);
+KL_ALLOC_ALIGN_ASSERT_(KlPcOp *);
+KL_ALLOC_ALIGN_ASSERT_(KlPcState);
+KL_ALLOC_ALIGN_ASSERT_(KlPcWatch);
+KL_ALLOC_ALIGN_ASSERT_(KlPcWatch *);
+KL_ALLOC_ALIGN_ASSERT_(struct pollfd);

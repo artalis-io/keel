@@ -861,3 +861,10 @@ void kl_http2_client_response_free(KlHttp2ClientResponse *resp, KlAllocator *all
     resp->body_cap = 0;
     resp->status = 0;
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. Kept at the end of
+ * the file, with its include, so no line above moves (line numbers reach the code via assert). */
+#include "../../alloc_align_internal.h"
+KL_ALLOC_ALIGN_ASSERT_(KlHttp2ClientConn);
+KL_ALLOC_ALIGN_ASSERT_(KlHttp2ClientHeader);
+KL_ALLOC_ALIGN_ASSERT_(KlHttp2ClientStream);

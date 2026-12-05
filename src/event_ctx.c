@@ -394,3 +394,13 @@ void keel__event_dispatch_watcher(KlEventCtx *ctx, void *watcher, KlEventMask re
     if (same && same->gen == gen && same->mask == mask_before)
         kl_watcher_rearm(ctx, wfd);
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. Kept at the end of
+ * the file, with its include, so no line above moves (line numbers reach the code via assert). */
+#include "alloc_align_internal.h"
+KL_ALLOC_ALIGN_ASSERT_(KlEvent);
+KL_ALLOC_ALIGN_ASSERT_(KlTimerEntry);
+KL_ALLOC_ALIGN_ASSERT_(KlWatcher);
+
+/* watcher_tag sets bit 0 of a KlWatcher pointer, so the watcher must be at least 2-aligned. */
+_Static_assert(_Alignof(KlWatcher) >= 2, "watcher pointers carry a tag in bit 0");
