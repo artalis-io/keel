@@ -32,6 +32,7 @@
 #include <keel/proxy_protocol.h> /* KlCidr / kl_cidr_parse_list (PROXY allowlist) */
 #include <keel/file_io.h>        /* kl_file_io_create (async file I/O backend) */
 #endif
+#include <stddef.h>   /* offsetof: the server that embeds a connection's ctx */
 #include <string.h>
 #include <stdint.h>
 #include "kl_atomic.h"    /* lock-free int atomics for the running/draining flags */
@@ -1030,10 +1031,26 @@ void kl_http_request_resume_body(const KlHttpRequest *req) {
     if (!c || !c->stream.read_paused) return;                /* idempotent */
     c->stream.read_paused = 0;
     if (kl_http_conn_awaits_answer(c)) return;               /* no body left to read */
-    if (kl_event_caps(&c->stream.ctx->loop) & KL_EVENT_CAP_COMPLETION)
-        kl_http_comp_post_read(c);                    /* completion: re-post the body recv */
-    else if (c->state != KL_HTTP_CONN_SUSPENDED)      /* suspended: applied by the resume */
-        (void)kl_event_mod(&c->stream.ctx->loop, c->stream.fd, KL_EVENT_READ, &c->stream);   /* readiness: re-arm READ */
+    if (kl_event_caps(&c->stream.ctx->loop) & KL_EVENT_CAP_COMPLETION) {
+        kl_http_comp_post_read(c);                    /* completion: kept bytes, then the body recv */
+        return;
+    }
+    /* Only a body being read is registered for it. Suspended, or inside the resume's on_resume
+     * (PROCESSING), kl_async_complete applies the flag when it registers the fd again; a modify
+     * here would register a connection the suspension took out of the loop ahead of that. */
+    if (c->state != KL_HTTP_CONN_READING_BODY) return;
+#ifndef KEEL_FREESTANDING
+    /* Body bytes kept while paused are already off the connection: no readiness reports them. Feed
+     * them now unless a frame driving the connection is on the stack (it feeds them when it returns:
+     * an op's on_resume, through kl_async_complete), or the server is being freed (nothing is driven
+     * then; the connection is released with the rest). */
+    if (c->body_kept && c->dispatch_depth == 0 &&
+        !c->free_cancel_pass) {
+        kl_async_drive_readiness((KlHttpServer *)((char *)c->stream.ctx - offsetof(KlHttpServer, ev)), c, 1);
+        return;
+    }
+#endif
+    (void)kl_event_mod(&c->stream.ctx->loop, c->stream.fd, KL_EVENT_READ, &c->stream);   /* readiness: re-arm READ */
 }
 
 /* ── Connection output seam (http_internal.h) ──────────────────────────────────────────────── */

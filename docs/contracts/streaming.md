@@ -247,10 +247,17 @@ chunks. `on_data` returns `0` to continue or `-1` to **abort** (→ 413 / connec
   accumulation, without aborting. Idempotent; loop-thread only; callable from `on_data` or later
   (a watcher/timer/thread-pool completion when a downstream sink drains). Readiness drops READ
   interest immediately; completion stops posting the next recv; the one already-submitted recv may
-  still deliver ≤1 more chunk (bounded). A paused conn holds no unbounded buffer: unread bytes stay
-  in the kernel socket buffer, and the parser retains only its partial frame.
+  still complete (≤1 more chunk, bounded). A paused conn holds no unbounded buffer: unread bytes stay
+  in the kernel socket buffer, and the parser retains only its partial frame. A pause takes hold for
+  the reader at once (since 3.6.2): from the `on_data` that paused, no further `on_data` and no
+  `on_complete` runs until the resume, including for input already read (the later chunks of a
+  chunked body read together, its terminal chunk, the rest of a TLS record, that last receive). Such
+  input is kept in the read buffer, in order, and fed first on the resume. The same holds for a
+  suspension from `on_data` (until `on_resume` awaits the body) and for an answer `on_data` selects
+  (the rest reaches no callback).
 - *resume*: `kl_http_request_resume_body(req)`: re-enable reading. Idempotent (a no-op unless a pause is
-  in effect). Readiness re-arms READ; completion posts a fresh recv (`kl_http_comp_post_read`).
+  in effect). Input kept while paused goes to the reader first; then readiness re-arms READ and
+  completion posts a fresh recv (`kl_http_comp_post_read`).
 - *abort*: `on_data` → -1.
 
 - *complete*: once `on_complete` ran, nothing the client sends next belongs to the request. A

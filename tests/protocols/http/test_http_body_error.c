@@ -71,6 +71,7 @@ static Case g_case;
 static int g_created, g_datas, g_completes, g_errors, g_destroys;
 static int g_data_after_error, g_complete_after_error, g_any_after_destroy;
 static int g_suspend_rc, g_on_resume, g_on_cancel;
+static int g_resumes_at_error = -1;    /* on_resume calls made when the first on_error came */
 static int g_arm_failed;               /* the armed allocation was failed */
 static int g_completion;               /* the server runs a completion loop */
 static char g_resp[1024];
@@ -152,6 +153,7 @@ static void app_on_error(void) {
     if (g_destroys) g_any_after_destroy++;
     g_errors++;
     if (g_errors > 1) return;
+    g_resumes_at_error = g_on_resume;
     if (g_case.on_err == ERR_SUSPEND) g_suspend_rc = try_suspend();
     else if (g_case.on_err == ERR_ANSWER) answer(400, "answered from on_error");
 }
@@ -241,6 +243,7 @@ static void handle_await(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
 
 static int server_start(void) {
     g_created = g_datas = g_completes = g_errors = g_destroys = 0;
+    g_resumes_at_error = -1;
     g_data_after_error = g_complete_after_error = g_any_after_destroy = 0;
     g_suspend_rc = 99;
     g_on_resume = g_on_cancel = g_arm_failed = 0;
@@ -477,9 +480,13 @@ UTEST(body_error, continue_failed) {
     }
 }
 
-/* on_data suspended the request, and a framing error follows in the same read: on_error comes while
- * the request is suspended. The resume answers and awaits the body; the await is refused, so the
- * answer is sent and the body is not read again. */
+/* on_data suspended the request, and a framing error follows in the same read. The rest of that
+ * read is held while the request is suspended (no callback runs), so the error is found only when the
+ * resume awaits the body and the held bytes are fed: on_error comes after on_resume. The resume
+ * built a 200 but asked for more of the body, which then failed: the request is answered as any body
+ * error found while reading is, 413 (on_error does not answer here), and the built 200 is not sent.
+ * (Up to the 3.6.2 correction on_error came while the request was suspended, the await was refused
+ * and the 200 was sent.) */
 UTEST(body_error, suspended_by_on_data_then_framing_error) {
     FOR_EACH_READER {
         printf(" %s\n", reader_name(rd));
@@ -489,9 +496,10 @@ UTEST(body_error, suspended_by_on_data_then_framing_error) {
         EXPECT_ONE_ON_ERROR();
         EXPECT_EQ(0, g_suspend_rc);       /* on_data's suspension, before the error */
         EXPECT_EQ(1, g_on_resume);
+        EXPECT_EQ(1, g_resumes_at_error); /* the error is found after the resume, not while suspended */
         EXPECT_EQ(0, g_on_cancel);
-        EXPECT_TRUE(strstr(g_resp, " 200 ") != NULL);
-        EXPECT_TRUE(strstr(g_resp, "resumed") != NULL);
+        EXPECT_TRUE(strstr(g_resp, " 413 ") != NULL);
+        EXPECT_TRUE(strstr(g_resp, "resumed") == NULL);
     }
 }
 
@@ -541,10 +549,13 @@ UTEST(body_error, async_error_answer) {
     }
 }
 
-/* A body refused while its request is suspended (on_data suspended on the first chunk; the rest of
- * the same read breaks the framing, or on_data refuses it), whose resume builds no answer and only
- * asks for the body: that ask is refused, and the request is answered with the refusal's own status
- * (413), as it is where no suspension is involved, never with an empty 200. */
+/* on_data suspended on the first chunk; the rest of the same read breaks the framing, or the next
+ * on_data refuses it. That rest is held while the request is suspended, so the refusal is found only
+ * when the resume, which builds no answer and only asks for the body, has its await feed the held
+ * bytes: on_error comes after on_resume, and the request is answered with the refusal's own status
+ * (413) by the body read that found it, never with an empty 200. (Up to the 3.6.2 correction the
+ * refusal came while the request was suspended, the await was refused, and the 413 came from the
+ * resume's fallback for a refused body.) */
 UTEST(body_error, refused_while_suspended_resume_without_answer_gets_413) {
     for (int refuse = 0; refuse <= 1; refuse++) {
         printf(" %s\n", refuse ? "on_data refuses" : "framing error");
@@ -556,6 +567,7 @@ UTEST(body_error, refused_while_suspended_resume_without_answer_gets_413) {
         EXPECT_ONE_ON_ERROR();
         EXPECT_EQ(0, g_suspend_rc);
         EXPECT_EQ(1, g_on_resume);
+        EXPECT_EQ(1, g_resumes_at_error); /* found when the resume's await feeds the held bytes */
         EXPECT_EQ(0, g_on_cancel);
         EXPECT_TRUE(strstr(g_resp, " 413 ") != NULL);
         EXPECT_TRUE(strstr(g_resp, " 200 ") == NULL);
@@ -615,6 +627,7 @@ UTEST(body_error, next_connection_in_slot_reads_its_body) {
 
     g_case.on_data = DATA_ACCEPT;
     g_created = g_datas = g_completes = g_errors = g_destroys = 0;
+    g_resumes_at_error = -1;
     g_data_after_error = g_complete_after_error = g_any_after_destroy = 0;
     memset(g_resp, 0, sizeof g_resp);
     fd = connect_port(port);

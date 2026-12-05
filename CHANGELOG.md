@@ -48,6 +48,26 @@ Patch release (3.6.2). No public type, signature or layout change: ABI-compatibl
 
 ### Fixed
 
+- **A chunked request body read in one piece stops at the `on_data` that suspends, answers or
+  pauses.** When several chunks of a body arrived in one read (with the head or later), every one of
+  them reached `on_data`, and the terminal chunk `on_complete`, even after an earlier `on_data` had
+  suspended the connection (`kl_async_suspend`), selected an answer (`kl_http_request_send_response`)
+  or paused the read (`kl_http_request_pause_body`). A suspended request then completed its body while
+  suspended and the answer `on_complete` selected was never sent; a paused one went on to the end of
+  the read. Now nothing more reaches the reader from that point: the rest of the input is kept in
+  order and fed first when `on_resume` awaits the body or the read is resumed, and decoding goes on
+  where it stopped. A body error past that point (malformed framing, a later `on_data` that refuses)
+  is found then, with the one `on_error`, so a resume that awaits the body may meet it after
+  `on_resume` returns and the request is answered 413 unless that `on_error` answers. While a read is
+  paused, input still received (the rest of a TLS record, a receive already posted on a completion
+  loop) is kept for the resume as well, instead of reaching `on_data`; a reader that pauses in the
+  `on_data` of a chunked body's last chunk gets `on_complete` once it resumes the read.
+  `kl_http_request_resume_body` called outside a frame of the connection (a timer, a watcher) feeds
+  what was kept itself, so it may run the reader's callbacks, the answer's send and even the
+  connection's release before it returns; inside an op's `on_resume`, before the resume has awaited
+  the body, it no longer touches the event registration, which the resume itself sets. Same on
+  readiness and completion loops, plain and TLS; the public chunked decoder is unchanged.
+
 - **kqueue: an answer resumed after the body read was re-registered no longer stalls.** When an
   op's `on_resume` called `kl_http_request_resume_body` (or `kl_http_request_await_body` and then
   `kl_http_request_resume_body`), the connection's descriptor was registered for reading while the

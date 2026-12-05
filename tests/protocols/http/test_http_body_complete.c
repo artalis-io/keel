@@ -227,6 +227,14 @@ static void pool_done(void *ud) {             /* on the loop thread, after the o
 #define BIG_BODY (4u << 20)
 static char *g_big;
 
+/* A pause in on_data holds back the rest of the read, the terminal chunk included, until the read is
+ * resumed: a reader that pauses resumes it shortly after, unless the body completed meanwhile. */
+static int g_unpause_armed;
+static void unpause_timer(void *ud) {
+    (void)ud;
+    g_unpause_armed = 0;
+    if (g_r.completes == 0 && g_r.destroys == 0) kl_http_request_resume_body(g_req);
+}
 static int rd_on_data(KlHttpBodyReader *self, const char *d, size_t n) {
     (void)self; (void)d;
     if (g_r.completes) g_r.after_complete++;
@@ -236,13 +244,20 @@ static int rd_on_data(KlHttpBodyReader *self, const char *d, size_t n) {
         mid_suspend();
     if (g_c->answer == A_WITHDRAWN_MID && g_r.datas == 1)   /* half the body read, the rest coming */
         (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 40, withdrawn_try, NULL);
-    if (g_c->pause) kl_http_request_pause_body(g_req);
+    if (g_c->pause) {
+        kl_http_request_pause_body(g_req);
+        if (!g_unpause_armed) {
+            g_unpause_armed = 1;
+            (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), ANSWER_MS / 8, unpause_timer, NULL);
+        }
+    }
     return 0;
 }
 static void rd_on_complete(KlHttpBodyReader *self) {
     (void)self;
     if (g_r.completes) g_r.after_complete++;
     if (g_r.completes++) return;
+    if (g_c->pause) kl_http_request_pause_body(g_req);   /* complete with the read paused */
     if (g_c->answer == A_REFUSE_TIMER) {       /* refused at 60 ms; no frame answers it: the deadline */
         (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 60, refuse_timer, NULL);
     } else if (g_c->answer == A_WITHDRAWN) {   /* the withdrawn answer from a timer; then the deadline */
@@ -434,6 +449,7 @@ static Result run_case(Case c) {
     size_t got = 0;
     in[0] = 0;                                 /* nothing received yet */
     memset(&g_r, 0, sizeof g_r);
+    g_unpause_armed = 0;
     g_r.suspend_rc = -99;
     g_c = &c;
     g_req = NULL;

@@ -164,8 +164,11 @@ struct KlHttpConn {
                                         * mid-head): no framing is known, so the drain has no
                                         * completion signal and only peer EOF and the bounds end it */
     uint64_t request_body_received;    /* body bytes accounted so far */
-    /* Body bytes read with the headers and kept at read_buf[0] while a streaming-async handler that
-     * suspended at dispatch waits on its op; fed to the body core when it resumes into READING_BODY
+    /* Body bytes no reader callback has had, kept at read_buf[0] in order: read with the headers
+     * while a streaming-async handler that suspended at dispatch waits on its op, the rest of a
+     * feed a reader callback stopped (it suspended, answered, closed or paused the read), or input
+     * received while the read was paused or the connection suspended. Fed to the body core before
+     * anything more is read: when the connection resumes into READING_BODY, or the read is un-paused
      * (kl_http_conn_resume_body). 0 = none. */
     size_t   body_kept;
     uint64_t drain_deadline_ms;   /* DRAINING: absolute deadline (0 = not draining) */
@@ -392,9 +395,10 @@ static inline int kl_http_conn_awaits_answer(const KlHttpConn *c) {
     return c->state == KL_HTTP_CONN_READING_BODY && kl_http_conn_body_complete(c);
 }
 
-/* A suspended connection resumed (kl_async_complete) into READING_BODY: refresh its idle clock and
- * feed the body bytes kept across the suspend (body_kept) to the body core before either axis reads
- * or posts. Returns the next state; READING_BODY means read on. Any other entry state is returned
+/* A suspended connection resumed (kl_async_complete) into READING_BODY, or its paused body read was
+ * resumed: refresh its idle clock and feed the body bytes kept across the suspend or the pause
+ * (body_kept) to the body core before either axis reads or posts. Returns the next state;
+ * READING_BODY means read on (unless the bytes were kept again). Any other entry state is returned
  * unchanged. */
 KlHttpConnState kl_http_conn_resume_body(KlHttpConn *c);
 /* After a resume: answer a refused body that the application did not answer (see body_error_status). */

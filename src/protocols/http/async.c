@@ -445,10 +445,24 @@ void kl_async_complete(KlHttpServer *s, KlAsyncOp *op) {
     }
 
     /* Handler completed: re-register FD and drive state machine */
+    kl_async_drive_readiness(s, conn, 0);
+}
+
+/* Register for `mask` a connection being driven: a suspended one was taken out of the loop
+ * (async_rearm); one still registered (a paused body read, with no interest) is modified, since an
+ * add does not re-enable a filter the pause disabled on kqueue. */
+static int async_drive_arm(KlHttpServer *s, KlHttpConn *conn, KlEventMask mask, int registered) {
+    if (registered && kl_event_mod(&s->ev.loop, conn->stream.fd, mask, &conn->stream) == 0)
+        return 0;
+    return async_rearm(s, conn, mask);
+}
+
+void kl_async_drive_readiness(KlHttpServer *s, KlHttpConn *conn, int registered) {
     KlHttpConnState new_state = conn->state;
 
-    /* Resumed into the body phase (kl_http_request_await_body): the body bytes kept across the
-     * suspend go to the body core first; they may finish the body, or end the request. */
+    /* Resumed into the body phase (kl_http_request_await_body), or a paused body read resumed: the
+     * body bytes kept across the suspend or the pause go to the body core first; they may finish
+     * the body, or end the request. */
     if (new_state == KL_HTTP_CONN_READING_BODY)
         new_state = kl_http_conn_resume_body(conn);
 
@@ -470,7 +484,7 @@ void kl_async_complete(KlHttpServer *s, KlAsyncOp *op) {
      * what DRAINING did before it was added). */
     switch (new_state) {
     case KL_HTTP_CONN_SENDING:
-        if (async_rearm(s, conn, KL_EVENT_WRITE) < 0)
+        if (async_drive_arm(s, conn, KL_EVENT_WRITE, registered) < 0)
             async_release(s, conn);
         break;
     case KL_HTTP_CONN_DRAINING:
@@ -478,18 +492,18 @@ void kl_async_complete(KlHttpServer *s, KlAsyncOp *op) {
          * input still unread (#278). Arm READ so each readable tick discards one bounded chunk,
          * exactly as the main readiness transition does; the idle sweep enforces the byte and time
          * bounds and releases. */
-        if (async_rearm(s, conn, KL_EVENT_READ) < 0)
+        if (async_drive_arm(s, conn, KL_EVENT_READ, registered) < 0)
             async_release(s, conn);
         break;
     case KL_HTTP_CONN_READING:
-        if (async_rearm(s, conn, KL_EVENT_READ) < 0)
+        if (async_drive_arm(s, conn, KL_EVENT_READ, registered) < 0)
             async_release(s, conn);
         break;
     case KL_HTTP_CONN_READING_BODY:
         /* The resume awaits (more of) the body: read on, as the main readiness transition does.
          * A paused body read (kl_http_request_pause_body) is registered with no interest, so the
          * resume's kl_event_mod finds it; so is a body that is already complete. */
-        if (async_rearm(s, conn, kl_http_conn_body_read_stopped(conn) ? 0 : KL_EVENT_READ) < 0)
+        if (async_drive_arm(s, conn, kl_http_conn_body_read_stopped(conn) ? 0 : KL_EVENT_READ, registered) < 0)
             async_release(s, conn);
         break;
     case KL_HTTP_CONN_SUSPENDED:

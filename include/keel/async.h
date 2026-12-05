@@ -85,6 +85,18 @@ struct KlAsyncOp {
  * Mark the work's context dead where the request ends without the op (its on_cancel,
  * the reader's on_error or destroy) and do not complete it then.
  *
+ * A suspension from a body reader's on_data takes hold at once (since 3.6.2): body input
+ * already read with that chunk (the later chunks of a chunked body, its terminal chunk) is
+ * not delivered (no on_data, no on_complete) while the suspension is pending; it is kept,
+ * in order, and fed to the reader first when on_resume awaits the body. An on_data that
+ * suspends and also returns -1 refuses the body in that same call: the reader gets its one
+ * on_error then, as a notification, and the suspension stands. The op's terminal callback
+ * is still on_resume or on_cancel, and its storage must stay valid until then; on_resume is
+ * the one place to answer (kl_http_request_await_body does nothing there, the body having
+ * ended in an error, and a resume that asks for it and builds no answer gets the refusal's
+ * status); an op never completed is ended by its deadline, a hang-up or the server's free
+ * (kl_http_server_free), with on_cancel.
+ *
  * Also refused (-1, nothing changed), each since 3.6.2 unless noted: an argument is NULL
  * (as before); @p conn is not one of @p s's connections; @p conn is not handling a
  * request: only the handler's frame, or, on a streaming route, a body reader's callback

@@ -1,5 +1,6 @@
 #include "utest.h"
 #include <keel/http1_chunked.h>
+#include "http1_chunked_internal.h"   /* kl_http1_chunked_decode_used: the caller's stop decision */
 #include <string.h>
 
 /* --- Mock body reader that accumulates data into a buffer --- */
@@ -372,6 +373,251 @@ UTEST(chunked, over_long_trailer_section_rejected) {
     memcpy(input + n, "\r\n", 2);
     n += 2;
     ASSERT_TRUE(decode_both_ways(input, n, -1));
+}
+
+/* --- A caller's stop decision (kl_http1_chunked_decode_used with a stop predicate). The decoder
+ * asks after each on_data while input remains; a stop leaves the rest of the input undecoded and the
+ * decoder where it was, so feeding that rest next gives the same body and the same outcome as a
+ * decode that never stopped. --- */
+
+typedef struct {
+    MockReader m;
+    int calls;          /* on_data calls so far */
+    unsigned mask;      /* stop after on_data call k when bit (k-1) is set; ~0u: after every one */
+    int asked;          /* times the predicate was consulted */
+} StopReader;
+
+static int stop_on_data(KlHttpBodyReader *self, const char *data, size_t len) {
+    StopReader *r = (StopReader *)self;
+    r->calls++;
+    return mock_on_data(self, data, len);
+}
+
+static int stop_pred(void *ctx) {
+    StopReader *r = ctx;
+    r->asked++;
+    return r->calls >= 1 && r->calls <= 32 && ((r->mask >> (r->calls - 1)) & 1u);
+}
+
+static StopReader make_stop_reader(unsigned mask) {
+    StopReader r;
+    memset(&r, 0, sizeof r);
+    r.m = make_mock();
+    r.m.base.on_data = stop_on_data;
+    r.mask = mask;
+    return r;
+}
+
+typedef struct {
+    int rc;             /* 1 done, 0 needs more, -1 error */
+    size_t end;         /* on a 1: offset in the input where the body ended */
+    size_t len;         /* bytes delivered */
+    char data[512];
+    int stops;
+} DecodeRun;
+
+/* Decode `in` fed in pieces of `piece` bytes (0: whole), stopping where `mask` says and then
+ * continuing on exactly the rest. Each stop must leave input undecoded and have decoded some. */
+static int run_with_stops(const char *in, size_t n, size_t piece, unsigned mask, DecodeRun *out) {
+    KlHttp1ChunkedDecoder dec;
+    kl_http1_chunked_init(&dec);
+    StopReader r = make_stop_reader(mask);
+    memset(out, 0, sizeof *out);
+    size_t pos = 0;
+    int rc = 0;
+    while (pos < n) {
+        size_t avail = n - pos;
+        if (piece && avail > piece) avail = piece;
+        size_t used = 0;
+        rc = kl_http1_chunked_decode_used(&dec, in + pos, avail, &r.m.base, &used, stop_pred, &r);
+        if (rc == KL_HTTP1_CHUNKED_STOPPED) {
+            if (used == 0 || used >= avail) return 0;            /* a stop always splits the input */
+            if (dec.state != KL_HTTP1_CHUNK_DATA_CR) return 0;   /* only after a chunk's bytes */
+            out->stops++;
+            pos += used;
+            rc = 0;
+            continue;
+        }
+        if (rc == 1) { out->end = pos + used; break; }
+        if (rc < 0) break;
+        if (used != avail) return 0;
+        pos += avail;
+    }
+    out->rc = rc;
+    out->len = r.m.len;
+    if (r.m.len > sizeof out->data) return 0;
+    memcpy(out->data, r.m.data, r.m.len);
+    return dec.total_body == r.m.len;
+}
+
+static int same_run(const DecodeRun *a, const DecodeRun *b) {
+    return a->rc == b->rc && a->len == b->len && memcmp(a->data, b->data, a->len) == 0 &&
+           (a->rc != 1 || a->end == b->end);
+}
+
+/* Every stop placement (one stop after each delivery, or after all of them) and every way of
+ * feeding the input in pieces: the body, the outcome and where the body ended are the same as an
+ * uninterrupted whole decode. Pieces of one byte put the stop point between a chunk's CR and LF,
+ * and every later state at a feed boundary. */
+static int stops_change_nothing(const char *in, size_t n) {
+    DecodeRun ref, got;
+    if (!run_with_stops(in, n, 0, 0, &ref) || ref.stops != 0) return 0;
+    unsigned masks[34];
+    int nm = 0;
+    masks[nm++] = ~0u;
+    for (int k = 0; k < 32; k++) masks[nm++] = 1u << k;
+    for (size_t piece = 0; piece <= n; piece++) {
+        for (int i = 0; i < nm; i++) {
+            if (!run_with_stops(in, n, piece, masks[i], &got)) return 0;
+            if (!same_run(&ref, &got)) return 0;
+        }
+    }
+    return 1;
+}
+
+UTEST(chunked_stop, several_chunks_in_one_buffer) {
+    const char *in = "5\r\nAAAAA\r\n5\r\nBBBBB\r\n5\r\nCCCCC\r\n0\r\n\r\n";
+    ASSERT_TRUE(stops_change_nothing(in, strlen(in)));
+    DecodeRun got;
+    ASSERT_TRUE(run_with_stops(in, strlen(in), 0, ~0u, &got));
+    ASSERT_EQ(got.stops, 3);                  /* after each chunk: the terminal chunk is never passed */
+    ASSERT_EQ(got.rc, 1);
+    ASSERT_EQ(got.len, (size_t)15);
+    ASSERT_TRUE(memcmp(got.data, "AAAAABBBBBCCCCC", 15) == 0);
+}
+
+UTEST(chunked_stop, extensions_trailers_and_what_follows) {
+    const char *in = "3;x=1\r\nabc\r\n4\r\ndefg\r\nA;e=\"v\"\r\n0123456789\r\n0;last\r\n"
+                     "T: v\r\nU: w\r\n\r\nGET / HTTP/1.1\r\n";
+    ASSERT_TRUE(stops_change_nothing(in, strlen(in)));
+    DecodeRun got;
+    ASSERT_TRUE(run_with_stops(in, strlen(in), 0, 1u, &got));
+    ASSERT_EQ(got.rc, 1);
+    ASSERT_EQ(got.end, strlen(in) - strlen("GET / HTTP/1.1\r\n"));   /* the pipelined request */
+}
+
+UTEST(chunked_stop, malformed_after_the_stop_point) {
+    /* The error lies past the stop: it is found when the rest is fed, as without the stop. */
+    const char *bad_crlf = "3\r\nabc\r\n3\r\ndefXX0\r\n\r\n";
+    ASSERT_TRUE(stops_change_nothing(bad_crlf, strlen(bad_crlf)));
+    const char *bad_size = "3\r\nabc\r\nzz\r\n";
+    ASSERT_TRUE(stops_change_nothing(bad_size, strlen(bad_size)));
+    DecodeRun got;
+    ASSERT_TRUE(run_with_stops(bad_size, strlen(bad_size), 0, ~0u, &got));
+    ASSERT_EQ(got.stops, 1);
+    ASSERT_EQ(got.rc, -1);
+    ASSERT_EQ(got.len, (size_t)3);
+}
+
+UTEST(chunked_stop, incomplete_body_needs_more_either_way) {
+    const char *in = "4\r\nabcd\r\n6\r\nefgh";      /* the second chunk is short */
+    ASSERT_TRUE(stops_change_nothing(in, strlen(in)));
+    DecodeRun got;
+    ASSERT_TRUE(run_with_stops(in, strlen(in), 0, ~0u, &got));
+    ASSERT_EQ(got.rc, 0);
+    ASSERT_EQ(got.len, (size_t)8);
+}
+
+/* The predicate is the caller's: asked only after an on_data with input left, never for a delivery
+ * that ends the input, never without a reader, and never after a refused on_data (the error wins). */
+UTEST(chunked_stop, asked_only_after_a_delivery_with_input_left) {
+    KlHttp1ChunkedDecoder dec;
+    StopReader r;
+    size_t used;
+
+    const char *ends = "5\r\nhello";             /* the delivery ends the input */
+    kl_http1_chunked_init(&dec);
+    r = make_stop_reader(~0u);
+    ASSERT_EQ(kl_http1_chunked_decode_used(&dec, ends, strlen(ends), &r.m.base, &used, stop_pred, &r), 0);
+    ASSERT_EQ(r.asked, 0);
+    ASSERT_EQ(used, strlen(ends));
+    ASSERT_EQ(dec.state, KL_HTTP1_CHUNK_DATA_CR);
+
+    const char *two = "1\r\na\r\n1\r\nb\r\n0\r\n\r\n";
+    kl_http1_chunked_init(&dec);                 /* no reader: nothing is delivered, nothing asked */
+    r = make_stop_reader(~0u);
+    ASSERT_EQ(kl_http1_chunked_decode_used(&dec, two, strlen(two), NULL, &used, stop_pred, &r), 1);
+    ASSERT_EQ(r.asked, 0);
+
+    kl_http1_chunked_init(&dec);                 /* a refused on_data is an error, not a stop */
+    r = make_stop_reader(~0u);
+    MockReader rej = make_mock();
+    rej.reject_after = 1;
+    const char *big = "2\r\nab\r\n0\r\n\r\n";
+    ASSERT_EQ(kl_http1_chunked_decode_used(&dec, big, strlen(big), &rej.base, &used, stop_pred, &r), -1);
+    ASSERT_EQ(r.asked, 0);
+    ASSERT_EQ(dec.state, KL_HTTP1_CHUNK_ERROR);
+
+    kl_http1_chunked_init(&dec);                 /* the public decoder never stops */
+    MockReader m = make_mock();
+    ASSERT_EQ(kl_http1_chunked_decode(&dec, two, strlen(two), &m.base), 1);
+    ASSERT_EQ(m.len, (size_t)2);
+}
+
+/* Feed all of `in`, continuing on exactly the rest after each stop (each must split the input and
+ * leave the decoder after a chunk's bytes). The outcome; *end is where the body ended on a 1. */
+static int feed_through_stops(KlHttp1ChunkedDecoder *dec, StopReader *r, const char *in, size_t n,
+                              size_t *end, int *bad) {
+    size_t pos = 0, used = 0;
+    for (;;) {
+        int rc = kl_http1_chunked_decode_used(dec, in + pos, n - pos, &r->m.base, &used, stop_pred, r);
+        if (rc != KL_HTTP1_CHUNKED_STOPPED) {
+            *end = pos + used;
+            return rc;
+        }
+        if (used == 0 || used >= n - pos || dec->state != KL_HTTP1_CHUNK_DATA_CR) *bad = 1;
+        pos += used;
+    }
+}
+
+/* Entered in each state with a predicate that always stops: the decoder runs that state's framing
+ * as usual and stops only after a delivery, at the end of that chunk's bytes, with the rest left
+ * for the next call; continuing on it until the input is used gives the uninterrupted result. */
+UTEST(chunked_stop, stop_from_every_state) {
+    static const struct {
+        const char *prefix;              /* leaves the decoder in `state` */
+        KlHttp1ChunkedState state;
+        const char *rest;
+    } cases[] = {
+        { "",                        KL_HTTP1_CHUNK_SIZE,       "3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n" },
+        { "3",                       KL_HTTP1_CHUNK_SIZE,       "\r\nabc\r\n2\r\nde\r\n0\r\n\r\n" },
+        { "3;ext",                   KL_HTTP1_CHUNK_EXT,        "=1\r\nabc\r\n2\r\nde\r\n0\r\n\r\n" },
+        { "3\r",                     KL_HTTP1_CHUNK_SIZE_CR,    "\nabc\r\n2\r\nde\r\n0\r\n\r\n" },
+        { "3\r\na",                  KL_HTTP1_CHUNK_DATA,       "bc\r\n2\r\nde\r\n0\r\n\r\n" },
+        { "3\r\nabc",                KL_HTTP1_CHUNK_DATA_CR,    "\r\n2\r\nde\r\n0\r\n\r\n" },
+        { "3\r\nabc\r",              KL_HTTP1_CHUNK_DATA_CR,    "\n2\r\nde\r\n0\r\n\r\n" },
+        { "1\r\nz\r\n3\r\nabc\r\n2", KL_HTTP1_CHUNK_SIZE,       "\r\nde\r\n0\r\n\r\n" },
+        { "3\r\nabc\r\n0\r\n",       KL_HTTP1_CHUNK_TRAILER,    "T: v\r\n\r\nNEXT" },
+        { "3\r\nabc\r\n0\r\nT: v\r", KL_HTTP1_CHUNK_TRAILER_CR, "\n\r\nNEXT" },
+        { "3\r\nabc\r\n0\r\n\r\n",   KL_HTTP1_CHUNK_DONE,       "NEXT" },
+        { "3X",                      KL_HTTP1_CHUNK_ERROR,      "\r\nabc\r\n0\r\n\r\n" },
+        { "3\r\nabc\r\n3\r\ndefX",   KL_HTTP1_CHUNK_ERROR,      "\r\n0\r\n\r\n" },
+    };
+    for (size_t k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+        char whole[128];
+        size_t pl = strlen(cases[k].prefix), rl = strlen(cases[k].rest);
+        memcpy(whole, cases[k].prefix, pl);
+        memcpy(whole + pl, cases[k].rest, rl);
+        DecodeRun ref;
+        ASSERT_TRUE(run_with_stops(whole, pl + rl, 0, 0, &ref));
+
+        KlHttp1ChunkedDecoder dec;
+        kl_http1_chunked_init(&dec);
+        StopReader r = make_stop_reader(~0u);
+        int bad = 0;
+        size_t end = 0;
+        int rc = feed_through_stops(&dec, &r, cases[k].prefix, pl, &end, &bad);
+        ASSERT_EQ(dec.state, cases[k].state);
+        if (rc == 0) {
+            rc = feed_through_stops(&dec, &r, cases[k].rest, rl, &end, &bad);
+            end += pl;
+        }
+        ASSERT_FALSE(bad);
+        ASSERT_EQ(rc, ref.rc);
+        if (rc == 1) ASSERT_EQ(end, ref.end);
+        ASSERT_EQ(r.m.len, ref.len);
+        ASSERT_TRUE(memcmp(r.m.data, ref.data, ref.len) == 0);
+    }
 }
 
 UTEST_MAIN();

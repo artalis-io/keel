@@ -698,9 +698,9 @@ UTEST(tls_integration, a_body_held_in_the_engine_is_read_on_after_an_async_resum
 
 /* A body read paused by on_data still takes the rest of the record the engine holds. The reader
  * pauses on its first chunk (fed from the bytes read with the headers) and a timer resumes it
- * later. The pause takes hold at the record boundary: the rest of the decrypted record is still
- * delivered, since the socket will not report it again. Left in the engine, the resume re-armed
- * READ on a socket with nothing to report and the request ended in 408. */
+ * later. The rest of the decrypted record is still taken off the engine (and kept for the resume,
+ * since the pause stops the reader's callbacks), as the socket will not report it again. Left in the
+ * engine, the resume re-armed READ on a socket with nothing to report and the request ended in 408. */
 static KlHttpServer tq_pause_srv;
 static const KlHttpRequest *tq_pause_req;
 static size_t tq_pause_got;

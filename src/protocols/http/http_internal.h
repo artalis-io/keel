@@ -171,6 +171,11 @@ void kl_http_server_drain_progress(KlHttpServer *s, uint64_t now);
 /* Readiness loop, once per tick just before the wait: watch a suspended stream's fd for writability
  * while its output waits (async.c). */
 void kl_async_sync_stream_interest(KlHttpServer *s);
+/* Readiness: drive a connection that no frame drives, out of the state it was left in (a resume, or
+ * an un-paused body read holding kept body bytes): the kept bytes go to the body core first, then
+ * the fd is registered for what the resulting state needs, or the connection is released.
+ * `registered`: the fd is still in the loop (a paused read), not taken out by a suspension. */
+void kl_async_drive_readiness(KlHttpServer *s, KlHttpConn *conn, int registered);
 
 /* Bound a loop wait by the remaining graceful-drain time, so the drain ends on time (http_server_core.c). */
 int  kl_http_server_drain_wait(const KlHttpServer *s, uint64_t now, int wait_ms);
