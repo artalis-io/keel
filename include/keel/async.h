@@ -70,7 +70,7 @@ struct KlAsyncOp {
  * handler completed) the call returns -1 and changes nothing. A frame of another
  * server's connection entered on top of one of @p conn's frames is not detected; that
  * takes a completion on another server's loop thread, which the threading rules
- * (kl_async_complete) do not allow, and a connection pointer kept past its request. The one
+ * (docs/contracts/async_lifecycle.md, Threading) do not allow, and a connection pointer kept past its request. The one
  * exception is kl_http_server_free: while it cancels the suspended ops, an on_cancel it
  * runs may suspend another connection of @p s without a frame of it, and the same free
  * cancels that suspension (its on_cancel runs once).
