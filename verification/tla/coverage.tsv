@@ -112,6 +112,10 @@ http1_reuse	MC_Buggy_Main_NoWriteFrame_WriteInFrame	subset	invariant WriteInFram
 http1_reuse	MC_Buggy_Main_PastParse_NothingFedPastEnd	subset	invariant NothingFedPastEnd	Spec	Model=R,Tls=FALSE	NothingFedPastEnd	-	ReadEvent
 http1_reuse	MC_Buggy_Main_PlainAwait_PlainNotParked	subset	invariant PlainNotParked	Spec	Model=R,Tls=FALSE	PlainNotParked	-	Resume
 http1_reuse	MC_Buggy_NeverReuse	subset	temporal EligibleWant	ReuseSpec	Model=R,Tls=FALSE	EligibleWant	-	ReadEvent
+http1_reuse	MC_Buggy_NoCarry_NoStartAfterRun_R	subset	invariant NoStartAfterRun	Spec	Model=R,Tls=TRUE	NoStartAfterRun	-	StopRun Resume Redrive
+http1_reuse	MC_Buggy_NoCarry_NoStartInFree_C	subset	invariant NoStartInFree	Spec	Model=C,Tls=TRUE	NoStartInFree	-	FreeBegin Resume Redrive
+http1_reuse	MC_Buggy_NoCarry_NoStartInFree_R	subset	invariant NoStartInFree	Spec	Model=R,Tls=TRUE	NoStartInFree	-	FreeBegin Resume Redrive
+http1_reuse	MC_Buggy_NoCarry_OneHeadPerFrame	subset	invariant OneHeadPerFrame	Spec	Model=R,Tls=TRUE	OneHeadPerFrame	-	ReadEvent Redrive
 http1_reuse	MC_Buggy_NoD_DriveOnce	subset	invariant DriveOnce	Spec	Model=C,Tls=TRUE	DriveOnce	-	Resume FrameEnd
 http1_reuse	MC_Buggy_NoD_FrameOwn	subset	invariant FrameOwn	Spec	Model=C,Tls=TRUE	FrameOwn	-	Resume FrameEnd
 http1_reuse	MC_Buggy_NoD_ReleaseOnce	subset	invariant ReleaseOnce	Spec	Model=C,Tls=TRUE	ReleaseOnce	-	Resume FrameEnd
@@ -135,6 +139,7 @@ http1_reuse	MC_Buggy_Parse_NextStaysNext	subset	invariant NextStaysNext	Spec	Mod
 http1_reuse	MC_Buggy_Parse_NotifyOnce	subset	invariant NotifyOnce	Spec	Model=R,Tls=FALSE	NotifyOnce	-	ReadEvent
 http1_reuse	MC_Buggy_Parse_OneDispatch	subset	invariant OneDispatch	Spec	Model=R,Tls=FALSE	OneDispatch	-	ReadEvent
 http1_reuse	MC_Buggy_PlainAwait_PlainNotParked	subset	invariant PlainNotParked	Spec	Model=R,Tls=FALSE	PlainNotParked	-	ReadEvent Resume
+http1_reuse	MC_Buggy_SelfOwedNoMark_C	subset	invariant OwedNotLost	Spec	Model=C,Tls=TRUE	OwedNotLost	-	(RecvDone|Carry|Redrive|ReadEvent)
 http1_reuse	MC_Buggy_TokenBySlot_TokenOwn	subset	invariant TokenOwn	Spec	Model=R,Tls=FALSE	TokenOwn	-	Resume
 http1_reuse	MC_Defect_AcquireInFrame	dropped	invariant AcquireInFrame	Spec	Model=R,Tls=FALSE	AcquireInFrame	-	(ExtSend|ExtSuspend)
 http1_reuse	MC_Defect_Answer_C	dropped	temporal SendEnds	FairSpec	Model=C,Tls=FALSE	SendEnds	-	ExtSend
@@ -152,9 +157,9 @@ http1_reuse	MC_Defect_NextStaysNext_C	dropped	invariant NextStaysNext	Spec	Model
 http1_reuse	MC_Defect_NextStaysNext_R	dropped	invariant NextStaysNext	Spec	Model=R,Tls=FALSE	NextStaysNext	-	ReadEvent
 http1_reuse	MC_Defect_NoEarlyHead	dropped	invariant NoEarlyHead	Spec	Model=C,Tls=FALSE	NoEarlyHead	-	RecvDone
 http1_reuse	MC_Defect_NoInputLost	dropped	invariant NoInputLost	Spec	Model=C,Tls=FALSE	NoInputLost	-	RecvDone SendDoneC
-http1_reuse	MC_Defect_NoStartAfterRun_R	subset	invariant NoStartAfterRun	Spec	Model=R,Tls=TRUE	NoStartAfterRun	-	StopRun Resume Redrive
-http1_reuse	MC_Defect_NoStartInFree_C	subset	invariant NoStartInFree	Spec	Model=C,Tls=TRUE	NoStartInFree	-	FreeBegin Resume Redrive
-http1_reuse	MC_Defect_NoStartInFree_R	subset	invariant NoStartInFree	Spec	Model=R,Tls=TRUE	NoStartInFree	-	FreeBegin Resume Redrive
+http1_reuse	MC_Defect_NoStartAfterRun_R	dropped	invariant NoStartAfterRun	Spec	Model=R,Tls=TRUE	NoStartAfterRun	-	StopRun Resume Redrive
+http1_reuse	MC_Defect_NoStartInFree_C	dropped	invariant NoStartInFree	Spec	Model=C,Tls=TRUE	NoStartInFree	-	FreeBegin Resume Redrive
+http1_reuse	MC_Defect_NoStartInFree_R	dropped	invariant NoStartInFree	Spec	Model=R,Tls=TRUE	NoStartInFree	-	FreeBegin Resume Redrive
 http1_reuse	MC_Defect_OneDispatch_C	dropped	invariant OneDispatch	Spec	Model=C,Tls=FALSE	OneDispatch	-	(ExtSend|ExtSuspend) RecvDone
 http1_reuse	MC_Defect_OneDispatch_R	dropped	invariant OneDispatch	Spec	Model=R,Tls=FALSE	OneDispatch	-	Resume ReadEvent
 http1_reuse	MC_Defect_OneTerminal	dropped	invariant OneTerminal	Spec	Model=C,Tls=FALSE	OneTerminal	-	Resume
@@ -202,8 +207,8 @@ http1_reuse	MC_Main_BodyStaysBody_CP	full	ok	Spec	Model=C,Tls=FALSE	BodyStaysBod
 http1_reuse	MC_Main_BodyStaysBody_CT	full	ok	Spec	Model=C,Tls=TRUE	BodyStaysBody	-	-
 http1_reuse	MC_Main_BodyStaysBody_R	subset	ok	Spec	Model=R,Tls=FALSE	BodyStaysBody	-	-
 http1_reuse	MC_Main_BodyStaysBody_RT	full	ok	Spec	Model=R,Tls=TRUE	BodyStaysBody	-	-
-http1_reuse	MC_Main_CP	subset	ok	Spec	Model=C,Tls=FALSE	AcquireInFrame BodyStaysBody BodyWhole CallbackOwn DriveOnce FrameOwn From_async_answer From_async_suspend From_early From_error From_ext_send From_ext_suspend From_fed_suspend From_leftover_suspend From_resumed_suspend KeepOnce NextStaysNext NoCompleteWhileStopped NoEarlyHead NoInputLost NothingFedPastEnd NotifyOnce OneDispatch OneTerminal OwedNotLost PendingOwns PlainNotParked RecvOwn ReleaseOnce ReuseFramed SendOwn SlotOwn TokenOwn TypeOK WriteInFrame	-	-
-http1_reuse	MC_Main_CT	subset	ok	Spec	Model=C,Tls=TRUE	AcquireInFrame BodyStaysBody BodyWhole CallbackOwn DriveOnce FrameOwn From_async_answer From_async_suspend From_early From_error From_ext_send From_ext_suspend From_fed_suspend From_leftover_suspend From_resumed_suspend KeepOnce NextStaysNext NoCompleteWhileStopped NoEarlyHead NoInputLost NothingFedPastEnd NotifyOnce OneDispatch OneTerminal OwedNotLost PendingOwns PlainNotParked RecvOwn ReleaseOnce ReuseFramed SendOwn SlotOwn TokenOwn TypeOK WriteInFrame	-	-
+http1_reuse	MC_Main_CP	subset	ok	Spec	Model=C,Tls=FALSE	AcquireInFrame BodyStaysBody BodyWhole CallbackOwn DriveOnce FrameOwn From_async_answer From_async_suspend From_early From_error From_ext_send From_ext_suspend From_fed_suspend From_leftover_suspend From_resumed_suspend KeepOnce NextStaysNext NoCompleteWhileStopped NoEarlyHead NoInputLost NothingFedPastEnd NotifyOnce OneDispatch OneHeadPerFrame OneTerminal OwedNotLost PendingOwns PlainNotParked RecvOwn ReleaseOnce ReuseFramed SendOwn SlotOwn TokenOwn TypeOK WriteInFrame	-	-
+http1_reuse	MC_Main_CT	subset	ok	Spec	Model=C,Tls=TRUE	AcquireInFrame BodyStaysBody BodyWhole CallbackOwn DriveOnce FrameOwn From_async_answer From_async_suspend From_early From_error From_ext_send From_ext_suspend From_fed_suspend From_leftover_suspend From_resumed_suspend KeepOnce NextStaysNext NoCompleteWhileStopped NoEarlyHead NoInputLost NothingFedPastEnd NotifyOnce OneDispatch OneHeadPerFrame OneTerminal OwedNotLost PendingOwns PlainNotParked RecvOwn ReleaseOnce ReuseFramed SendOwn SlotOwn TokenOwn TypeOK WriteInFrame	-	-
 http1_reuse	MC_Main_From_early	subset	ok	Spec	Model=R,Tls=FALSE	From_early	-	-
 http1_reuse	MC_Main_From_ext_send	subset	ok	Spec	Model=R,Tls=FALSE	From_ext_send	-	-
 http1_reuse	MC_Main_From_ext_suspend	subset	ok	Spec	Model=R,Tls=FALSE	From_ext_suspend	-	-
@@ -228,12 +233,15 @@ http1_reuse	MC_Main_NoNestedDrive	subset	ok	Spec	Model=C,Tls=TRUE	W_Nested	-	-
 http1_reuse	MC_Main_NoNestedReuse	subset	ok	Spec	Model=C,Tls=TRUE	W_NestedReuse	-	-
 http1_reuse	MC_Main_NoReuseWithOp	subset	ok	Spec	Model=C,Tls=FALSE	W_OutOp	-	-
 http1_reuse	MC_Main_NoReuseWithRecv	subset	ok	Spec	Model=C,Tls=TRUE	W_OutRecvSafe	-	-
+http1_reuse	MC_Main_NoStartAfterRun_R	subset	ok	Spec	Model=R,Tls=TRUE	NoStartAfterRun	-	-
+http1_reuse	MC_Main_NoStartInFree_C	subset	ok	Spec	Model=C,Tls=TRUE	NoStartInFree	-	-
+http1_reuse	MC_Main_NoStartInFree_R	subset	ok	Spec	Model=R,Tls=TRUE	NoStartInFree	-	-
 http1_reuse	MC_Main_OneDispatch_C	full	ok	Spec	Model=C,Tls=FALSE	OneDispatch	-	-
 http1_reuse	MC_Main_OneDispatch_R	subset	ok	Spec	Model=R,Tls=FALSE	OneDispatch	-	-
 http1_reuse	MC_Main_OneTerminal	subset	ok	Spec	Model=C,Tls=FALSE	OneTerminal	-	-
 http1_reuse	MC_Main_PendingOwns	full	ok	Spec	Model=C,Tls=FALSE	PendingOwns	-	-
-http1_reuse	MC_Main_RP	subset	ok	Spec	Model=R,Tls=FALSE	AcquireInFrame BodyStaysBody BodyWhole CallbackOwn DriveOnce FrameOwn From_async_answer From_async_suspend From_early From_error From_ext_send From_ext_suspend From_fed_suspend From_leftover_suspend From_resumed_suspend KeepOnce NextStaysNext NoCompleteWhileStopped NoEarlyHead NoInputLost NothingFedPastEnd NotifyOnce OneDispatch OneTerminal OwedNotLost PendingOwns PlainNotParked RecvOwn ReleaseOnce ReuseFramed SendOwn SlotOwn TokenOwn TypeOK WriteInFrame	-	-
-http1_reuse	MC_Main_RT	subset	ok	Spec	Model=R,Tls=TRUE	AcquireInFrame BodyStaysBody BodyWhole CallbackOwn DriveOnce FrameOwn From_async_answer From_async_suspend From_early From_error From_ext_send From_ext_suspend From_fed_suspend From_leftover_suspend From_resumed_suspend KeepOnce NextStaysNext NoCompleteWhileStopped NoEarlyHead NoInputLost NothingFedPastEnd NotifyOnce OneDispatch OneTerminal OwedNotLost PendingOwns PlainNotParked RecvOwn ReleaseOnce ReuseFramed SendOwn SlotOwn TokenOwn TypeOK WriteInFrame	-	-
+http1_reuse	MC_Main_RP	subset	ok	Spec	Model=R,Tls=FALSE	AcquireInFrame BodyStaysBody BodyWhole CallbackOwn DriveOnce FrameOwn From_async_answer From_async_suspend From_early From_error From_ext_send From_ext_suspend From_fed_suspend From_leftover_suspend From_resumed_suspend KeepOnce NextStaysNext NoCompleteWhileStopped NoEarlyHead NoInputLost NothingFedPastEnd NotifyOnce OneDispatch OneHeadPerFrame OneTerminal OwedNotLost PendingOwns PlainNotParked RecvOwn ReleaseOnce ReuseFramed SendOwn SlotOwn TokenOwn TypeOK WriteInFrame	-	-
+http1_reuse	MC_Main_RT	subset	ok	Spec	Model=R,Tls=TRUE	AcquireInFrame BodyStaysBody BodyWhole CallbackOwn DriveOnce FrameOwn From_async_answer From_async_suspend From_early From_error From_ext_send From_ext_suspend From_fed_suspend From_leftover_suspend From_resumed_suspend KeepOnce NextStaysNext NoCompleteWhileStopped NoEarlyHead NoInputLost NothingFedPastEnd NotifyOnce OneDispatch OneHeadPerFrame OneTerminal OwedNotLost PendingOwns PlainNotParked RecvOwn ReleaseOnce ReuseFramed SendOwn SlotOwn TokenOwn TypeOK WriteInFrame	-	-
 http1_reuse	MC_Main_RecvOwn_ext	full	ok	Spec	Model=C,Tls=FALSE	RecvOwn	-	-
 http1_reuse	MC_Main_RecvOwn_feed	full	ok	Spec	Model=C,Tls=FALSE	RecvOwn	-	-
 http1_reuse	MC_Main_ReuseFramed_C	full	ok	Spec	Model=C,Tls=FALSE	ReuseFramed	-	-
@@ -249,6 +257,8 @@ http1_reuse	MC_Witness_AgainStream	full	invariant W_AgainStream	Spec	Model=R,Tls
 http1_reuse	MC_Witness_AgainStreamed	full	invariant W_AgainStreamed	Spec	Model=C,Tls=FALSE	W_AgainStreamed	-	RecvDone
 http1_reuse	MC_Witness_AnswerLate	full	invariant W_AnswerLate	Spec	Model=R,Tls=FALSE	W_AnswerLate	-	ReadEvent
 http1_reuse	MC_Witness_AnswerPending	full	invariant W_AnswerPending	Spec	Model=R,Tls=FALSE	W_AnswerPending	-	ReadEvent
+http1_reuse	MC_Witness_CarriedNext	subset	invariant W_CarriedNext	Spec	Model=R,Tls=TRUE	W_CarriedNext	-	ReadEvent
+http1_reuse	MC_Witness_CarryHead	subset	invariant W_CarryHead	Spec	Model=R,Tls=TRUE	W_CarryHead	-	Carry
 http1_reuse	MC_Witness_Discard	full	invariant W_Discard	Spec	Model=C,Tls=FALSE	W_Discard	-	RecvDone
 http1_reuse	MC_Witness_DoneStream	full	invariant W_DoneStream	Spec	Model=C,Tls=FALSE	W_DoneStream	-	RecvDone
 http1_reuse	MC_Witness_DrainAnswered	full	invariant W_DrainAnswered	Spec	Model=R,Tls=FALSE	W_DrainAnswered	-	ReadEvent

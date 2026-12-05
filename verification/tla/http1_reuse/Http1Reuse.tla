@@ -33,8 +33,14 @@
 \*   ReadEvent = a readable event (kl_http_conn_on_readable; READ is armed only in READING and an
 \*     unpaused READING_BODY, http_server.c transition); RecvDone = comp_on_read; SendDoneC =
 \*     comp_on_write; SendProgress = kl_http_conn_on_writable (readiness); Redrive = the read of
-\*     input the TLS engine already holds (kl_http_conn_redrive_tls, comp_tls_drive_once,
+\*     input the TLS engine already holds within the drive that reached it (comp_tls_drive_once,
 \*     kl_http_conn_tls_body_pending), run before the frame returns, so nothing interleaves;
+\*     Carry = the carry pass's drive of a connection marked carry_due (kl_http_server_carry with
+\*     server_carry_drive / kl_http_comp_carry_drive): a frame of its own, from the server loop.
+\*     With CarryPass a kept-alive TLS connection that may hold its next request, a resume into the
+\*     body with input held (kept bytes, the engine) and an out-of-frame body resume with input held
+\*     are marked (carry) instead of driven in the frame that answered or resumed; FALSE, for the
+\*     negative controls, reads them on in that frame (the nested drive);
 \*   HeadIn = conn_dispatch_request_body; BodyIn = conn_ingest_body; Finish = conn_send_complete;
 \*   Reuse = conn_keepalive_reset; EndConn = kl_http_conn_begin_drain;
 \*   Resume = kl_async_complete with the token of one suspension; CancelOp = a deadline, a hang-up or
@@ -80,7 +86,7 @@ CONSTANTS
   HeadReq,       \* the first request has a bodyless response (HEAD): an open stream is complete
   ParserGap,     \* the parser may report the end early (an assumption test; the code's parser: FALSE)
   \* The design. Main (the tree in model-sync.txt): Guard = {"parsed"}, Flags = TRUE, SuspendFrame, WriteFrame, D,
-  \* PostOnce, Backstop and LateAwait TRUE, OffState = "stray", PastInput = "e2d", the rest FALSE.
+  \* PostOnce, Backstop, LateAwait and CarryPass TRUE, OffState = "stray", PastInput = "e2d", the rest FALSE.
   Guard,         \* candidate predicates Reuse requires besides req.keep_alive (see GuardOK)
   Flags,         \* the per-path conn_end_keepalive calls for unread or over-read input
   SuspendFrame,            \* kl_async_suspend is accepted only inside a frame of its connection, or in the free
@@ -95,13 +101,16 @@ CONSTANTS
   HandleGen,     \* a request / response handle carries its request's generation, and is refused after it
 LateAwait,     \* awaiting the body is refused outside a frame once the answer is being sent
   PlainAwait,    \* awaiting the body takes effect on a plain route too (main: FALSE, the call is refused there)
+  CarryPass,     \* held input after an answer, and a resume's deferred work, go to the carry pass (main: TRUE)
   \* Regressions (never in a design; each makes one property fail).
   EarlyReuse,    \* completion: the answer's end is taken before its send completed
   TokenBySlot,   \* a token is accepted for whatever suspension is pending
   Owe            \* the end of a body reached by the on_data that stopped delivery: "defer" (main: on_complete
-                 \* owed, delivered by the resume), "now" (on_complete at once), "drop" (owed, never delivered)
+                 \* owed, delivered by the resume), "now" (on_complete at once), "drop" (owed, never delivered),
+                 \* "selfnomark" (as defer, but an on_data that completes its own suspension leaves the owed
+                 \* on_complete without the carry mark)
 
-ASSUME Owe \in {"defer", "now", "drop"}
+ASSUME Owe \in {"defer", "now", "drop", "selfnomark"}
 
 Predicates == {"framing", "parsed", "flag", "count", "noover", "kept", "nodisc", "op", "frame", "recv",
                "recvp", "send", "eng", "live", "livefree", "never"}
@@ -136,7 +145,8 @@ Init ==
           rq |-> IF Model = "C" THEN <<1>> ELSE <<>>,
           op |-> 0, own |-> <<>>, work |-> {}, fr |-> "none", ph |-> "run",
           disp |-> <<0, 0, 0, 0>>, ans |-> <<0, 0, 0, 0>>, org |-> "none", g2 |-> 0,
-          want |-> FALSE, died |-> FALSE, hn |-> FALSE, pd |-> FALSE, nt |-> 0, nest |-> 0, drn |-> FALSE, lr |-> "none", e |-> {}]
+          want |-> FALSE, died |-> FALSE, hn |-> FALSE, pd |-> FALSE, nt |-> 0, nest |-> 0, drn |-> FALSE, lr |-> "none", e |-> {},
+          carry |-> FALSE, fh |-> 0, cf |-> FALSE, ch |-> 0]
 
 (* ---------------- the guard of the one transition into the next request ---------------- *)
 GuardOK(x) ==
@@ -173,7 +183,10 @@ Reuse(x) ==
                        !.kept = 0, !.raw = 0, !.rbc = FALSE, !.rbr = 0, !.ovr = FALSE, !.disc = FALSE,
                        !.paused = FALSE, !.ow = FALSE, !.resp = "none", !.org = "none",
                        !.lr = x.resp, !.pd = FALSE, !.hn = Tls /\ x.eng > 0]
-  IN IF Tls /\ y.eng > 0 THEN [y EXCEPT !.fr = "drive"]
+  IN \* The next request may be held in the TLS engine: marked for the carry pass (readiness: pending(),
+     \* completion: after every kept-alive TLS answer), never read on in this frame.
+     IF CarryPass /\ Tls /\ (y.eng > 0 \/ Model = "C") THEN [y EXCEPT !.carry = TRUE, !.fr = "none"]
+     ELSE IF Tls /\ y.eng > 0 THEN [y EXCEPT !.fr = "drive"]
      ELSE IF Model = "C" /\ (x.rq = <<>> \/ (~Tls /\ ~PostOnce))
        THEN [y EXCEPT !.rq = Append(@, y.gen), !.fr = "none"]
      ELSE [y EXCEPT !.fr = "none"]
@@ -237,6 +250,15 @@ Wait(x0) ==
   ELSE {[x EXCEPT !.paused = TRUE]} \cup
        {[x EXCEPT !.paused = FALSE, !.rq = IF Model = "C" /\ @ = <<>> THEN <<x.gen>> ELSE @]}
 
+(* A resume that awaits the body (kl_async_complete; kl_http_comp_resume): with CarryPass, body
+ * input it holds (the engine; on a completion loop over TLS, whatever the engine holds) is marked for
+ * the carry pass, never read in the resume's frame. Otherwise as Wait. *)
+ResumeWait(x0) ==
+  LET x == [x0 EXCEPT !.st = "BODY", !.fr = "none"] IN
+  IF CarryPass /\ ~NoRead(x) /\ Tls /\ (Model = "C" \/ x.eng > 0)
+    THEN {[x EXCEPT !.carry = TRUE, !.paused = p] : p \in BOOLEAN}
+  ELSE Wait(x0)
+
 (* The parser takes n units for the current request: what it needs, the rest is over-read. *)
 Take(x, n) ==
   LET used == Min(n, x.rem)
@@ -281,6 +303,11 @@ OwedStop(y, o) ==
   LET z == [y EXCEPT !.fr = "none"] IN
   {[z EXCEPT !.st = "BODY", !.paused = TRUE]}
   \cup (IF Stream(y) THEN Suspend(z, o) \cup Answer(EndKeep([z EXCEPT !.org = o])) ELSE {})   \* not reused
+  \* on_data suspends and completes the suspension in its own frame, and the resume awaits the body:
+  \* the on_complete is owed (the resume's iteration) and the drive's exit marks it for the carry pass
+  \* (completion: comp_start_body_read, the TLS body loop's stop; readiness: the transition)
+  \cup (IF Stream(y) /\ CarryPass /\ Owe \in {"defer", "selfnomark"}
+          THEN {[z EXCEPT !.st = "BODY", !.paused = FALSE, !.carry = (Owe # "selfnomark")]} ELSE {})
 Owed(x, n, acc, o) ==
   IF Chunked(x) \/ x.rem = 0 \/ n < x.rem THEN {}
   ELSE LET y == [Take(x, n) EXCEPT !.rbr = @ + acc, !.nt = x.nt] IN
@@ -322,7 +349,8 @@ HeadIn(x0, left) ==
       x2 == TagIf(x1, x0.ph = "cancel", "start_in_free")
       m  == u.m
       x  == [x2 EXCEPT !.cm = m, !.rem = msg.b[m], !.cur = @ + 1, !.rbr = left, !.fr = "none",
-                       !.disp[x0.gen] = @ + 1, !.resp = "none", !.pd = FALSE, !.nt = 0]
+                       !.disp[x0.gen] = @ + 1, !.resp = "none", !.pd = FALSE, !.nt = 0,
+                       !.fh = @ + 1, !.ch = IF x0.cf THEN x0.gen ELSE @]
   IN IF u.i # 0 THEN {Tag(x0, "body_as_head")}
      ELSE UNION { LET y == [x EXCEPT !.keep = k /\ ~x.drn, !.want = k /\ ~x.drn] IN
        CASE msg.b[m] = 0 ->
@@ -371,27 +399,34 @@ OffPhase(x, n) ==
 Frozen == c.e \cap {"body_as_head", "next_in_body", "head_before_terminal"} # {}
 Running == c.ph = "run" /\ c.nest = 0 /\ c.fr = "none" /\ ~Frozen
 Callable == c.ph # "done" /\ c.nest = 0 /\ c.fr = "none" /\ ~Frozen
-Step(S) == c' \in S /\ UNCHANGED msg
+\* fh and cf describe the frame in progress; once no frame drives the connection (fr = "none", no
+\* nested frame) they are reset, so they add no states between frames. A count above one is kept for
+\* OneHeadPerFrame to see.
+Norm(y) == IF y.fr = "none" /\ y.nest = 0 /\ y.fh <= 1 THEN [y EXCEPT !.fh = 0, !.cf = FALSE] ELSE y
+Step(S) == c' \in {Norm(y) : y \in S} /\ UNCHANGED msg
+
+NewFrame(x) == [x EXCEPT !.fh = 0, !.cf = FALSE]   \* a drive opens a frame of its own
 
 ReadEvent ==
   /\ Running /\ Model = "R"
-  /\ \/ /\ c.st = "READING"
+  /\ LET f == NewFrame(c) IN
+     \/ /\ c.st = "READING"
         /\ \E j \in 1..Avail(c) :
-             IF Tls THEN \E n \in 1..(c.eng + j) : Step(HeadIn([c EXCEPT !.eng = @ + j - n], n - 1))
-             ELSE Step(HeadIn(c, j - 1))
+             IF Tls THEN \E n \in 1..(c.eng + j) : Step(HeadIn([f EXCEPT !.eng = @ + j - n], n - 1))
+             ELSE Step(HeadIn(f, j - 1))
      \/ /\ c.st = "BODY" /\ ~c.paused /\ ~NoRead(c) /\ c.kept > 0   \* kept bytes before any read
-        /\ LET k == c.kept IN Step(BodyIn([c EXCEPT !.kept = 0, !.rbr = @ - k], k))
+        /\ LET k == c.kept IN Step(BodyIn([f EXCEPT !.kept = 0, !.rbr = @ - k], k))
      \/ /\ c.st = "BODY" /\ ~c.paused /\ ~NoRead(c) /\ c.kept = 0
         /\ \E j \in 1..Avail(c) :
-             IF Tls THEN \E n \in 1..(c.eng + j) : Step(BodyIn([c EXCEPT !.eng = @ + j - n], n))
-             ELSE Step(BodyIn(c, j))
+             IF Tls THEN \E n \in 1..(c.eng + j) : Step(BodyIn([f EXCEPT !.eng = @ + j - n], n))
+             ELSE Step(BodyIn(f, j))
 
 (* comp_on_read: the oldest posted receive completes with j units. *)
 RecvDone ==
   /\ Running /\ Model = "C" /\ c.rq # <<>>
   /\ \E j \in 1..Avail(c) :
        LET g == Head(c.rq)
-           x == TagIf([c EXCEPT !.rq = Tail(@)], Len(c.rq) > 1 /\ g # c.gen, "recv_foreign")
+           x == TagIf([NewFrame(c) EXCEPT !.rq = Tail(@)], Len(c.rq) > 1 /\ g # c.gen, "recv_foreign")
            h == [x EXCEPT !.eng = @ + j]
        IN CASE c.st = "CLOSED" -> Step({x})
             [] c.st = "DRAIN" \/ (c.st = "SENDING" /\ c.disc) ->
@@ -424,12 +459,12 @@ Redrive ==
               LET x == [c EXCEPT !.eng = @ - n] IN
               IF c.st = "READING" THEN Step(HeadIn(x, n - 1)) ELSE Step(BodyIn(x, n))
 
-SendProgress == Running /\ Model = "R" /\ c.st = "SENDING" /\ Step({Finish(c)})
+SendProgress == Running /\ Model = "R" /\ c.st = "SENDING" /\ Step({Finish(NewFrame(c))})
 
 (* comp_on_write: the posted send is out. Its response ends only if it carried the response's end. *)
 SendDoneC ==
   /\ Running /\ Model = "C" /\ c.sg # 0
-  /\ LET x == TagIf(c, c.sg # c.gen, "send_foreign") IN
+  /\ LET x == TagIf(NewFrame(c), c.sg # c.gen, "send_foreign") IN
      IF c.sf /\ c.st \notin {"DRAIN", "CLOSED"} THEN Step({Finish(x)})
      ELSE Step({[x EXCEPT !.sg = 0, !.sf = FALSE]})
 
@@ -437,19 +472,36 @@ SendDoneC ==
 Resume(t) ==
   /\ Callable /\ t \in c.work
   /\ \E again \in BOOLEAN :    \* another holder of the same token may present it again later
-     LET x0 == IF again /\ c.op = t THEN c ELSE [c EXCEPT !.work = @ \ {t}] IN
+     LET x0 == IF again /\ c.op = t THEN NewFrame(c) ELSE [NewFrame(c) EXCEPT !.work = @ \ {t}] IN
      IF c.op # t /\ ~(TokenBySlot /\ c.op # 0) THEN Step({x0})
      ELSE LET x == [TagIf(x0, c.own[t] # c.gen, "token_foreign") EXCEPT !.op = 0] IN
           Step(Answer(x) \cup Suspend(x, "resumed_suspend")
                \cup (IF NestedDrive /\ ~D /\ Tls /\ Model = "C" /\ Stream(x) /\ x.rem > 0 /\ x.kept = 0
                           /\ x.eng > 0 /\ x.rq = <<>>
-                       THEN {[x EXCEPT !.st = "BODY", !.fr = "drive", !.paused = FALSE, !.nest = x.gen]}
+                       THEN IF CarryPass THEN {[x EXCEPT !.st = "BODY", !.paused = FALSE, !.carry = TRUE]}
+                            ELSE {[x EXCEPT !.st = "BODY", !.fr = "drive", !.paused = FALSE, !.nest = x.gen]}
                      ELSE {})
                \cup (IF x.kept > 0
-                       THEN LET k == x.kept IN BodyIn([x EXCEPT !.kept = 0, !.rbr = @ - k, !.st = "BODY"], k)
-                     ELSE IF x.ow THEN Deliver(x)
-                     ELSE IF (Stream(x) /\ x.rem > 0) \/ (PastEnd /\ (Stream(x) \/ PlainAwait)) THEN Wait(x)
+                       THEN IF CarryPass THEN {[x EXCEPT !.st = "BODY", !.fr = "none", !.carry = TRUE]}
+                            ELSE LET k == x.kept IN BodyIn([x EXCEPT !.kept = 0, !.rbr = @ - k, !.st = "BODY"], k)
+                     ELSE IF x.ow THEN IF CarryPass THEN {[x EXCEPT !.st = "BODY", !.fr = "none", !.carry = TRUE]}
+                                       ELSE Deliver(x)
+                     ELSE IF (Stream(x) /\ x.rem > 0) \/ (PastEnd /\ (Stream(x) \/ PlainAwait)) THEN ResumeWait(x)
                      ELSE {}))
+
+(* The carry pass drives a marked connection once it can be driven (READING, or a body being read:
+ * not paused, not over): body bytes kept across a suspension first, then the engine, as a read of
+ * its own (fr = "drive", which Redrive performs; it posts the receive once the engine is empty). *)
+Carry ==
+  /\ CarryPass /\ Running /\ c.carry
+  /\ c.st = "READING" \/ (c.st = "BODY" /\ ~c.paused /\ (~NoRead(c) \/ c.kept > 0 \/ c.ow))
+  /\ LET x == [NewFrame(c) EXCEPT !.carry = FALSE, !.cf = TRUE] IN
+     IF c.st = "BODY" /\ c.kept > 0   \* kl_http_conn_resume_body: the kept bytes, then an owed on_complete
+       THEN LET k == c.kept IN
+            Step(UNION {IF w.ow /\ ~w.paused /\ w.st = "BODY" /\ w.kept = 0 THEN Deliver(w) ELSE {w}
+                        : w \in BodyIn([x EXCEPT !.kept = 0, !.rbr = @ - k], k)})
+     ELSE IF c.st = "BODY" /\ c.ow THEN Step(Deliver(x))
+     ELSE Step({[x EXCEPT !.fr = "drive"]})
 
 (* The frame of kl_async_complete goes on after a drive nested in its on_resume, on the state it finds. *)
 FrameEnd ==
@@ -486,12 +538,16 @@ ExtSuspend(g) ==
   /\ Step({Acq(g, y) : y \in Suspend(c, "ext_suspend")})
 ExtResume(g) ==
   /\ Callable /\ May(g) /\ c.st = "BODY" /\ c.paused
-  /\ LET x == [c EXCEPT !.paused = FALSE] IN
-     IF x.kept > 0   \* the kept bytes go to the reader first (kl_async_drive_readiness, comp_feed_kept)
+  /\ LET x == [NewFrame(c) EXCEPT !.paused = FALSE] IN
+     IF ~CarryPass /\ x.kept > 0   \* the kept bytes go to the reader first, in the call
        THEN LET k == x.kept IN Step({Ext(g, w) : w \in BodyIn([x EXCEPT !.kept = 0, !.rbr = @ - k], k)})
-     ELSE IF x.ow THEN Step({Ext(g, w) : w \in Deliver(x)})   \* then an owed on_complete
+     ELSE IF ~CarryPass /\ x.ow THEN Step({Ext(g, w) : w \in Deliver(x)})   \* then an owed on_complete
      ELSE
-     Step({Ext(g, IF NoRead(c) THEN x ELSE IF Tls /\ c.eng > 0 /\ Model = "C" /\ c.rq = <<>> THEN [x EXCEPT !.fr = "drive"]
+     Step({Ext(g, IF CarryPass /\ (c.kept > 0 \/ c.ow) THEN [x EXCEPT !.carry = TRUE]   \* the carry pass feeds them
+                  ELSE IF NoRead(c) THEN x
+                  ELSE IF CarryPass /\ Tls /\ (Model = "C" \/ c.eng > 0)
+                    THEN [x EXCEPT !.carry = TRUE]       \* held body input: the carry pass reads it
+                  ELSE IF Tls /\ c.eng > 0 /\ Model = "C" /\ c.rq = <<>> THEN [x EXCEPT !.fr = "drive"]
                   ELSE IF Model = "C" /\ c.rq = <<>> THEN [x EXCEPT !.rq = <<c.gen>>] ELSE x)})
 ExtStream(g) ==
   /\ Callable /\ May(g) /\ c.st \in {"SUSP", "BODY"} /\ c.resp # "ended"
@@ -517,6 +573,7 @@ Release ==
   /\ Step({[c EXCEPT !.st = "READING", !.cid = 2, !.gen = @ + 1, !.g2 = c.gen + 1, !.closing = FALSE, !.cm = 3, !.rem = 0,
                      !.cur = Len1, !.kept = 0, !.raw = 0, !.eng = 0, !.keep = FALSE, !.rbc = FALSE, !.rbr = 0,
                      !.ovr = FALSE, !.disc = FALSE, !.paused = FALSE, !.ow = FALSE, !.resp = "none", !.org = "none",
+                     !.carry = FALSE,
                      !.rq = IF Model = "C" THEN <<c.gen + 1>> ELSE <<>>]})
 DrainBegin == Drain /\ Running /\ ~c.drn /\ Step({[c EXCEPT !.drn = TRUE]})
 StopRun   == Teardown /\ Running /\ Step({[c EXCEPT !.ph = "stopped"]})
@@ -526,7 +583,7 @@ FreeEnd   == c.ph = "cancel" /\ Callable
 
 Gens == 1..4
 Next ==
-  \/ ReadEvent \/ RecvDone \/ Redrive \/ SendProgress \/ SendDoneC
+  \/ ReadEvent \/ RecvDone \/ Redrive \/ Carry \/ SendProgress \/ SendDoneC
   \/ \E t \in 1..MaxSus : Resume(t)
   \/ CancelOp \/ FrameEnd \/ DrainBegin
   \/ \E g \in Gens : ExtSend(g) \/ ExtAwait(g) \/ ExtSuspend(g) \/ ExtResume(g) \/ ExtStream(g)
@@ -537,11 +594,13 @@ Spec == Init /\ [][Next]_vars
  * suspension has no bound of KEEL's own (its op's deadline is optional): no liveness for it. *)
 LeaveBody == BodyTimeout
 Fair == WF_vars(LeaveBody) /\ WF_vars(Die /\ c.st \in {"SENDING", "DRAIN"}) /\ WF_vars(Redrive) /\ WF_vars(FrameEnd)
+        /\ WF_vars(Carry)
 FairSpec == Spec /\ Fair
 (* Reuse progress: the loop delivers what is ready (a level-triggered readable or writable event, a
  * posted operation's completion) and returns from its frames. The peer and the sweeps get none, and
  * their ends of the connection (died) excuse it. *)
 FairReuse == /\ WF_vars(Redrive) /\ WF_vars(FrameEnd) /\ WF_vars(SendProgress) /\ WF_vars(SendDoneC)
+             /\ WF_vars(Carry)    \* the carry pass drives a marked, drivable connection (DispatchCarry)
              /\ WF_vars(ReadEvent /\ c.st = "READING") /\ WF_vars(RecvDone /\ c.st = "READING")
 ReuseSpec == Spec /\ FairReuse
 
@@ -559,8 +618,9 @@ PlainNotParked     == ~(c.st = "BODY" /\ c.cm # 0 /\ msg.r[c.cm] = "plain" /\ PD
                                        \* its owed on_complete, while its read is paused)
 NotifyOnce         == c.nt <= 1                          \* the reader's on_complete fires once
 NoCompleteWhileStopped == "complete_while_stopped" \notin c.e   \* no on_complete after the on_data that stopped
-OwedNotLost        == ~(c.st = "BODY" /\ c.ow /\ ~c.paused /\ c.fr = "none" /\ c.nest = 0)
+OwedNotLost        == ~(c.st = "BODY" /\ c.ow /\ ~c.paused /\ c.fr = "none" /\ c.nest = 0 /\ ~(CarryPass /\ c.carry))
                                        \* an owed on_complete is delivered when the body is awaited unpaused
+                                       \* (with CarryPass: or marked, and the carry pass delivers it)
 NoInputLost        == "input_lost" \notin c.e              \* reuse never skips units of the next request
 (* Reuse only from a valid terminal state. *)
 ReuseFramed        == "unfinished" \notin c.e
@@ -582,6 +642,7 @@ WriteInFrame       == "written_outside" \notin c.e       \* a request writer
 (* Exactly once. *)
 OneDispatch        == \A g \in Gens : c.disp[g] <= 1
 OneTerminal        == \A g \in Gens : c.ans[g] <= 1
+OneHeadPerFrame    == c.fh <= 1                          \* a drive dispatches at most one request head
 (* Teardown. *)
 NoStartInFree      == "start_in_free" \notin c.e
 NoStartAfterRun    == "start_after_run" \notin c.e
@@ -619,6 +680,8 @@ W_ReuseAfterSusp == ~(c.gen = 2 /\ Len(c.own) = 2 /\ c.own[2] = 1)
 W_ReuseStreamed == ~(c.gen = 2 /\ c.disp[2] = 0 /\ c.e = {} /\ msg.r[1] = "stream" /\ msg.b[1] = 2)
 W_SecondDone    == c.ans[2] = 0
 W_HeldNext      == ~(c.gen = 2 /\ c.fr = "drive" /\ c.eng > 0)
+W_CarriedNext   == ~(c.gen = 2 /\ c.carry /\ c.eng > 0)    \* the next request held, marked
+W_CarryHead     == ~(c.gen = 2 /\ c.disp[2] > 0 /\ c.ch = 2) \* and dispatched by the carry pass
 W_Kept          == ~(c.kept = 2)
 W_KeptResumed   == ~(c.st = "SENDING" /\ c.org = "async_suspend" /\ c.kept = 0 /\ c.rem = 0)
 W_Overrun       == ~(c.ovr /\ c.st = "DRAIN")

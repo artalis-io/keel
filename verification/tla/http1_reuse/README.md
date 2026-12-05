@@ -71,9 +71,10 @@ never counted as a survival into another request, nor the reverse.
 
 `MC_Main_RP`, `_RT`, `_CP`, `_CT` hold on main for every caller the API accepts (callers outside a
 frame, past the body's end, a pause and resume inside `on_data`, a resume that awaits in its own
-frame), handles excepted: every safety property but `NoStartInFree`, `NoStartAfterRun` (open,
-`MC_Defect_*`) and the handle properties `CallbackOwn` for a kept handle and `SlotOwn` (documented
-limits, `MC_Limit_*`). `MC_Main_Live_*` keep the progress properties, `MC_Main_No*` state that the
+frame), handles excepted: every safety property but the handle properties `CallbackOwn` for a kept
+handle and `SlotOwn` (documented limits, `MC_Limit_*`). Since the dispatch carry
+(`docs/architecture/dispatch_carry.md`) that includes `NoStartInFree` and `NoStartAfterRun`
+(`MC_Main_NoStart*`) and `OneHeadPerFrame`. `MC_Main_Live_*` keep the progress properties, `MC_Main_No*` state that the
 nested drive and a reuse with something outstanding are no longer reachable, and `MC_Witness_*` keep
 the states reachable, `MC_Witness_Again*` one per legitimate way to reach a next request.
 
@@ -87,8 +88,11 @@ overrun; keep-alive ends either way), `D = TRUE` (`kl_http_comp_post_read` posts
 frame), `PostOnce = TRUE` (the reuse and the resume post no second receive), `Backstop = TRUE` (the
 sweep releases a timed-out completion connection with nothing posted), `WriteFrame = TRUE` and
 `LateAwait = TRUE` (both request writers need a frame, `request_handling_conn`), `PlainAwait = FALSE`
-(`kl_http_request_await_body` is refused on a plain route), and `SuspendFrame = TRUE` (`kl_async_suspend` needs
-a frame that drives the connection, or the free).
+(`kl_http_request_await_body` is refused on a plain route), `SuspendFrame = TRUE` (`kl_async_suspend` needs
+a frame that drives the connection, or the free), and `CarryPass = TRUE` (the dispatch carry: a
+kept-alive TLS connection that may hold its next request, a resume into the body with input held and
+an out-of-frame body resume with input held are marked and driven by the server loop's carry pass,
+action `Carry`, never in the frame that answered or resumed; `kl_http_server_carry`).
 
 ### Main after the frame rules
 
@@ -111,9 +115,30 @@ constants; the ablations that are checked one at a time are listed after the tab
 | `NoEarlyHead`, `NoInputLost`, `PendingOwns`, `OneDispatch_C`, `OneTerminal`, `TokenOwn` | as named | off-phase input never parsed (`OffState = "stray"`), the writers' frame rule |
 | `RecvOwn_ext`, `RecvOwn_feed` | `RecvOwn` | no receive posted inside a frame (`D`), one posted receive (`PostOnce`) |
 
-Still open on main: `MC_Defect_NoStartInFree_R`, `_C` and `MC_Defect_NoStartAfterRun_R` (another
-op's terminal, or a late worker, completes a suspension inside `kl_http_server_free` or after the run
-returned, and its resume starts a request: no running term in the guard). The limits are unchanged:
+### The dispatch carry on main
+
+`NoStartInFree` and `NoStartAfterRun` (another op's terminal, or a late worker, completes a suspension
+inside `kl_http_server_free` or after the run returned, and its resume starts a request) hold on
+main: a resume starts nothing in its frame, and the carry pass runs only inside the loop. The ok
+configs `MC_Main_NoStartInFree_R`, `_C` and `MC_Main_NoStartAfterRun_R` check them, and with
+`CarryPass = FALSE` the mutations `MC_Buggy_NoCarry_NoStartInFree_R`, `_C` and
+`MC_Buggy_NoCarry_NoStartAfterRun_R` fail them. An owed on_complete (`ow`) is delivered by the carry
+pass once marked (`OwedNotLost` accepts a marked one).
+`OneHeadPerFrame` (a drive dispatches at most one request head; `fh`, reset by every action that opens
+a frame) holds in `MC_Main_RP`, `_RT`, `_CP`, `_CT` and fails with `CarryPass = FALSE`
+(`MC_Buggy_NoCarry_OneHeadPerFrame`, readiness: the frame that answered reads the next held request
+on). The completion side of that mutation is not a separate config: this model's completion answer
+completes in its own frame (`SendDoneC`), so the chain through an answer that completes inline is not
+in it; the native suite checks it on every loop (a kept-alive answer resumed by the carry pass leaves
+its next held request to a later iteration). The controls whose violation needs a
+resume, a body resume or a redrive that drives the connection in its frame (`MC_Buggy_NoD_*`,
+`MC_Buggy_Main_NoD_DriveOnce`, `MC_Buggy_FreeOnly_AfterRun`, `MC_Buggy_NoLive_InFree`) and the
+witnesses of the nested drive and of the held next request driven in-frame (`MC_Witness_NoD_*`,
+`MC_Witness_HeldNext`) run with `CarryPass = FALSE`: with the carry pass those paths do not exist.
+`MC_Witness_CarriedNext` and `MC_Witness_CarryHead` show the carry path instead: the next request
+held after a reuse is marked, and the carry pass dispatches it.
+
+The limits are unchanged:
 `MC_Limit_CallbackOwn_req`, `MC_Limit_SlotOwn` (a kept handle, `http_request.h`),
 `MC_Limit_EligibleWant` (a conservative end after an early suspension) and `MC_Limit_ParserGap`
 (an assumption test of the design).
@@ -152,7 +177,7 @@ Where the code at `8d5075f3` permitted each former defect (line numbers of that 
 | `RecvOwn_*` | outside a frame, or a pause and resume inside `on_data` while the dispatch feeds | `completion_http_server.c:207` posts whether or not one is posted; `:1634-1653`, with `comp_in_body_drive` not set by the dispatch |
 | `NoEarlyHead`, `NoInputLost` | a pause and resume inside `on_data` while the dispatch feeds | as above, then `:1369-1383` |
 | `NextStaysNext_*`, `OneDispatch_R` | awaits the body past its end | `http_connection.c:2122-2148` gives the parser what follows; `2098-2104` completes again |
-| `NoStartInFree_*`, `NoStartAfterRun_R` | a terminal callback, or a late worker, completes another op | `async.c:559-560`, `completion_http_server.c:729-731` then `:206`, `http_connection.c:2156-2168` |
+| `NoStartInFree_*`, `NoStartAfterRun_R` | a terminal callback, or a late worker, completes another op | `async.c:559-560`, `completion_http_server.c:729-731` then `:206`, `http_connection.c:2156-2168`; closed by the dispatch carry (a resume drives nothing) |
 | `CallbackOwn_req`, `SlotOwn` (Limit) | keeps a handle | `http_server_core.c:1174-1194`, `http_response.c:841`, `1130` |
 
 | `NestedDrive` (`DriveOnce`, `FrameOwn`, `ReleaseOnce`) | a resume awaits and un-pauses the body in its own frame, completion over TLS | `completion_http_server.c:1628-1651` drives from inside `async.c:492-494`, which then drives again (`:537`) |
