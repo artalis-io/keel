@@ -7,6 +7,59 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ### Breaking
 
+- **Allocation alignment is part of the allocator contract, fixed once per build (4.0).** Every
+  block a `KlAllocator` returns to Keel (`malloc`, and `realloc` whether it moves, grows or shrinks
+  the block) must be aligned to `KL_ALLOC_ALIGNMENT`, a new public constant in
+  `<keel/allocator.h>`. This applies to custom allocators as much as to the default one; an
+  allocator that keeps a header in front of each block must make the header a multiple of
+  `KL_ALLOC_ALIGNMENT`. `KL_ALLOC_ALIGNMENT` is an alignment the configured allocator environment
+  guarantees: the build's value never exceeds the documented guarantee of the environment's
+  allocator, and may be lower (8 on macOS arm64 and with MSVC, for example). It is a guaranteed
+  minimum, not the largest alignment the CPU or compiler supports. Keel checks at compile time, at
+  no run-time cost, that every type it allocates needs no more (`KL_STATIC_ASSERT_ALLOC_ALIGN`, also
+  public); it does not check allocators at run time.
+  - The value is set by the build configuration (`mk/alloc_alignment.mk`) per allocator
+    environment, a C library on a target: the value configured for it, or else the compiler's
+    `alignof(max_align_t)`, and never more than that allocator is documented to guarantee
+    (`make alloc-alignment` prints the value, its source and the guarantee). 8: glibc on i386
+    Linux, the Microsoft C runtime on 32-bit x86 (MinGW-w64), MSVC, FreeBSD and NetBSD (jemalloc),
+    Android (scudo or jemalloc), UEFI pool memory. 16: glibc on x86-64 and AArch64 Linux, musl
+    (Alpine), the Microsoft C runtime under 64-bit MinGW-w64, Cosmopolitan. macOS: 8 on arm64, 16
+    on x86_64 (its `max_align_t`); OpenBSD: its compiler's `max_align_t`, at most 16.
+  - `KEEL_ALLOC_GUARANTEE` cannot change a documented guarantee: on an environment in the table a
+    different value is a build error. The classification itself is not a knob: setting
+    `KEEL_ALLOC_PLATFORM`, a table row, any other internal `KEEL_ALLOC_*` variable or one of the
+    build's internal `keel_*` make helpers from outside the build's files (the command line,
+    `MAKEFLAGS`, the environment, `make -e`, `--eval`, or `override` in a makefile read before
+    Keel's) is a build error. Makefile code that includes Keel's Makefile and then redefines its
+    internals is equivalent to editing the build files and is not guarded. A C library the build
+    cannot name (a musl toolchain whose target triple does not say musl, for example) goes through
+    the unknown-environment path below, with an explicit `KEEL_ALLOC_ALIGNMENT` and
+    `KEEL_ALLOC_GUARANTEE`.
+  - **Compatibility:** an environment not in the table must now state its allocator's alignment,
+    or the build stops: `make KEEL_ALLOC_GUARANTEE=<what the C library documents>
+    KEEL_ALLOC_ALIGNMENT=<n, no greater>`. Of the platforms the README lists, that is "Any POSIX"
+    beyond the C libraries above (illumos, DragonFly BSD, uClibc and uClibc-ng, a musl toolchain
+    whose target triple does not say musl) and "Bare-metal + lwIP" (newlib, picolibc and other
+    embedded C libraries). Freestanding targets state their value in the table (UEFI: 8); a
+    target without one fails the build.
+  - Consumers never compute it. An installed Keel carries it in the generated
+    `<keel/alloc_config.h>` and in `pkg-config --cflags keel` (`-DKL_ALLOC_ALIGNMENT=<n>`). A build
+    from source generates the same configured header in `build/alloc_config/<n>/` and puts it ahead
+    of `include/` on every compile; code compiled against the source tree must do the same (`make
+    alloc-alignment` prints the directory; re-read it after any reconfiguration, because building
+    the archive removes the directories of other values). Compiling against `include/` alone is an
+    error, with or
+    without a `-DKL_ALLOC_ALIGNMENT`, and so is defining `KL_ALLOC_ALIGNMENT` to a value other than
+    the configured one. Rebuild consumers when Keel is rebuilt with another compiler, target or
+    ABI-affecting flags.
+  - The host builds of the freestanding harnesses use 8, with allocators that hand out blocks
+    aligned to 8 but not 16; the UEFI host harnesses build their own `libkeel.a` in
+    `build/uefi-host/` instead of the root one.
+- **`kl_realloc` / `KlAllocator.realloc`: `new_size > 0` is a precondition (4.0).** Keel never
+  resizes to zero, and no allocator has to handle it; what a zero size does is unspecified. A
+  failed realloc to a positive size leaves the original allocation intact and owned by the caller.
+
 - **Every async suspension has its own identity: `kl_async_complete` and `kl_async_cancel` take a
   token, not the op.** Before, the only exactly-once guard was a flag in the caller's `KlAsyncOp`,
   and `kl_async_suspend` cleared it. A complete or cancel from an earlier suspension of a reused op

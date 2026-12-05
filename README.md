@@ -877,6 +877,16 @@ Route params, middleware, and body reading add no measurable overhead; all withi
 | Bare-metal, no OS sockets | lwIP raw NO_SYS callback provider | see [Frontier providers](#frontier-providers-bare-metal--firmware) |
 | UEFI firmware (pre-boot) | EFI_TCP4/UDP4 completion provider (freestanding) | see [Frontier providers](#frontier-providers-bare-metal--firmware) |
 
+Every build fixes one allocation alignment (`KL_ALLOC_ALIGNMENT`, see `include/keel/allocator.h`) from
+the allocator its platform's C library documents: glibc, musl, the macOS system malloc, the Microsoft C
+runtime (MinGW-w64 and MSVC), FreeBSD, NetBSD and OpenBSD malloc, Android, Cosmopolitan and UEFI pool
+memory are known (`make alloc-alignment` shows the value and its source). Any other C library (other
+"Any POSIX" systems, a musl toolchain whose target triple does not name musl, the embedded C libraries
+of bare-metal lwIP builds) must state it: `make KEEL_ALLOC_GUARANTEE=<n> KEEL_ALLOC_ALIGNMENT=<n>`,
+with the guarantee taken from that C library's documentation. The classification itself cannot be
+overridden (there is no `KEEL_ALLOC_PLATFORM` knob), so a musl toolchain whose triple does not name
+musl takes this explicit path too.
+
 The io_uring backend is completion-native: it submits SQEs and reaps CQEs (zero-copy `splice` for file responses, registered send buffers), rather than polling for readiness. The earlier `IORING_OP_POLL_ADD` readiness adapter was retired after benchmarks showed it ~2–2.3× slower than the completion backend. Requires `liburing-dev`.
 
 The poll backend is a universal POSIX fallback that works on any platform with `poll(2)`. It enables Cosmopolitan C support (Actually Portable Executables that run on Linux, macOS, Windows, FreeBSD, OpenBSD, NetBSD from a single binary). When `CC=cosmocc` is detected, the Makefile automatically selects the poll backend.
