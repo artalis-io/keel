@@ -34,7 +34,8 @@ static int chunk_field_byte(unsigned char ch) {
  *   In DATA_CR state: 1 = already saw CR, expecting LF
  */
 int kl_http1_chunked_decode_used(KlHttp1ChunkedDecoder *dec, const char *data, size_t len,
-                                 KlHttpBodyReader *reader, size_t *used) {
+                                 KlHttpBodyReader *reader, size_t *used,
+                                 KlHttp1ChunkedStopFn stop, void *stop_ctx) {
     if (used) *used = len;
     size_t i = 0;
 
@@ -141,6 +142,12 @@ int kl_http1_chunked_decode_used(KlHttp1ChunkedDecoder *dec, const char *data, s
                 dec->state = KL_HTTP1_CHUNK_DATA_CR;
                 dec->trailer_cr = 0;  /* reset: haven't seen CR yet */
             }
+            /* The caller's decision, taken after a delivery and with the state already advanced
+             * past it: the rest of `data` is left undecoded, for the caller to feed next. */
+            if (forward > 0 && reader && stop && i < len && stop(stop_ctx)) {
+                if (used) *used = i;
+                return KL_HTTP1_CHUNKED_STOPPED;
+            }
             break;
         }
 
@@ -231,5 +238,5 @@ int kl_http1_chunked_decode_used(KlHttp1ChunkedDecoder *dec, const char *data, s
 
 int kl_http1_chunked_decode(KlHttp1ChunkedDecoder *dec, const char *data, size_t len,
                       KlHttpBodyReader *reader) {
-    return kl_http1_chunked_decode_used(dec, data, len, reader, NULL);
+    return kl_http1_chunked_decode_used(dec, data, len, reader, NULL, NULL, NULL);
 }

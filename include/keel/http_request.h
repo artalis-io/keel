@@ -129,18 +129,35 @@ static inline KlHttpConn *kl_http_request_conn(const KlHttpRequest *req) {
  * or later from a watcher/timer/thread-pool completion that drives the sink).
  *
  * Semantics:
+ *  - A pause stops the reader's callbacks at once: once on_data has paused, no further on_data and
+ *    no on_complete runs until the read is resumed, also for input already read (the later chunks
+ *    of a chunked body read together, its terminal chunk and trailers). That input is kept, in
+ *    order, and fed to the reader first when the read resumes, before anything more is read.
  *  - Readiness: pause drops READ interest immediately; resume re-arms it. Over TLS, the rest of
- *    the record already decrypted when on_data paused is still delivered (at most one TLS record,
- *    about 16 KiB): the socket would not signal those bytes again, so a pause takes hold at the
- *    record boundary.
+ *    the record already decrypted when on_data paused may still be read off the engine (at most one
+ *    TLS record, about 16 KiB), since the socket would not signal those bytes again; it is kept, not
+ *    delivered, until the resume.
  *  - Completion: pause stops posting the next recv; the one already-submitted recv may still
- *    deliver a final chunk (bounded to ≤1 in flight); resume posts a fresh recv.
+ *    complete (bounded to ≤1 in flight), and what it brings is kept, not delivered, until the
+ *    resume; resume feeds what was kept, then posts a fresh recv.
  *  - Body bytes read with the headers and kept while a streaming-async handler that suspended at
- *    dispatch waited are delivered on a resume that awaits the body even if a pause is in effect:
- *    they are already off the connection, so the pause takes hold after them, as at a TLS record
- *    boundary.
+ *    dispatch waited are fed on the resume that awaits the body, or, if a pause is in effect then,
+ *    when the read is resumed.
  *  - A conn that stays paused is NOT exempt from the idle-read timeout: an indefinitely paused
- *    consumer is eventually timed out (slowloris/backpressure defense).
+ *    consumer is eventually timed out (slowloris/backpressure defense). What a paused connection
+ *    holds is bounded by its read buffer (read_cap; on a completion loop, plus the one receive
+ *    already posted) for at most read_timeout_ms.
+ *  - A client that leaves while the body is paused is seen as before, per backend: on epoll and
+ *    poll, whose registration reports a reset even with no interest, a reset ends the connection at
+ *    once and the reader gets on_error, then destroy; the end of input (a FIN) is seen only by the
+ *    read deadline, on every backend, as is a reset on kqueue and the completion loops: a 408, and
+ *    the reader gets only destroy.
+ *  - kl_http_request_resume_body called outside a frame that drives the connection (a timer, a
+ *    watcher, a thread pool's done_fn) drives the connection before it returns: within the call it
+ *    may run on_data and on_complete, a plain route's handler, the send of the answer, the reset for
+ *    the next request or the release of the connection, and the reader's destroy. After the call,
+ *    the reader's state and the request may be touched only if the application knows they are still
+ *    alive (e.g. its destroy has not run).
  *  - Pausing before/outside KL_HTTP_CONN_READING_BODY is a no-op-safe state set; resume only re-arms
  *    when a pause is in effect, and only while the body is being read.
  *  - While a suspension of the connection is pending (kl_async_suspend), both only record the flag:

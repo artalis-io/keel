@@ -171,13 +171,27 @@ static void answer_timer(void *ud) {
     T_STORE(g_answered, 1);
 }
 
+/* A pause in on_data holds back the rest of the read, the terminal chunk included, until the read is
+ * resumed: a reader that pauses resumes it shortly after, unless the body completed meanwhile. */
+static int g_unpause_armed;
+static void unpause_timer(void *ud) {
+    (void)ud;
+    g_unpause_armed = 0;
+    if (g_r.completes == 0 && g_r.destroys == 0) kl_http_request_resume_body(g_req);
+}
 static int rd_on_data(KlHttpBodyReader *self, const char *d, size_t n) {
     (void)self; (void)d;
     if (g_in_resume) g_nested++;
     if (g_r.completes) g_r.after_complete++;
     g_r.datas++;
     g_r.bytes += n;
-    if (g_c->pause) kl_http_request_pause_body(g_req);
+    if (g_c->pause) {
+        kl_http_request_pause_body(g_req);
+        if (!g_unpause_armed) {
+            g_unpause_armed = 1;
+            (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), ANSWER_MS / 8, unpause_timer, NULL);
+        }
+    }
     if (g_c->on_data == D_ABORT) return -1;
     if (g_c->on_data == D_SUSPEND_PAUSED) {
         if (g_r.datas == 1) {                  /* paused, and suspended with the rest to come */
@@ -204,6 +218,7 @@ static void rd_on_complete(KlHttpBodyReader *self) {
     if (g_in_resume) g_nested++;
     if (g_r.completes) g_r.after_complete++;
     if (g_r.completes++) return;
+    if (g_c->pause) kl_http_request_pause_body(g_req);   /* complete with the read paused */
     if (g_c->answer == A_INLINE) {
         build_answer(g_conn);
         (void)kl_http_request_send_response(g_req);
@@ -392,6 +407,7 @@ static Result run_case(Case c) {
     T_STORE(g_destroyed, 0);
     T_STORE(g_suspended, 0);
     g_awaited = 0;
+    g_unpause_armed = 0;
     g_in_resume = g_nested = 0;
     memset(&g_tok, 0, sizeof g_tok);
 

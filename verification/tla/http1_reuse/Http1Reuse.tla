@@ -3,14 +3,14 @@
 \* terminal, and the single transition that makes the connection eligible for the next request.
 \*
 \* Models:
-\*   src/protocols/http/http_connection.c: conn_dispatch_request_body conn_invoke_streaming_handler conn_process conn_run_post_middleware_and_handle conn_ingest_body kl_http_conn_resume_body kl_http_conn_parse_headers kl_http_conn_on_readable kl_http_conn_on_writable conn_send_complete conn_keepalive_reset conn_end_keepalive conn_note_overrun conn_body_framing_complete kl_http_conn_begin_drain kl_http_conn_reject_final kl_http_conn_redrive_tls kl_http_conn_tls_body_pending conn_stream_given_up conn_stream_handed_over kl_http_conn_stray_input request_body_complete request_body_received request_overrun body_kept dispatch_depth
+\*   src/protocols/http/http_connection.c: conn_dispatch_request_body conn_invoke_streaming_handler conn_process conn_run_post_middleware_and_handle conn_ingest_body kl_http_conn_resume_body kl_http_conn_parse_headers kl_http_conn_on_readable kl_http_conn_on_writable conn_send_complete conn_keepalive_reset conn_end_keepalive conn_note_overrun conn_body_framing_complete kl_http_conn_begin_drain kl_http_conn_reject_final kl_http_conn_redrive_tls kl_http_conn_tls_body_pending conn_stream_given_up conn_stream_handed_over kl_http_conn_stray_input request_body_complete request_body_received request_overrun body_kept dispatch_depth conn_body_feed_stop conn_keep_body
 \*   src/protocols/http/http_conn_internal.h: kl_http_conn_body_done kl_http_conn_body_read_stopped kl_http_conn_in_driving_frame request_body_complete request_body_received request_overrun body_kept comp_recv_posted comp_ops comp_tlsq_resp_pending async_op async_gen dispatch_depth reject_discard comp_gen
-\*   src/protocols/http/completion_http_server.c: comp_on_read comp_on_write comp_tls_on_write comp_after_state comp_after_send_complete comp_drive_reading comp_try_reading comp_drive_body comp_start_body_read comp_tls_drive_once comp_tls_send_stream kl_comp_post_recv kl_http_comp_resume kl_http_comp_post_read kl_http_comp_quiesce_accepts comp_drain_receive
-\*   src/protocols/http/async.c: kl_async_suspend kl_async_complete async_lookup async_retire async_cancel_close kl_async_cancel_all kl_async_sweep_deadlines
+\*   src/protocols/http/completion_http_server.c: comp_on_read comp_on_write comp_tls_on_write comp_after_state comp_after_send_complete comp_drive_reading comp_try_reading comp_drive_body comp_start_body_read comp_tls_drive_once comp_tls_send_stream kl_comp_post_recv kl_http_comp_resume kl_http_comp_post_read kl_http_comp_quiesce_accepts comp_drain_receive comp_feed_kept
+\*   src/protocols/http/async.c: kl_async_suspend kl_async_complete async_lookup async_retire async_cancel_close kl_async_cancel_all kl_async_sweep_deadlines kl_async_drive_readiness
 \*   src/protocols/http/http_server_core.c: request_handling_conn kl_http_request_await_body kl_http_request_send_response kl_http_request_pause_body kl_http_request_resume_body kl_http_server_sweep_conn_timeouts kl_http_server_free kl_http_server_conn_release kl_http_server_run_completion_loop
 \*   src/protocols/http/http_server.c: server_run kl_http_conn_redrive_tls kl_http_conn_on_readable kl_http_conn_on_writable
 \*   src/protocols/http/http_response.c: kl_http_response_reset kl_http_response_begin_stream kl_http_response_end_stream kl_http_response_stream_open stream_ended
-\*   src/protocols/http/http1_chunked.c: kl_http1_chunked_decode_used KL_HTTP1_CHUNK_DONE
+\*   src/protocols/http/http1_chunked.c: kl_http1_chunked_decode_used KL_HTTP1_CHUNK_DONE KL_HTTP1_CHUNKED_STOPPED
 \*   src/protocols/http/http1_parser_llhttp.c: on_headers_complete on_message_complete llhttp_parse
 \*   include/keel/http_request.h: kl_http_request_conn _server_ctx keep_alive
 \* End of models.
@@ -254,13 +254,31 @@ Fed(x, o) ==
 
 Plain(x) == IF PDone(x) THEN Invoke(x, "none") ELSE Wait(x)
 
+(* A reader callback ends the feed after the k-th of the units in hand (the chunked decoder's caller
+ * stop, conn_body_feed_stop: the callback suspended, selected an answer, or paused the read). Only a
+ * chunked body is fed one chunk per on_data; the Content-Length parser hands a read to one on_data.
+ * k ends no body: the terminal chunk delivers no on_data, so its on_complete waits with the rest.
+ * The `left` units after the k-th are kept in order at the front of read_buf (body_kept), already
+ * accounted, for the resume or the un-pause, which feeds them first. A plain route may only pause. *)
+StopFeed(y, left, o) ==
+  LET z == [y EXCEPT !.kept = left, !.fr = "none"] IN
+  {[z EXCEPT !.st = "BODY", !.paused = TRUE]}
+  \cup (IF Stream(y) THEN Suspend(z, o) \cup Answer(EndKeep([z EXCEPT !.org = o])) ELSE {})
+Stops(x, n, acc, o) ==   \* x before the take; n units in hand; acc of them already accounted by the caller
+  IF ~Chunked(x) THEN {}
+  ELSE UNION {StopFeed(TagIf([Take(x, k) EXCEPT !.rbr = @ + acc], x.cur + k > EndOf(x.cm), "next_in_body"),
+                       n - k, o) : k \in 1..(Min(n, x.rem) - 1)}
+
 (* conn_ingest_body on n units at the front of read_buf (already removed from kept / eng / the wire). *)
 BodyIn(x0, n) ==
   LET x == [TagIf(x0, x0.raw > 0, "body_gap") EXCEPT !.cur = @ + x0.raw, !.raw = 0] IN   \* read_buf starts over
-  IF ~PDone(x)
+  IF x.paused /\ ~BodyDone(x)   \* paused: received anyway (a TLS record's rest, a posted receive), kept
+    THEN {[x EXCEPT !.kept = @ + n, !.rbr = @ + n, !.st = "BODY", !.fr = "none"]}
+  ELSE IF ~PDone(x)
     THEN LET y == [Take(x, n) EXCEPT !.rbr = @ + n]
              z == TagIf(y, x.cur + Min(n, x.rem) > EndOf(x.cm), "next_in_body") IN
          UNION {IF Stream(x) THEN Fed(w, "fed_suspend") ELSE Plain(w) : w \in Early(z)}
+         \cup Stops(x, n, n, "fed_suspend")
   ELSE IF Refused(x)                                    \* conn_note_overrun
     THEN Wait(EndKeep([x EXCEPT !.cur = @ + n, !.ovr = TRUE]))
   ELSE LET p == Tag(x, "fed_past_end") IN
@@ -287,11 +305,15 @@ HeadIn(x0, left) ==
               LET z == Take(y, left) IN
               IF msg.r[m] = "plain" THEN Invoke(z, "none")
               ELSE Invoke(z, "none") \cup (IF PastEnd THEN Wait(z) ELSE {})
-         [] msg.b[m] > 0 /\ msg.r[m] = "plain" -> Plain(Take(y, left))
+         [] msg.b[m] > 0 /\ msg.r[m] = "plain" ->
+              Plain(Take(y, left)) \cup Stops([y EXCEPT !.st = "BODY"], left, 0, "early")
          [] msg.b[m] > 0 /\ msg.r[m] = "stream" ->
               LET z == Take(y, left) IN
-              IF z.rem > 0 THEN Invoke(z, "early") \cup Wait(z)
-              ELSE Invoke(z, "none") \cup (IF PastEnd THEN Wait(z) ELSE {})
+              (IF z.rem > 0 THEN Invoke(z, "early") \cup Wait(z)
+               ELSE Invoke(z, "none") \cup (IF PastEnd THEN Wait(z) ELSE {}))
+              \* paused in the feed: the handler runs after it and answers, suspends or parks
+              \cup UNION {Invoke([w EXCEPT !.st = "READING", !.paused = TRUE], "early") \cup {w} :
+                         w \in {v \in Stops([y EXCEPT !.st = "BODY"], left, 0, "early") : v.st = "BODY"}}
          [] OTHER ->   \* the handler runs before the leftover is fed
               Answer(EndKeep([y EXCEPT !.raw = left, !.org = "async_answer"]))
               \cup {EndKeep([z EXCEPT !.kept = left]) : z \in Suspend(y, "async_suspend")}
@@ -300,7 +322,8 @@ HeadIn(x0, left) ==
                                 w \in {[y EXCEPT !.st = "BODY"]} \cup
                                       (IF ResumeInFeed /\ ~D /\ Model = "C" /\ ~Tls
                                          THEN {[y EXCEPT !.st = "BODY", !.rq = Append(@, y.gen)]}
-                                         ELSE {})})
+                                         ELSE {})}
+                         \cup Stops([y EXCEPT !.st = "BODY"], left, 0, "leftover_suspend"))
        : k \in BOOLEAN }
 
 \* The head parser is given n units while the connection is not waiting for a head: comp_on_read's
@@ -329,7 +352,9 @@ ReadEvent ==
         /\ \E j \in 1..Avail(c) :
              IF Tls THEN \E n \in 1..(c.eng + j) : Step(HeadIn([c EXCEPT !.eng = @ + j - n], n - 1))
              ELSE Step(HeadIn(c, j - 1))
-     \/ /\ c.st = "BODY" /\ ~c.paused /\ ~NoRead(c)
+     \/ /\ c.st = "BODY" /\ ~c.paused /\ ~NoRead(c) /\ c.kept > 0   \* kept bytes before any read
+        /\ LET k == c.kept IN Step(BodyIn([c EXCEPT !.kept = 0, !.rbr = @ - k], k))
+     \/ /\ c.st = "BODY" /\ ~c.paused /\ ~NoRead(c) /\ c.kept = 0
         /\ \E j \in 1..Avail(c) :
              IF Tls THEN \E n \in 1..(c.eng + j) : Step(BodyIn([c EXCEPT !.eng = @ + j - n], n))
              ELSE Step(BodyIn(c, j))
@@ -365,8 +390,9 @@ RecvDone ==
 Redrive ==
   /\ c.fr = "drive" /\ ~Frozen
   /\ IF c.eng = 0 \/ c.st \notin {"READING", "BODY"} \/ (c.st = "BODY" /\ NoRead(c))
+        \/ (c.st = "BODY" /\ (c.kept > 0 \/ (c.paused /\ Model = "C")))
        THEN Step({[c EXCEPT !.fr = "none",
-                  !.rq = IF Model = "C" /\ @ = <<>> /\ c.eng = 0 /\ (c.st = "READING" \/ (c.st = "BODY" /\ ~NoRead(c))) THEN <<c.gen>> ELSE @]})
+                  !.rq = IF Model = "C" /\ @ = <<>> /\ c.eng = 0 /\ (c.st = "READING" \/ (c.st = "BODY" /\ ~NoRead(c) /\ c.kept = 0)) THEN <<c.gen>> ELSE @]})
        ELSE \E n \in 1..c.eng :
               LET x == [c EXCEPT !.eng = @ - n] IN
               IF c.st = "READING" THEN Step(HeadIn(x, n - 1)) ELSE Step(BodyIn(x, n))
@@ -393,7 +419,7 @@ Resume(t) ==
                        THEN {[x EXCEPT !.st = "BODY", !.fr = "drive", !.paused = FALSE, !.nest = x.gen]}
                      ELSE {})
                \cup (IF x.kept > 0
-                       THEN LET k == x.kept IN BodyIn([x EXCEPT !.kept = 0, !.rbr = @ - k], k)
+                       THEN LET k == x.kept IN BodyIn([x EXCEPT !.kept = 0, !.rbr = @ - k, !.st = "BODY"], k)
                      ELSE IF (Stream(x) /\ x.rem > 0) \/ (PastEnd /\ (Stream(x) \/ PlainAwait)) THEN Wait(x)
                      ELSE {}))
 
@@ -433,6 +459,9 @@ ExtSuspend(g) ==
 ExtResume(g) ==
   /\ Callable /\ May(g) /\ c.st = "BODY" /\ c.paused
   /\ LET x == [c EXCEPT !.paused = FALSE] IN
+     IF x.kept > 0   \* the kept bytes go to the reader first (kl_async_drive_readiness, comp_feed_kept)
+       THEN LET k == x.kept IN Step({Ext(g, w) : w \in BodyIn([x EXCEPT !.kept = 0, !.rbr = @ - k], k)})
+     ELSE
      Step({Ext(g, IF NoRead(c) THEN x ELSE IF Tls /\ c.eng > 0 /\ Model = "C" /\ c.rq = <<>> THEN [x EXCEPT !.fr = "drive"]
                   ELSE IF Model = "C" /\ c.rq = <<>> THEN [x EXCEPT !.rq = <<c.gen>>] ELSE x)})
 ExtStream(g) ==
@@ -594,4 +623,8 @@ W_AnswerLate    == ~(c.st = "BODY" /\ c.rem = 0 /\ c.nt = 1 /\ c.ovr)
 W_SlotReused    == ~(c.cid = 2 /\ c.disp[c.gen] = 1)
 W_SlotWaits     == ~(c.st = "CLOSED" /\ c.closing)
 W_PausedBody    == ~(c.st = "BODY" /\ c.paused)
+(* A feed that a reader callback stopped, the rest of the read kept: suspended, paused, answering. *)
+W_StopSusp      == ~(c.st = "SUSP" /\ c.kept > 0 /\ c.org = "fed_suspend" /\ msg.k[c.cm] = "chunked")
+W_StopPaused    == ~(c.st = "BODY" /\ c.paused /\ c.kept > 0 /\ c.cur > 1)
+W_StopAnswered  == ~(c.st = "SENDING" /\ c.kept > 0 /\ ~c.keep)
 =============================================================================

@@ -227,6 +227,9 @@ http1_reuse	MC_Witness_ReuseStreamed	full	invariant W_ReuseStreamed	Spec	Model=R
 http1_reuse	MC_Witness_SecondDone	full	invariant W_SecondDone	Spec	Model=C,Tls=FALSE	W_SecondDone	-	RecvDone
 http1_reuse	MC_Witness_SlotReused	subset	invariant W_SlotReused	Spec	Model=C,Tls=FALSE	W_SlotReused	-	Release
 http1_reuse	MC_Witness_SlotWaits	full	invariant W_SlotWaits	Spec	Model=C,Tls=FALSE	W_SlotWaits	-	Die
+http1_reuse	MC_Witness_StopAnswered	full	invariant W_StopAnswered	Spec	Model=R,Tls=TRUE	W_StopAnswered	-	ReadEvent
+http1_reuse	MC_Witness_StopPaused	full	invariant W_StopPaused	Spec	Model=C,Tls=FALSE	W_StopPaused	-	RecvDone
+http1_reuse	MC_Witness_StopSusp	full	invariant W_StopSusp	Spec	Model=R,Tls=FALSE	W_StopSusp	-	ReadEvent
 http1_reuse	MC_Witness_SuspInSecond	full	invariant W_SuspInSecond	Spec	Model=R,Tls=FALSE	W_SuspInSecond	-	ReadEvent
 server_teardown	MC_Buggy_ActiveOpenOnly	subset	invariant DrainWaitsForClosing	Spec	Model=C	DrainWaitsForClosing	-	ConnEnd EndTick
 server_teardown	MC_Buggy_CancelSinglePass	subset	invariant NoSuspensionOutlivesCancel	Spec	Model=R	NoSuspensionOutlivesCancel	-	FCancel CbBody FCancelDone

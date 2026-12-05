@@ -302,6 +302,22 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   connection ended by its timeout. The re-registration now sets exactly the requested interest.
   kqueue only (macOS, the BSDs); epoll, poll, Windows select() and the completion backends were not
   affected. Present in 3.6.1.
+- **A chunked request body read in one piece stops at the `on_data` that suspends, answers or
+  pauses.** When several chunks of a body arrived in one read (with the head or later), every one of
+  them reached `on_data`, and the terminal chunk `on_complete`, even after an earlier `on_data` had
+  suspended the connection (`kl_async_suspend`), selected an answer (`kl_http_request_send_response`)
+  or paused the read (`kl_http_request_pause_body`). A suspended request then completed its body while
+  suspended and the answer `on_complete` selected was never sent; a paused one went on to the end of
+  the read. Now nothing more reaches the reader from that point: the rest of the input is kept in
+  order and fed first when `on_resume` awaits the body or the read is resumed, and decoding goes on
+  where it stopped (a body error past that point is found then, with the one `on_error`). While a
+  read is paused, input still received (the rest of a TLS record, a receive already posted on a
+  completion loop) is kept for the resume as well, instead of reaching `on_data`. As a consequence, a
+  reader that pauses in the `on_data` of a chunked body's last chunk gets `on_complete` once it
+  resumes the read, not while the read is paused. `kl_http_request_resume_body` called outside a
+  frame of the connection (a timer, a watcher) feeds what was kept itself, so it may run the
+  reader's callbacks, the answer's send and even the connection's release before it returns. Same
+  on readiness and completion loops, plain and TLS; the public chunked decoder is unchanged.
 
 - **`kl_async_suspend` is refused (-1, nothing changed) outside a frame that drives the connection**,
   the same authority the request writers need (`async.h`, "Three authorities"), not only when the

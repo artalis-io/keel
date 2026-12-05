@@ -332,10 +332,15 @@ chunks. `on_data` returns `0` to continue or `-1` to **abort** (→ 413 / connec
   accumulation, without aborting. Idempotent; loop-thread only; callable from `on_data` or later
   (a watcher/timer/thread-pool completion when a downstream sink drains). Readiness drops READ
   interest immediately; completion stops posting the next recv; the one already-submitted recv may
-  still deliver ≤1 more chunk (bounded). A paused conn holds no unbounded buffer: unread bytes stay
-  in the kernel socket buffer, and the parser retains only its partial frame.
+  still complete (≤1 more chunk, bounded). A paused conn holds no unbounded buffer: unread bytes stay
+  in the kernel socket buffer, and the parser retains only its partial frame. A pause takes hold for
+  the reader at once: from the `on_data` that paused, no further `on_data` and no `on_complete` runs
+  until the resume, including for input already read (the later chunks of a chunked body read
+  together, its terminal chunk, the rest of a TLS record, that last receive). Such input is kept in
+  the read buffer, in order, and fed first on the resume.
 - *resume*: `kl_http_request_resume_body(req)`: re-enable reading. Idempotent (a no-op unless a pause is
-  in effect). Readiness re-arms READ; completion posts a fresh recv (`kl_http_comp_post_read`).
+  in effect). Input kept while paused goes to the reader first; then readiness re-arms READ and
+  completion posts a fresh recv (`kl_http_comp_post_read`).
 - *abort*: `on_data` → -1.
 
 - *over*: once the body has ended (`on_complete` ran, or the request has none), nothing the client
@@ -350,7 +355,9 @@ chunks. `on_data` returns `0` to continue or `-1` to **abort** (→ 413 / connec
   with a body, by `body_timeout_ms`: a 408.
 - *answering later*: suspend from `on_complete` (or the handler, or `on_data`) and complete the op
   (`kl_async_suspend` / `kl_async_complete`). What arrives for a body that is not over while its
-  connection is suspended is kept for the resume that awaits it. A suspended request is exempt from
+  connection is suspended is kept for the resume that awaits it; so is the rest of the input read
+  with the chunk whose `on_data` suspended (no further `on_data`, no `on_complete` while suspended).
+  The same holds when `on_data` selects an answer: the rest of that input reaches no callback. A suspended request is exempt from
   both timeouts above. What bounds it is the op's `deadline_ms`, and the client's hang-up as far as
   `KlHttpServerConfig.suspended_hangup` acts on it (`CANCEL`: a FIN or a reset; `RESET_ONLY`: a reset;
   `OFF`: neither). An op with no deadline whose client does not hang up, or whose hang-up the policy

@@ -212,6 +212,7 @@ acquisition rule is in force):
 | --- | --- |
 | `HeadIn` | `http_connection.c:797-1156` |
 | `BodyIn`, `Take`, `Fed`, `Plain` | `http_connection.c:2068-2150`, `1589`; `http1_chunked.c:36-230` |
+| `Stops`, `StopFeed` (a feed a reader callback ended; the paused arm of `BodyIn`) | `http_connection.c:526-547` (`conn_body_feed_stop`, `conn_keep_body`), `1041-1064`, `1137-1166`, `2226-2241`; `http1_chunked.c:142-150` |
 | `Invoke`, `Answer`, `Wait` | `http_connection.c:546-576`, `581-591`, `609-634`; `completion_http_server.c:163-175` |
 | `Drive` | `http_connection.c:1538-1568`; `completion_http_server.c:736-757`, `697-733` |
 | `Finish` | `http_connection.c:1413-1448` |
@@ -222,7 +223,7 @@ acquisition rule is in force):
 | `RecvDone`, `OffPhase` | `completion_http_server.c:1245-1384`, `894-900`, `823-835` |
 | `SendDoneC` | `completion_http_server.c:1504-1520`, `1390-1502` |
 | `Suspend`, `Resume`, `CancelOp` | `async.c:375-420`, `465-605`, `612-660` |
-| `ExtSend`, `ExtAwait`, `ExtResume` | `http_server_core.c:1201-1222`, `1099-1118` |
+| `ExtSend`, `ExtAwait`, `ExtResume` | `http_server_core.c:1201-1222`, `1099-1118`; kept bytes first: `http_server_core.c:1126-1146`, `async.c:565`, `completion_http_server.c:1590-1595`, `1666-1688` |
 | `BodyTimeout`, `BodyError`, `Die` | `http_server_core.c:900-985`; `http_connection.c:2000-2038`, `1346-1354` |
 | `Release` | `http_server_core.c:680-717`; `http_connection.c:165-206`, `300-357` |
 | `StopRun`, `FreeBegin`, `FreeEnd` | `http_server.c:525`; `http_server_core.c:477-488`; `async.c:644-655` |
@@ -333,6 +334,19 @@ body at most 2 units, the second at most 1; at most 2 suspensions per behaviour 
 the temporal configs); one slot; a head arrives whole; a TLS record boundary may fall between any two
 units. Reuse is bounded by the messages. After `BodyStaysBody`, `NextStaysNext` or `NoEarlyHead` is
 violated the behaviour stops (what follows has no meaning); after any other violation it goes on.
+A body feed is one step: the units in hand are taken, then the callbacks' outcome is chosen (`Fed`).
+A chunked body is fed one chunk per `on_data`, and a callback that suspends, selects an answer or
+pauses ends the feed there (`Stops`): the units after it are kept (`kept`, the code's `body_kept`),
+already accounted, and fed first by the resume that awaits the body, by the un-pause (`ExtResume`), or
+by a read event that finds them (`ReadEvent`); input that arrives while the read is paused is kept the
+same way (the paused arm of `BodyIn`). A stop falls only between two units of one body: the terminal
+chunk has no `on_data`, so the unit that ends a body is never the one a stop follows. The
+Content-Length parser hands a read to one `on_data`, so it has no stop. The witnesses
+`MC_Witness_StopSusp`, `_StopPaused` and `_StopAnswered` reach a kept rest after a suspension, a pause
+and an answer. A paused readiness read holding kept units still receives behind them (into `kept`, as
+the paused arm of `BodyIn`), and with no room left looks at the connection: a reset (which a
+registration with no interest still reports) then ends it at once; a FIN is left to the read deadline. That end is a `Die` step, which the model enables in any state; which reader
+notification follows (`on_error`) is not modelled.
 `SendProgress` may run whenever the state is SENDING, which is more than readiness arms: an
 over-approximation that adds no violation an armed event could not reach. A frame that re-enters the
 connection's drive is modelled for one case, `NestedDrive`; `ParserGap` is an assumption test, not the

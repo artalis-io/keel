@@ -358,6 +358,9 @@ full MC_Witness_ReuseStreamed 0.9 witness (main): fails W_ReuseStreamed; Spec RP
 full MC_Witness_SecondDone 2.3 witness (main): fails W_SecondDone; Spec CP body 2/1 sus 2
 full MC_Witness_SlotWaits 0.9 witness (main): fails W_SlotWaits; Spec CP body 2/1 sus 2
 full MC_Witness_SuspInSecond 1.1 witness (main): fails W_SuspInSecond; Spec RP body 2/1 sus 2
+full MC_Witness_StopAnswered 0.6 witness (main): fails W_StopAnswered; Spec RT body 2/1 sus 2
+full MC_Witness_StopPaused 0.6 witness (main): fails W_StopPaused; Spec CP body 2/1 sus 2
+full MC_Witness_StopSusp 0.6 witness (main): fails W_StopSusp; Spec RP body 2/1 sus 2
 
 # ---- claims kept in the full tier only ----
 full-only holds EligibleKept@Model=C,Tls=FALSE completion-model reuse progress of main (Main_Live_EligibleKept_CP); a ReuseSpec run costs 10 to 35 s whatever its state count; the subset checks EligibleKept under R plain
@@ -391,4 +394,7 @@ full-only reach W_ReuseChunked a reachability witness of main only (Witness_Reus
 full-only reach W_ReuseStreamed a reachability witness of main only (Witness_ReuseStreamed); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused
 full-only reach W_SecondDone a reachability witness of main only (Witness_SecondDone); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused
 full-only reach W_SlotWaits a reachability witness of main only (Witness_SlotWaits); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused
+full-only reach W_StopAnswered a reachability witness of main only (Witness_StopAnswered); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused
+full-only reach W_StopPaused a reachability witness of main only (Witness_StopPaused); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused
+full-only reach W_StopSusp a reachability witness of main only (Witness_StopSusp); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused
 full-only reach W_SuspInSecond a reachability witness of main only (Witness_SuspInSecond); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused

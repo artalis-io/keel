@@ -32,6 +32,7 @@
 #include <keel/proxy_protocol.h> /* KlCidr / kl_cidr_parse_list (PROXY allowlist) */
 #include <keel/file_io.h>        /* kl_file_io_create (async file I/O backend) */
 #endif
+#include <stddef.h>   /* offsetof: the server that embeds a connection's ctx */
 #include <string.h>
 #include <stdint.h>
 #include "kl_atomic.h"    /* lock-free int atomics for the running/draining flags */
@@ -1128,10 +1129,22 @@ void kl_http_request_resume_body(const KlHttpRequest *req) {
     c->stream.read_paused = 0;
     if (c->state != KL_HTTP_CONN_READING_BODY) return;       /* applied when the body is read */
     if (kl_http_conn_body_done(c)) return;                   /* no body left to read */
-    if (kl_event_caps(&c->stream.ctx->loop) & KL_EVENT_CAP_COMPLETION)
-        kl_http_comp_post_read(c);                    /* completion: re-post the body recv */
-    else
-        (void)kl_event_mod(&c->stream.ctx->loop, c->stream.fd, KL_EVENT_READ, &c->stream);   /* readiness: re-arm READ */
+    if (kl_event_caps(&c->stream.ctx->loop) & KL_EVENT_CAP_COMPLETION) {
+        kl_http_comp_post_read(c);                    /* completion: kept bytes, then the body recv */
+        return;
+    }
+#ifndef KEEL_FREESTANDING
+    /* Body bytes kept while paused are already off the connection: no readiness reports them. Feed
+     * them now unless a frame driving the connection is on the stack (it feeds them when it returns:
+     * an op's on_resume, through kl_async_complete), or the server is being freed (nothing is driven
+     * then; the connection is released with the rest). */
+    KlHttpServer *s = (KlHttpServer *)((char *)c->stream.ctx - offsetof(KlHttpServer, ev));
+    if (c->body_kept && !kl_http_conn_in_driving_frame(c) && !s->freeing) {
+        kl_async_drive_readiness(s, c);
+        return;
+    }
+#endif
+    (void)kl_event_mod(&c->stream.ctx->loop, c->stream.fd, KL_EVENT_READ, &c->stream);   /* readiness: re-arm READ */
 }
 
 /* ── Connection output seam (http_internal.h) ──────────────────────────────────────────────── */

@@ -548,10 +548,16 @@ int kl_async_complete(KlHttpServer *s, KlAsyncToken token) {
     }
 
     /* Handler completed: re-register FD and drive state machine */
+    kl_async_drive_readiness(s, conn);
+    return 0;
+}
+
+void kl_async_drive_readiness(KlHttpServer *s, KlHttpConn *conn) {
     KlHttpConnState new_state = conn->state;
 
-    /* Resumed into the body phase (kl_http_request_await_body): the body bytes kept across the
-     * suspend go to the body core first; they may finish the body, or end the request. */
+    /* Resumed into the body phase (kl_http_request_await_body), or a paused body read resumed: the
+     * body bytes kept across the suspend or the pause go to the body core first; they may finish
+     * the body, or end the request. */
     if (new_state == KL_HTTP_CONN_READING_BODY)
         new_state = kl_http_conn_resume_body(conn);
 
@@ -616,7 +622,6 @@ int kl_async_complete(KlHttpServer *s, KlAsyncToken token) {
         async_release(s, conn);
         break;
     }
-    return 0;
 }
 
 /* Retire the suspension pending on `conn` and fire on_cancel. The connection (still SUSPENDED: the
