@@ -20,6 +20,11 @@
 # See README.md.
 
 KEEL_ROOT   ?= ../../..
+# The allocation alignment libkeel.a was built with: the root Makefile writes it next to the archive
+# (keel_alloc.mk): the configured include directory, which must precede include/, and the define.
+# Never recomputed here, so this adapter always agrees with the library it links.
+-include $(KEEL_ROOT)/keel_alloc.mk
+KEEL_ALLOC_CFLAG ?= $(error $(KEEL_ROOT)/keel_alloc.mk not found: build core first (cd $(KEEL_ROOT) && make))
 CC          ?= cc
 ADAPTER_SRC := ../openssl/tls_openssl.c
 
@@ -34,7 +39,7 @@ LIBRESSL_LIBDIR ?= $(LIBRESSL_DIR)/lib
 # -I../openssl: the adapter's own public header keel_tls_openssl.h.
 CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Werror \
           -fstack-protector-strong
-CFLAGS += -I$(KEEL_ROOT)/include -I$(KEEL_ROOT)/src -I../openssl -I. $(LIBRESSL_INC)
+CFLAGS += $(KEEL_ALLOC_CFLAG) -I$(KEEL_ROOT)/include -I$(KEEL_ROOT)/src -I../openssl -I. $(LIBRESSL_INC)
 
 LIB = libkeel_libressl.a
 OBJ = tls_libressl.o
@@ -59,7 +64,7 @@ test: $(LIB)
 # Full both-axes end-to-end handshake (reuses the OpenSSL e2e, pure OpenSSL API).
 E2E_CFLAGS := -std=c11 -g -O1 -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Werror \
               -fsanitize=address,undefined -fno-sanitize-recover=all \
-              -I$(KEEL_ROOT)/include -I$(KEEL_ROOT)/src -I../openssl $(LIBRESSL_INC)
+              $(KEEL_ALLOC_CFLAG) -I$(KEEL_ROOT)/include -I$(KEEL_ROOT)/src -I../openssl $(LIBRESSL_INC)
 e2e:
 	@test -f $(KEEL_ROOT)/libkeel.a || { echo "build core first: (cd $(KEEL_ROOT) && make)"; exit 1; }
 	$(CC) $(E2E_CFLAGS) -o tests/e2e_libressl ../openssl/tests/tls_e2e.c $(ADAPTER_SRC) \
@@ -71,3 +76,7 @@ clean:
 	rm -rf tests/*.dSYM
 
 .PHONY: all test e2e clean
+
+# The adapter objects follow the archive's value: a rebuild of libkeel.a with another value rewrites
+# keel_alloc.mk, which rebuilds them.
+$(OBJ): $(KEEL_ROOT)/keel_alloc.mk

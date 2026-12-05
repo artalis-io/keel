@@ -19,6 +19,11 @@
 #   cc -I<keel>/include -Iintegrations/tls/openssl ...   #  <keel_tls_openssl.h>
 
 KEEL_ROOT ?= ../../..
+# The allocation alignment libkeel.a was built with: the root Makefile writes it next to the archive
+# (keel_alloc.mk): the configured include directory, which must precede include/, and the define.
+# Never recomputed here, so this adapter always agrees with the library it links.
+-include $(KEEL_ROOT)/keel_alloc.mk
+KEEL_ALLOC_CFLAG ?= $(error $(KEEL_ROOT)/keel_alloc.mk not found: build core first (cd $(KEEL_ROOT) && make))
 CC        ?= cc
 
 # OPENSSL_DIR: a system prefix (include/ + lib/), e.g. Homebrew openssl@3.
@@ -29,7 +34,7 @@ OPENSSL_LDPATH = $(if $(OPENSSL_DIR),-L$(OPENSSL_DIR)/lib,)
 # -I$(KEEL_ROOT)/src: the adapter includes the internal socket seam ("socket.h").
 CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Werror \
           -fstack-protector-strong
-CFLAGS += -I$(KEEL_ROOT)/include -I$(KEEL_ROOT)/src -I. $(OPENSSL_INC)
+CFLAGS += $(KEEL_ALLOC_CFLAG) -I$(KEEL_ROOT)/include -I$(KEEL_ROOT)/src -I. $(OPENSSL_INC)
 
 # Hardening as the root build (FORTIFY needs optimisation; PIE for the binaries these link into).
 ifeq ($(shell uname -s),Linux)
@@ -61,7 +66,7 @@ test: $(LIB)
 # clean-shutdown at_eof. Built with ASan+UBSan; links the adapter + core + OpenSSL.
 E2E_CFLAGS = -std=c11 -g -O1 -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Werror \
              -fsanitize=address,undefined -fno-sanitize-recover=all \
-             -I$(KEEL_ROOT)/include -I$(KEEL_ROOT)/src -I. $(OPENSSL_INC)
+             $(KEEL_ALLOC_CFLAG) -I$(KEEL_ROOT)/include -I$(KEEL_ROOT)/src -I. $(OPENSSL_INC)
 e2e: $(OBJ)
 	@test -f $(KEEL_ROOT)/libkeel.a || { echo "build core first: (cd $(KEEL_ROOT) && make)"; exit 1; }
 	$(CC) $(E2E_CFLAGS) -o tests/tls_e2e tests/tls_e2e.c tls_openssl.c \
@@ -73,3 +78,7 @@ clean:
 	rm -rf tests/*.dSYM
 
 .PHONY: all test e2e clean
+
+# The adapter objects follow the archive's value: a rebuild of libkeel.a with another value rewrites
+# keel_alloc.mk, which rebuilds them.
+$(OBJ): $(KEEL_ROOT)/keel_alloc.mk

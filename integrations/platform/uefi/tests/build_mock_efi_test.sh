@@ -16,27 +16,38 @@ cd "$(dirname "$0")"
 : "${CC:=cc}"
 : "${KEEL_ROOT:=../../../..}"
 
-[ -f "$KEEL_ROOT/libkeel.a" ] || ( cd "$KEEL_ROOT" && make -j4 >/dev/null )
+# This harness models a UEFI build: it links a libkeel.a configured with the UEFI allocation
+# alignment from the freestanding table (mk/alloc_alignment.mk), built in its own directory
+# (build/uefi-host/) so the developer's own build is never touched. allocator_uefi.c refuses to
+# compile for more than 8.
+UEFI_ALIGN=$(make -s --no-print-directory -C "$KEEL_ROOT" alloc-alignment-of FS_TARGET=native)
+[ -n "$UEFI_ALIGN" ] || { echo "no KL_ALLOC_ALIGNMENT for the UEFI host harness (mk/alloc_alignment.mk)" >&2; exit 1; }
+( cd "$KEEL_ROOT" && make -j4 KEEL_ALLOC_ALIGNMENT="$UEFI_ALIGN" KEEL_LIB=build/uefi-host/libkeel.a \
+    KEEL_ALLOC_GEN_ROOT=build/uefi-host/alloc_config \
+    OBJDIR=build/uefi-host/obj KEEL_STAMP=build/uefi-host/.archived-uefi-host build/uefi-host/libkeel.a >/dev/null )
+LIB="$KEEL_ROOT/build/uefi-host/libkeel.a"
+ALLOC_DEF=$(sed -n 's/^KEEL_ALLOC_CFLAG := //p' "$KEEL_ROOT/build/uefi-host/keel_alloc.mk" | sed "s#\$(KEEL_ROOT)#$KEEL_ROOT#g")
+case "$ALLOC_DEF" in *"-DKL_ALLOC_ALIGNMENT=$UEFI_ALIGN") ;; *) echo "build/uefi-host/libkeel.a is not configured for UEFI (keel_alloc.mk: $ALLOC_DEF)"; exit 1 ;; esac
 # Refresh the archive symbol index: a parallel `make -j` can leave libkeel.a with a stale/
 # partial armap, which GNU ld then fails to resolve members from (e.g. kl_monotonic_ms via
 # clock_snapshot.c), even though the member defines the symbol. ranlib is a safe no-op on macOS.
 # Require it to SUCCEED when the archive is present (a silent skip would drop us back into the
 # nondeterministic link failure); use $RANLIB if the toolchain provides one.
 : "${RANLIB:=ranlib}"
-"$RANLIB" "$KEEL_ROOT/libkeel.a"
+"$RANLIB" "$LIB"
 
 CFLAGS=(
   -std=c11 -g -O1 -fno-omit-frame-pointer
   -fsanitize=address,undefined -fno-sanitize-recover=all
   -DKEEL_UEFI_DATAGRAM   # the mock exercises event_efi's datagram completion wiring (6.4b)
-  -I"$KEEL_ROOT/include" -I"$KEEL_ROOT/src" -I. -I..
+  $ALLOC_DEF -I"$KEEL_ROOT/include" -I"$KEEL_ROOT/src" -I. -I..
   -Wall -Wextra
 )
 SRCS=( mock_efi_test.c ../socket_efi_tcp4.c ../socket_efi_udp4.c ../event_efi.c ../allocator_uefi.c
        ../entropy_uefi.c ../civil_time.c ../wallclock_uefi.c ../clock_snapshot.c )
 
 echo "building mock_efi_test (host, ASan+UBSan) ..."
-"$CC" "${CFLAGS[@]}" "${SRCS[@]}" "$KEEL_ROOT/libkeel.a" -o mock_efi_test
+"$CC" "${CFLAGS[@]}" "${SRCS[@]}" "$LIB" -o mock_efi_test
 
 # LSan (detect_leaks) is unsupported by Apple's ASan runtime on Darwin; it aborts before
 # running any test. Enable it on Linux (the container gate does the real leak check); disable

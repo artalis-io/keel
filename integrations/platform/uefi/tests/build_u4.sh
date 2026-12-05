@@ -27,6 +27,10 @@ cd "$(dirname "$0")"
 
 : "${CC:=clang}"
 : "${KEEL_ROOT:=../../../..}"
+# The UEFI allocation alignment comes from the freestanding table in mk/alloc_alignment.mk
+# (one source of truth); the configured include directory it names precedes include/.
+UEFI_ALIGN=$(make -s --no-print-directory -C "$KEEL_ROOT" alloc-alignment-of FS_TARGET=x86_64-unknown-windows)
+[ -n "$UEFI_ALIGN" ] || { echo "no KL_ALLOC_ALIGNMENT for the UEFI target (mk/alloc_alignment.mk)" >&2; exit 1; }
 : "${TARGET_PORT:=18443}"
 : "${TARGET_HOST:=10.0.2.2}"
 : "${MBEDTLS_SRC:?set MBEDTLS_SRC to an extracted mbedTLS release tarball tree (include/ + library/)}"
@@ -107,6 +111,7 @@ fi
 ADAPTER_CFLAGS=(
   "${BASE_TARGET[@]}"
   -DKEEL_FREESTANDING
+  -I"$KEEL_ROOT/build/alloc_config_fs/$UEFI_ALIGN" -DKL_ALLOC_ALIGNMENT="$UEFI_ALIGN"
   "${MBEDTLS_DEFS[@]}"
   "${ENTROPY_DEFS[@]}"            # F4: spike → insecure fallback; prod → fail-closed
   -I"$MBEDTLS_ADAPTER"
@@ -160,6 +165,7 @@ fi
 KEEL_CFLAGS=(
   "${BASE_TARGET[@]}"       # includes -fno-autolink
   -DKEEL_FREESTANDING
+  -I"$KEEL_ROOT/build/alloc_config_fs/$UEFI_ALIGN" -DKL_ALLOC_ALIGNMENT="$UEFI_ALIGN"
   -DTARGET_PORT="$TARGET_PORT"
   -DTARGET_HOST="\"$TARGET_HOST\""
   # OVMF/QEMU reports UTC with an UNSPECIFIED timezone; this TEST/OVMF flag lets the cert clock

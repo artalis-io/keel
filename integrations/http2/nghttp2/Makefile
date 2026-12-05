@@ -14,6 +14,11 @@
 #            $(pkg-config --libs libnghttp2)
 
 KEEL_ROOT ?= ../../..
+# The allocation alignment libkeel.a was built with: the root Makefile writes it next to the archive
+# (keel_alloc.mk): the configured include directory, which must precede include/, and the define.
+# Never recomputed here, so this adapter always agrees with the library it links.
+-include $(KEEL_ROOT)/keel_alloc.mk
+KEEL_ALLOC_CFLAG ?= $(error $(KEEL_ROOT)/keel_alloc.mk not found: build core first (cd $(KEEL_ROOT) && make))
 CC        ?= cc
 
 # nghttp2 flags: prefer NGHTTP2_DIR (a system prefix or source tree), else
@@ -30,7 +35,7 @@ CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Werror \
           -fstack-protector-strong
 # _DEFAULT_SOURCE: e2e_socket.c uses nanosleep(), which needs a feature-test
 # macro under -std=c11 on glibc (Apple libc exposes it without one).
-CFLAGS += -D_DEFAULT_SOURCE -I$(KEEL_ROOT)/include -I. $(NGHTTP2_CFLAGS)
+CFLAGS += -D_DEFAULT_SOURCE $(KEEL_ALLOC_CFLAG) -I$(KEEL_ROOT)/include -I. $(NGHTTP2_CFLAGS)
 
 LIB = libkeel_http2_nghttp2.a
 OBJ = http2_nghttp2_client.o http2_nghttp2_server.o
@@ -228,3 +233,7 @@ clean:
 	rm -rf tests/*.dSYM
 
 .PHONY: e2e-tls all test e2e interop-curl h2spec h2load interop-nghttpd alpn-interop clean
+
+# The adapter objects follow the archive's value: a rebuild of libkeel.a with another value rewrites
+# keel_alloc.mk, which rebuilds them.
+$(OBJ): $(KEEL_ROOT)/keel_alloc.mk

@@ -13,13 +13,20 @@ cd "$(dirname "$0")"
 : "${CC:=cc}"
 : "${KEEL_ROOT:=../../../..}"
 
-LIB="$KEEL_ROOT/libkeel.a"
-if [ ! -f "$LIB" ]; then
-  echo "building libkeel.a ..."
-  ( cd "$KEEL_ROOT" && make -j4 >/dev/null )
-fi
+# This harness models a UEFI build: it links a libkeel.a configured with the UEFI allocation
+# alignment from the freestanding table (mk/alloc_alignment.mk), built in its own directory
+# (build/uefi-host/) so the developer's own build is never touched. allocator_uefi.c refuses to
+# compile for more than 8.
+UEFI_ALIGN=$(make -s --no-print-directory -C "$KEEL_ROOT" alloc-alignment-of FS_TARGET=native)
+[ -n "$UEFI_ALIGN" ] || { echo "no KL_ALLOC_ALIGNMENT for the UEFI host harness (mk/alloc_alignment.mk)" >&2; exit 1; }
+( cd "$KEEL_ROOT" && make -j4 KEEL_ALLOC_ALIGNMENT="$UEFI_ALIGN" KEEL_LIB=build/uefi-host/libkeel.a \
+    KEEL_ALLOC_GEN_ROOT=build/uefi-host/alloc_config \
+    OBJDIR=build/uefi-host/obj KEEL_STAMP=build/uefi-host/.archived-uefi-host build/uefi-host/libkeel.a >/dev/null )
+LIB="$KEEL_ROOT/build/uefi-host/libkeel.a"
+ALLOC_DEF=$(sed -n 's/^KEEL_ALLOC_CFLAG := //p' "$KEEL_ROOT/build/uefi-host/keel_alloc.mk" | sed "s#\$(KEEL_ROOT)#$KEEL_ROOT#g")
+case "$ALLOC_DEF" in *"-DKL_ALLOC_ALIGNMENT=$UEFI_ALIGN") ;; *) echo "build/uefi-host/libkeel.a is not configured for UEFI (keel_alloc.mk: $ALLOC_DEF)"; exit 1 ;; esac
 
-CFLAGS=( -std=c11 -Wall -Wextra -Werror
+CFLAGS=( -std=c11 -Wall -Wextra -Werror $ALLOC_DEF
          -I"$KEEL_ROOT/include" -I"$KEEL_ROOT/src" -I. -I.. )
 
 echo "compiling host map test ..."

@@ -9,6 +9,7 @@ LDFLAGS =
 #   make              GCC or Clang
 #   make CC=cl        MSVC, after `source scripts/msvc-env.sh` (see docs/build.md)
 include mk/toolchain.mk
+include mk/alloc_alignment.mk
 
 # Windows detection: explicit `make OS=windows` (e.g. MinGW cross-compile from
 # Linux: make CC=x86_64-w64-mingw32-gcc OS=windows) or a native MSYS2/MinGW shell
@@ -84,7 +85,7 @@ ifdef COSMO
   # Note: plain ar is used instead of cosmoar (cosmoar fails with recursive .aarch64/ lookups)
   # APE binaries have their own non-relocatable layout; no PIE / RELRO / FORTIFY here.
   CFLAGS  = $(CC_QUIET) $(CC_STD) $(CC_WARN) $(CC_WERROR) $(KEEL_OPT) \
-            -Iinclude -Ivendor/llhttp
+            $(KEEL_ALLOC_INCFLAG) -Iinclude -Ivendor/llhttp
   VENDOR_CFLAGS = $(CC_QUIET) $(CC_STD) $(KEEL_VENDOR_OPT) $(CC_DEFS) -Iinclude -Ivendor/llhttp
   EVENT_SRC = src/event_poll.c
   FILE_IO_SRC = src/file_io.c
@@ -93,7 +94,7 @@ else ifdef WINDOWS
   # TUs (event_winselect.c / socket_winsock.c / platform_win.c; no #ifdef in the
   # POSIX TUs). PE has no ELF -z RELRO / _FORTIFY_SOURCE=3; keep CFLAGS simple.
   CFLAGS  = $(CC_QUIET) $(CC_STD) $(CC_WARN) $(CC_WERROR) $(KEEL_OPT) \
-            $(CC_HARDEN) $(CC_DEFS) -Iinclude -Ivendor/llhttp
+            $(CC_HARDEN) $(CC_DEFS) $(KEEL_ALLOC_INCFLAG) -Iinclude -Ivendor/llhttp
   VENDOR_CFLAGS = $(CC_QUIET) $(CC_STD) $(KEEL_VENDOR_OPT) $(CC_DEFS) -Iinclude -Ivendor/llhttp
   # Event backend: select() (readiness, the default; BACKEND=winselect, or the old name
   # BACKEND=wsapoll, which selects the same TU) or IOCP (completion, BACKEND=iocp). The WSAPoll
@@ -142,7 +143,7 @@ else
   CFLAGS  = $(CC_QUIET) $(CC_STD) $(CC_WARN) $(CC_WERROR) $(KEEL_OPT) \
             $(KEEL_FORTIFY) \
             $(CC_HARDEN) $(CC_PIE) \
-            -Iinclude -Ivendor/llhttp
+            $(KEEL_ALLOC_INCFLAG) -Iinclude -Ivendor/llhttp
   VENDOR_CFLAGS = $(CC_QUIET) $(CC_STD) $(KEEL_VENDOR_OPT) $(CC_PIE) -Iinclude -Ivendor/llhttp
   # Use -Wl,-pie so clang routes the flag to the linker without flagging
   # it as "unused during compilation"; Keel's one-shot compile+link
@@ -365,6 +366,8 @@ override CFLAGS        += $(KEEL_LFS_DEFS)
 override VENDOR_CFLAGS += $(KEEL_LFS_DEFS)
 override CFLAGS        += $(KEEL_EXTRA_CFLAGS)
 override VENDOR_CFLAGS += $(KEEL_EXTRA_CFLAGS)
+# The build's one allocation alignment (mk/alloc_alignment.mk), on every compile.
+override CFLAGS        += $(KEEL_ALLOC_CFLAG)
 override LDFLAGS       += $(KEEL_EXTRA_LDFLAGS)
 
 # Per-backend object tree (#280). Objects used to be written beside their sources, at paths that do
@@ -401,6 +404,16 @@ KEEL_LIB = libkeel.a
 
 all: $(KEEL_LIB)
 
+# The allocation alignment this build uses, where it came from, and what it was checked against.
+.PHONY: alloc-alignment
+alloc-alignment:
+	@echo "KL_ALLOC_ALIGNMENT=$(KEEL_ALLOC_VALUE) platform=$(KEEL_ALLOC_PLATFORM) origin=[$(KEEL_ALLOC_ORIGIN)] allocator-guarantee=$(KEEL_ALLOC_GUARANTEE_EFF) compiler=[$(CC) $(KEEL_EXTRA_CFLAGS)]"
+	@echo "configured include directory (put it ahead of include/ when compiling against this source tree): $(KEEL_ALLOC_INCDIR)"
+# The value stated for a freestanding target (mk/alloc_alignment.mk), for the UEFI build scripts.
+.PHONY: alloc-alignment-of
+alloc-alignment-of:
+	@echo "$(call keel_fs_alloc_alignment,$(FS_TARGET))$(call keel_fs_alloc_gen,$(call keel_fs_alloc_alignment,$(FS_TARGET)))"
+
 # Include generated dependency files (after default target)
 -include $(CORE_OBJ:.o=.d) $(LLHTTP_OBJ:.o=.d)
 # The test binaries' own: each suite compiles and links in one step with -MMD -MP, which writes
@@ -414,6 +427,19 @@ all: $(KEEL_LIB)
 # symbols. Per-backend object directories alone do not prevent that, because the ARCHIVE path is
 # shared. Remove it first so each archive is built from exactly one backend's objects (#280).
 LIB_OBJ = $(CORE_OBJ) $(LLHTTP_OBJ) $(TLS_MBEDTLS_OBJ) $(COMPRESS_MINIZ_OBJ)
+
+# Objects are compiled against the build's KL_ALLOC_ALIGNMENT; a change of value (another compiler,
+# target, flags or KEEL_ALLOC_ALIGNMENT) recompiles them, so every assertion in the archive was
+# checked against the value keel_alloc.mk records. The stamp is rewritten only when the value changes.
+# FORCE stays: the value is evaluated lazily (so `make clean` never probes), which rules out naming
+# the stamp after the value in a prerequisite list, and a value-named stamp would also miss a switch
+# BACK to an earlier value whose stamp is older than the objects. Running the rule every time and
+# rewriting the file only on a change is what makes the dependency exact.
+KEEL_ALLOC_STAMP = $(OBJDIR)/.alloc_alignment
+$(KEEL_ALLOC_STAMP): FORCE
+	@mkdir -p $(dir $@); v='$(KEEL_ALLOC_CFLAG)'; \
+	if [ "$$(cat $@ 2>/dev/null)" != "$$v" ]; then printf '%s\n' "$$v" > $@; fi
+$(LIB_OBJ): $(KEEL_ALLOC_STAMP)
 
 # Which backend the CURRENT libkeel.a was archived from. Only one of these exists at a time, so
 # switching BACKEND makes the archive out of date even when that backend's objects are already built
@@ -437,7 +463,7 @@ endif
 KEEL_STAMP = build/.archived-$(KEEL_BUILD_ID)
 $(KEEL_STAMP):
 	@mkdir -p $(dir $@)
-	@rm -f build/.archived-*
+	@rm -f $(dir $@).archived-*
 	@touch $@
 
 # $(KEEL_STAMP) is a real prerequisite, not order-only: order-only would never mark the archive out
@@ -445,6 +471,19 @@ $(KEEL_STAMP):
 # $(LIB_OBJ) rather than $^.
 $(KEEL_LIB): $(KEEL_STAMP) $(LIB_OBJ)
 	@rm -f $@ .aarch64/$@   # ar rcs REPLACES same-named members and keeps the rest; start clean
+	@# The archive's allocation alignment, for the in-tree integration builds that link it.
+	@printf '%s\n' '# Generated with $(KEEL_LIB): the KL_ALLOC_ALIGNMENT it was built with, and the configured' \
+	  '# include directory (relative to KEEL_ROOT) that must precede include/.' \
+	  'KEEL_ALLOC_CFLAG := -I$$(KEEL_ROOT)/$(KEEL_ALLOC_INCDIR) $(KEEL_ALLOC_CFLAG)' > $(dir $(KEEL_LIB))keel_alloc.mk
+	@# Only this value's configured directory survives an archive build: an embedder still pointing at
+	@# one made for an earlier value now gets "not configured" instead of a silent mismatch.
+	@# Removed: an entry whose name is all digits, that is a directory and that holds
+	@# keel/alloc_config.h, other than this value's. Nothing else under the (validated, internal) root.
+	@r='$(KEEL_ALLOC_GEN_ROOT)'; case "$$r" in ''|/*|.|..|*..*) echo "refusing to clean '$$r'" >&2; exit 1;; esac; \
+	for d in "$$r"/*; do n=$${d##*/}; \
+	  case "$$n" in ''|*[!0-9]*) continue;; esac; [ "$$n" = "$(KEEL_ALLOC_VALUE)" ] && continue; \
+	  [ -d "$$d" ] && [ ! -L "$$d" ] && [ -f "$$d/keel/alloc_config.h" ] || continue; \
+	  rm -rf "$$r/$$n"; done
 ifdef COSMO_FAT
 	@# Fat cosmocc: use single-arch cosmo ar (not cosmoar which fails with .aarch64/ recursion,
 	@# and not macOS ar which creates BSD archives that GNU ld.bfd can't resolve symbols from)
@@ -971,15 +1010,15 @@ smoke-pollcomp-client:
 smoke-pollcomp-asan:
 	$(MAKE) clean
 	$(MAKE) BACKEND=pollcomp debug
-	$(CC) -std=c11 $(SMOKE_SAN_DEFS) -g -O0 -fsanitize=address,undefined -Iinclude -Ivendor/llhttp \
+	$(CC) -std=c11 $(SMOKE_SAN_DEFS) -g -O0 -fsanitize=address,undefined $(KEEL_ALLOC_INCFLAG) -Iinclude $(KEEL_ALLOC_CFLAG) -Ivendor/llhttp \
 	      -o $(SMOKE_POLLCOMP_BIN) tests/smoke_pollcomp.c -L. -lkeel -lpthread
-	$(CC) -std=c11 $(SMOKE_SAN_DEFS) -g -O0 -fsanitize=address,undefined -Iinclude -Ivendor/llhttp \
+	$(CC) -std=c11 $(SMOKE_SAN_DEFS) -g -O0 -fsanitize=address,undefined $(KEEL_ALLOC_INCFLAG) -Iinclude $(KEEL_ALLOC_CFLAG) -Ivendor/llhttp \
 	      -o $(SMOKE_POLLCOMP_TLS_BIN) tests/smoke_pollcomp_tls.c -L. -lkeel -lpthread
-	$(CC) -std=c11 $(SMOKE_SAN_DEFS) -g -O0 -fsanitize=address,undefined -Iinclude -Ivendor/llhttp -Isrc \
+	$(CC) -std=c11 $(SMOKE_SAN_DEFS) -g -O0 -fsanitize=address,undefined $(KEEL_ALLOC_INCFLAG) -Iinclude $(KEEL_ALLOC_CFLAG) -Ivendor/llhttp -Isrc \
 	      -o $(SMOKE_POLLCOMP_WS_BIN) tests/protocols/websocket/smoke_pollcomp_ws.c -L. -lkeel -lpthread
-	$(CC) -std=c11 $(SMOKE_SAN_DEFS) -g -O0 -fsanitize=address,undefined -Iinclude -Ivendor/llhttp \
+	$(CC) -std=c11 $(SMOKE_SAN_DEFS) -g -O0 -fsanitize=address,undefined $(KEEL_ALLOC_INCFLAG) -Iinclude $(KEEL_ALLOC_CFLAG) -Ivendor/llhttp \
 	      -o $(SMOKE_POLLCOMP_ASYNC_BIN) tests/smoke_pollcomp_async.c -L. -lkeel -lpthread
-	$(CC) -std=c11 $(SMOKE_SAN_DEFS) -g -O0 -fsanitize=address,undefined -Iinclude -Ivendor/llhttp \
+	$(CC) -std=c11 $(SMOKE_SAN_DEFS) -g -O0 -fsanitize=address,undefined $(KEEL_ALLOC_INCFLAG) -Iinclude $(KEEL_ALLOC_CFLAG) -Ivendor/llhttp \
 	      -o $(SMOKE_POLLCOMP_CLIENT_BIN) tests/smoke_pollcomp_client.c -L. -lkeel -lpthread
 	# LeakSanitizer runs by default under ASan on Linux (CI); macOS ASan runs without it.
 	./$(SMOKE_POLLCOMP_BIN)
@@ -1011,9 +1050,9 @@ smoke-completion-inject:
 smoke-completion-inject-asan:
 	$(MAKE) clean
 	$(MAKE) debug
-	$(CC) -std=c11 $(SMOKE_SAN_DEFS) -g -O0 -fsanitize=address,undefined -Iinclude -Ivendor/llhttp -Isrc \
+	$(CC) -std=c11 $(SMOKE_SAN_DEFS) -g -O0 -fsanitize=address,undefined $(KEEL_ALLOC_INCFLAG) -Iinclude $(KEEL_ALLOC_CFLAG) -Ivendor/llhttp -Isrc \
 	      -c -o $(SMOKE_INJECT_OBJ) src/event_pollcomp.c
-	$(CC) -std=c11 $(SMOKE_SAN_DEFS) -g -O0 -fsanitize=address,undefined -Iinclude -Ivendor/llhttp -Isrc \
+	$(CC) -std=c11 $(SMOKE_SAN_DEFS) -g -O0 -fsanitize=address,undefined $(KEEL_ALLOC_INCFLAG) -Iinclude $(KEEL_ALLOC_CFLAG) -Ivendor/llhttp -Isrc \
 	      -o $(SMOKE_INJECT_BIN) tests/smoke_completion_inject.c \
 	      $(SMOKE_INJECT_OBJ) -L. -lkeel -lpthread
 	ASAN_OPTIONS=detect_leaks=1 ./$(SMOKE_INJECT_BIN)
@@ -1024,11 +1063,11 @@ smoke-completion-inject-asan:
 smoke-iouring-asan:
 	$(MAKE) clean
 	$(MAKE) BACKEND=iouring debug
-	$(CC) -std=c11 $(SMOKE_SAN_DEFS) -g -O0 -fsanitize=address,undefined -Iinclude -Ivendor/llhttp \
+	$(CC) -std=c11 $(SMOKE_SAN_DEFS) -g -O0 -fsanitize=address,undefined $(KEEL_ALLOC_INCFLAG) -Iinclude $(KEEL_ALLOC_CFLAG) -Ivendor/llhttp \
 	      -o $(SMOKE_IOURING_BIN) tests/smoke_iouring.c -L. -lkeel -lpthread -luring
-	$(CC) -std=c11 $(SMOKE_SAN_DEFS) -g -O0 -fsanitize=address,undefined -Iinclude -Ivendor/llhttp \
+	$(CC) -std=c11 $(SMOKE_SAN_DEFS) -g -O0 -fsanitize=address,undefined $(KEEL_ALLOC_INCFLAG) -Iinclude $(KEEL_ALLOC_CFLAG) -Ivendor/llhttp \
 	      -o $(SMOKE_IOURING_ASYNC_BIN) tests/smoke_iouring_async.c -L. -lkeel -lpthread -luring
-	$(CC) -std=c11 $(SMOKE_SAN_DEFS) -g -O0 -fsanitize=address,undefined -Iinclude -Ivendor/llhttp \
+	$(CC) -std=c11 $(SMOKE_SAN_DEFS) -g -O0 -fsanitize=address,undefined $(KEEL_ALLOC_INCFLAG) -Iinclude $(KEEL_ALLOC_CFLAG) -Ivendor/llhttp \
 	      -o $(SMOKE_IOURING_CLIENT_BIN) tests/smoke_iouring_client.c -L. -lkeel -lpthread -luring
 	./$(SMOKE_IOURING_BIN)
 	./$(SMOKE_IOURING_ASYNC_BIN)
@@ -1321,6 +1360,12 @@ install: $(KEEL_LIB) keel.pc
 	  case "$$h" in ''|\#*) continue ;; esac; \
 	  install -m 644 include/keel/$$h $(DESTDIR)$(PREFIX)/include/keel/$$h; \
 	done < docs/f2/public_headers.txt
+	@# keel/alloc_config.h is installed with this build's allocation alignment filled in (the source
+	@# copy carries none), so installed consumers get the value without computing it.
+	@sed 's|^/\* @KL_ALLOC_ALIGNMENT_CONFIGURED@ \*/$$|#define KL_ALLOC_ALIGNMENT_CONFIGURED $(KEEL_ALLOC_VALUE)|' \
+	  include/keel/alloc_config.h > $(DESTDIR)$(PREFIX)/include/keel/alloc_config.h
+	@grep -q '^#define KL_ALLOC_ALIGNMENT_CONFIGURED $(KEEL_ALLOC_VALUE)$$' $(DESTDIR)$(PREFIX)/include/keel/alloc_config.h \
+	  || { echo "install: keel/alloc_config.h was not configured"; exit 1; }
 	install -m 644 keel.pc $(DESTDIR)$(PREFIX)/lib/pkgconfig/
 
 uninstall:
@@ -1353,7 +1398,8 @@ KEEL_VERSION := $(shell cat VERSION 2>/dev/null)
 PC_LIBS_PRIVATE = $(strip $(if $(filter 1,$(WINDOWS)),$(LD_WIN_PLATFORM),$(LD_THREAD)) $(if $(filter iouring,$(BACKEND)),-luring))
 
 keel.pc: keel.pc.in VERSION FORCE
-	@sed -e 's|@PREFIX@|$(PREFIX)|g' -e 's|@VERSION@|$(KEEL_VERSION)|g' -e 's|@LIBS_PRIVATE@|$(PC_LIBS_PRIVATE)|g' $< > $@.tmp; \
+	@sed -e 's|@PREFIX@|$(PREFIX)|g' -e 's|@VERSION@|$(KEEL_VERSION)|g' -e 's|@LIBS_PRIVATE@|$(PC_LIBS_PRIVATE)|g' \
+	     -e 's|@ALLOC_ALIGNMENT@|$(KEEL_ALLOC_VALUE)|g' $< > $@.tmp; \
 	 if cmp -s $@.tmp $@ 2>/dev/null; then rm -f $@.tmp; \
 	 else mv $@.tmp $@; echo "keel.pc: regenerated (prefix=$(PREFIX), version=$(KEEL_VERSION))"; fi
 
@@ -1441,7 +1487,7 @@ rc-validate:
 FORCE:
 
 clean:
-	rm -f $(CORE_OBJ) $(LLHTTP_OBJ) $(TLS_MBEDTLS_OBJ) $(KEEL_LIB) $(TEST_BIN)
+	rm -f $(CORE_OBJ) $(LLHTTP_OBJ) $(TLS_MBEDTLS_OBJ) $(KEEL_LIB) $(TEST_BIN) $(dir $(KEEL_LIB))keel_alloc.mk
 	rm -f tests/protocols/http/smoke_tcp tests/protocols/http/smoke_tcp.exe \
 	      tests/protocols/dns/smoke_dns tests/protocols/dns/smoke_dns.exe \
 	      integrations/tls/mbedtls/tests/smoke_tls integrations/tls/mbedtls/tests/smoke_tls.exe \
@@ -1502,7 +1548,7 @@ clean:
 # KEEL_DEBUG enables debug-only contract checks (the async loop-thread assertion, async.c).
 DEBUG_CFLAGS  = -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Werror -g -O0 -DKEEL_DEBUG \
                 -fsanitize=address,undefined -fno-omit-frame-pointer \
-                -Iinclude -Ivendor/llhttp
+                $(KEEL_ALLOC_INCFLAG) -Iinclude $(KEEL_ALLOC_CFLAG) -Ivendor/llhttp
 ifeq ($(UNAME_S),Linux)
   DEBUG_CFLAGS += -D_DEFAULT_SOURCE
 endif
@@ -1611,7 +1657,7 @@ debug-test: debug
 
 # Code coverage (Linux, requires lcov/genhtml)
 COVERAGE_CFLAGS = -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Werror \
-                  -g -O0 --coverage -Iinclude -Ivendor/llhttp
+                  -g -O0 --coverage $(KEEL_ALLOC_INCFLAG) -Iinclude $(KEEL_ALLOC_CFLAG) -Ivendor/llhttp
 ifeq ($(UNAME_S),Linux)
   COVERAGE_CFLAGS += -D_DEFAULT_SOURCE
 endif
@@ -1699,6 +1745,7 @@ check-no-dgram-life:
 check-cloexec:
 	@sh tools/check_cloexec.sh
 
+
 # TLA+ models (verification/tla/README.md). check-tla runs TLC (the pinned tla2tools.jar, SHA-256
 # verified, cached under ~/.cache/keel-tla, fetched on first use) over every model config and checks
 # each against the outcome it declares: the fixed configs complete with no error, each *_Buggy* and
@@ -1760,7 +1807,7 @@ check-installed-consumer:
 # bilingual rewrite of a working gate: tools/f2_standalone_headers.sh spells -fsyntax-only and has a C++
 # pass that would need different flags entirely. Needs `source scripts/msvc-env.sh` first.
 check-msvc-headers:
-	@sh tools/msvc_standalone_headers.sh
+	@KEEL_ALLOC_CFLAG='$(KEEL_ALLOC_INCFLAG) $(KEEL_ALLOC_CFLAG)' sh tools/msvc_standalone_headers.sh
 
 check-public-headers:
 	@sh tools/f2_public_inventory.sh --selftest
@@ -1979,6 +2026,10 @@ check-site:
 #  - event_{iocp,iouring,pollcomp}.c constParameterCallback: `life` on cancel_dgram/retire_dgram is
 #    fixed non-const by the KlCompletionOps vtable signature; const-ing one impl would mismatch the
 #    vtable and require casting the installed function pointers, which cppcheck itself warns about.
+# The allocation alignment reaches cppcheck through the configured include directory only, never as
+# a -D: any -D makes cppcheck check just that one configuration (every other macro undefined), which
+# lands on the #error of a platform the build is not for. -U_MSVC_LANG: the sources are C, and only
+# MSVC's C++ mode defines it (allocator.h's C++ branch), so it is not a configuration to explore.
 cppcheck:
 	cppcheck --enable=all --inline-suppr --suppress=missingIncludeSystem \
 	  --suppress=unusedFunction --suppress=checkersReport \
@@ -1990,8 +2041,8 @@ cppcheck:
 	  --suppress=constParameterCallback:src/event_iocp.c \
 	  --suppress=constParameterCallback:src/event_iouring.c \
 	  --suppress=constParameterCallback:src/event_pollcomp.c \
-	  -UKEEL_PLATFORM_LWIP \
-	  --error-exitcode=1 -Iinclude -Ivendor/llhttp -Isrc -Isrc/protocols/http -Isrc/protocols/http2 -Isrc/protocols/websocket src/
+	  -UKEEL_PLATFORM_LWIP -U_MSVC_LANG \
+	  --error-exitcode=1 $(KEEL_ALLOC_INCFLAG) -Iinclude -Ivendor/llhttp -Isrc -Isrc/protocols/http -Isrc/protocols/http2 -Isrc/protocols/websocket src/
 
 # Readiness event-identity audit gate (step 6B-2): every readiness kl_event_add/mod must register
 # the raw KlStream (&conn->stream) as udata, not a bare KlHttpConn. Pointer equality (stream is the
@@ -2080,7 +2131,7 @@ wx-guard:
 # On Linux: make fuzz CC=clang
 # On macOS: make fuzz CC=/opt/homebrew/opt/llvm@18/bin/clang
 FUZZ_CFLAGS = -std=c11 -g -O1 -fsanitize=fuzzer,address,undefined \
-              -fno-omit-frame-pointer -Iinclude -Ivendor/llhttp
+              -fno-omit-frame-pointer $(KEEL_ALLOC_INCFLAG) -Iinclude $(KEEL_ALLOC_CFLAG) -Ivendor/llhttp
 
 # The fuzzers link a SEPARATE instrumented build of the library: every library
 # object is compiled with SanitizerCoverage (-fsanitize=fuzzer-no-link) + ASan +
@@ -2090,7 +2141,7 @@ FUZZ_CFLAGS = -std=c11 -g -O1 -fsanitize=fuzzer,address,undefined \
 # .fuzz.o suffix so they never collide with the normal build. `-w` because the
 # production build already enforces -Werror; here we only want instrumentation.
 FUZZ_INSTR_CFLAGS = -std=c11 -g -O1 -fsanitize=fuzzer-no-link,address,undefined \
-                    -fno-omit-frame-pointer -w -Iinclude -Ivendor/llhttp \
+                    -fno-omit-frame-pointer -w $(KEEL_ALLOC_INCFLAG) -Iinclude $(KEEL_ALLOC_CFLAG) -Ivendor/llhttp \
                     $(FUZZ_PLATFORM_CFLAGS) $(MINIZ_CFLAGS)
 FUZZ_LIB = libkeel_fuzz.a
 FUZZ_LIB_OBJ = $(CORE_SRC:%.c=%.fuzz.o) $(LLHTTP_SRC:%.c=%.fuzz.o) \
@@ -2146,7 +2197,7 @@ decompress-miniz-test: $(KEEL_LIB)
 	done; \
 	$(CC) -std=c11 -g -O1 -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Werror -Wno-unused-function \
 	  -fsanitize=address,undefined -fno-sanitize-recover=all \
-	  -Iinclude -Iintegrations/codec/miniz -I$(MINIZ_DIR) -Ivendor -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_STDIO \
+	  $(KEEL_ALLOC_INCFLAG) -Iinclude $(KEEL_ALLOC_CFLAG) -Iintegrations/codec/miniz -I$(MINIZ_DIR) -Ivendor -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_STDIO \
 	  -o integrations/codec/miniz/tests/test_decompress_trailer \
 	  integrations/codec/miniz/tests/test_decompress_trailer.c \
 	  integrations/codec/miniz/compress_miniz.c integrations/codec/miniz/decompress_miniz.c \
@@ -2154,7 +2205,7 @@ decompress-miniz-test: $(KEEL_LIB)
 	./integrations/codec/miniz/tests/test_decompress_trailer; \
 	$(CC) -std=c11 -g -O1 -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Werror -Wno-unused-function \
 	  -fsanitize=address,undefined -fno-sanitize-recover=all \
-	  -Iinclude -Iintegrations/codec/miniz -I$(MINIZ_DIR) -Ivendor -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_STDIO \
+	  $(KEEL_ALLOC_INCFLAG) -Iinclude $(KEEL_ALLOC_CFLAG) -Iintegrations/codec/miniz -I$(MINIZ_DIR) -Ivendor -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_STDIO \
 	  -o integrations/codec/miniz/tests/test_http_gzip_pause \
 	  integrations/codec/miniz/tests/test_http_gzip_pause.c \
 	  integrations/codec/miniz/compress_miniz.c integrations/codec/miniz/decompress_miniz.c \
@@ -2162,7 +2213,7 @@ decompress-miniz-test: $(KEEL_LIB)
 	./integrations/codec/miniz/tests/test_http_gzip_pause; \
 	$(CC) -std=c11 -g -O1 -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Werror -Wno-unused-function \
 	  -fsanitize=address,undefined -fno-sanitize-recover=all \
-	  -Iinclude -Iintegrations/codec/miniz -I$(MINIZ_DIR) -Ivendor -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_STDIO \
+	  $(KEEL_ALLOC_INCFLAG) -Iinclude $(KEEL_ALLOC_CFLAG) -Iintegrations/codec/miniz -I$(MINIZ_DIR) -Ivendor -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_STDIO \
 	  -o integrations/codec/miniz/tests/test_compress_bounded_miniz \
 	  integrations/codec/miniz/tests/test_compress_bounded_miniz.c \
 	  integrations/codec/miniz/compress_miniz.c integrations/codec/miniz/decompress_miniz.c \
@@ -2170,7 +2221,7 @@ decompress-miniz-test: $(KEEL_LIB)
 	./integrations/codec/miniz/tests/test_compress_bounded_miniz; \
 	$(CC) -std=c11 -g -O1 -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Werror -Wno-unused-function \
 	  -fsanitize=address,undefined -fno-sanitize-recover=all -D_DEFAULT_SOURCE \
-	  -Iinclude -Iintegrations/codec/miniz -I$(MINIZ_DIR) -Ivendor -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_STDIO \
+	  $(KEEL_ALLOC_INCFLAG) -Iinclude $(KEEL_ALLOC_CFLAG) -Iintegrations/codec/miniz -I$(MINIZ_DIR) -Ivendor -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_STDIO \
 	  -o integrations/codec/miniz/tests/test_http_gzip_backpressure \
 	  integrations/codec/miniz/tests/test_http_gzip_backpressure.c \
 	  integrations/codec/miniz/compress_miniz.c integrations/codec/miniz/decompress_miniz.c \
@@ -2237,7 +2288,7 @@ smoke: examples
 # <stdint.h> legitimately uses (macOS pulls sys/_types/_size_t.h; glibc pulls
 # bits/*). That keeps the gate portable across libc implementations.
 FREESTANDING_CFLAGS = -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Werror \
-                      -ffreestanding -DKEEL_FREESTANDING -Iinclude -Ivendor/llhttp
+                      -ffreestanding -DKEEL_FREESTANDING $(call keel_fs_alloc_flags,native) -Iinclude -Ivendor/llhttp
 # POSIX/system headers that MUST NOT appear as a dependency leaf.
 FREESTANDING_FORBIDDEN = sys/socket.h sys/types.h sys/uio.h sys/un.h strings.h \
                          netinet/in.h netinet/ip.h netinet/tcp.h arpa/inet.h \
@@ -2249,7 +2300,7 @@ freestanding-headers:
 	$(CC) $(FREESTANDING_CFLAGS) -c tests/freestanding_headers.c -o /tmp/keel_freestanding.o
 	@rm -f /tmp/keel_freestanding.o
 	@echo "== dep proof: no POSIX/system header may be pulled =="
-	@$(CC) -ffreestanding -DKEEL_FREESTANDING -Iinclude -Ivendor/llhttp -M \
+	@$(CC) -ffreestanding -DKEEL_FREESTANDING $(call keel_fs_alloc_flags,native) -Iinclude -Ivendor/llhttp -M \
 	    tests/freestanding_headers.c 2>/dev/null \
 	  | tr ' \\' '\n\n' | sed '/^$$/d' > /tmp/keel_freestanding.deps
 	@bad=0; \
@@ -2269,7 +2320,7 @@ freestanding-headers:
 	$(CC) $(FREESTANDING_CFLAGS) -c /tmp/keel_fs_umbrella.c -o /tmp/keel_fs_umbrella.o
 	@rm -f /tmp/keel_fs_umbrella.o
 	@echo "== dep proof: keel/freestanding.h pulls no POSIX/system header =="
-	@$(CC) -ffreestanding -DKEEL_FREESTANDING -Iinclude -Ivendor/llhttp -M \
+	@$(CC) -ffreestanding -DKEEL_FREESTANDING $(call keel_fs_alloc_flags,native) -Iinclude -Ivendor/llhttp -M \
 	    /tmp/keel_fs_umbrella.c 2>/dev/null \
 	  | tr ' \\' '\n\n' | sed '/^$$/d' > /tmp/keel_fs_umbrella.deps
 	@bad=0; \
@@ -2368,7 +2419,7 @@ FREESTANDING_REDZONE := $(shell echo 'int x;' | $(FREESTANDING_LIB_CC) -mno-red-
 # Base flags shared by native + cross builds (target triple + red-zone added per pass).
 FREESTANDING_LIB_CFLAGS = -std=c11 -ffreestanding -fshort-wchar \
                           -fno-stack-protector -fno-builtin -DKEEL_FREESTANDING \
-                          -Iinclude -Ivendor/llhttp -Isrc
+                          -Ibuild/alloc_config_fs/$$FSALIGN -Iinclude -DKL_ALLOC_ALIGNMENT=$$FSALIGN -Ivendor/llhttp -Isrc
 FREESTANDING_LIB = libkeel_freestanding.a
 
 # Server-only include dirs: the protocol-internal headers http_connection.c pulls
@@ -2380,7 +2431,7 @@ FREESTANDING_SERVER_INC = -Isrc/protocols/http -Isrc/protocols/http2
 FREESTANDING_LIB_OBJ = $(FREESTANDING_CLIENT_SRC:.c=.freestanding.o)
 
 %.freestanding.o: %.c
-	$(FREESTANDING_LIB_CC) $(FREESTANDING_LIB_CFLAGS) $(FREESTANDING_REDZONE) -w -c -o $@ $<
+	$(KEEL_FS_ALLOC_GEN_ALL)FSALIGN=$(call keel_fs_alloc_alignment,native); $(FREESTANDING_LIB_CC) $(FREESTANDING_LIB_CFLAGS) $(FREESTANDING_REDZONE) -w -c -o $@ $<
 
 # fs_build_and_gate: $(1)=source list  $(2)=archive base name  $(3)=gate mode ("" or selfcontained)
 #   $(4)=extra per-file CFLAGS (self-contained fortify/lowering knobs).
@@ -2391,6 +2442,7 @@ define fs_build_and_gate
 	@ran=""; skipped=""; \
 	if [ "$(FREESTANDING_IS_CLANG)" = yes ]; then TARGETS="$(FREESTANDING_TARGETS)"; else TARGETS="__native__"; fi; \
 	for tgt in $$TARGETS; do \
+	  $(KEEL_FS_ALIGN_SH) \
 	  if [ "$$tgt" = __native__ ]; then \
 	    TARGETFLAG=""; RZ="$(FREESTANDING_REDZONE)"; SHIMFLAG=""; label="native ($(FREESTANDING_LIB_CC))"; arch="$$tgt"; \
 	  else \
@@ -2495,7 +2547,7 @@ freestanding-dgram: freestanding-lib-dgram freestanding-dgram-link
 	  bad=0; \
 	  for f in $(FREESTANDING_DGRAM_SRC); do \
 	    $(FREESTANDING_LIB_CC) --target=x86_64-unknown-windows -ffreestanding -DKEEL_FREESTANDING \
-	      -isystem $(FREESTANDING_SHIM) -Iinclude -Ivendor/llhttp -Isrc -M $$f 2>/dev/null \
+	      -isystem $(FREESTANDING_SHIM) $(call keel_fs_alloc_flags,x86_64-unknown-windows) -Iinclude -Ivendor/llhttp -Isrc -M $$f 2>/dev/null \
 	      | tr ' \\' '\n\n' | sed '/^$$/d' > /tmp/keel_dgram_fs.deps; \
 	    for h in $(FREESTANDING_FORBIDDEN); do \
 	      if grep -E "(^|/)$$h$$" /tmp/keel_dgram_fs.deps | grep -v "$(FREESTANDING_SHIM)/" >/dev/null 2>&1; then \
@@ -2529,6 +2581,7 @@ freestanding-dgram-link:
 	if [ $$lld_ok -ne 1 ]; then echo "  SKIP (lld PE backend unavailable in this toolchain)"; exit 0; fi; \
 	linked=""; \
 	for tgt in $(FREESTANDING_TARGETS); do \
+	  $(KEEL_FS_ALIGN_SH) \
 	  if ! echo 'int x;' | $(FREESTANDING_LIB_CC) --target=$$tgt -ffreestanding -c -x c -o /dev/null - >/dev/null 2>&1; then echo "  SKIP $$tgt (backend unavailable)"; continue; fi; \
 	  case "$$tgt" in x86_64*) RZ="-mno-red-zone"; efi=keel_freestanding_dgram_compose.efi;; *) RZ=""; efi=keel_freestanding_dgram_compose_$${tgt%%-*}.efi;; esac; \
 	  echo "== [$$tgt] build client-SC + datagram-SC archives + composition entry =="; \
@@ -2577,7 +2630,7 @@ freestanding-dns: freestanding-lib-dns freestanding-dns-link
 	  bad=0; \
 	  for f in $(FREESTANDING_DNS_SRC); do \
 	    $(FREESTANDING_LIB_CC) --target=x86_64-unknown-windows -ffreestanding -DKEEL_FREESTANDING \
-	      -isystem $(FREESTANDING_SHIM) -Iinclude -Ivendor/llhttp -Isrc -M $$f 2>/dev/null \
+	      -isystem $(FREESTANDING_SHIM) $(call keel_fs_alloc_flags,x86_64-unknown-windows) -Iinclude -Ivendor/llhttp -Isrc -M $$f 2>/dev/null \
 	      | tr ' \\' '\n\n' | sed '/^$$/d' > /tmp/keel_dns_fs.deps; \
 	    for h in $(FREESTANDING_FORBIDDEN); do \
 	      if grep -E "(^|/)$$h$$" /tmp/keel_dns_fs.deps | grep -v "$(FREESTANDING_SHIM)/" >/dev/null 2>&1; then \
@@ -2609,6 +2662,7 @@ freestanding-dns-link:
 	if [ $$lld_ok -ne 1 ]; then echo "  SKIP (lld PE backend unavailable in this toolchain)"; exit 0; fi; \
 	linked=""; \
 	for tgt in $(FREESTANDING_TARGETS); do \
+	  $(KEEL_FS_ALIGN_SH) \
 	  if ! echo 'int x;' | $(FREESTANDING_LIB_CC) --target=$$tgt -ffreestanding -c -x c -o /dev/null - >/dev/null 2>&1; then echo "  SKIP $$tgt (backend unavailable)"; continue; fi; \
 	  case "$$tgt" in x86_64*) RZ="-mno-red-zone"; efi=keel_freestanding_dns_compose.efi;; *) RZ=""; efi=keel_freestanding_dns_compose_$${tgt%%-*}.efi;; esac; \
 	  echo "== [$$tgt] build client-SC + DNS-SC archives + composition entry =="; \
@@ -2720,6 +2774,7 @@ freestanding-link:
 	rm -f /tmp/keel_lld_probe.efi; \
 	linked=""; \
 	for tgt in $(FREESTANDING_TARGETS); do \
+	  $(KEEL_FS_ALIGN_SH) \
 	  if ! echo 'int x;' | $(FREESTANDING_LIB_CC) --target=$$tgt -ffreestanding -c -x c -o /dev/null - >/dev/null 2>&1; then \
 	    echo "  SKIP $$tgt (clang backend/headers unavailable)"; continue; \
 	  fi; \
@@ -2782,7 +2837,7 @@ FREESTANDING_HARNESS_SRC = $(FREESTANDING_CLIENT_SRC) \
                            tests/freestanding_host_platform.c \
                            tests/freestanding_harness.c
 FREESTANDING_HARNESS_CFLAGS = -std=c11 -DKEEL_FREESTANDING \
-                              -Iinclude -Ivendor/llhttp -Isrc -Itests \
+                              $(call keel_fs_alloc_flags,native) -Iinclude -Ivendor/llhttp -Isrc -Itests \
                               $(FREESTANDING_HARNESS_SAN)
 freestanding-harness:
 	@echo "== freestanding host mock harness (ASan+UBSan+LSan, -DKEEL_FREESTANDING) =="
@@ -2831,7 +2886,7 @@ UEFI_DGRAM_TU     = integrations/platform/uefi/socket_efi_tcp4.c integrations/pl
 UEFI_TCPONLY_TU   = integrations/platform/uefi/socket_efi_tcp4.c integrations/platform/uefi/event_efi.c
 UEFI_DGRAM_GATE_CFLAGS = -ffreestanding -fshort-wchar -fno-stack-protector -fno-builtin -std=c11 \
                          -DKEEL_FREESTANDING -isystem $(FREESTANDING_SHIM) \
-                         -Iinclude -Ivendor/llhttp -Isrc -Iintegrations/platform/uefi \
+                         -Ibuild/alloc_config_fs/$$FSALIGN -Iinclude -DKL_ALLOC_ALIGNMENT=$$FSALIGN -Ivendor/llhttp -Isrc -Iintegrations/platform/uefi \
                          -Wall -Wextra -Wpedantic -Werror
 # UEFI_GATE_STRICT (set by CI, .github/workflows/ci.yml): every FREESTANDING_TARGETS arch MUST compile;
 # no toolchain-absence SKIP is allowed to green-pass. Locally it is unset, so a dev without the clang PE
@@ -2845,6 +2900,7 @@ uefi-dgram-gate:
 	fi
 	@want=0; got=0; \
 	for tgt in $(FREESTANDING_TARGETS); do \
+	  $(KEEL_FS_ALIGN_SH) \
 	  want=$$((want+1)); \
 	  if ! echo 'int x;' | $(FREESTANDING_LIB_CC) --target=$$tgt -ffreestanding -c -x c -o /dev/null - >/dev/null 2>&1; then \
 	    if [ -n "$(UEFI_GATE_STRICT)" ]; then echo "  FAIL: strict gate requires the $$tgt PE backend"; exit 1; fi; \

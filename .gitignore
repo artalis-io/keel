@@ -5,6 +5,8 @@
 # per-backend object tree (#280): build/<event backend>/**.o and .d
 build/
 *.a
+# the allocation alignment of the last libkeel.a built (Makefile)
+keel_alloc.mk
 *.so
 *.dylib
 

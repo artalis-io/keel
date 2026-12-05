@@ -40,6 +40,10 @@ case "$ARCH" in
   aarch64) TRIPLE=aarch64-unknown-windows; BOOTNAME=BOOTAA64.EFI; RZ=() ;;
   *) echo "ERROR: unknown ARCH=$ARCH (want x86_64|aarch64)" >&2; exit 2 ;;
 esac
+# The UEFI allocation alignment comes from the freestanding table in mk/alloc_alignment.mk
+# (one source of truth); the configured include directory it names precedes include/.
+UEFI_ALIGN=$(make -s --no-print-directory -C "$KEEL_ROOT" alloc-alignment-of FS_TARGET="$TRIPLE")
+[ -n "$UEFI_ALIGN" ] || { echo "no KL_ALLOC_ALIGNMENT for the UEFI target (mk/alloc_alignment.mk)" >&2; exit 1; }
 
 : "${TARGET_PORT:=18080}"
 
@@ -70,6 +74,7 @@ CFLAGS=(
   -fno-stack-protector -fno-builtin
   ${RZ[@]+"${RZ[@]}"} -std=c11
   -DKEEL_FREESTANDING
+  -I"$KEEL_ROOT/build/alloc_config_fs/$UEFI_ALIGN" -DKL_ALLOC_ALIGNMENT="$UEFI_ALIGN"
   -DKEEL_UEFI_DATAGRAM
   -DKL_U9_NAMESERVER="\"$KL_U9_NAMESERVER\""
   -DKL_U9_HOSTNAME="\"$KL_U9_HOSTNAME\""

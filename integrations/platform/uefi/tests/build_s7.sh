@@ -23,6 +23,10 @@ cd "$(dirname "$0")"
 
 : "${CC:=clang}"
 : "${KEEL_ROOT:=../../../..}"
+# The UEFI allocation alignment comes from the freestanding table in mk/alloc_alignment.mk
+# (one source of truth); the configured include directory it names precedes include/.
+UEFI_ALIGN=$(make -s --no-print-directory -C "$KEEL_ROOT" alloc-alignment-of FS_TARGET=x86_64-unknown-windows)
+[ -n "$UEFI_ALIGN" ] || { echo "no KL_ALLOC_ALIGNMENT for the UEFI target (mk/alloc_alignment.mk)" >&2; exit 1; }
 SHIM="$KEEL_ROOT/tests/freestanding/shim"
 : "${ARCHIVE:=$KEEL_ROOT/libkeel_freestanding_server_selfcontained_x86_64.a}"
 
@@ -41,6 +45,7 @@ CFLAGS=(
   -fno-stack-protector -fno-builtin
   -mno-red-zone -std=c11
   -DKEEL_FREESTANDING
+  -I"$KEEL_ROOT/build/alloc_config_fs/$UEFI_ALIGN" -DKL_ALLOC_ALIGNMENT="$UEFI_ALIGN"
   -I"$KEEL_ROOT/include" -I"$KEEL_ROOT/vendor/llhttp" -I"$KEEL_ROOT/src" -I. -I..
   -isystem "$SHIM"
   -Wall -Wextra

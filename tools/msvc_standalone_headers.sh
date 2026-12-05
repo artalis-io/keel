@@ -33,6 +33,11 @@ fi
 FLAGS="/nologo /c /std:c11 /experimental:c11atomics /W3 /WX /D_CRT_SECURE_NO_WARNINGS /D_CRT_NONSTDC_NO_WARNINGS"
 
 n=0
+# The build's allocation alignment (mk/alloc_alignment.mk): the source headers carry no value, so the
+# Makefile target passes it (make check-msvc-headers). Never computed here.
+[ -n "${KEEL_ALLOC_CFLAG:-}" ] || { echo "msvc-standalone-headers: KEEL_ALLOC_CFLAG unset; run it as make check-msvc-headers" >&2; exit 1; }
+FLAGS="$FLAGS $KEEL_ALLOC_CFLAG"
+
 failed=0
 for h in "$INC"/keel/*.h; do
     base=$(basename "$h")

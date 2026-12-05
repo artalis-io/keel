@@ -30,8 +30,11 @@ bench_backend() {
     echo ">>> building: $label  ($make_args)" >&2
     make clean >/dev/null 2>&1
     make $make_args >/dev/null 2>&1
+    # the allocation alignment libkeel.a was just built with (written next to it by the Makefile):
+    # its configured include directory, which must precede include/, and the define
+    alloc_def=$(sed -n 's/^KEEL_ALLOC_CFLAG := //p' keel_alloc.mk | sed 's#\$(KEEL_ROOT)#.#g')
     # shellcheck disable=SC2086
-    cc $CFLAGS $extra_cc -o bench/bench_server bench/bench_server.c -L. -lkeel -lpthread \
+    cc $alloc_def $CFLAGS $extra_cc -o bench/bench_server bench/bench_server.c -L. -lkeel -lpthread \
         $(echo "$make_args" | grep -q iouring && echo -luring)
 
     ./bench/bench_server "$PORT" >/dev/null 2>&1 &
