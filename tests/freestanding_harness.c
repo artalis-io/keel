@@ -70,6 +70,25 @@ static int g_pass = 0, g_fail = 0;
  * inject a failing allocation at a chosen call index: scenario 9).
  * ══════════════════════════════════════════════════════════════════════ */
 
+/* Blocks as a freestanding allocator may hand them out: aligned to the configured KL_ALLOC_ALIGNMENT
+ * (8 for these builds) and deliberately NOT to 16, so the harness exercises the freestanding
+ * allocator contract rather than host malloc's stronger one. Each block sits 8 bytes into a host
+ * malloc block (which is 16-aligned on every host this runs on; checked). */
+#define FS8_OFF 8
+static void *fs8_place(unsigned char *raw) {
+    if (!raw) return NULL;
+    if ((uintptr_t)raw % 16 != 0) { fprintf(stderr, "harness: host malloc not 16-aligned\n"); abort(); }
+    return raw + FS8_OFF;
+}
+static void *fs8_malloc(size_t n) { return fs8_place(malloc(n + FS8_OFF)); }
+static void *fs8_realloc(void *p, size_t n) {
+    if (!p) return fs8_malloc(n);
+    return fs8_place(realloc((unsigned char *)p - FS8_OFF, n + FS8_OFF));
+}
+static void fs8_free(void *p) { if (p) free((unsigned char *)p - FS8_OFF); }
+_Static_assert(KL_ALLOC_ALIGNMENT <= FS8_OFF && FS8_OFF % KL_ALLOC_ALIGNMENT == 0,
+               "harness blocks must meet the configured KL_ALLOC_ALIGNMENT");
+
 typedef struct {
     KlAllocator base;
     long live;          /* outstanding allocations */
@@ -81,14 +100,14 @@ static void *ca_malloc(void *ctx, size_t n) {
     CountAlloc *a = ctx;
     a->total++;
     if (a->fail_at > 0 && a->total == a->fail_at) return NULL;
-    void *p = malloc(n);
+    void *p = fs8_malloc(n);
     if (p) a->live++;
     return p;
 }
 static void *ca_realloc(void *ctx, void *p, size_t oldn, size_t newn) {
     CountAlloc *a = ctx;
     (void)oldn;
-    void *np = realloc(p, newn);
+    void *np = fs8_realloc(p, newn);
     if (!p && np) a->live++;   /* realloc(NULL,..) == malloc */
     return np;
 }
@@ -96,7 +115,7 @@ static void ca_free(void *ctx, void *p, size_t n) {
     CountAlloc *a = ctx;
     (void)n;
     if (p) a->live--;
-    free(p);
+    fs8_free(p);
 }
 static void ca_init(CountAlloc *a) {
     memset(a, 0, sizeof(*a));

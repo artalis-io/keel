@@ -33,6 +33,7 @@
 #include <keel/datagram_detail.h>    /* opt-in KlDatagram layout (stack-allocate the handle) */
 #include "../../../../src/datagram_open.h" /* kl_datagram_teardown: synchronous owner-destruction */
 #include <keel/allocator.h>          /* KlAllocator (KlCompLife tests) */
+#include "allocator_uefi.h"          /* kl_uefi_allocator */
 #include <keel/event_ctx.h>          /* KlEventCtx (end-to-end KlDatagram test) */
 #include "../../../../src/completion_life.h" /* KlCompLife create/retain/release/mark_dead */
 #include "../../../../src/socket.h"        /* KlSocketProvider, KlSocketOps, kl_handle_valid */
@@ -245,10 +246,25 @@ static EFI_GUID G_UDP_SB = EFI_UDP4_SERVICE_BINDING_PROTOCOL_GUID;
 static EFI_GUID G_UDP    = EFI_UDP4_PROTOCOL_GUID;
 
 /* --- boot services ops --- */
-static EFI_STATUS EFIAPI m_AllocatePool(UINTN t, UINTN sz, VOID **buf) {
-    (void)t; FW(); *buf = malloc(sz ? sz : 1); return *buf ? EFI_SUCCESS : EFI_OUT_OF_RESOURCES;
+/* Pool memory as firmware hands it out: EDK2 (MdeModulePkg/Core/Dxe/Mem/Pool.c) returns the data of
+ * a 24-byte POOL_HEAD, so a block is 8-byte aligned and, from a 16-aligned page or block, 8 mod 16.
+ * The mock does the same, so a host run catches code that assumes more than the 8 UEFI guarantees
+ * (a plain malloc would hand out 16-aligned blocks and hide it). g_pool_fail_next fails the next
+ * N AllocatePool calls. */
+#define MOCK_POOL_HEAD 24
+static int g_pool_fail_next;
+static VOID *mock_pool_alloc(UINTN sz) {
+    if (g_pool_fail_next > 0) { g_pool_fail_next--; return NULL; }
+    unsigned char *raw = malloc((sz ? sz : 1) + MOCK_POOL_HEAD);
+    if (!raw) return NULL;
+    if ((uintptr_t)raw % 16 != 0) { fprintf(stderr, "mock pool: host malloc not 16-aligned\n"); abort(); }
+    return raw + MOCK_POOL_HEAD;
 }
-static EFI_STATUS EFIAPI m_FreePool(VOID *buf) { FW(); g_free_pool_calls++; free(buf); return EFI_SUCCESS; }
+static void mock_pool_free(VOID *buf) { free((unsigned char *)buf - MOCK_POOL_HEAD); }
+static EFI_STATUS EFIAPI m_AllocatePool(UINTN t, UINTN sz, VOID **buf) {
+    (void)t; FW(); *buf = mock_pool_alloc(sz); return *buf ? EFI_SUCCESS : EFI_OUT_OF_RESOURCES;
+}
+static EFI_STATUS EFIAPI m_FreePool(VOID *buf) { FW(); g_free_pool_calls++; mock_pool_free(buf); return EFI_SUCCESS; }
 
 static EFI_STATUS EFIAPI m_CreateEvent(UINT32 type, UINTN tpl, VOID *nf, VOID *nc, EFI_EVENT *ev) {
     (void)type; (void)tpl; (void)nf; (void)nc; FW();
@@ -291,10 +307,11 @@ static EFI_STATUS EFIAPI m_HandleProtocol(EFI_HANDLE h, EFI_GUID *g, VOID **ifac
 static EFI_STATUS EFIAPI m_LocateHandleBuffer(EFI_LOCATE_SEARCH_TYPE t, EFI_GUID *g,
                                               VOID *key, UINTN *n, EFI_HANDLE **buf) {
     (void)t; (void)key; FW();
-    EFI_HANDLE *arr = malloc(sizeof(EFI_HANDLE));
+    EFI_HANDLE *arr = mock_pool_alloc(sizeof(EFI_HANDLE));   /* the caller frees it with FreePool */
+    if (!arr) { *n = 0; return EFI_OUT_OF_RESOURCES; }
     if (guid_eq(g, &G_TCP_SB))      arr[0] = (EFI_HANDLE)&g_tcp_sb_handle_obj;
     else if (guid_eq(g, &G_UDP_SB)) arr[0] = (EFI_HANDLE)&g_udp_sb_handle_obj;
-    else { free(arr); *n = 0; return EFI_NOT_FOUND; }
+    else { mock_pool_free(arr); *n = 0; return EFI_NOT_FOUND; }
     *n = 1; *buf = arr;
     return EFI_SUCCESS;
 }
@@ -3237,9 +3254,44 @@ static void t_udp_after_ebs_refuses(void) {
     kl_uefi_udp_close(fd);
 }
 
+/* kl_uefi_allocator over pool memory that is 8-aligned and 8 mod 16, as EDK2 hands it out: every
+ * block meets KL_ALLOC_ALIGNMENT (8 in a UEFI build), a resize keeps it and the contents, and a
+ * failed positive-size realloc leaves the original block intact. */
+static void t_uefi_allocator_alignment(void) {
+    T_CASE("uefi allocator: KL_ALLOC_ALIGNMENT over 8-mod-16 pool memory");
+    KlAllocator a = kl_uefi_allocator(&g_bs);
+    int misaligned = 0, mod16 = 0;
+    for (size_t n = 1; n <= 4096; n = n * 2 + 1) {
+        unsigned char *p = kl_malloc(&a, n);
+        if (!p) { misaligned++; continue; }
+        if ((uintptr_t)p % KL_ALLOC_ALIGNMENT) misaligned++;
+        if ((uintptr_t)p % 16 == 8) mod16++;
+        memset(p, 0x5a, n);
+        unsigned char *q = kl_realloc(&a, p, n, n * 3);
+        if (!q || (uintptr_t)q % KL_ALLOC_ALIGNMENT || q[n - 1] != 0x5a) misaligned++;
+        unsigned char *r = q ? kl_realloc(&a, q, n * 3, n) : NULL;
+        if (!r || (uintptr_t)r % KL_ALLOC_ALIGNMENT || r[0] != 0x5a) misaligned++;
+        kl_free(&a, r ? r : q, r ? n : n * 3);
+    }
+    CHECK(misaligned == 0, "every malloc/realloc result is KL_ALLOC_ALIGNMENT-aligned, contents kept");
+    CHECK(mod16 > 0, "the mock pool really hands out 8-mod-16 blocks");
+    unsigned char *o = kl_malloc(&a, 64);
+    CHECK(o != NULL, "allocate 64");
+    if (o) {
+        memset(o, 0xa5, 64);
+        g_pool_fail_next = 1;
+        void *f = kl_realloc(&a, o, 64, 128);
+        int kept = 1;
+        for (int i = 0; i < 64; i++) if (o[i] != 0xa5) kept = 0;
+        CHECK(f == NULL && kept, "failed realloc returns NULL and leaves the original intact");
+        kl_free(&a, o, 64);
+    }
+}
+
 int main(void) {
     printf("=== mock-EFI failure-path harness (F7b) ===\n");
     mock_init();
+    t_uefi_allocator_alignment();
 
     /* EFI_UDP4 datagram provider: before the pool-leaking quarantine cases below. */
     t_udp_recv_normal();

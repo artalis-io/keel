@@ -9,6 +9,12 @@
 
 #include "allocator_uefi.h"
 
+/* AllocatePool returns 8-byte-aligned pool memory and no more (EDK2 MdeModulePkg/Core/Dxe/Mem/Pool.c
+ * hands out POOL_HEAD.Data, 24 bytes into an 8-byte-granular head), so this allocator can honour
+ * the KlAllocator alignment contract only for a build whose KL_ALLOC_ALIGNMENT is at most 8 (the
+ * value mk/alloc_alignment.mk states for the UEFI targets). */
+_Static_assert(KL_ALLOC_ALIGNMENT <= 8, "UEFI AllocatePool guarantees 8-byte alignment only");
+
 /* Local bounded byte copy: freestanding, no libc. Copies @n bytes src->dst.
  * (The self-contained archive provides memcpy, but the allocator TU must not
  * depend on the archive being present, so it carries its own.) */

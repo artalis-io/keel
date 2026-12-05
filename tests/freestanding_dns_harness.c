@@ -45,16 +45,35 @@ static int g_pass = 0, g_fail = 0;
 
 /* Counting allocator over host malloc/free: asserts live==0 at teardown (leak
  * check that also runs where LSan can't, e.g. macOS). */
+/* Blocks as a freestanding allocator may hand them out: aligned to the configured KL_ALLOC_ALIGNMENT
+ * (8 for these builds) and deliberately NOT to 16, so the harness exercises the freestanding
+ * allocator contract rather than host malloc's stronger one. Each block sits 8 bytes into a host
+ * malloc block (which is 16-aligned on every host this runs on; checked). */
+#define FS8_OFF 8
+static void *fs8_place(unsigned char *raw) {
+    if (!raw) return NULL;
+    if ((uintptr_t)raw % 16 != 0) { fprintf(stderr, "harness: host malloc not 16-aligned\n"); abort(); }
+    return raw + FS8_OFF;
+}
+static void *fs8_malloc(size_t n) { return fs8_place(malloc(n + FS8_OFF)); }
+static void *fs8_realloc(void *p, size_t n) {
+    if (!p) return fs8_malloc(n);
+    return fs8_place(realloc((unsigned char *)p - FS8_OFF, n + FS8_OFF));
+}
+static void fs8_free(void *p) { if (p) free((unsigned char *)p - FS8_OFF); }
+_Static_assert(KL_ALLOC_ALIGNMENT <= FS8_OFF && FS8_OFF % KL_ALLOC_ALIGNMENT == 0,
+               "harness blocks must meet the configured KL_ALLOC_ALIGNMENT");
+
 typedef struct { KlAllocator base; long live; } CountAlloc;
 static void *ca_malloc(void *c, size_t n) {
-    CountAlloc *a = c; void *p = malloc(n); if (p) a->live++; return p;
+    CountAlloc *a = c; void *p = fs8_malloc(n); if (p) a->live++; return p;
 }
 static void *ca_realloc(void *c, void *p, size_t on, size_t nn) {
-    (void)on; CountAlloc *a = c; if (!p) { void *q = malloc(nn); if (q) a->live++; return q; }
-    return realloc(p, nn);
+    (void)on; CountAlloc *a = c; if (!p) { void *q = fs8_malloc(nn); if (q) a->live++; return q; }
+    return fs8_realloc(p, nn);
 }
 static void ca_free(void *c, void *p, size_t n) {
-    (void)n; CountAlloc *a = c; if (p) { a->live--; free(p); }
+    (void)n; CountAlloc *a = c; if (p) { a->live--; fs8_free(p); }
 }
 static void ca_init(CountAlloc *a) {
     a->base.malloc = ca_malloc; a->base.realloc = ca_realloc; a->base.free = ca_free;
