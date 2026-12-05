@@ -149,6 +149,8 @@ static void conn_request_body_reset(KlHttpConn *c) {
     c->request_body_received = 0;
     c->request_body_complete = 0;
     c->body_error            = 0;
+    c->body_error_status     = 0;
+    c->await_refused         = 0;
     c->request_overrun       = 0;
     c->reject_discard        = 0;
     c->reject_input_done     = 0;
@@ -170,9 +172,31 @@ static void conn_request_body_reset(KlHttpConn *c) {
  * response on_data selected before it refused the body, one on_error selects with
  * kl_http_request_send_response where a handler is driving the request, or one made after a
  * suspension from on_error still stands, and the caller honours it as before. */
-static void conn_body_error(KlHttpConn *c) {
+static void conn_body_error(KlHttpConn *c, int status) {
     c->body_error = 1;
+    c->body_error_status = status;
     if (c->req.body_reader) c->req.body_reader->on_error(c->req.body_reader);
+}
+
+/* A request whose body the server refused, resumed (kl_async_complete) by an on_resume that asked for
+ * the body (kl_http_request_await_body, refused: await_refused) and left the response as the
+ * connection initialised it (status 200, no header, no body, nothing sent). Answer it with the status
+ * the server sends where no suspension is involved (413, or 500 for a head copy that failed) rather
+ * than with an empty 200 for a body it refused. Only that case: a resume that did not ask for the body
+ * is sent as it stands (a status the application selected, a bare 200 included, or the initial
+ * response, as before), and so is any response that resume set beyond the initial one. The body was
+ * not read to its end: keep-alive ends. */
+static void conn_end_keepalive(KlHttpConn *c);
+
+void kl_http_conn_answer_refused_body(KlHttpConn *c) {
+    if (!c->await_refused || !c->body_error || c->body_error_status == 0) return;
+    const KlHttpResponse *r = &c->res;
+    if (r->headers_sent || r->body_mode != KL_HTTP_BODY_NONE || r->status != 200 || r->hdr_len != 0)
+        return;
+    (void)kl_http_response_error(&c->res, c->body_error_status,
+                                 c->body_error_status == 413 ? "Payload Too Large"
+                                                             : "Internal Server Error");
+    conn_end_keepalive(c);
 }
 
 KlHttpConn *kl_http_conn_acquire(KlHttpConnPool *pool, KlSocketHandle fd) {
@@ -871,7 +895,7 @@ static KlHttpConnState conn_dispatch_request_body(KlHttpConn *c, KlHttpRouter *r
             /* Not written in full: part of it may be on the wire, or (TLS) a record the engine
              * still holds would go out ahead of the next write. The stream cannot carry a response
              * any more: close, telling the reader its body will not come. */
-            conn_body_error(c);
+            conn_body_error(c, 0);
             conn_end_keepalive(c);
             c->state = KL_HTTP_CONN_CLOSED;
             return c->state;
@@ -895,7 +919,7 @@ static KlHttpConnState conn_dispatch_request_body(KlHttpConn *c, KlHttpRouter *r
              * head its request still points at. Nothing has reached the reader yet, so a failed
              * copy can still end it the documented way. */
             if (conn_preserve_head(c) < 0) {
-                conn_body_error(c);
+                conn_body_error(c, 500);
                 /* No handler has run yet, so on_error cannot answer here, but it may suspend to
                  * answer later: keep that suspension (and its later answer), as the twin site below
                  * and every other on_error site do, rather than write a 500 under it. */
@@ -951,7 +975,7 @@ static KlHttpConnState conn_dispatch_request_body(KlHttpConn *c, KlHttpRouter *r
                             c->req.body_reader, &used);
                 if (rc == 1) conn_note_overrun(c, leftover_buf + used, leftover_len - used);
                 if (rc < 0) {
-                    conn_body_error(c);
+                    conn_body_error(c, 413);
                     /* v2.1.2/v2.2.0: honor streaming handler's
                      * response if the on_error chain resumed it
                      * (see READING_BODY paths below for the twin). */
@@ -991,7 +1015,7 @@ static KlHttpConnState conn_dispatch_request_body(KlHttpConn *c, KlHttpRouter *r
                 conn_note_overrun(c, leftover_buf + body_consumed, leftover_len - body_consumed);
 
             if (bpr == KL_HTTP1_PARSE_ERROR) {
-                conn_body_error(c);
+                conn_body_error(c, 413);
                 /* v2.1.2/v2.2.0: same handler-state-honoring as the
                  * chunked path. */
                 if (c->route->streaming_handler &&
@@ -1045,7 +1069,7 @@ static KlHttpConnState conn_dispatch_request_body(KlHttpConn *c, KlHttpRouter *r
         if (conn_preserve_head(c) < 0) {      /* the body is about to reuse read_buf */
             /* The reader (and a legacy streaming handler parked on it) ends with on_error, as on
              * any other failure mid-body, not with only destroy at release. */
-            conn_body_error(c);
+            conn_body_error(c, 500);
             /* The on_error chain may have resumed that handler into a response of its own (or into
              * an async op): keep it (as every other on_error site does) rather than write a second
              * response after it. */
@@ -1958,7 +1982,7 @@ static KlHttpConnState conn_ingest_body(KlHttpConn *c, size_t nread) {
                                               c->req.body_reader, &used);
         if (rc == 1) conn_note_overrun(c, c->stream.read_buf + used, nread - used);
         if (rc < 0) {
-            conn_body_error(c);
+            conn_body_error(c, 413);
             /* Streaming routes: honor a response the on_error chain already set
              * instead of clobbering it with 413. Force keep-alive off (unread body
              * would bleed into the next request). */
@@ -2002,7 +2026,7 @@ static KlHttpConnState conn_ingest_body(KlHttpConn *c, size_t nread) {
     KlHttp1ParseResult pr = c->parser->parse(c->parser, &c->req,
                                         c->stream.read_buf, nread, &consumed);
     if (pr == KL_HTTP1_PARSE_ERROR) {
-        conn_body_error(c);
+        conn_body_error(c, 413);
         if (c->route && c->route->streaming_handler &&
             (c->state == KL_HTTP_CONN_SENDING || c->state == KL_HTTP_CONN_CLOSED ||
              c->state == KL_HTTP_CONN_SUSPENDED)) {

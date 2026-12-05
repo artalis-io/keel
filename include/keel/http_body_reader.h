@@ -27,7 +27,8 @@ typedef struct KlHttpRequest KlHttpRequest;
  * a response an on_data selected before it returned -1, one the on_error chain selects with
  * kl_http_request_send_response where a handler is driving the request (a parked streaming handler),
  * or one sent after a suspension made from on_error (kl_async_suspend, then kl_async_complete)
- * stands. Where the 100 Continue could not be written, the connection itself is lost.
+ * stands. A resume that asks for the body (refused) and builds no answer gets the refusal's own
+ * status (413, or 500 where the head could not be copied) instead of an empty 200. Where the 100 Continue could not be written, the connection itself is lost.
  *
  * Append-only vtable (see docs/contracts/compatibility.md): implementers
  * zero-initialize and recompile per major version. All four ops (on_data,

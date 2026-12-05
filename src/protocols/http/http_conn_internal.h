@@ -125,6 +125,16 @@ struct KlHttpConn {
      * after a suspension. Set by conn_body_error, cleared with the rest of the request's body state
      * (a slot's next connection starts clean). */
     int      body_error;
+    /* The status the server answers that refusal with where no suspension is involved (413, or 500
+     * for a head copy that failed; 0 where the connection itself was lost): the answer of a resume
+     * that built none (kl_http_conn_answer_refused_body). Set and cleared with body_error. */
+    int      body_error_status;
+    /* An op's on_resume (kl_async_complete) asked for the body (kl_http_request_await_body) and was
+     * refused because the body ended in an error (body_error). Cleared when each on_resume starts,
+     * so it describes that resume only, and with the request's body state. Read only by
+     * kl_http_conn_answer_refused_body after the resume returns: it never marks a response as the
+     * application's or not, it records that this resume's ask for the body was turned down. */
+    int      await_refused;
     /* Bytes past the end of this request arrived with it (a pipelined request), in read_buf, which
      * the next request's read would start over. Pipelining is not supported: the connection is not
      * reused (the response says Connection: close where its head is still to be sent), and it ends
@@ -346,6 +356,8 @@ static inline int kl_http_conn_awaits_answer(const KlHttpConn *c) {
  * or posts. Returns the next state; READING_BODY means read on. Any other entry state is returned
  * unchanged. */
 KlHttpConnState kl_http_conn_resume_body(KlHttpConn *c);
+/* After a resume: answer a refused body that the application did not answer (see body_error_status). */
+void kl_http_conn_answer_refused_body(KlHttpConn *c);
 
 /* Readiness: 1 if `st` (just returned by a dispatch or a resume) leaves a TLS connection reading a
  * body whose engine already holds decrypted input (pending() > 0). The socket will not report

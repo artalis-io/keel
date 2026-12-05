@@ -21,6 +21,14 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   `kl_http_server_route_streaming_async` route (before any handler runs), an answer made after a
   suspension from `on_error` is now kept instead of a 500 written under it. No public API or ABI
   change.
+- **A resume that asks for a refused body and builds no answer gets the refusal's status.** When a
+  request's body is refused while the request is suspended (or `on_error` suspends it), and the
+  resume's `kl_http_request_await_body` is refused for that reason while the resume leaves the
+  response as it was initialised, the request is answered with the status the server sends where no
+  suspension is involved: 413, or 500 when the copy of the request head could not be allocated, and
+  the connection is not kept alive. Previously such a resume sent `200 OK` with an empty body. A resume
+  that does not ask for the body is sent as before, including one that only selects a status (a bare
+  200 stays 200); a response with a status other than 200, a header or a body always stands.
 
 ## [3.6.1]
 

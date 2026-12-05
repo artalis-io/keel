@@ -1074,7 +1074,10 @@ void kl_http_request_await_body(const KlHttpRequest *req) {
     if (!c->route || !c->route->streaming_handler) return;
     /* A body that ended in an error the server found reading it is never read again: its reader had
      * its one on_error (body_error). Answering it (kl_http_request_send_response) stays allowed. */
-    if (c->body_error) return;
+    if (c->body_error) {
+        c->await_refused = 1;   /* read by kl_http_conn_answer_refused_body after an on_resume */
+        return;
+    }
     c->state = KL_HTTP_CONN_READING_BODY;
 }
 

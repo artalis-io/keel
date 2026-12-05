@@ -290,7 +290,9 @@ or parse error, `on_data` -1, a failed 100 Continue or head copy) gets one `on_e
 processing ends there: for that request `kl_http_request_await_body` does nothing, so the body is not
 read again. Request execution has not ended: the request may still be answered from that `on_error`
 with `kl_http_request_send_response` where a handler is driving the request (a parked streaming
-handler), or after a suspension made from it (`kl_async_suspend`, `kl_async_complete`). Where the 100
+handler), or after a suspension made from it (`kl_async_suspend`, `kl_async_complete`); a resume that
+asks for the body (refused) and builds no answer gets the refusal's own status (413, or 500 where the
+head could not be copied) instead of an empty 200; one that does not ask for it is sent as it stands. Where the 100
 Continue could not be written, the connection itself is lost. On teardown while paused, the conn releases through the
 normal completion/close path (no dangling op, no double release; verified under ASan by
 `test_read_flow_control.shutdown_while_paused`).

@@ -352,6 +352,7 @@ void kl_async_complete(KlHttpServer *s, KlAsyncOp *op) {
 
     /* Call the resume callback. It is a frame driving this connection: an op it starts and ends
      * at once (a cancel because the work could not be started) is left to this function. */
+    conn->await_refused = 0;   /* what this resume asks for (kl_http_conn_answer_refused_body) */
     if (op->on_resume) {
         conn->dispatch_depth++;
         op->on_resume(op, op->user_data);
@@ -361,6 +362,11 @@ void kl_async_complete(KlHttpServer *s, KlAsyncOp *op) {
     /* If the handler suspended again, a new op is active, nothing to do */
     if (conn->state == KL_HTTP_CONN_SUSPENDED)
         return;
+
+    /* A body the server refused while the request was suspended, or before: a resume that asked for
+     * it (refused) and built no answer gets the refusal's own status, not an empty 200. */
+    if (conn->state == KL_HTTP_CONN_PROCESSING)
+        kl_http_conn_answer_refused_body(conn);
 
     /* Default the post-resume state the same way conn_process() defaults it after a
      * synchronous handler returns: a resume that only built the response (the common
