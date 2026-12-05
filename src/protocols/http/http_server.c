@@ -489,10 +489,24 @@ int kl_http_server_run(KlHttpServer *s) {
 }
 
 /* http_server.h: annotations of an execution-context hand-off the caller has already synchronized.
- * They change only the debug owner record (atomic accesses: diagnostic metadata, never ordering).
- * Outside a run there is no owner, and both are no-ops. */
+ * They move the calling thread's frame authority (a thread-local, in every build) and, in a debug
+ * build while the run is in progress, the owner record (atomic accesses: diagnostic metadata, never
+ * ordering). Outside a run there is no owner record to change; the frame authority still moves. */
+/* What transfer_in installs when the server is in no frame (a hand-off from a timer, say): a non-NULL
+ * value no connection is, so kl_http_conn_in_driving_frame never matches it (the thread acts in no
+ * frame), and transfer_out can tell "this hand-off installed no frame" from "cleared after a
+ * mismatch", which a NULL install would make the same value. One object for every such hand-off;
+ * never read or written, only its address compared. */
+static struct KlHttpConn http_frame_none;
+
 KlHttpServerExecOwner kl_http_server_exec_transfer_in(KlHttpServer *s) {
-    KlHttpServerExecOwner prev = { 0, 0 };
+    KlHttpServerExecOwner prev = { 0, 0, NULL, NULL };
+    /* Frame authority goes with the context: the receiving thread acts inside the frame the loop
+     * thread is blocked in (that server's innermost frame), until transfer_out restores its own. */
+    struct KlHttpConn *published = (s && s->pool.conns) ? s->pool.conns[0].frame_top : NULL;
+    prev.frame = kl_http_frame_innermost;
+    kl_http_frame_innermost = published ? published : &http_frame_none;
+    prev.installed = kl_http_frame_innermost;
 #ifdef KEEL_DEBUG
     if (!s || !kl_atomic_load_int(&s->exec_bound))
         return prev;
@@ -507,6 +521,15 @@ KlHttpServerExecOwner kl_http_server_exec_transfer_in(KlHttpServer *s) {
 }
 
 void kl_http_server_exec_transfer_out(KlHttpServer *s, KlHttpServerExecOwner previous) {
+    /* The receiver's own frame back, if the hand-off was balanced: the thread is still in the frame
+     * this transfer_in installed (never NULL: an install of no frame is http_frame_none). Otherwise
+     * (hand-offs ended out of order, an inner transfer_in on this thread left unmatched) it is left
+     * in no frame rather than in a stale one. Only this thread's value is compared: a transfer_out
+     * never called, or called on another thread, is not seen here (http_server.h). */
+    if (kl_http_frame_innermost == (struct KlHttpConn *)previous.installed)
+        kl_http_frame_innermost = (struct KlHttpConn *)previous.frame;
+    else
+        kl_http_frame_innermost = NULL;
 #ifdef KEEL_DEBUG
     if (!s || !kl_atomic_load_int(&s->exec_bound))
         return;

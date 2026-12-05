@@ -201,6 +201,16 @@ rules:
   robust, at the cost of churn: any edit to a modeled file, a comment included, asks for a re-record
   with a reason.
 
+## Formal-coverage gaps
+
+Behaviour the models assume rather than verify, recorded here for a later formal-coverage
+assessment. `coverage.tsv` lists configs and their properties only, and `coverage-waivers.txt` only
+explains its tombstones, so a gap with no config is listed here.
+
+| Gap | Model-verified | Native-tested | Mutation-checked | Caller obligation |
+| --- | --- | --- | --- | --- |
+| Execution-transfer frame authority: `kl_http_server_exec_transfer_in` / `_out` carry the calling thread's innermost frame (a thread-local) to a hand-off thread and back | nothing: every model has one execution context and no hand-off thread; `async_op` and `http1_reuse` assume the hand-off | the install, the restore (an empty context, repeated rounds, two servers), the refusal of an unannotated thread, and, for every ordering of two nested hand-offs (an inner or outer one from a server in no frame included), the right frame or none, never a stale one: `test_http_async` (`async_exec.*`) | when the mechanism changed: no restore on `_out`, no check before it, no install on `_in`, a NULL install for a server in no frame, no restore on a frame's exit (no in-tree harness) | balanced calls (one `_out` per `_in`, same thread, its value, reverse order); a synchronized hand-off with the loop thread blocked. An `_out` never made, or made on another thread, is not detected |
+
 ## h2_linger: the HTTP/2 (and HTTP/1.1) lingering half-close
 
 `h2_linger/H2Linger.tla` models one server connection from the moment it enters the drain

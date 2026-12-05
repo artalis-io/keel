@@ -69,12 +69,13 @@ newer suspension has overwritten names the newer suspension, so the copy must be
    and the op's later complete used to answer the connection's next request too. Pre-body middleware
    (`READING`) is refused as well; it never worked. A released slot used to be accepted, and its next
    acquire dropped the suspension without a terminal.
-   The state is not enough: the innermost frame on the stack must also drive that same connection
-   (its handler, a streaming route's `on_data`, an op's `on_resume`, or a thread one of them handed
-   its execution context to); a frame of another connection of the same server does not count, even
-   one running on top of a frame of this connection (the `on_resume` of another connection's op that
-   this connection's handler completes inline; a frame of another server's connection entered on top of one of this connection's frames is currently not detected), the authority the request writers need too (`async.h`, "Three
-   authorities"). A timer, a watcher, a thread pool's `done_fn`, `on_deadline`, an `on_cancel`, or a
+   The state is not enough: the innermost frame on the calling thread must also drive that same
+   connection (its handler, a streaming route's `on_data`, an op's `on_resume`, or a thread one of
+   them handed its execution context to with `kl_http_server_exec_transfer_in`, which carries the
+   frame); a frame of another connection, of this server or another, does not count, even one
+   running on top of a frame of this connection (the `on_resume` of another connection's op that
+   this connection's handler completes inline). This is the authority the request writers need too
+   (`async.h`, "Three authorities"). A timer, a watcher, a thread pool's `done_fn`, `on_deadline`, an `on_cancel`, or a
    frame of another connection is refused, even while the connection waits for its body. The one
    exception is `kl_http_server_free`'s cancel pass: an `on_cancel` it runs (and what that runs) may
    suspend a connection that is handling a request without a frame of it, and the same pass cancels
@@ -147,11 +148,41 @@ caller's primitive provides the exclusion and the happens-before in both directi
 that has not been handed control never calls them. It signals the loop instead (`KlWakeup`, the
 thread pool's done queue).
 
-Outside `kl_http_server_run` there is no loop owner and nothing is checked. This covers a callback
-reached from `kl_http_server_free`, from `kl_thread_pool_free` after the run returned, or on a
-server driven by hand. Both annotations are then no-ops, as the `kl_async_*` checks are. An embedder
-that serves several servers from one hand-off thread annotates the hand-off for each server whose
-loop handed control to it.
+The annotations also carry **frame authority**, in every build. `transfer_in` installs on the
+receiving thread the innermost frame the server's loop thread is blocked in, so `kl_async_suspend`,
+`kl_http_request_send_response` and `kl_http_request_await_body` act there as in that frame.
+`transfer_out` restores the receiving thread's own frame. A hand-off thread that does not call
+`transfer_in` is in no frame, and those three calls return -1 there. A hand-off from a server that
+is in no frame (from a timer, say) installs no frame, so the receiving thread is in no frame either.
+
+Balancing the annotations is the caller's obligation: every `transfer_in` is matched by exactly one
+`transfer_out`, on the same thread, with the value that `transfer_in` returned, and nested hand-offs
+end in reverse order. `transfer_out` makes one cheap check: that the thread is still in the frame its
+`transfer_in` installed.
+- What the check closes: hand-offs ended out of order, and an inner `transfer_in` on the same thread
+  left unmatched. The thread is left in no frame, never in a stale one (restoring each saved frame in
+  that order would leave the first server's frame installed after both hand-offs ended), and the
+  three calls return -1 until the thread enters a frame of its own. This holds when either hand-off
+  installed no frame too: `transfer_in` then installs a value that is no connection rather than
+  NULL, so the check can tell it from a frame the check cleared. Every ordering of two nested
+  hand-offs (from a server in a frame, from one in no frame, or from the same server twice; the
+  thread first in no frame or in its own) is tested.
+- What it cannot close, and stays the caller's obligation:
+  - a `transfer_out` that is never called: the thread keeps the installed frame and can act in it
+    until it calls one. No check inside `transfer_out` can see a call that is not made. (A
+    `KEEL_DEBUG` build asserts at the loop's next tick, while the run is in progress, that a
+    hand-off is still in effect; a release build has no such check.)
+  - a `transfer_out` called on a thread other than the receiving one, or with a value another
+    thread's `transfer_in` returned: the frame is per thread, and only the calling thread's value is
+    compared;
+  - a hand-off that is not synchronized, or after which the loop thread does not stay blocked.
+- Nothing is synchronized and nothing is recovered: the check only declines to restore.
+
+Outside `kl_http_server_run` there is no loop owner and the owner checks below do not apply. This
+covers a callback reached from `kl_http_server_free`, from `kl_thread_pool_free` after the run
+returned, or on a server driven by hand. The frame authority is still installed and restored there.
+An embedder that serves several servers from one hand-off thread annotates the hand-off for each
+server whose loop handed control to it.
 
 A build with `KEEL_DEBUG` defined (`make debug`) records the owner while the run loop is running.
 It asserts four things:
@@ -164,7 +195,8 @@ It asserts four things:
 
 The owner record is accessed atomically: the owner tag with relaxed ordering, the depth and the
 bound flag through the existing (sequentially consistent) int helpers. It is diagnostic metadata
-that does not establish ownership or happens-before, whatever the ordering of those accesses. In a release build the annotations are no-ops and the checks compile out; the
+that does not establish ownership or happens-before, whatever the ordering of those accesses. In a
+release build the owner checks compile out; the frame authority is carried in both builds, and the
 functions and the struct layout are the same in both.
 
 Not detectable:
@@ -173,8 +205,8 @@ Not detectable:
 - a previous owner that keeps running without calling `kl_async_*` or reaching a tick check;
 - KEEL's own loop internals, which are not checked.
 
-The hand-off API is a debug diagnostic. It is not an authentication mechanism and not a
-synchronization primitive.
+The owner record is a debug diagnostic. It is not an authentication mechanism and not a
+synchronization primitive, and neither is the frame authority the annotations carry.
 
 ## Omitting the token
 
@@ -200,7 +232,12 @@ cover the following:
 - (`async_exec`) a synchronized cross-thread hand-off on a real server, nested, with the owner
   restored, plus the `KEEL_DEBUG` death tests: a thread without the context in each call, an owner not
   restored, a release by a non-owner, hand-offs out of order, a made-up saved owner with the wrong depth, a loop tick
-  while handed off; a transfer outside a run is a no-op;
+  while handed off; a transfer outside a run still carries the frame
+  (`the_transfer_carries_the_frame_outside_a_run`), and balanced transfers restore it, round after
+  round, from an empty context and across two servers, while hand-offs ended out of order leave no
+  frame (`balanced_transfers_restore_the_frame_every_time`), and every ordering of two nested
+  transfers ends in the right frame or in none, never in a stale one
+  (`every_ordering_of_two_nested_transfers_ends_in_the_right_frame_or_none`);
 - a plain route's body reader that tries to suspend in `on_data`, on a keep-alive connection: refused,
   one response per request;
 - (`async_deadline`) a deadline-driven sleep that resumes with its kept token, and a suspension without

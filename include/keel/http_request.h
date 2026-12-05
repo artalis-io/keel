@@ -191,8 +191,8 @@ void kl_http_request_resume_body(const KlHttpRequest *req);
  * handler, a body reader's
  * callback, or an op's on_resume, or a thread such a frame has handed its execution context to
  * (kl_http_server_exec_transfer_in/out). Elsewhere (a timer, a watcher, a thread-pool done_fn,
- * on_deadline, on_cancel, a frame of another connection of the same server, even one running on top
- * of a frame of this connection; a frame of another server's connection entered on top of one of this connection's frames is currently not detected) the call returns -1 and changes nothing,
+ * on_deadline, on_cancel, a frame of another connection of this server or another, even one
+ * running on top of a frame of this connection) the call returns -1 and changes nothing,
  * since no frame there acts on the state it selects; to act from there, suspend in a frame and
  * end the op with its token (async.h, "Three authorities"). A callback that runs nested inside a
  * frame of the connection (an on_cancel run by a kl_async_cancel that frame made, for instance) is
@@ -268,8 +268,8 @@ int kl_http_request_await_body(const KlHttpRequest *req);
  * handler, a body reader's
  * callback, or an op's on_resume, or a thread such a frame has handed its execution context to
  * (kl_http_server_exec_transfer_in/out). Elsewhere (a timer, a watcher, a thread-pool done_fn,
- * on_deadline, on_cancel, a frame of another connection of the same server, even one running on top
- * of a frame of this connection; a frame of another server's connection entered on top of one of this connection's frames is currently not detected) the call returns -1 and changes nothing,
+ * on_deadline, on_cancel, a frame of another connection of this server or another, even one
+ * running on top of a frame of this connection) the call returns -1 and changes nothing,
  * since no frame there acts on the state it selects; to act from there, suspend in a frame and
  * end the op with its token (async.h, "Three authorities"). A callback that runs nested inside a
  * frame of the connection (an on_cancel run by a kl_async_cancel that frame made, for instance) is

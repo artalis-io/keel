@@ -6080,7 +6080,7 @@ static void td_stream_close(void *ctx, int completed) {
     memset(&g_td_op, 0, sizeof g_td_op);
     g_td_op.on_cancel = td_on_cancel;
     /* As if from that request's own handler, so the refusal tested is the teardown's. */
-    KlHttpConn *outer = kl_http_conn_frame_enter(g_td_h1);
+    KlHttpFrame outer = kl_http_conn_frame_enter(g_td_h1);
     g_td_suspend_rc = kl_async_suspend(&h2_sweep_srv, g_td_h1, &g_td_op, &g_td_tok);
     kl_http_conn_frame_leave(g_td_h1, outer);
 }

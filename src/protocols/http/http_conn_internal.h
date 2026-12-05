@@ -280,12 +280,11 @@ struct KlHttpConn {
      * so the connection is never driven or released twice. Entered and left only through
      * kl_http_conn_frame_enter / kl_http_conn_frame_leave. */
     int dispatch_depth;
-    /* The innermost driving frame of the pool, on the pool's first slot only (frame_anchor of every
-     * slot points there): the connection whose frame was entered last and has not been left. The
-     * authority for advancing and suspending a request is that innermost frame
-     * (kl_http_conn_in_driving_frame): a frame of another connection entered on top of this one's
-     * (a handler that completes another connection's op, whose on_resume runs inside it) takes it
-     * over until it returns. */
+    /* This server's innermost driving frame, on the pool's first slot only (frame_anchor of every
+     * slot points there): the connection of this server whose frame was entered last and not yet
+     * left, on whichever thread holds the server's execution context. Not the authority (that is the
+     * calling thread's kl_http_frame_innermost); it is what kl_http_server_exec_transfer_in installs
+     * on a thread the loop hands its execution context to. */
     struct KlHttpConn *frame_top;
     struct KlHttpConn *frame_anchor;   /* the pool's first slot (frame_top); NULL outside a pool */
 
@@ -394,30 +393,55 @@ static inline int kl_http_conn_body_read_stopped(const KlHttpConn *c) {
     return c->stream.read_paused || kl_http_conn_body_done(c);
 }
 
+/* The innermost driving frame on the calling thread's stack, whatever server it belongs to: the
+ * authority kl_http_conn_in_driving_frame reads. Per thread, so a frame of another server's
+ * connection entered on top of a frame of this one takes the authority over as well. A thread the
+ * loop hands its execution context to gets the loop's (kl_http_server_exec_transfer_in). A
+ * freestanding build is single-threaded: a plain static. */
+#if defined(KEEL_FREESTANDING)
+#define KL_HTTP_THREAD_LOCAL
+#elif defined(_MSC_VER)
+#define KL_HTTP_THREAD_LOCAL __declspec(thread)
+#else
+#define KL_HTTP_THREAD_LOCAL _Thread_local
+#endif
+extern KL_HTTP_THREAD_LOCAL struct KlHttpConn *kl_http_frame_innermost;
+
+/* What a frame entry replaced: the thread's innermost frame and the server's published one. */
+typedef struct KlHttpFrame {
+    struct KlHttpConn *outer;       /* kl_http_frame_innermost before */
+    struct KlHttpConn *outer_pub;   /* the pool's frame_top before */
+} KlHttpFrame;
+
 /* Enter / leave a frame that drives @p c (its route handler, a body reader's callback, an op's
- * on_resume): the connection's depth, and the pool's innermost frame, restored on the way out. */
-static inline KlHttpConn *kl_http_conn_frame_enter(KlHttpConn *c) {
-    KlHttpConn *outer = c->frame_anchor ? c->frame_anchor->frame_top : NULL;
+ * on_resume): the connection's depth, the calling thread's innermost frame, and the server's
+ * published innermost frame, each restored on the way out. */
+static inline KlHttpFrame kl_http_conn_frame_enter(KlHttpConn *c) {
+    KlHttpFrame f;
+    f.outer = kl_http_frame_innermost;
+    f.outer_pub = c->frame_anchor ? c->frame_anchor->frame_top : NULL;
+    kl_http_frame_innermost = c;
     if (c->frame_anchor) c->frame_anchor->frame_top = c;
     c->dispatch_depth++;
-    return outer;
+    return f;
 }
-static inline void kl_http_conn_frame_leave(KlHttpConn *c, KlHttpConn *outer) {
+static inline void kl_http_conn_frame_leave(KlHttpConn *c, KlHttpFrame f) {
     c->dispatch_depth--;
-    if (c->frame_anchor) c->frame_anchor->frame_top = outer;
+    kl_http_frame_innermost = f.outer;
+    if (c->frame_anchor) c->frame_anchor->frame_top = f.outer_pub;
 }
 
 /* The innermost frame on the stack drives this connection: its route handler, a body reader's
  * callback, an op's on_resume (kl_async_complete), or a thread one of those handed its execution
- * context to (kl_http_server_exec_transfer_in/out). The one authority both for advancing the
- * connection's request (the request writers, request_handling_conn) and for suspending it
+ * context to and that annotated it (kl_http_server_exec_transfer_in/out). The one authority both for
+ * advancing the connection's request (the request writers, request_handling_conn) and for suspending it
  * (kl_async_suspend): what such a frame leaves in the connection's state is read when it returns.
  * Outside every one (a timer, a watcher, a done_fn, on_deadline, on_cancel) and inside a frame of
- * another connection, even one entered on top of a frame of this connection (an on_resume run by a
- * kl_async_complete the handler made), no frame acts on this connection when it returns. */
+ * another connection, of this server or another, even one entered on top of a frame of this
+ * connection (an on_resume run by a kl_async_complete the handler made), no frame acts on this
+ * connection when it returns. The innermost frame is the calling thread's (kl_http_frame_innermost). */
 static inline int kl_http_conn_in_driving_frame(const KlHttpConn *c) {
-    if (c->dispatch_depth <= 0) return 0;
-    return !c->frame_anchor || c->frame_anchor->frame_top == c;
+    return c->dispatch_depth > 0 && kl_http_frame_innermost == c;
 }
 
 /* The request body was cut short (the client's end of input or reset, a failed read, the body

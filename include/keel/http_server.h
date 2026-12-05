@@ -416,6 +416,8 @@ typedef struct KlHttpServer {
 typedef struct KlHttpServerExecOwner {
     uint64_t tag;     /**< internal */
     int depth;        /**< internal */
+    void *frame;      /**< internal: the receiving thread's innermost frame before the hand-off */
+    void *installed;  /**< internal: the frame transfer_in installed on the receiving thread */
 } KlHttpServerExecOwner;
 
 /**
@@ -429,11 +431,32 @@ typedef struct KlHttpServerExecOwner {
  * both directions; KEEL adds no synchronization.
  *
  * Call transfer_in on the receiving thread once it holds control, and transfer_out on that same
- * thread, passing the value transfer_in returned, before it hands control back. Hand-offs nest
- * (the receiver may hand on again); they must end in reverse order. Outside kl_http_server_run (a
+ * thread, passing the value transfer_in returned, before it hands control back. The annotation also
+ * carries frame authority (4.0): transfer_in installs, on the receiving thread, the innermost frame
+ * the server's loop thread is blocked in (its handler, say), so kl_async_suspend and the request
+ * writers act there as in that frame; transfer_out restores the receiving thread's own. A hand-off
+ * thread that suspends or answers a request must therefore annotate the hand-off: without
+ * transfer_in it is in no frame, and those calls return -1. A hand-off from a server that is in no
+ * frame (from a timer, say) installs no frame: the receiving thread is then in no frame either.
+ *
+ * Balance is the caller's obligation. Every transfer_in is matched by exactly one transfer_out, on
+ * the same thread, with the value that transfer_in returned; hand-offs nest (the receiver may hand
+ * on again) and end in reverse order. transfer_out checks one thing cheaply: that the thread is
+ * still in the frame its transfer_in installed. If it is, the thread's earlier frame is restored; if
+ * not (hand-offs ended out of order, or an inner transfer_in on this thread left unmatched), the
+ * thread is left in no frame rather than in a stale one (an install of no frame included: it is
+ * told apart from a frame cleared by this check), and the request calls return -1 until a
+ * frame of its own is entered. Not detected, and not repaired: a transfer_out that is never called
+ * (the thread keeps the installed frame and acts in it until it calls one; no check inside
+ * transfer_out can see a call that is not made, though a KEEL_DEBUG build in a run asserts at the
+ * loop's next tick that a hand-off is still in effect); a transfer_out called on another thread, or with
+ * a value another thread's transfer_in returned (the frame is per thread); and a hand-off that is
+ * not synchronized, or after which the loop thread does not stay blocked. The checks add no
+ * synchronization. Outside kl_http_server_run (a
  * callback reached from kl_http_server_free, from kl_thread_pool_free after the run returned, or on
- * a server driven by hand) there is no loop owner and nothing is checked: both calls are no-ops, as
- * the kl_async_* checks are then. An embedder that serves several servers from one hand-off thread
+ * a server driven by hand) there is no loop owner and nothing is checked, as the kl_async_* checks
+ * are not then; the frame authority is still installed and restored, in every build and whether or
+ * not the run is in progress. An embedder that serves several servers from one hand-off thread
  * annotates the hand-off for each server whose loop handed control to it.
  *
  * A build with KEEL_DEBUG defined records the owner while the run is in progress and asserts, in
@@ -448,9 +471,10 @@ typedef struct KlHttpServerExecOwner {
  * Not detectable: two hand-offs that overlap but happen to end in nested order; a saved owner that
  * is wrong but has the correct nesting depth; a previous owner that keeps running without calling
  * kl_async_* (or reaching the tick check); KEEL's own loop internals, which are not checked. The
- * hand-off API is a debug diagnostic: not an authentication mechanism, not a synchronization
- * primitive. A release build makes both calls no-ops (the functions and the
- * layout are the same in both).
+ * owner record is a debug diagnostic: not an authentication mechanism, not a synchronization
+ * primitive. A release build compiles the owner checks out (the functions and the layout are the
+ * same in both); the frame authority is carried in every build, and is not a synchronization
+ * primitive either.
  *
  * @param s Server whose loop is handing control to the calling thread.
  * @return The previous owner, to pass to kl_http_server_exec_transfer_out().
@@ -460,6 +484,10 @@ KlHttpServerExecOwner kl_http_server_exec_transfer_in(KlHttpServer *s);
 /**
  * @brief Annotate that the calling thread gives the loop's execution context back to the owner
  * it took it from (@p previous, as returned by the matching kl_http_server_exec_transfer_in()).
+ *
+ * Restores the calling thread's frame from before that transfer_in if the thread is still in the
+ * frame the transfer_in installed, and otherwise leaves it in no frame (see
+ * kl_http_server_exec_transfer_in for what this does and does not catch).
  */
 void kl_http_server_exec_transfer_out(KlHttpServer *s, KlHttpServerExecOwner previous);
 

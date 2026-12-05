@@ -53,7 +53,8 @@ static void cleanup_test_server(KlHttpServer *s) {
  * handler, on_data, a resume), which kl_async_suspend requires. A unit test that drives a connection by
  * hand stands in for that frame. */
 static int frame_suspend(KlHttpServer *s, KlHttpConn *c, KlAsyncOp *op, KlAsyncToken *tok) {
-    KlHttpConn *outer = c ? kl_http_conn_frame_enter(c) : NULL;
+    KlHttpFrame outer = { NULL, NULL };
+    if (c) outer = kl_http_conn_frame_enter(c);
     const int rc = kl_async_suspend(s, c, op, tok);
     if (c) kl_http_conn_frame_leave(c, outer);
     return rc;
@@ -156,6 +157,268 @@ UTEST(async, suspend_sets_state) {
     kl_test_closesock(fds[0]);
     kl_test_closesock(fds[1]);
     cleanup_test_server(&s);
+}
+
+/* Outside a run (a server driven by hand), kl_http_server_exec_transfer_in / _out still carry the
+ * frame authority: a thread the frame's thread hands to cannot suspend the connection without
+ * transfer_in, can with it, and is back in no frame after transfer_out. */
+static KlHttpServer *tc_srv;
+static KlHttpConn *tc_conn;
+static KlAsyncOp tc_op1, tc_op2, tc_op3;
+static KlAsyncToken tc_t1, tc_t2, tc_t3;
+static int tc_without, tc_with, tc_after;
+static KlHttpConn *tc_conn2;
+static void *tc_innermost_after = (void *)1, *tc_innermost_mismatch = (void *)1;
+static void tc_helper(void *a) {
+    (void)a;
+    tc_without = kl_async_suspend(tc_srv, tc_conn, &tc_op1, &tc_t1);   /* no annotation: no frame */
+    KlHttpServerExecOwner prev = kl_http_server_exec_transfer_in(tc_srv);
+    tc_with = kl_async_suspend(tc_srv, tc_conn, &tc_op2, &tc_t2);      /* the frame, carried */
+    if (tc_with == 0) (void)kl_async_complete(tc_srv, tc_t2);          /* ends it: no op pending */
+    kl_http_server_exec_transfer_out(tc_srv, prev);
+    tc_innermost_after = kl_http_frame_innermost;                       /* the helper's own: none */
+    tc_conn->state = KL_HTTP_CONN_PROCESSING;   /* as in a handler: only the frame decides below */
+    tc_after = kl_async_suspend(tc_srv, tc_conn, &tc_op3, &tc_t3);     /* back in no frame: refused */
+    if (tc_after == 0) (void)kl_async_complete(tc_srv, tc_t3);
+    /* Misuse: a frame entered after transfer_in and not left. transfer_out finds the thread no longer
+     * in the frame it installed and leaves it in none, not in its earlier frame. */
+    KlHttpFrame own = kl_http_conn_frame_enter(tc_conn2);               /* the helper's own frame */
+    KlHttpServerExecOwner p2 = kl_http_server_exec_transfer_in(tc_srv);
+    KlHttpFrame stray = kl_http_conn_frame_enter(tc_conn);              /* not left before the out */
+    kl_http_server_exec_transfer_out(tc_srv, p2);
+    tc_innermost_mismatch = kl_http_frame_innermost;
+    tc_conn->dispatch_depth--;                                          /* undo the stray frame */
+    if (tc_conn->frame_anchor) tc_conn->frame_anchor->frame_top = stray.outer_pub;
+    (void)stray;
+    kl_http_frame_innermost = tc_conn2;
+    kl_http_conn_frame_leave(tc_conn2, own);
+    tc_conn->state = KL_HTTP_CONN_SUSPENDED;
+}
+UTEST(async_exec, the_transfer_carries_the_frame_outside_a_run) {
+    KlHttpServer s;
+    init_test_server(&s);
+    ASSERT_EQ(kl_event_ctx_init(&s.ev, &s.alloc_storage), 0);
+    ASSERT_EQ(kl_http_conn_pool_init(&s.pool, 2, &s.alloc_storage), 0);
+    for (int i = 0; i < 2; i++) {
+        s.pool.conns[i].parser = kl_http1_parser_llhttp(&s.alloc_storage);
+        s.pool.conns[i].stream.ctx = &s.ev;
+    }
+    int fds[2];
+    ASSERT_EQ(kl_test_socketpair(fds), 0);
+    set_nonblocking(fds[0]);
+    set_nonblocking(fds[1]);
+    KlHttpConn *c = kl_http_conn_acquire(&s.pool, fds[1]);
+    ASSERT_TRUE(c != NULL);
+    c->state = KL_HTTP_CONN_PROCESSING;
+    ASSERT_EQ(kl_event_add(&s.ev.loop, fds[1], KL_EVENT_READ, c), 0);
+    memset(&tc_op1, 0, sizeof tc_op1); memset(&tc_op2, 0, sizeof tc_op2); memset(&tc_op3, 0, sizeof tc_op3);
+    tc_op2.on_resume = test_resume_cb;
+    AsyncCtx actx = {0};
+    tc_op2.user_data = &actx;
+    KlHttpConn *c2 = kl_http_conn_acquire(&s.pool, fds[0]);
+    ASSERT_TRUE(c2 != NULL);
+    tc_srv = &s; tc_conn = c; tc_conn2 = c2;
+    tc_innermost_after = tc_innermost_mismatch = (void *)1;
+    tc_without = tc_with = tc_after = 99;
+    KlHttpFrame f = kl_http_conn_frame_enter(c);   /* this thread is in c's frame, blocked below */
+    KlPlatThread t;
+    ASSERT_EQ(kl_plat_thread_create(&t, tc_helper, NULL), 0);
+    kl_plat_thread_join(&t);
+    kl_http_conn_frame_leave(c, f);
+    EXPECT_EQ(tc_without, -1);
+    EXPECT_EQ(tc_with, 0);
+    EXPECT_EQ(tc_after, -1);
+    EXPECT_TRUE(tc_innermost_after == NULL);       /* the dedicated thread keeps no authority */
+    EXPECT_TRUE(tc_innermost_mismatch == NULL);    /* an unbalanced hand-off leaves none, not a stale one */
+    c->stream.fd = -1;
+    c2->stream.fd = -1;
+    kl_test_closesock(fds[0]);
+    kl_test_closesock(fds[1]);
+    cleanup_test_server(&s);
+}
+
+/* Restoration is an invariant of every balanced hand-off, round after round: a thread that starts in
+ * no frame is back in none after each transfer_out; a thread in its own frame (b, of a second server)
+ * gets that frame back after a hand-off from the first server, and after a two-deep hand-off that
+ * passes through both servers. Hand-offs ended out of order leave no frame, never the first server's
+ * stale one. Two servers driven by hand; the main thread is in a's frame, blocked in the join. */
+#define BT_ROUNDS 4
+static KlHttpServer *bt_s1, *bt_s2;
+static KlHttpConn *bt_a, *bt_b;
+static void *bt_start = (void *)1, *bt_misorder = (void *)1, *bt_end = (void *)1;
+static int bt_bad, bt_first_bad;
+static void bt_expect(int ok, int step) { if (!ok && bt_bad++ == 0) bt_first_bad = step; }
+static int bt_suspend(KlHttpServer *s, KlHttpConn *c) {   /* suspend and end it at once: 0 or -1 */
+    KlAsyncOp op;
+    KlAsyncToken t;
+    AsyncCtx ctx = {0};
+    memset(&op, 0, sizeof op);
+    op.on_resume = test_resume_cb;
+    op.user_data = &ctx;
+    c->state = KL_HTTP_CONN_PROCESSING;   /* as in a handler: only the frame decides */
+    const int rc = kl_async_suspend(s, c, &op, &t);
+    if (rc == 0) (void)kl_async_complete(s, t);
+    c->state = KL_HTTP_CONN_PROCESSING;
+    return rc;
+}
+static void bt_helper(void *u) {
+    (void)u;
+    bt_start = kl_http_frame_innermost;                                 /* a fresh thread: none */
+    for (int i = 0; i < BT_ROUNDS; i++) {                               /* dedicated thread */
+        KlHttpServerExecOwner p = kl_http_server_exec_transfer_in(bt_s1);
+        bt_expect(kl_http_frame_innermost == bt_a, 100 + i);            /* a's frame installed */
+        bt_expect(bt_suspend(bt_s1, bt_a) == 0, 110 + i);
+        kl_http_server_exec_transfer_out(bt_s1, p);
+        bt_expect(kl_http_frame_innermost == NULL, 120 + i);            /* the empty context back */
+        bt_expect(bt_suspend(bt_s1, bt_a) == -1, 130 + i);              /* no authority kept */
+    }
+    KlHttpFrame own = kl_http_conn_frame_enter(bt_b);                   /* its own handler frame */
+    for (int i = 0; i < BT_ROUNDS; i++) {                               /* nested, cross-server */
+        KlHttpServerExecOwner p1 = kl_http_server_exec_transfer_in(bt_s1);
+        bt_expect(bt_suspend(bt_s2, bt_b) == -1, 200 + i);              /* its own frame is covered */
+        bt_expect(bt_suspend(bt_s1, bt_a) == 0, 210 + i);
+        KlHttpServerExecOwner p2 = kl_http_server_exec_transfer_in(bt_s2);  /* handed on: b's frame */
+        bt_expect(kl_http_frame_innermost == bt_b, 220 + i);
+        bt_expect(bt_suspend(bt_s1, bt_a) == -1, 230 + i);
+        kl_http_server_exec_transfer_out(bt_s2, p2);
+        bt_expect(kl_http_frame_innermost == bt_a, 240 + i);            /* the first hand-off's */
+        kl_http_server_exec_transfer_out(bt_s1, p1);
+        bt_expect(kl_http_frame_innermost == bt_b, 250 + i);            /* its own frame back */
+        bt_expect(bt_suspend(bt_s2, bt_b) == 0, 260 + i);
+        bt_expect(bt_suspend(bt_s1, bt_a) == -1, 270 + i);
+    }
+    /* Misuse: the outer hand-off ended before the inner one. Restoring each saved frame would end
+     * in a's frame (the inner hand-off saved it); the check leaves none. */
+    KlHttpServerExecOwner q1 = kl_http_server_exec_transfer_in(bt_s1);
+    KlHttpServerExecOwner q2 = kl_http_server_exec_transfer_in(bt_s2);
+    kl_http_server_exec_transfer_out(bt_s1, q1);
+    kl_http_server_exec_transfer_out(bt_s2, q2);
+    bt_misorder = kl_http_frame_innermost;
+    bt_expect(bt_suspend(bt_s1, bt_a) == -1, 300);
+    kl_http_frame_innermost = bt_b;                                     /* back in b, to leave it */
+    kl_http_conn_frame_leave(bt_b, own);
+    bt_end = kl_http_frame_innermost;
+}
+static int bt_server(KlHttpServer *s, int fd, KlHttpConn **out) {
+    init_test_server(s);
+    if (kl_event_ctx_init(&s->ev, &s->alloc_storage) != 0) return -1;
+    if (kl_http_conn_pool_init(&s->pool, 1, &s->alloc_storage) != 0) return -1;
+    s->pool.conns[0].parser = kl_http1_parser_llhttp(&s->alloc_storage);
+    s->pool.conns[0].stream.ctx = &s->ev;
+    *out = kl_http_conn_acquire(&s->pool, fd);
+    if (!*out) return -1;
+    (*out)->state = KL_HTTP_CONN_PROCESSING;
+    return kl_event_add(&s->ev.loop, fd, KL_EVENT_READ, *out);
+}
+UTEST(async_exec, balanced_transfers_restore_the_frame_every_time) {
+    KlHttpServer s1, s2;
+    int fa[2], fb[2];
+    ASSERT_EQ(kl_test_socketpair(fa), 0);
+    ASSERT_EQ(kl_test_socketpair(fb), 0);
+    set_nonblocking(fa[0]); set_nonblocking(fa[1]); set_nonblocking(fb[0]); set_nonblocking(fb[1]);
+    ASSERT_EQ(bt_server(&s1, fa[1], &bt_a), 0);
+    ASSERT_EQ(bt_server(&s2, fb[1], &bt_b), 0);
+    bt_s1 = &s1; bt_s2 = &s2;
+    bt_start = bt_misorder = bt_end = (void *)1;
+    bt_bad = bt_first_bad = 0;
+    KlHttpFrame f = kl_http_conn_frame_enter(bt_a);
+    KlPlatThread t;
+    ASSERT_EQ(kl_plat_thread_create(&t, bt_helper, NULL), 0);
+    kl_plat_thread_join(&t);
+    EXPECT_TRUE(kl_http_frame_innermost == bt_a);   /* this thread's own frame, untouched */
+    kl_http_conn_frame_leave(bt_a, f);
+    EXPECT_TRUE(kl_http_frame_innermost == NULL);
+    EXPECT_TRUE(bt_start == NULL);
+    EXPECT_EQ(bt_bad, 0);
+    EXPECT_EQ(bt_first_bad, 0);                     /* the first step that failed, if any */
+    EXPECT_TRUE(bt_misorder == NULL);               /* out of order: none, not a's stale frame */
+    EXPECT_TRUE(bt_end == NULL);
+    bt_a->stream.fd = -1;
+    bt_b->stream.fd = -1;
+    kl_test_closesock(fa[0]); kl_test_closesock(fa[1]);
+    kl_test_closesock(fb[0]); kl_test_closesock(fb[1]);
+    cleanup_test_server(&s1);
+    cleanup_test_server(&s2);
+}
+
+/* Every ordering of two nested transfers on one thread: the outer hand-off from a server in frame a
+ * or from a server in no frame (a hand-off from a timer, say), the inner one from a server in frame
+ * b, from a server in no frame, or from the outer's server again; the thread first in no frame or in
+ * its own frame c; the two ends in reverse order (balanced) or in the order begun (misuse).
+ * Balanced, each end gives back exactly the frame before it. Misordered, the thread ends in no frame,
+ * never in a or b. The main thread is in a's frame and, above it, b's (two servers), blocked in the
+ * join; a third server has a connection and no frame. */
+static KlHttpServer *ox_srv[4];     /* a's, b's, a server in no frame, the helper's own (c) */
+static KlHttpConn *ox_a, *ox_b, *ox_c;
+static int ox_cases, ox_bad, ox_first_bad = -1;
+static void ox_helper(void *u) {
+    (void)u;
+    static const int outer[2] = { 0, 2 };            /* a's server, the frameless one */
+    static const int inner[3] = { 1, 2, -1 };        /* b's server, the frameless one, the outer's */
+    for (int o = 0; o < 2; o++)
+        for (int i = 0; i < 3; i++)
+            for (int own = 0; own < 2; own++)
+                for (int misorder = 0; misorder < 2; misorder++) {
+                    const int id = ((o * 3 + i) * 2 + own) * 2 + misorder;
+                    KlHttpServer *s1 = ox_srv[outer[o]];
+                    KlHttpServer *s2 = inner[i] < 0 ? s1 : ox_srv[inner[i]];
+                    KlHttpFrame f = { 0 };
+                    if (own) f = kl_http_conn_frame_enter(ox_c);
+                    void *before = kl_http_frame_innermost;
+                    int ok = 1;
+                    KlHttpServerExecOwner p1 = kl_http_server_exec_transfer_in(s1);
+                    void *in1 = kl_http_frame_innermost;
+                    if (outer[o] == 0) ok &= in1 == (void *)ox_a;                /* a's frame installed */
+                    KlHttpServerExecOwner p2 = kl_http_server_exec_transfer_in(s2);
+                    void *in2 = kl_http_frame_innermost;
+                    if (inner[i] == 1) ok &= in2 == (void *)ox_b;
+                    if (inner[i] == 2) ok &= in2 != (void *)ox_a && in2 != (void *)ox_b && in2 != (void *)ox_c;
+                    if (!misorder) {
+                        kl_http_server_exec_transfer_out(s2, p2);
+                        ok &= kl_http_frame_innermost == in1;           /* the outer hand-off's */
+                        kl_http_server_exec_transfer_out(s1, p1);
+                        ok &= kl_http_frame_innermost == before;        /* the thread's own */
+                    } else {
+                        kl_http_server_exec_transfer_out(s1, p1);
+                        void *mid = kl_http_frame_innermost;
+                        ok &= mid == NULL || mid == before;             /* none, or its own */
+                        kl_http_server_exec_transfer_out(s2, p2);
+                        ok &= kl_http_frame_innermost == NULL;          /* none: not a, not b */
+                    }
+                    ok &= kl_http_frame_innermost != (void *)ox_a && kl_http_frame_innermost != (void *)ox_b;
+                    if (!ok && ox_bad++ == 0) ox_first_bad = id;
+                    ox_cases++;
+                    if (own) { kl_http_frame_innermost = ox_c; kl_http_conn_frame_leave(ox_c, f); }
+                    kl_http_frame_innermost = NULL;
+                }
+}
+UTEST(async_exec, every_ordering_of_two_nested_transfers_ends_in_the_right_frame_or_none) {
+    KlHttpServer srv[4];
+    KlHttpConn *c[4];
+    int fd[4][2];
+    for (int k = 0; k < 4; k++) {
+        ASSERT_EQ(kl_test_socketpair(fd[k]), 0);
+        set_nonblocking(fd[k][0]); set_nonblocking(fd[k][1]);
+        ASSERT_EQ(bt_server(&srv[k], fd[k][1], &c[k]), 0);
+        ox_srv[k] = &srv[k];
+    }
+    ox_a = c[0]; ox_b = c[1]; ox_c = c[3];
+    ox_cases = ox_bad = 0; ox_first_bad = -1;
+    KlHttpFrame fa = kl_http_conn_frame_enter(ox_a);
+    KlHttpFrame fb = kl_http_conn_frame_enter(ox_b);
+    KlPlatThread t;
+    ASSERT_EQ(kl_plat_thread_create(&t, ox_helper, NULL), 0);
+    kl_plat_thread_join(&t);
+    kl_http_conn_frame_leave(ox_b, fb);
+    kl_http_conn_frame_leave(ox_a, fa);
+    EXPECT_EQ(ox_cases, 24);
+    EXPECT_EQ(ox_bad, 0);
+    EXPECT_EQ(ox_first_bad, -1);           /* the first case that failed, if any */
+    for (int k = 0; k < 4; k++) {
+        c[k]->stream.fd = -1;
+        kl_test_closesock(fd[k][0]); kl_test_closesock(fd[k][1]);
+        cleanup_test_server(&srv[k]);
+    }
 }
 
 UTEST(async, complete_calls_on_resume) {
@@ -2479,7 +2742,14 @@ static KlAsyncOp nf_op_z, nf_op_z2, nf_op_k;
 static KlAsyncToken nf_tok_z, nf_tok_z2, nf_tok_k;
 static KlHttpConn *nf_kept, *nf_conn_y;
 static const KlHttpRequest *nf_req_x;
-static int nf_mode, nf_rc, nf_send_rc, nf_k_resumed, nf_z2_resumed;
+static int nf_mode, nf_rc, nf_send_rc, nf_k_resumed, nf_z2_resumed, nf_y_rc, nf_y_resumed;
+static KlAsyncOp nf_op_y;
+static KlAsyncToken nf_tok_y;
+static void nf_y_resume(KlAsyncOp *op, void *ud) {
+    (void)ud; nf_y_resumed++;
+    kl_http_response_json(kl_http_conn_response(op->conn), 200, "\"y-late\"", 8);
+}
+static void nf_y_timer(void *ud) { (void)ud; (void)kl_async_complete(&nf_srv, nf_tok_y); }
 static void nf_k_resume(KlAsyncOp *op, void *ud) {
     (void)ud; nf_k_resumed++;
     kl_http_response_json(kl_http_conn_response(op->conn), 200, "\"for-X\"", 7);
@@ -2523,6 +2793,12 @@ static void nf_handle_y(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
     nf_conn_y = kl_http_request_conn(req);
     kl_http_response_json(res, 200, "\"y-answer\"", 10);
     (void)kl_async_complete(&nf_srv, nf_tok_z);   /* complete another connection's op inline */
+    if (nf_mode == 2) {                       /* back in Y's own frame: Y may suspend itself */
+        memset(&nf_op_y, 0, sizeof nf_op_y);
+        nf_op_y.on_resume = nf_y_resume;
+        nf_y_rc = kl_async_suspend(&nf_srv, nf_conn_y, &nf_op_y, &nf_tok_y);
+        if (nf_y_rc == 0) (void)kl_timer_add(kl_http_server_event_ctx(&nf_srv), 20, nf_y_timer, NULL);
+    }
 }
 static void nf_thread(void *a) { (void)a; kl_http_server_run(&nf_srv); }
 static int nf_count(const char *hay, const char *needle) {
@@ -2532,8 +2808,8 @@ static int nf_count(const char *hay, const char *needle) {
 }
 static void nf_round(int mode, char *ry, size_t cy, char *rz, size_t cz) {
     nf_mode = mode;
-    nf_rc = nf_send_rc = 99;
-    nf_k_resumed = nf_z2_resumed = 0;
+    nf_rc = nf_send_rc = nf_y_rc = 99;
+    nf_k_resumed = nf_z2_resumed = nf_y_resumed = 0;
     nf_kept = nf_conn_y = NULL;
     nf_req_x = NULL;
     KlHttpServerConfig cfg = { .port = 0, .max_connections = 2 };
@@ -2579,6 +2855,16 @@ UTEST(async, a_frame_nested_on_another_connections_frame_cannot_suspend_or_answe
     EXPECT_EQ(nf_count(ry, "y-answer"), 1);
     EXPECT_EQ(nf_count(ry, "for-X"), 0);
     EXPECT_EQ(nf_count(rz, "for-Z"), 1);
+}
+
+/* After the nested on_resume returns, the handler's frame is the innermost again: Y may suspend
+ * itself, and its later resume answers. */
+UTEST(async, a_handler_regains_its_authority_after_a_nested_frame_returns) {
+    char ry[1024] = "", rz[1024] = "";
+    nf_round(2, ry, sizeof ry, rz, sizeof rz);
+    EXPECT_EQ(nf_y_rc, 0);
+    EXPECT_EQ(nf_y_resumed, 1);
+    EXPECT_EQ(nf_count(ry, "y-late"), 1);
 }
 
 UTEST(async, an_on_resume_nested_on_another_connections_frame_may_suspend_its_own) {
@@ -3544,18 +3830,20 @@ static KlAsyncOp hs_op;
 static KlAsyncToken hs_tok;
 static KlHttpConn *hs_conn;
 static int hs_rc = 99, hs_depth = -1;
+static int hs_annotate = 1;                            /* the helper calls transfer_in / _out */
 static void hs_resume(KlAsyncOp *op, void *ud) {
     (void)ud;
     kl_http_response_json(kl_http_conn_response(op->conn), 200, "{\"via\":\"handoff\"}", 17);
 }
 static void hs_job(void *ud) {                         /* on the helper, holding the context */
     (void)ud;
-    KlHttpServerExecOwner prev = kl_http_server_exec_transfer_in(&hs_srv);
+    KlHttpServerExecOwner prev = { 0, 0, NULL, NULL };
+    if (hs_annotate) prev = kl_http_server_exec_transfer_in(&hs_srv);
     hs_depth = hs_conn->dispatch_depth;
     memset(&hs_op, 0, sizeof hs_op);
     hs_op.on_resume = hs_resume;
     hs_rc = kl_async_suspend(&hs_srv, hs_conn, &hs_op, &hs_tok);
-    kl_http_server_exec_transfer_out(&hs_srv, prev);
+    if (hs_annotate) kl_http_server_exec_transfer_out(&hs_srv, prev);
 }
 static void hs_timer(void *ud) { (void)ud; (void)kl_async_complete(&hs_srv, hs_tok); }
 static void hs_handle(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
@@ -3565,6 +3853,7 @@ static void hs_handle(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
     baton_run(&b, hs_job, NULL);                       /* blocks until the helper hands back */
     baton_free(&b);
     if (hs_rc == 0) (void)kl_timer_add(kl_http_server_event_ctx(&hs_srv), 50, hs_timer, NULL);
+    else kl_http_response_json(res, 200, "{\"via\":\"handler\"}", 17);
 }
 static void hs_thread(void *a) { (void)a; kl_http_server_run(&hs_srv); }
 
@@ -3588,6 +3877,152 @@ UTEST(async_exec, a_hand_off_from_the_handler_may_suspend_its_connection) {
     EXPECT_GT(hs_depth, 0);                            /* the handler's frame, seen from the helper */
     EXPECT_EQ(hs_rc, 0);
     EXPECT_TRUE(strstr(buf, "{\"via\":\"handoff\"}") != NULL);
+}
+
+/* The frame authority goes with the annotated hand-off only: a helper that holds the context without
+ * kl_http_server_exec_transfer_in acts in no frame of the connection, so its suspension is refused and
+ * the handler answers. A KEEL_DEBUG build asserts on the unannotated call itself (async.c), so the
+ * case runs in release builds only. */
+#ifndef KEEL_DEBUG
+UTEST(async_exec, a_hand_off_without_transfer_in_cannot_suspend) {
+    hs_rc = 99; hs_depth = -1; hs_annotate = 0;
+    KlHttpServerConfig cfg = {.port = 0};
+    ASSERT_EQ(kl_http_server_init(&hs_srv, &cfg), 0);
+    ASSERT_EQ(kl_http_server_route(&hs_srv, "GET", "/h", hs_handle, NULL, NULL), 0);
+    ASSERT_EQ(kl_plat_thread_create(&hs_tid, hs_thread, NULL), 0);
+    for (int i = 0; i < 200 && kl_http_server_bound_port(&hs_srv) == 0; i++) kl_test_sleep_ms(10);
+    int fd = connect_to(kl_http_server_bound_port(&hs_srv));
+    ASSERT_TRUE(fd >= 0);
+    const char *rq = "GET /h HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    (void)kl_test_sockwrite(fd, rq, strlen(rq));
+    char buf[2048];
+    read_until(fd, buf, sizeof buf, "handler\"}", 3000);
+    kl_test_closesock(fd);
+    kl_http_server_stop(&hs_srv);
+    kl_plat_thread_join(&hs_tid);
+    kl_http_server_free(&hs_srv);
+    hs_annotate = 1;
+    EXPECT_GT(hs_depth, 0);                            /* the handler's frame is on the loop thread */
+    EXPECT_EQ(hs_rc, -1);                              /* but not this thread's: refused */
+    EXPECT_TRUE(strstr(buf, "{\"via\":\"handler\"}") != NULL);
+}
+#endif
+
+/* Cross-server: A's loop thread hands A's context (annotated) to B's loop thread, inside the handler of
+ * B's connection Y, whose slot a kept pointer of an earlier client X names. Y's handler completes A's op
+ * Z there, so Z's on_resume runs on top of Y's handler on that thread; through the kept pointer it
+ * cannot suspend Y (the innermost frame is per thread, Z's), and Y gets only its own answer. */
+static KlHttpServer xs_a, xs_b;
+static KlPlatThread xs_ta, xs_tb;
+static KlAsyncOp xs_op_z, xs_op_k;
+static KlAsyncToken xs_tok_z, xs_tok_k;
+static KlHttpConn *xs_kept, *xs_conn_y;
+static int xs_rc = 99, xs_handed, xs_released, xs_k_resumed, xs_y_rc = 99, xs_y_resumed;
+static KlAsyncOp xs_op_y;
+static KlAsyncToken xs_tok_y;
+static void xs_y_resume(KlAsyncOp *op, void *ud) {
+    (void)ud; xs_y_resumed++;
+    kl_http_response_json(kl_http_conn_response(op->conn), 200, "\"y-late\"", 8);
+}
+static void xs_y_timer(void *ud) { (void)ud; (void)kl_async_complete(&xs_b, xs_tok_y); }
+static void xs_k_resume(KlAsyncOp *op, void *ud) {
+    (void)ud; xs_k_resumed++;
+    kl_http_response_json(kl_http_conn_response(op->conn), 200, "\"for-X\"", 7);
+}
+static void xs_k_timer(void *ud) { (void)ud; (void)kl_async_complete(&xs_b, xs_tok_k); }
+static void xs_z_resume(KlAsyncOp *op, void *ud) {
+    (void)ud;
+    memset(&xs_op_k, 0, sizeof xs_op_k);
+    xs_op_k.on_resume = xs_k_resume;
+    xs_rc = kl_async_suspend(&xs_b, xs_kept, &xs_op_k, &xs_tok_k);
+    kl_http_response_json(kl_http_conn_response(op->conn), 200, "\"for-Z\"", 7);
+}
+static void xs_a_handoff(void *ud) {                    /* A's loop thread: hand off and wait */
+    (void)ud;
+    kl_atomic_store_int(&xs_handed, 1);
+    for (int i = 0; i < 1000 && !kl_atomic_load_int(&xs_released); i++) kl_test_sleep_ms(5);
+}
+static void xs_handle_z(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)res; (void)ud;
+    memset(&xs_op_z, 0, sizeof xs_op_z);
+    xs_op_z.on_resume = xs_z_resume;
+    (void)kl_async_suspend(&xs_a, kl_http_request_conn(req), &xs_op_z, &xs_tok_z);
+    (void)kl_timer_add(kl_http_server_event_ctx(&xs_a), 100, xs_a_handoff, NULL);
+}
+static void xs_handle_x(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)ud;
+    xs_kept = kl_http_request_conn(req);
+    kl_http_response_json(res, 200, "\"x\"", 3);
+}
+static void xs_handle_y(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)ud;
+    xs_conn_y = kl_http_request_conn(req);
+    kl_http_response_json(res, 200, "\"y-answer\"", 10);
+    for (int i = 0; i < 600 && !kl_atomic_load_int(&xs_handed); i++) kl_test_sleep_ms(5);
+    if (kl_atomic_load_int(&xs_handed)) {
+        KlHttpServerExecOwner o = kl_http_server_exec_transfer_in(&xs_a);
+        (void)kl_async_complete(&xs_a, xs_tok_z);
+        kl_http_server_exec_transfer_out(&xs_a, o);
+        if (xs_rc == 0) (void)kl_timer_add(kl_http_server_event_ctx(&xs_b), 20, xs_k_timer, NULL);
+        /* Back in Y's handler on B's loop thread: its own frame acts again. */
+        memset(&xs_op_y, 0, sizeof xs_op_y);
+        xs_op_y.on_resume = xs_y_resume;
+        xs_y_rc = kl_async_suspend(&xs_b, xs_conn_y, &xs_op_y, &xs_tok_y);
+        if (xs_y_rc == 0) (void)kl_timer_add(kl_http_server_event_ctx(&xs_b), 20, xs_y_timer, NULL);
+    }
+    kl_atomic_store_int(&xs_released, 1);
+}
+static void xs_run_a(void *a) { (void)a; kl_http_server_run(&xs_a); }
+static void xs_run_b(void *a) { (void)a; kl_http_server_run(&xs_b); }
+
+UTEST(async_exec, a_frame_of_another_servers_connection_on_top_cannot_suspend_through_a_kept_pointer) {
+    xs_rc = 99; xs_k_resumed = 0; xs_kept = xs_conn_y = NULL; xs_y_rc = 99; xs_y_resumed = 0;
+    kl_atomic_store_int(&xs_handed, 0);
+    kl_atomic_store_int(&xs_released, 0);
+    KlHttpServerConfig ca = {.port = 0, .max_connections = 2}, cb = {.port = 0, .max_connections = 1};
+    ASSERT_EQ(kl_http_server_init(&xs_a, &ca), 0);
+    ASSERT_EQ(kl_http_server_init(&xs_b, &cb), 0);
+    ASSERT_EQ(kl_http_server_route(&xs_a, "GET", "/z", xs_handle_z, NULL, NULL), 0);
+    ASSERT_EQ(kl_http_server_route(&xs_b, "GET", "/x", xs_handle_x, NULL, NULL), 0);
+    ASSERT_EQ(kl_http_server_route(&xs_b, "GET", "/y", xs_handle_y, NULL, NULL), 0);
+    ASSERT_EQ(kl_plat_thread_create(&xs_ta, xs_run_a, NULL), 0);
+    ASSERT_EQ(kl_plat_thread_create(&xs_tb, xs_run_b, NULL), 0);
+    for (int i = 0; i < 200 && (kl_http_server_bound_port(&xs_a) == 0 || kl_http_server_bound_port(&xs_b) == 0); i++)
+        kl_test_sleep_ms(10);
+    const int pa = kl_http_server_bound_port(&xs_a), pb = kl_http_server_bound_port(&xs_b);
+    char bx[512], by[1024], bz[1024];
+    int closed = 0;
+    int fx = connect_to(pb);
+    const char *rx = "GET /x HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    (void)kl_test_sockwrite(fx, rx, strlen(rx));
+    (void)read_for(fx, bx, sizeof bx, 1000, &closed);
+    kl_test_closesock(fx);
+    kl_test_sleep_ms(50);
+    int fz = connect_to(pa);
+    const char *rz = "GET /z HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    (void)kl_test_sockwrite(fz, rz, strlen(rz));
+    kl_test_sleep_ms(20);
+    int fy = connect_to(pb);
+    const char *ry = "GET /y HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    (void)kl_test_sockwrite(fy, ry, strlen(ry));
+    (void)read_for(fy, by, sizeof by, 3000, &closed);
+    (void)read_for(fz, bz, sizeof bz, 1000, &closed);
+    kl_test_closesock(fy);
+    kl_test_closesock(fz);
+    kl_http_server_stop(&xs_a);
+    kl_http_server_stop(&xs_b);
+    kl_plat_thread_join(&xs_ta);
+    kl_plat_thread_join(&xs_tb);
+    kl_http_server_free(&xs_a);
+    kl_http_server_free(&xs_b);
+    ASSERT_TRUE(xs_kept != NULL && xs_kept == xs_conn_y);   /* the slot was reused */
+    EXPECT_EQ(xs_rc, -1);
+    EXPECT_EQ(xs_k_resumed, 0);
+    EXPECT_EQ(xs_y_rc, 0);                                  /* after transfer_out: Y's own frame */
+    EXPECT_EQ(xs_y_resumed, 1);
+    EXPECT_TRUE(strstr(by, "y-late") != NULL);
+    EXPECT_TRUE(strstr(by, "for-X") == NULL);
+    EXPECT_TRUE(strstr(bz, "for-Z") != NULL);
 }
 
 /* In a release build the annotations are no-ops and nothing is checked. */
@@ -3663,19 +4098,19 @@ static void sc_out_of_order(void) {
     kl_http_server_exec_transfer_out(&dt_srv, p1);   /* the outer one first */
 }
 static void sc_release_without_transfer(void) {
-    KlHttpServerExecOwner p = { 0, 0 };
+    KlHttpServerExecOwner p = { 0, 0, NULL, NULL };
     kl_http_server_exec_transfer_out(&dt_srv, p);
 }
 static void sc_forged_depth(void) {             /* a made-up value with the wrong depth */
     (void)kl_http_server_exec_transfer_in(&dt_srv);
-    KlHttpServerExecOwner p = { 0, 5 };
+    KlHttpServerExecOwner p = { 0, 5, NULL, NULL };
     kl_http_server_exec_transfer_out(&dt_srv, p);
 }
 static void sc_transfer_outside_a_run(void) {   /* control: a no-op, must NOT abort */
     dt_srv.exec_bound = 0;
     KlHttpServerExecOwner p = kl_http_server_exec_transfer_in(&dt_srv);
     kl_http_server_exec_transfer_out(&dt_srv, p);
-    KlHttpServerExecOwner none = { 0, 0 };
+    KlHttpServerExecOwner none = { 0, 0, NULL, NULL };
     kl_http_server_exec_transfer_out(&dt_srv, none);
 }
 /* A real run whose loop thread goes on instead of blocking: a timer hands the context to a helper,
@@ -4503,7 +4938,7 @@ UTEST(async, request_writers_return_whether_they_were_accepted) {
             EXPECT_EQ((int)g_rv_conn.state, (int)st);
         }
         /* Inside one: the state table, and the route for awaiting the body. */
-        g_rv_conn.dispatch_depth = 1;
+        KlHttpFrame rv_frame = kl_http_conn_frame_enter(&g_rv_conn);
         g_rv_conn.route = &g_rv_plain_route;           /* a plain route: nothing to await */
         g_rv_conn.state = st;
         EXPECT_EQ(kl_http_request_await_body(&req), -1);
@@ -4517,7 +4952,7 @@ UTEST(async, request_writers_return_whether_they_were_accepted) {
         g_rv_conn.state = st;
         EXPECT_EQ(kl_http_request_send_response(&req), handling ? 0 : -1);
         EXPECT_EQ((int)g_rv_conn.state, handling ? (int)KL_HTTP_CONN_SENDING : (int)st);
-        g_rv_conn.dispatch_depth = 0;
+        kl_http_conn_frame_leave(&g_rv_conn, rv_frame);
     }
     req._server_ctx = NULL;                                /* a released request */
     EXPECT_EQ(kl_http_request_await_body(&req), -1);

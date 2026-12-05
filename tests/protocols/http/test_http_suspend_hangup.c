@@ -833,7 +833,7 @@ static int run_hup_case(int mode, int obs, int rep, char *why, size_t whylen) {
     fs_peeks = 0; fs_peek_ret = -1; fs_status = KL_IO_WOULD_BLOCK;
     KlAsyncOp op = { .on_resume = t_resume, .on_cancel = t_cancel };
     KlAsyncToken tok;
-    KlHttpConn *outer = kl_http_conn_frame_enter(c);   /* suspended from its handler's frame */
+    KlHttpFrame outer = kl_http_conn_frame_enter(c);   /* suspended from its handler's frame */
     const int src = kl_async_suspend(&s, c, &op, &tok);
     kl_http_conn_frame_leave(c, outer);
     if (src != 0) return -1;

@@ -133,5 +133,27 @@ Abstraction:
   the guarantee.
 - The hang-up rule's report masks. The model has one FIN/reset abstraction; the full table is the
   unit test `suspend_hangup_rule.*` over the three pure functions.
-- The execution-context hand-off annotations and their `KEEL_DEBUG` check. The model is
-  single-threaded by construction: each action is one step in the loop's execution context.
+- The execution-context hand-off annotations, their `KEEL_DEBUG` check, and the frame authority
+  they carry. The model does not verify the thread-local frame or its transfer. Four things are kept
+  apart here:
+  - **Model-verified lifecycle properties.** This model's properties (`NoStaleResume`,
+    `PendingOwnsLifecycle`, `ExactlyOneTerminalAtMost`, ...) hold for steps taken in the loop's one
+    execution context. The model is single-threaded by construction and has no hand-off thread: it
+    assumes the hand-off, it does not check it.
+  - **Native-tested execution-transfer properties.** That `kl_http_server_exec_transfer_in`
+    installs the server's innermost frame on the receiving thread, that `_out` restores the thread's
+    own (an empty context included, round after round, across two servers), that an unannotated
+    hand-off thread is refused, and that hand-offs ended out of order leave no frame, never a stale
+    one, for every ordering of two nested hand-offs (one from a server in no frame included):
+    `test_http_async` (`async_exec.*`, `async.a_handler_regains_its_authority_after_a_nested_frame_returns`).
+  - **Mutation-qualified authority restoration.** Removing the restore in `transfer_out`, or the
+    check before it, or the install in `transfer_in`, installing NULL for a server in no frame, or
+    removing the restore on a frame's exit, makes those
+    tests fail; this was checked by mutation when the mechanism changed (there is no in-tree
+    mutation harness, so it is not re-checked automatically).
+  - **Caller obligations.** Balanced calls (one `transfer_out` per `transfer_in`, on the same thread,
+    with its value, in reverse order) and a synchronized hand-off after which the loop thread stays
+    blocked. They are assumed, not checked: `transfer_out` catches only a thread no longer in the
+    frame its `transfer_in` installed, and cannot see a `transfer_out` that is never made. Recorded as
+    an assumption in `http1_reuse/README.md` ("Assumed from other models") and as a formal-coverage
+    gap in [`../README.md`](../README.md#formal-coverage-gaps).

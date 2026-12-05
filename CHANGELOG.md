@@ -59,6 +59,29 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 - **`kl_realloc` / `KlAllocator.realloc`: `new_size > 0` is a precondition (4.0).** Keel never
   resizes to zero, and no allocator has to handle it; what a zero size does is unspecified. A
   failed realloc to a positive size leaves the original allocation intact and owned by the caller.
+- **The innermost frame that grants request authority is the calling thread's, and a hand-off carries
+  it only through `kl_http_server_exec_transfer_in`.** `kl_async_suspend`,
+  `kl_http_request_send_response` and `kl_http_request_await_body` need the innermost frame on the
+  calling thread to drive the connection; a frame of another connection on top of it, of this server
+  or of another (one server's loop thread running another server's work after a hand-off), takes the
+  authority over until it returns. A thread the loop hands its execution context to acts in the
+  loop's frame only if it annotates the hand-off: `kl_http_server_exec_transfer_in` installs the
+  server loop's innermost frame on the receiving thread and `kl_http_server_exec_transfer_out`
+  restores the thread's own, in or out of a run. The calls still annotate and do not synchronize.
+  Balancing them is the caller's obligation: one `transfer_out` per `transfer_in`, on the same
+  thread, with its value, in reverse order. A `transfer_out` that finds the thread no longer in the
+  frame its `transfer_in` installed (hand-offs ended out of order, an inner one left unmatched)
+  leaves the thread in no frame rather than a stale one, also when a hand-off came from a server
+  in no frame (a timer, say), which installs no frame; a `transfer_out` that is never called, or
+  is called on another thread, cannot be detected there, and the thread keeps the installed frame.
+  What changes for a thread that holds the context without annotating it: in every build,
+  `kl_async_suspend`, `kl_http_request_send_response` and `kl_http_request_await_body` now return
+  -1 there. Before, a release build accepted all three. A `KEEL_DEBUG` build checked only the
+  `kl_async_*` calls, and only while the server's run loop was running: `kl_async_suspend` asserted
+  that the caller held the context (as `_complete`, `_cancel`, `_conn` and `_suspended` did, and
+  still do), and the two request writers were never checked; outside a run nothing was checked.
+  `KlHttpServerExecOwner` gains internal `frame` and `installed` fields (ABI).
+
 - **A body reader's `on_error` for a cut body is a notification after the outcome is committed
   (4.0 behaviour change).** When the client's end of input, a TLS close_notify, a reset or a failed
   read cuts an HTTP/1.1 request body short, the connection is committed to closing first, then the
@@ -122,10 +145,11 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
        successfully keeps its token: its `on_deadline` completes with it, and there is no way to get
        a token from the op.
     6. An embedder that hands the loop thread's control to another thread (a baton: the loop thread
-       blocks while another thread runs callbacks that call `kl_async_*`) and builds KEEL with
-       `KEEL_DEBUG` brackets each hand-off on the receiving thread with
-       `kl_http_server_exec_transfer_in` / `kl_http_server_exec_transfer_out`. Release builds need
-       no change.
+       blocks while another thread runs callbacks that call `kl_async_*`) brackets each hand-off on
+       the receiving thread with `kl_http_server_exec_transfer_in` /
+       `kl_http_server_exec_transfer_out`. In every build the brackets carry the frame that
+       `kl_async_suspend` and the request writers need (see Breaking); a `KEEL_DEBUG` build also
+       checks the owner with them.
 - **`kl_async_suspend` refuses an op that is still pending**, on this or any other connection or
   server, and a connection that is not the server's. It returns -1 before changing anything. It
   used to accept it: the active list cycled through the op (so `kl_http_server_stats` and every list
@@ -200,7 +224,8 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
     They do not synchronize anything; the caller's primitive does. Hand-offs nest and end in
     reverse order.
   - Outside a run (from `kl_http_server_free`, after the run returned, or on a server driven by
-    hand) the annotations are no-ops, as the checks are. An embedder that serves several servers from
+    hand) there is no owner to record and the owner checks do not apply; the annotations still
+    carry the frame authority (see Breaking). An embedder that serves several servers from
     one hand-off thread annotates each server whose loop handed off.
   - A `KEEL_DEBUG` build (`make debug`) records the owner while the run loop runs. It asserts in
     `kl_async_suspend` / `_complete` / `_cancel` / `_conn` / `_suspended` that the caller holds the
@@ -212,10 +237,10 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
     The owner record is accessed atomically (the tag relaxed, the depth and bound sequentially
     consistent): diagnostic metadata that does not establish ownership or happens-before. Overlapping hand-offs that end in nested order, a wrong saved owner with the
     correct depth, an old owner that keeps running without calling `kl_async_*`, and KEEL's loop
-    internals are not detected: the hand-off API is a debug diagnostic, not an authentication
+    internals are not detected: the owner record is a debug diagnostic, not an authentication
     mechanism or a synchronization primitive.
-  - In a release build the annotations are no-ops and the checks compile out. The functions and the
-    struct layout are the same in both builds.
+  - In a release build the owner checks compile out; the annotations still carry the frame
+    authority (see Breaking). The functions and the struct layout are the same in both builds.
 - `verification/tla/async_op/`: a TLA+ model of the suspension lifecycle. The fixed configurations
   pass. The pre-fix ones fail their named property: a stale resume after reuse, a double suspend,
   no guard, a use-after-free through the op flag, release without cancel, a sweep that judges by
@@ -386,8 +411,8 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   the request writers too: `kl_http_request_send_response` and `kl_http_request_await_body` called
   from another connection's frame running on top of this connection's frame now return -1 where they
   were accepted before. An `on_resume` still suspends or answers its own connection, and
-  `kl_http_server_free`'s cancel pass keeps its exception. The innermost frame is tracked per server:
-  a frame of another server's connection entered on top of one of this connection's frames is currently not detected.
+  `kl_http_server_free`'s cancel pass keeps its exception. The innermost frame is the calling
+  thread's (see Breaking).
 - **`kl_async_suspend` is refused (-1, nothing changed) outside a frame that drives the connection**,
   the same authority the request writers need (`async.h`, "Three authorities"), not only when the
   connection is in a state that handles a request. Accepted: the connection's handler, a body reader's `on_data` on a streaming route, an op's

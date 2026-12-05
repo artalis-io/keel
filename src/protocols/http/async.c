@@ -503,7 +503,7 @@ int kl_async_complete(KlHttpServer *s, KlAsyncToken token) {
     KlAsyncFn on_resume = op->on_resume;
     conn->await_refused = 0;   /* what this resume asks for (kl_http_conn_answer_refused_body) */
     if (on_resume) {
-        KlHttpConn *outer = kl_http_conn_frame_enter(conn);
+        KlHttpFrame outer = kl_http_conn_frame_enter(conn);
         on_resume(op, op->user_data);
         kl_http_conn_frame_leave(conn, outer);
     }

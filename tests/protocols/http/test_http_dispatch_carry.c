@@ -1286,7 +1286,7 @@ UTEST(dispatch_carry, marks_never_outlive_their_connection) {
     op.on_resume = w_resume;
     KlAsyncToken tok;
     b->state = KL_HTTP_CONN_PROCESSING;
-    KlHttpConn *outer = kl_http_conn_frame_enter(b);   /* the handler's frame */
+    KlHttpFrame outer = kl_http_conn_frame_enter(b);   /* the handler's frame */
     ASSERT_EQ(0, kl_async_suspend(&s, b, &op, &tok));
     kl_http_conn_frame_leave(b, outer);
     kl_http_conn_carry_mark(b);
