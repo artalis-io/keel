@@ -1,0 +1,118 @@
+# verification/tla/dispatch_carry/tiers.txt: the two tiers of DispatchCarry (tools/check_tla.sh).
+#
+#   make check-tla             the full qualification (also make check-tla-full): every config here.
+#   make check-tla-subset      the local subset: the `subset` lines below; not a qualification.
+#
+# Line kinds (read by tools/check_tla.sh, before TLC runs):
+#   axes <Const>...                       the constants a holds claim is keyed by
+#   subset|full <Config> <seconds> <kind>: <what it shows>
+#   full-only <claim> <reason>            a claim no subset config makes, kept in the full tier
+# The split and what each full config gave up (and which config still covers it) are in
+# docs/architecture/dispatch_carry.md, section 9 "Tiers". Every property the full configs hold is also
+# held by a subset config under the same axes (Carry = TRUE), so no full-only line is needed.
+#
+# Runtimes: seconds per config, one config at a time (TLC -workers 1), TLC 1.7.4, Apple M1 Max, from
+# the design's results table (section 9.3); notes, not checked.
+
+axes Carry
+
+subset MC_Buggy_Carry_BodyExitNoMark 1 control: The body receive's exit does not mark held body input (the completion body-receive path): a body on_data ...
+subset MC_Buggy_Carry_BodyInline 1 control: A body resume outside a frame drives the held body inline instead of marking it.
+subset MC_Buggy_Carry_DrivesSuspended 1 control: A carry pass that drives a SUSPENDED (or SENDING) connection dispatches the next head before the previous ...
+subset MC_Buggy_Carry_FeedsPaused 1 control: The carry pass treats a paused body as drivable and feeds it.
+subset MC_Buggy_Carry_FiredNoZeroWait 1 control: The writable-edge rule copied: a connection carried in this pass and due again does not force a zero wait.
+subset MC_Buggy_Carry_IgnoresFired 1 control: A pass that ignores carry_fired drives a re-marked connection again in the same pass (depth 3, one more ...
+subset MC_Buggy_Carry_KeptOverwrite 1 control: A resume into the body from a pre-wait callback only marks; the READING_BODY event drive (left to act in ...
+subset MC_Buggy_Carry_NoSelfRecord 1 control: The resume rule does not record a suspension completed in its own handler frame: a read event of the ...
+subset MC_Buggy_Carry_PauseUnmarked 1 control: Neither the drive that stops at a pause nor the resume marks the held body: once resumed it is held, ...
+subset MC_Buggy_Carry_PreWaitNoRecheck 1 control: The due check is computed before the pre-wait callbacks; a mark one of them sets does not force the zero wait.
+subset MC_Buggy_Carry_ReleaseKeepsCount 1 control: The release clears carry_due without the count: carry_due_count drifts above the marks (the pass never ...
+subset MC_Buggy_Carry_ReleaseKeepsMark 1 control: The release leaves carry_due set: the slot's next connection is driven by the old connection's mark.
+subset MC_Buggy_Carry_SameBatch 1 control: The batch drives a connection resumed in the same iteration: its body, resumed from a pre-wait callback, ...
+subset MC_Buggy_Carry_SamePass 1 control: A mark set during the pass is eligible in the same pass; a connection resumed by a carried handler is ...
+subset MC_Buggy_Carry_SamePassAlreadyDue 1 control: carry_fired is set only when the resumed connection was not already marked; a paused body, marked by the ...
+subset MC_Buggy_Carry_SelfDataFeed 1 control: on_data completes its own suspension and the resume awaits the body: the drive feeds the rest of the body ...
+subset MC_Buggy_Carry_SelfFeed 1 control: A handler completes its own suspension in its frame and the resume awaits the body: the drive feeds the ...
+subset MC_Buggy_Carry_SkipDue 1 control: A carry pass that scans only connections the batch or the pass touched skips one marked from a callback.
+subset MC_Buggy_Carry_SkipDue_Wait 1 control: A pass that skips a due connection: it waits more than one iteration (the bounded-wait form of ...
+subset MC_Buggy_Carry_StickyDue 1 control: A carry drive that finds nothing keeps the mark: the loop never blocks again.
+subset MC_Buggy_NoCarry_BodyInCallback 1 control: Regression Carry = FALSE: a body resume from a done_fn feeds the held body inside the callback frame.
+subset MC_Buggy_NoCarry_HeadInCallback 1 control: Regression Carry = FALSE: kl_async_complete from a done_fn dispatches the next held head inside the ...
+subset MC_Buggy_NoCarry_HeldUnserved 1 control: Regression Carry = FALSE with Depth > Cap: the in-frame drive stops at its cap with input held and no mark.
+subset MC_Buggy_NoCarry_HeldUnserved_PollWake 1 control: Regression Carry = FALSE at the cap, with the poll timeout's wake: the held input is still never served ...
+subset MC_Buggy_NoCarry_TurnBound 1 control: Regression Carry = FALSE with Cap = Depth: every held head of a connection is dispatched in one iteration.
+full MC_Carry 64 ok: The carry design, two connections, every outcome, no later request segment (MC_Carry_Deep, MC_Carry_D3 and ...
+subset MC_Carry_Body 1 ok: One connection, body outcomes only: kept bytes, a paused body, an awaited body's later part.
+subset MC_Carry_Body_PollWake 2 ok: One connection, body outcomes only, with the poll timeout's wake (split from the full tier).
+subset MC_Carry_Body_Spurious 2 ok: One connection, body outcomes only, with the conservative mark and one later request segment (split from ...
+subset MC_Carry_Close 4 ok: Closing connections: a connection may close at any loop step (reset, timeout, drain, stop) and its slot ...
+full MC_Carry_D3 51 ok: Two connections, three requests in the first segment and one later: protects TurnBound against a looping ...
+full MC_Carry_D3_Send 25 ok: Two connections, three requests in the first segment and one later: protects TurnBound against a looping ...
+subset MC_Carry_Deep 5 ok: One connection, a deep pipeline: the bound does not grow with Depth.
+subset MC_Carry_PassResume 28 ok: A handler run by the carry pass resumes another connection (a suspension, into its body, or a paused body ...
+full MC_Carry_PollWake 6 ok: The carry design with the poll timeout's wake: it changes nothing. Head outcomes only: the body outcomes ...
+subset MC_Carry_SelfResume 1 ok: One connection: a suspension completed in its own frame (the handler, or on_data feeding the body), the ...
+full MC_Carry_Spurious 7 ok: The carry design with a conservative mark (due after every kept-alive answer). Head outcomes only: the ...
+subset MC_Latency_FiredNoZeroWait 1 ok: The edge rule copied, with the poll timeout's wake: served, a poll timeout late per request.
+subset MC_Latency_PreWaitNoRecheck 1 ok: The due check computed before the pre-wait callbacks, with the poll timeout's wake: served, one poll ...
+subset MC_PreWait_Recheck 2 ok: A pre-wait callback ends a suspension (or resumes into the body) after the pass; the due check, computed ...
+subset MC_Witness_BodyCarried 1 witness: Reachable: a body resumed from a callback is marked and fed by the carry pass.
+subset MC_Witness_CarryDrove 1 witness: Reachable: a held head dispatched by the carry pass.
+subset MC_Witness_Converted 1 witness: Reachable: a read event of a connection resumed in the same iteration is turned into a mark.
+subset MC_Witness_Depth 1 witness: Reachable: the deep pipeline is served to its end under the bound.
+subset MC_Witness_EmptyCarry 1 witness: Reachable: a conservative mark finds nothing and is cleared.
+subset MC_Witness_KeptAndReadable 1 witness: Reachable in the design: kept bytes and a READING_BODY read event in the same batch (harmless: the event ...
+subset MC_Witness_PreWaitMark 1 witness: Reachable: a pre-wait callback marks a connection and the due check, computed last, forces the zero wait.
+subset MC_Witness_ResumeLeavesDue 1 witness: Reachable: a resume answers and leaves the next held head marked, undispatched.
+subset MC_Witness_SelfDataKept 1 witness: Reachable: on_data completes its own suspension; the rest of the body (or its owed on_complete) is held ...
+subset MC_Witness_SelfKept 1 witness: Reachable: a suspension completed in its own handler's frame leaves the body's kept bytes held and marked.
+subset MC_Witness_SkippedInFlight 1 witness: Reachable: a due connection that is SENDING or SUSPENDED at the wait (skipped, still due).
+subset MC_Witness_TwoInTurn 1 witness: Reachable: one connection dispatched twice in one iteration (its carry, then its event): the bound 2 is tight.
+
+# ---- coverage matrix (generated by tools/check_tla.sh --record; checked on every run) ----
+#   BodyInOrder
+#     holds  subset: Carry_Body Carry_Body_PollWake Carry_Body_Spurious Carry_Close Carry_Deep Carry_PassResume Carry_SelfResume PreWait_Recheck | full tier only: Carry Carry_D3 Carry_D3_Send Carry_PollWake Carry_Spurious
+#     fails  subset: Buggy_Carry_KeptOverwrite | full tier only: -
+#   BodyServed
+#     holds  subset: Carry_Body Carry_Body_PollWake Carry_Body_Spurious Carry_Close Carry_Deep Carry_PassResume Carry_SelfResume PreWait_Recheck | full tier only: Carry Carry_D3 Carry_D3_Send Carry_PollWake Carry_Spurious
+#     fails  subset: Buggy_Carry_BodyExitNoMark | full tier only: -
+#   BoundedWait
+#     holds  subset: Carry_Body Carry_Body_PollWake Carry_Body_Spurious Carry_Close Carry_Deep Carry_PassResume Carry_SelfResume PreWait_Recheck | full tier only: Carry Carry_D3 Carry_D3_Send Carry_PollWake Carry_Spurious
+#     fails  subset: Buggy_Carry_SkipDue_Wait | full tier only: -
+#   BufferedServed
+#     holds  subset: Carry_Body Carry_Body_PollWake Carry_Body_Spurious Carry_Close Carry_Deep Carry_PassResume Carry_SelfResume Latency_FiredNoZeroWait Latency_PreWaitNoRecheck PreWait_Recheck | full tier only: Carry Carry_D3 Carry_D3_Send Carry_PollWake Carry_Spurious
+#     fails  subset: Buggy_Carry_FiredNoZeroWait Buggy_Carry_PreWaitNoRecheck Buggy_Carry_SkipDue Buggy_NoCarry_HeldUnserved Buggy_NoCarry_HeldUnserved_PollWake | full tier only: -
+#   CountExact
+#     holds  subset: Carry_Body Carry_Body_PollWake Carry_Body_Spurious Carry_Close Carry_Deep Carry_PassResume Carry_SelfResume PreWait_Recheck | full tier only: Carry Carry_D3 Carry_D3_Send Carry_PollWake Carry_Spurious
+#     fails  subset: Buggy_Carry_ReleaseKeepsCount | full tier only: -
+#   DeferredToNextPass
+#     holds  subset: Carry_Body Carry_Body_PollWake Carry_Body_Spurious Carry_Close Carry_Deep Carry_PassResume Carry_SelfResume PreWait_Recheck | full tier only: Carry Carry_D3 Carry_D3_Send Carry_PollWake Carry_Spurious
+#     fails  subset: Buggy_Carry_SamePass Buggy_Carry_SamePassAlreadyDue | full tier only: -
+#   DispatchAuthority
+#     holds  subset: Carry_Body Carry_Body_PollWake Carry_Body_Spurious Carry_Close Carry_Deep Carry_PassResume Carry_SelfResume PreWait_Recheck | full tier only: Carry Carry_D3 Carry_D3_Send Carry_PollWake Carry_Spurious
+#     fails  subset: Buggy_Carry_BodyInline Buggy_NoCarry_BodyInCallback Buggy_NoCarry_HeadInCallback | full tier only: -
+#   DueCoversBuffered
+#     holds  subset: Carry_Body Carry_Body_PollWake Carry_Body_Spurious Carry_Close Carry_Deep Carry_PassResume Carry_SelfResume PreWait_Recheck | full tier only: Carry Carry_D3 Carry_D3_Send Carry_PollWake Carry_Spurious
+#     fails  subset: Buggy_Carry_PauseUnmarked | full tier only: -
+#   NoStaleDrive
+#     holds  subset: Carry_Body Carry_Body_PollWake Carry_Body_Spurious Carry_Close Carry_Deep Carry_PassResume Carry_SelfResume PreWait_Recheck | full tier only: Carry Carry_D3 Carry_D3_Send Carry_PollWake Carry_Spurious
+#     fails  subset: Buggy_Carry_ReleaseKeepsMark | full tier only: -
+#   PausedNeverFed
+#     holds  subset: Carry_Body Carry_Body_PollWake Carry_Body_Spurious Carry_Close Carry_Deep Carry_PassResume Carry_SelfResume PreWait_Recheck | full tier only: Carry Carry_D3 Carry_D3_Send Carry_PollWake Carry_Spurious
+#     fails  subset: Buggy_Carry_FeedsPaused | full tier only: -
+#   PerConnOrder
+#     holds  subset: Carry_Body Carry_Body_PollWake Carry_Body_Spurious Carry_Close Carry_Deep Carry_PassResume Carry_SelfResume PreWait_Recheck | full tier only: Carry Carry_D3 Carry_D3_Send Carry_PollWake Carry_Spurious
+#     fails  subset: Buggy_Carry_DrivesSuspended | full tier only: -
+#   Settles
+#     holds  subset: Carry_Body Carry_Body_PollWake Carry_Body_Spurious Carry_Close Carry_Deep Carry_PassResume Carry_SelfResume PreWait_Recheck | full tier only: Carry Carry_D3 Carry_D3_Send Carry_PollWake Carry_Spurious
+#     fails  subset: Buggy_Carry_StickyDue | full tier only: -
+#   SubsequentIteration
+#     holds  subset: Carry_Body Carry_Body_PollWake Carry_Body_Spurious Carry_Close Carry_Deep Carry_PassResume Carry_SelfResume PreWait_Recheck | full tier only: Carry Carry_D3 Carry_D3_Send Carry_PollWake Carry_Spurious
+#     fails  subset: Buggy_Carry_NoSelfRecord Buggy_Carry_SameBatch Buggy_Carry_SelfDataFeed Buggy_Carry_SelfFeed | full tier only: -
+#   TurnBound
+#     holds  subset: Carry_Body Carry_Body_PollWake Carry_Body_Spurious Carry_Close Carry_Deep Carry_PassResume Carry_SelfResume PreWait_Recheck | full tier only: Carry Carry_D3 Carry_D3_Send Carry_PollWake Carry_Spurious
+#     fails  subset: Buggy_Carry_IgnoresFired Buggy_NoCarry_TurnBound | full tier only: -
+#   TypeOK
+#     holds  subset: Carry_Body Carry_Body_PollWake Carry_Body_Spurious Carry_Close Carry_Deep Carry_PassResume Carry_SelfResume PreWait_Recheck | full tier only: Carry Carry_D3 Carry_D3_Send Carry_PollWake Carry_Spurious
+#     fails  subset: - | full tier only: -
+# ---- end of coverage matrix ----
