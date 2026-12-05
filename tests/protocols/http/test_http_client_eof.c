@@ -28,6 +28,7 @@
 #include <keel/http_client_pool.h>
 #include <keel/timer.h>
 #include <keel/decompress.h>
+#include "alloc_align_internal.h"   /* KL_ALLOC_ALIGN_BOUND_ */
 #include "net_compat.h"
 #include "platform_thread.h"   /* Keel PAL threads: portable to MSVC */
 #include "platform_socket.h"   /* kl_plat_socket_runtime_init */
@@ -796,17 +797,28 @@ UTEST(decompress, sync_stream_final_flush_failure_fails_the_request) {
  * 1 MiB: its one-shot form allocates all of it, its streaming form emits it in 64 KiB pieces from a
  * static buffer. With a 64-byte limit the client's live memory must stay small. */
 static long g_peak, g_cur;
+/* The size lives in a header in front of the block. The header is a union with the strictest
+ * standard scalar types, so its size is a multiple of their alignment and the pointer handed to Keel
+ * keeps the alignment malloc gave the block (a bare size_t header would leave it only
+ * sizeof(size_t)-aligned, below malloc's 16 on x86-64), and in particular the alignment Keel's own
+ * objects need (KL_ALLOC_ALIGN_BOUND_). Spelled with scalars, not max_align_t, which MSVC's C mode
+ * does not declare. */
+typedef union { size_t n; long double ld; long long ll; double d; void *p; } PkHdr;
+/* Rounded up to 16: the union alone is 12 bytes on i386 (long double), which would break the
+ * alignment the header is there to keep. */
+#define PK_HDR ((sizeof(PkHdr) + 15u) & ~(size_t)15u)
+_Static_assert(PK_HDR % KL_ALLOC_ALIGN_BOUND_ == 0, "pk header must keep Keel's allocation alignment");
 static void *pk_malloc(void *c, size_t n) {
-    (void)c; void *p = malloc(n ? n + sizeof(size_t) : sizeof(size_t));
+    (void)c; void *p = malloc(n + PK_HDR);
     if (!p) return NULL;
-    *(size_t *)p = n; g_cur += (long)n; if (g_cur > g_peak) g_peak = g_cur;
-    return (char *)p + sizeof(size_t);
+    ((PkHdr *)p)->n = n; g_cur += (long)n; if (g_cur > g_peak) g_peak = g_cur;
+    return (char *)p + PK_HDR;
 }
 static void pk_free(void *c, void *p, size_t n) {
     (void)c; (void)n;
     if (!p) return;
-    char *b = (char *)p - sizeof(size_t);
-    g_cur -= (long)*(size_t *)b;
+    char *b = (char *)p - PK_HDR;
+    g_cur -= (long)((PkHdr *)b)->n;
     free(b);
 }
 static void *pk_realloc(void *c, void *p, size_t o, size_t n) {
@@ -814,7 +826,7 @@ static void *pk_realloc(void *c, void *p, size_t o, size_t n) {
     void *q = pk_malloc(c, n);
     if (!q) return NULL;
     if (p) {
-        size_t old = *(size_t *)((char *)p - sizeof(size_t));
+        size_t old = ((PkHdr *)((char *)p - PK_HDR))->n;
         memcpy(q, p, old < n ? old : n);
         pk_free(c, p, old);
     }
