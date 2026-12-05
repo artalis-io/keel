@@ -986,3 +986,6 @@ uint16_t kl_datagram_local_port(const KlDatagram *dg) {
     if (kl_sock_get_local_addr(dg->sockets, dg->fd, &la) != 0) return 0;
     return kl_sockaddr_port(&la);
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. */
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlDgramCore);

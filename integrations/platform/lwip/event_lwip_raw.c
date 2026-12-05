@@ -834,3 +834,6 @@ static const KlCompletionOps lwip_raw_completion_ops = {
     0,      /* send_max: no limit (a post of any size is taken) */
     NULL,   /* teardown_begin: nothing to fence */
 };
+
+/* Every object type this file places in memory obtained from a KlAllocator. */
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlLwrState);

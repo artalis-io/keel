@@ -2284,3 +2284,6 @@ KlHttpConnState kl_http_conn_drain_hangup(KlHttpConn *c, KlEventMask ready) {
     c->drain_budget = SIZE_MAX;
     return c->state;
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. */
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlHttpConn);

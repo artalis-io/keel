@@ -1733,3 +1733,8 @@ static const KlCompletionOps iou_completion_ops = {
 };
 
 const KlCompletionOps *kl_comp_ops_builtin(void) { return &iou_completion_ops; }
+
+/* Every object type this file places in memory obtained from a KlAllocator. */
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlIouOp);
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlIouState);
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlIouWatch);

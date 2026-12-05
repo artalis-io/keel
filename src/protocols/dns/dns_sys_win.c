@@ -156,3 +156,6 @@ FILE *kl_dns_sys_fopen_read(const char *path) {
         _close(fd);
     return f;
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. */
+KL_STATIC_ASSERT_ALLOC_ALIGN(IP_ADAPTER_ADDRESSES);

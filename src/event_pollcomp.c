@@ -906,3 +906,11 @@ static const KlEventOps pollcomp_event_ops = {
 static const KlEventProvider pollcomp_event_provider = { &pollcomp_event_ops, "pollcomp" };
 
 const KlEventProvider *kl_event_provider_pollcomp(void) { return &pollcomp_event_provider; }
+
+/* Every object type this file places in memory obtained from a KlAllocator. */
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlPcOp);
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlPcOp *);
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlPcState);
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlPcWatch);
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlPcWatch *);
+KL_STATIC_ASSERT_ALLOC_ALIGN(struct pollfd);

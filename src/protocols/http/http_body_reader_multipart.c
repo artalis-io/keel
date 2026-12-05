@@ -802,3 +802,6 @@ KlHttpBodyReader *kl_http_body_reader_multipart(KlAllocator *alloc, const KlHttp
 
     return &mr->base;
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. */
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlHttpMultipartReader);

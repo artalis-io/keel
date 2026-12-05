@@ -291,3 +291,6 @@ KlDgramSlot *kl_dgram_core_inbound_slot(KlDgramCore *core) {
 KlCompLife *kl_dgram_core_life(KlDgramCore *core) {
     return (core && core->inited) ? core->life : (KlCompLife *)0;
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. */
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlDgramCoreRx);

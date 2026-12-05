@@ -861,3 +861,8 @@ void kl_http2_client_response_free(KlHttp2ClientResponse *resp, KlAllocator *all
     resp->body_cap = 0;
     resp->status = 0;
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. */
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlHttp2ClientConn);
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlHttp2ClientHeader);
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlHttp2ClientStream);

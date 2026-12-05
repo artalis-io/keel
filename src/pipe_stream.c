@@ -619,3 +619,7 @@ const char *kl_pipe_status_str(KlPipeStatus s) {
     }
     return "unknown";
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. */
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlPipeListener);
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlPipeStream);

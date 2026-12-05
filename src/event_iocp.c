@@ -2026,3 +2026,11 @@ static const KlCompletionOps iocp_completion_ops = {
 };
 
 const KlCompletionOps *kl_comp_ops_builtin(void) { return &iocp_completion_ops; }
+
+/* Every object type this file places in memory obtained from a KlAllocator. */
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlIocpAccept);
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlIocpAssoc);
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlIocpConnect);
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlIocpOp);
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlIocpState);
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlIocpWatch);

@@ -1804,3 +1804,7 @@ KlResolver *kl_dns_resolver_create_sp(KlEventCtx *ctx, const KlSocketProvider *s
 KlResolver *kl_dns_resolver_create(KlEventCtx *ctx, const KlDnsResolverConfig *cfg) {
     return kl_dns_resolver_create_slots(ctx, cfg, 0);   /* 0 = default outbound-slot count */
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. */
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlDnsReq);
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlDnsResolver);

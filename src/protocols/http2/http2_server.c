@@ -1494,3 +1494,7 @@ void kl_http2_server_hooks_install(void) {
     kl_http2_server_hooks_set(&kl_http2_server_hooks_table);
 }
 
+
+/* Every object type this file places in memory obtained from a KlAllocator. */
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlHttp2ServerConn);
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlHttp2ServerStream);

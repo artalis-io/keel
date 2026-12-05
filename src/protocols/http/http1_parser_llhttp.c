@@ -270,3 +270,6 @@ KlHttp1RequestParser *kl_http1_request_parser_llhttp(KlAllocator *alloc) {
 
     return &lp->base;
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. */
+KL_STATIC_ASSERT_ALLOC_ALIGN(LlhttpParser);

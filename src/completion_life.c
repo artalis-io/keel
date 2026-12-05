@@ -65,3 +65,6 @@ void kl_comp_life_mark_dead(KlCompLife *l) {
 void *kl_comp_life_target(const KlCompLife *l) {
     return (l && l->live) ? l->target : NULL;
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. */
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlCompLife);

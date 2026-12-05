@@ -1356,3 +1356,7 @@ void kl_tls_openssl_ctx_destroy(KlTlsCtx *raw_ctx)
         BIO_meth_free(ctx->bio_method);   /* ctx-owned custom BIO_METHOD */
     kl_free(ctx->alloc, ctx, sizeof(*ctx));
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. */
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlOpensslTls);
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlOpensslCtx);

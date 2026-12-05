@@ -368,3 +368,10 @@ const struct KlSocketProvider *kl_event_native_provider_builtin(const KlEventLoo
     (void)loop;
     return NULL;
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. */
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlEventMask);
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlEventTurn);
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlWinFdSet);
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlWinSelState);
+KL_STATIC_ASSERT_ALLOC_ALIGN(SOCKET);

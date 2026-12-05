@@ -868,3 +868,6 @@ int kl_http_server_ws_upgrade(KlHttpServer *s, const char *pattern, KlWsServerCo
     s->router.routes[s->router.count - 1].ws_config = config;
     return 0;
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. */
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlWsServerConn);

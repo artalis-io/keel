@@ -204,3 +204,9 @@ static const KlEventOps lwip_event_ops = {
 static const KlEventProvider lwip_event_provider = { &lwip_event_ops, "lwip" };
 
 const KlEventProvider *kl_event_provider_lwip(void) { return &lwip_event_provider; }
+
+/* Every object type this file places in memory obtained from a KlAllocator. */
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlLwipPollState);
+KL_STATIC_ASSERT_ALLOC_ALIGN(struct pollfd);
+KL_STATIC_ASSERT_ALLOC_ALIGN(int);
+KL_STATIC_ASSERT_ALLOC_ALIGN(void *);

@@ -175,3 +175,6 @@ int kl_timer_fire(KlEventCtx *ctx) {
 
     return fired;
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. */
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlTimerEntry);

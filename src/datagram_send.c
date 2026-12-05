@@ -547,3 +547,6 @@ void kl_dgram_send_abandon(KlDgramSend *s) {
         kl_free(s->alloc, s->ring, s->ring_cap * sizeof(KlDgramSlot *));
     memset(s, 0, sizeof(*s));   /* reusable */
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. */
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlDgramSlot *);

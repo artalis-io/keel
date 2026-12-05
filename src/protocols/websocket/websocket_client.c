@@ -1354,3 +1354,6 @@ static void wsc_free_now(KlWsClientConn *ws)
     KlAllocator *alloc = ws->alloc;
     kl_free(alloc, ws, sizeof(KlWsClientConn));
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. */
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlWsClientConn);

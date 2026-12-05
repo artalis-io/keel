@@ -1790,3 +1790,7 @@ int kl_lwr_drain(void *lwrctx, KlLwrRecord *out, int max) {
     }
     return n;
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. */
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlLwrCtx);
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlLwrConn);

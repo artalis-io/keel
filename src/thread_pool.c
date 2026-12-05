@@ -319,3 +319,8 @@ void kl_thread_pool_free(KlThreadPool *pool)
     kl_free(alloc, pool->work_queue, (size_t)pool->work_cap * sizeof(KlWorkItem));
     kl_free(alloc, pool, sizeof(KlThreadPool));
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. */
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlPlatThread);
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlThreadPool);
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlWorkItem);

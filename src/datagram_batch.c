@@ -129,3 +129,8 @@ int kl_datagram_batch_free(KlDatagramBatch *b) {
 
 /* kl_datagram_send_batch lives in datagram.c (the facade home): it needs facade internals
  * (dg_reconcile_write to arm WRITE on a retained remainder) + the core send machine. */
+
+/* Every object type this file places in memory obtained from a KlAllocator. */
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlDatagramBatch);
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlDgramRxSlot);
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlDgramTxDesc);

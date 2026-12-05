@@ -385,3 +385,7 @@ void kl_http_router_free(KlHttpRouter *r) {
         r->post_middleware = NULL;
     }
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. */
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlHttpMiddlewareEntry);
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlHttpRoute);

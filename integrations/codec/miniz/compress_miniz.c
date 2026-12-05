@@ -322,3 +322,7 @@ KlCompress *kl_compress_miniz_create(KlCompressCtx *ctx, KlAllocator *alloc) {
 
     return &s->base;
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. */
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlMinizCtx);
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlMinizSession);

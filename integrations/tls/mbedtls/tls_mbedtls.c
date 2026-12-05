@@ -964,3 +964,7 @@ void kl_tls_mbedtls_ctx_destroy(KlTlsCtx *raw_ctx)
 
     kl_free(ctx->alloc, ctx, sizeof(*ctx));
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. */
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlMbedtlsTls);
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlMbedtlsCtx);

@@ -755,3 +755,6 @@ void kl_http_client_response_free(KlHttpClientResponse *resp)
     resp->status = 0;
     memset(&resp->alloc, 0, sizeof(resp->alloc));
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. */
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlHttpClientHeader);

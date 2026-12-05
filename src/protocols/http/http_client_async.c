@@ -2116,3 +2116,7 @@ KlHttpClient *kl_http_client_start_pooled(KlHttpClientPool *pool,
     }
     return c;
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. */
+KL_STATIC_ASSERT_ALLOC_ALIGN(DecompStreamWrap);
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlHttpClient);

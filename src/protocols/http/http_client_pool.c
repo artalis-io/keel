@@ -489,3 +489,6 @@ int kl_http_client_pool_host_count(const KlHttpClientPool *pool, const char *hos
     }
     return count;
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. */
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlHttpClientPoolEntry);

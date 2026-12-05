@@ -681,3 +681,10 @@ KlHttp2ServerSession *kl_http2_nghttp2_server_session(KlAllocator *alloc,
     }
     return &s->base;
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. */
+KL_STATIC_ASSERT_ALLOC_ALIGN(NgServerStream);
+KL_STATIC_ASSERT_ALLOC_ALIGN(NgServerSession);
+KL_STATIC_ASSERT_ALLOC_ALIGN(nghttp2_nv);
+KL_STATIC_ASSERT_ALLOC_ALIGN(size_t);
+KL_STATIC_ASSERT_ALLOC_ALIGN(const char *);

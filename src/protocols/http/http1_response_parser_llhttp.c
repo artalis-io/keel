@@ -571,3 +571,7 @@ KlHttp1ResponseParser *kl_http1_response_parser_llhttp_s(size_t max_response_siz
     return create_parser(max_response_size, alloc,
                           on_body, on_headers, on_complete, stream_user_data);
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. */
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlHttpClientHeader);
+KL_STATIC_ASSERT_ALLOC_ALIGN(RespLlhttpParser);

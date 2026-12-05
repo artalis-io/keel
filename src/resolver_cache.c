@@ -485,3 +485,8 @@ int kl_resolver_cache_count(const KlResolver *resolver)
     const KlResolverCache *c = (const KlResolverCache *)resolver;
     return c->count;
 }
+
+/* Every object type this file places in memory obtained from a KlAllocator. */
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlResCacheEntry);
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlResCacheReq);
+KL_STATIC_ASSERT_ALLOC_ALIGN(KlResolverCache);
