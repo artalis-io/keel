@@ -796,16 +796,20 @@ UTEST(decompress, sync_stream_final_flush_failure_fails_the_request) {
  * 1 MiB: its one-shot form allocates all of it, its streaming form emits it in 64 KiB pieces from a
  * static buffer. With a 64-byte limit the client's live memory must stay small. */
 static long g_peak, g_cur;
+/* The size lives in a header in front of the block. The header is a multiple of KL_ALLOC_ALIGNMENT
+ * (and holds a size_t), so the pointer handed to Keel keeps the KL_ALLOC_ALIGNMENT alignment the
+ * underlying malloc gives the block, as allocator.h requires of a header-keeping allocator. */
+#define PK_HDR ((size_t)KL_ALLOC_ALIGNMENT > sizeof(size_t) ? (size_t)KL_ALLOC_ALIGNMENT : sizeof(size_t))
 static void *pk_malloc(void *c, size_t n) {
-    (void)c; void *p = malloc(n ? n + sizeof(size_t) : sizeof(size_t));
+    (void)c; void *p = malloc(n + PK_HDR);
     if (!p) return NULL;
     *(size_t *)p = n; g_cur += (long)n; if (g_cur > g_peak) g_peak = g_cur;
-    return (char *)p + sizeof(size_t);
+    return (char *)p + PK_HDR;
 }
 static void pk_free(void *c, void *p, size_t n) {
     (void)c; (void)n;
     if (!p) return;
-    char *b = (char *)p - sizeof(size_t);
+    char *b = (char *)p - PK_HDR;
     g_cur -= (long)*(size_t *)b;
     free(b);
 }
@@ -814,7 +818,7 @@ static void *pk_realloc(void *c, void *p, size_t o, size_t n) {
     void *q = pk_malloc(c, n);
     if (!q) return NULL;
     if (p) {
-        size_t old = *(size_t *)((char *)p - sizeof(size_t));
+        size_t old = *(size_t *)((char *)p - PK_HDR);
         memcpy(q, p, old < n ? old : n);
         pk_free(c, p, old);
     }

@@ -1745,6 +1745,21 @@ check-no-dgram-life:
 check-cloexec:
 	@sh tools/check_cloexec.sh
 
+# The CRust probe against a staged install of this build; writes build/alloc_align_probe.txt.
+alloc-align-probe:
+	@rm -rf build/alloc_align_stage; mkdir -p build/alloc_align_stage
+	@$(MAKE) -s install DESTDIR=build/alloc_align_stage PREFIX=/keel >/dev/null
+	@KEEL_ALLOC_VALUE='$(KEEL_ALLOC_VALUE)' KEEL_EXTRA_CFLAGS='$(KEEL_EXTRA_CFLAGS)' CC='$(CC)' \
+	 KEEL_ALLOC_INFO='platform=$(KEEL_ALLOC_PLATFORM) origin=[$(KEEL_ALLOC_ORIGIN)] allocator-guarantee=$(KEEL_ALLOC_GUARANTEE_EFF)' \
+	 sh tools/alloc_align/crust_probe.sh build/alloc_align_stage/keel/include build/alloc_align_probe.txt
+	@rm -rf build/alloc_align_stage
+
+# The KL_ALLOC_ALIGNMENT configuration contract (allocator.h, mk/alloc_alignment.mk): accept/reject
+# compile probes for C, C++ and cl (when on PATH), self-canaried. Uses this build's value.
+check-alloc-align:
+	@CAA_VALUE='$(KEEL_ALLOC_VALUE)' CAA_INCDIR='$(KEEL_ALLOC_INCDIR)' \
+	 CAA_PLATFORM='$(KEEL_ALLOC_PLATFORM)' CAA_GUARANTEE_TABLE='$(KEEL_ALLOC_GUARANTEE_TABLE)' \
+	 MAKE='$(MAKE)' CC='$(CC)' CXX='$(CXX)' KEEL_EXTRA_CFLAGS='$(KEEL_EXTRA_CFLAGS)' sh tools/check_alloc_align.sh
 
 # TLA+ models (verification/tla/README.md). check-tla runs TLC (the pinned tla2tools.jar, SHA-256
 # verified, cached under ~/.cache/keel-tla, fetched on first use) over every model config and checks

@@ -1,5 +1,7 @@
 #include "utest.h"
 #include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
 #include <keel/allocator.h>
 
 UTEST(allocator, default_malloc_free) {
@@ -98,6 +100,72 @@ UTEST(allocator, free_of_null_never_reaches_the_hook) {
     g_null_frees = 0;
     kl_free(&a, NULL, 64);
     ASSERT_EQ(g_null_frees, 0);                  /* was 1 */
+}
+
+/* ── KL_ALLOC_ALIGNMENT (allocator.h): what the default allocator must deliver ───────────────────── */
+
+/* A size the C library must refuse, positive, used to make realloc fail. Under AddressSanitizer an
+ * allocation that large is reported unless the allocator may return NULL; ask it to. */
+#if defined(__SANITIZE_ADDRESS__)
+#  define KL_TEST_ASAN 1
+#elif defined(__has_feature)
+#  if __has_feature(address_sanitizer)
+#    define KL_TEST_ASAN 1
+#  endif
+#endif
+#ifdef KL_TEST_ASAN
+const char *__asan_default_options(void);
+const char *__asan_default_options(void) { return "allocator_may_return_null=1"; }
+#endif
+
+static int kl_test_aligned(const void *p) {
+    return ((uintptr_t)p % (uintptr_t)KL_ALLOC_ALIGNMENT) == 0;
+}
+
+UTEST(allocator, default_malloc_is_kl_alloc_aligned) {
+    KlAllocator a = kl_allocator_default();
+    for (size_t n = 1; n <= 65536; n = n * 3 / 2 + 1) {
+        void *p = kl_malloc(&a, n);
+        ASSERT_TRUE(p != NULL);
+        EXPECT_TRUE(kl_test_aligned(p));
+        kl_free(&a, p, n);
+    }
+}
+
+UTEST(allocator, default_realloc_keeps_kl_alloc_alignment) {
+    KlAllocator a = kl_allocator_default();
+    for (size_t n = 1; n <= 65536; n = n * 3 / 2 + 1) {
+        unsigned char *p = kl_malloc(&a, n);
+        ASSERT_TRUE(p != NULL);
+        memset(p, 0x3c, n);
+        unsigned char *g = kl_realloc(&a, p, n, n * 2 + 7);          /* grow */
+        ASSERT_TRUE(g != NULL);
+        EXPECT_TRUE(kl_test_aligned(g));
+        EXPECT_EQ(g[n - 1], 0x3c);
+        unsigned char *s = kl_realloc(&a, g, n * 2 + 7, n / 2 + 1);  /* shrink */
+        ASSERT_TRUE(s != NULL);
+        EXPECT_TRUE(kl_test_aligned(s));
+        EXPECT_EQ(s[0], 0x3c);
+        kl_free(&a, s, n / 2 + 1);
+    }
+}
+
+UTEST(allocator, failed_positive_realloc_leaves_original_intact) {
+    KlAllocator a = kl_allocator_default();
+    unsigned char *o = kl_malloc(&a, 64);
+    ASSERT_TRUE(o != NULL);
+    memset(o, 0xa5, 64);
+    /* Positive, and beyond PTRDIFF_MAX, so no C library (and no sanitizer allocator, whose cap is
+     * 3 GiB on 32-bit targets) can satisfy it. SIZE_MAX / 2 is not enough: on a 32-bit target it is
+     * 2 GiB, which an ASan heap can map, and the realloc then frees the original. */
+    void *f = kl_realloc(&a, o, 64, SIZE_MAX - 4095);
+    if (f != NULL) {
+        kl_free(&a, f, SIZE_MAX - 4095);    /* o is gone; never read it */
+        ASSERT_TRUE(f == NULL);
+    }
+    for (int i = 0; i < 64; i++) EXPECT_EQ(o[i], 0xa5);
+    EXPECT_TRUE(kl_test_aligned(o));
+    kl_free(&a, o, 64);
 }
 
 UTEST_MAIN();
