@@ -99,12 +99,14 @@ typedef struct KlAsyncToken {
  * A suspension from a body reader's on_data takes hold at once: body input already read with that
  * chunk (the later chunks of a chunked body, its terminal chunk) is not delivered (no on_data, no
  * on_complete) while the suspension is pending; it is kept, in order, and fed to the reader first
- * when on_resume awaits the body. An on_data that suspends and also returns -1 refuses the body in
- * that same call: the reader gets its one on_error then, as a notification, and the suspension
- * stands. The op's terminal callback is still on_resume or on_cancel, and its storage must stay
- * valid until then; on_resume is the one place to answer (kl_http_request_await_body is refused
- * there, the body having ended in an error); an op never completed is ended by its deadline, a
- * hang-up or the server's free (kl_http_server_free), with on_cancel.
+ * when on_resume awaits the body. So is the end of the body: an on_complete it would bring is held
+ * until then (http_body_reader.h, "Callback order"), and dropped if the suspension is cancelled.
+ * An on_data that suspends and also returns -1 refuses the body in that same call: the reader gets
+ * its one on_error then, as a notification, and the suspension stands. The op's terminal callback
+ * is still on_resume or on_cancel, and its storage must stay valid until then; on_resume is the one
+ * place to answer (kl_http_request_await_body is refused there, the body having ended in an error);
+ * an op never completed is ended by its deadline, a hang-up or the server's free
+ * (kl_http_server_free), with on_cancel.
  *
  * **Three authorities.** Advancing a request (kl_http_request_send_response,
  * kl_http_request_await_body) and suspending it (kl_async_suspend) require a frame that drives that

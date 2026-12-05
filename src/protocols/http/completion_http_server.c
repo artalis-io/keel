@@ -1681,7 +1681,7 @@ void kl_http_comp_post_read(struct KlHttpConn *c) {
     struct KlHttpServer *s = server_of_ctx(c->stream.ctx);
     /* Body bytes kept while the read was paused (or a feed stopped) go to the body core first: they
      * are already off the connection, so no receive brings them. */
-    if (c->body_kept) {
+    if (c->body_kept || c->body_complete_owed) {   /* and an owed on_complete after them */
         if (!s->freeing) comp_feed_kept(s, c);   /* nothing is driven while the server is freed */
         return;
     }

@@ -3,15 +3,15 @@
 \* terminal, and the single transition that makes the connection eligible for the next request.
 \*
 \* Models:
-\*   src/protocols/http/http_connection.c: conn_dispatch_request_body conn_invoke_streaming_handler conn_process conn_run_post_middleware_and_handle conn_ingest_body kl_http_conn_resume_body kl_http_conn_parse_headers kl_http_conn_on_readable kl_http_conn_on_writable conn_send_complete conn_keepalive_reset conn_end_keepalive conn_note_overrun conn_body_framing_complete kl_http_conn_begin_drain kl_http_conn_reject_final kl_http_conn_redrive_tls kl_http_conn_tls_body_pending conn_stream_given_up conn_stream_handed_over kl_http_conn_stray_input request_body_complete request_body_received request_overrun body_kept dispatch_depth conn_body_feed_stop conn_keep_body
-\*   src/protocols/http/http_conn_internal.h: kl_http_conn_body_done kl_http_conn_body_read_stopped kl_http_conn_in_driving_frame request_body_complete request_body_received request_overrun body_kept comp_recv_posted comp_ops comp_tlsq_resp_pending async_op async_gen dispatch_depth reject_discard comp_gen
+\*   src/protocols/http/http_connection.c: conn_dispatch_request_body conn_invoke_streaming_handler conn_process conn_run_post_middleware_and_handle conn_ingest_body kl_http_conn_resume_body kl_http_conn_parse_headers kl_http_conn_on_readable kl_http_conn_on_writable conn_send_complete conn_keepalive_reset conn_end_keepalive conn_note_overrun conn_body_framing_complete kl_http_conn_begin_drain kl_http_conn_reject_final kl_http_conn_redrive_tls kl_http_conn_tls_body_pending conn_stream_given_up conn_stream_handed_over kl_http_conn_stray_input request_body_complete request_body_received request_overrun body_kept dispatch_depth conn_body_feed_stop conn_keep_body conn_body_complete conn_deliver_owed kl_http_request_body_complete body_complete_owed
+\*   src/protocols/http/http_conn_internal.h: kl_http_conn_body_done kl_http_conn_body_read_stopped kl_http_conn_in_driving_frame request_body_complete request_body_received request_overrun body_kept comp_recv_posted comp_ops comp_tlsq_resp_pending async_op async_gen dispatch_depth reject_discard comp_gen body_complete_owed
 \*   src/protocols/http/completion_http_server.c: comp_on_read comp_on_write comp_tls_on_write comp_after_state comp_after_send_complete comp_drive_reading comp_try_reading comp_drive_body comp_start_body_read comp_tls_drive_once comp_tls_send_stream kl_comp_post_recv kl_http_comp_resume kl_http_comp_post_read kl_http_comp_quiesce_accepts comp_drain_receive comp_feed_kept
 \*   src/protocols/http/async.c: kl_async_suspend kl_async_complete async_lookup async_retire async_cancel_close kl_async_cancel_all kl_async_sweep_deadlines kl_async_drive_readiness
 \*   src/protocols/http/http_server_core.c: request_handling_conn kl_http_request_await_body kl_http_request_send_response kl_http_request_pause_body kl_http_request_resume_body kl_http_server_sweep_conn_timeouts kl_http_server_free kl_http_server_conn_release kl_http_server_run_completion_loop
 \*   src/protocols/http/http_server.c: server_run kl_http_conn_redrive_tls kl_http_conn_on_readable kl_http_conn_on_writable
 \*   src/protocols/http/http_response.c: kl_http_response_reset kl_http_response_begin_stream kl_http_response_end_stream kl_http_response_stream_open stream_ended
 \*   src/protocols/http/http1_chunked.c: kl_http1_chunked_decode_used KL_HTTP1_CHUNK_DONE KL_HTTP1_CHUNKED_STOPPED
-\*   src/protocols/http/http1_parser_llhttp.c: on_headers_complete on_message_complete llhttp_parse
+\*   src/protocols/http/http1_parser_llhttp.c: on_headers_complete on_message_complete llhttp_parse kl_http_request_body_complete
 \*   include/keel/http_request.h: kl_http_request_conn _server_ctx keep_alive
 \* End of models.
 \*
@@ -97,7 +97,11 @@ LateAwait,     \* awaiting the body is refused outside a frame once the answer i
   PlainAwait,    \* awaiting the body takes effect on a plain route too (main: FALSE, the call is refused there)
   \* Regressions (never in a design; each makes one property fail).
   EarlyReuse,    \* completion: the answer's end is taken before its send completed
-  TokenBySlot    \* a token is accepted for whatever suspension is pending
+  TokenBySlot,   \* a token is accepted for whatever suspension is pending
+  Owe            \* the end of a body reached by the on_data that stopped delivery: "defer" (main: on_complete
+                 \* owed, delivered by the resume), "now" (on_complete at once), "drop" (owed, never delivered)
+
+ASSUME Owe \in {"defer", "now", "drop"}
 
 Predicates == {"framing", "parsed", "flag", "count", "noover", "kept", "nodisc", "op", "frame", "recv",
                "recvp", "send", "eng", "live", "livefree", "never"}
@@ -127,7 +131,7 @@ Init ==
        /\ msg = [b |-> <<b1, b2, 0>>, r |-> <<r1, r2, "plain">>, k |-> <<k1, "cl", "cl">>]
   /\ c = [st |-> "READING", gen |-> 1, cid |-> 1, closing |-> FALSE, cm |-> 1, rem |-> 0,
           cur |-> 0, kept |-> 0, raw |-> 0, eng |-> 0,
-          keep |-> FALSE, rbc |-> FALSE, rbr |-> 0, ovr |-> FALSE, disc |-> FALSE, paused |-> FALSE,
+          keep |-> FALSE, rbc |-> FALSE, rbr |-> 0, ovr |-> FALSE, disc |-> FALSE, paused |-> FALSE, ow |-> FALSE,
           resp |-> "none", sg |-> 0, sf |-> FALSE,
           rq |-> IF Model = "C" THEN <<1>> ELSE <<>>,
           op |-> 0, own |-> <<>>, work |-> {}, fr |-> "none", ph |-> "run",
@@ -167,7 +171,7 @@ Reuse(x) ==
       t6 == TagIf(t5, x.rem > 0,               x.org)
       y  == [t6 EXCEPT !.st = "READING", !.gen = @ + 1, !.rem = 0, !.keep = FALSE, !.cur = pos,
                        !.kept = 0, !.raw = 0, !.rbc = FALSE, !.rbr = 0, !.ovr = FALSE, !.disc = FALSE,
-                       !.paused = FALSE, !.resp = "none", !.org = "none",
+                       !.paused = FALSE, !.ow = FALSE, !.resp = "none", !.org = "none",
                        !.lr = x.resp, !.pd = FALSE, !.hn = Tls /\ x.eng > 0]
   IN IF Tls /\ y.eng > 0 THEN [y EXCEPT !.fr = "drive"]
      ELSE IF Model = "C" /\ (x.rq = <<>> \/ (~Tls /\ ~PostOnce))
@@ -269,6 +273,26 @@ Stops(x, n, acc, o) ==   \* x before the take; n units in hand; acc of them alre
   ELSE UNION {StopFeed(TagIf([Take(x, k) EXCEPT !.rbr = @ + acc], x.cur + k > EndOf(x.cm), "next_in_body"),
                        n - k, o) : k \in 1..(Min(n, x.rem) - 1)}
 
+(* The on_data that carried a Content-Length body's last unit stopped delivery (suspended, answered,
+ * paused): the parser reports the end to the connection (kl_http_request_body_complete), which owes
+ * on_complete (body_complete_owed, `ow`) instead of running it; the resume delivers it (Deliver). A
+ * chunked body has no such case: its terminal chunk, read with that on_data, is kept (Stops). *)
+OwedStop(y, o) ==
+  LET z == [y EXCEPT !.fr = "none"] IN
+  {[z EXCEPT !.st = "BODY", !.paused = TRUE]}
+  \cup (IF Stream(y) THEN Suspend(z, o) \cup Answer(EndKeep([z EXCEPT !.org = o])) ELSE {})   \* not reused
+Owed(x, n, acc, o) ==
+  IF Chunked(x) \/ x.rem = 0 \/ n < x.rem THEN {}
+  ELSE LET y == [Take(x, n) EXCEPT !.rbr = @ + acc, !.nt = x.nt] IN
+       IF Owe = "now" THEN OwedStop(Tag([y EXCEPT !.nt = @ + 1], "complete_while_stopped"), o)
+       ELSE OwedStop([y EXCEPT !.ow = TRUE], o)
+(* conn_deliver_owed: the resume that awaits the body, or the un-pause, runs the owed on_complete once
+ * (after kept units, which a Content-Length end never leaves); a plain route's handler then runs. *)
+Deliver(x) ==
+  IF x.paused \/ Owe = "drop" THEN {[x EXCEPT !.st = "BODY", !.fr = "none"]}
+  ELSE LET y == [x EXCEPT !.ow = FALSE, !.nt = @ + 1, !.st = "BODY", !.fr = "none"] IN
+       IF Stream(y) THEN Fed(y, "resumed_suspend") ELSE Plain(y)
+
 (* conn_ingest_body on n units at the front of read_buf (already removed from kept / eng / the wire). *)
 BodyIn(x0, n) ==
   LET x == [TagIf(x0, x0.raw > 0, "body_gap") EXCEPT !.cur = @ + x0.raw, !.raw = 0] IN   \* read_buf starts over
@@ -278,7 +302,7 @@ BodyIn(x0, n) ==
     THEN LET y == [Take(x, n) EXCEPT !.rbr = @ + n]
              z == TagIf(y, x.cur + Min(n, x.rem) > EndOf(x.cm), "next_in_body") IN
          UNION {IF Stream(x) THEN Fed(w, "fed_suspend") ELSE Plain(w) : w \in Early(z)}
-         \cup Stops(x, n, n, "fed_suspend")
+         \cup Stops(x, n, n, "fed_suspend") \cup Owed(x, n, n, "fed_suspend")
   ELSE IF Refused(x)                                    \* conn_note_overrun
     THEN Wait(EndKeep([x EXCEPT !.cur = @ + n, !.ovr = TRUE]))
   ELSE LET p == Tag(x, "fed_past_end") IN
@@ -307,13 +331,15 @@ HeadIn(x0, left) ==
               ELSE Invoke(z, "none") \cup (IF PastEnd THEN Wait(z) ELSE {})
          [] msg.b[m] > 0 /\ msg.r[m] = "plain" ->
               Plain(Take(y, left)) \cup Stops([y EXCEPT !.st = "BODY"], left, 0, "early")
+              \cup Owed([y EXCEPT !.st = "BODY"], left, 0, "early")
          [] msg.b[m] > 0 /\ msg.r[m] = "stream" ->
               LET z == Take(y, left) IN
               (IF z.rem > 0 THEN Invoke(z, "early") \cup Wait(z)
                ELSE Invoke(z, "none") \cup (IF PastEnd THEN Wait(z) ELSE {}))
               \* paused in the feed: the handler runs after it and answers, suspends or parks
               \cup UNION {Invoke([w EXCEPT !.st = "READING", !.paused = TRUE], "early") \cup {w} :
-                         w \in {v \in Stops([y EXCEPT !.st = "BODY"], left, 0, "early") : v.st = "BODY"}}
+                         w \in {v \in Stops([y EXCEPT !.st = "BODY"], left, 0, "early")
+                                       \cup Owed([y EXCEPT !.st = "BODY"], left, 0, "early") : v.st = "BODY"}}
          [] OTHER ->   \* the handler runs before the leftover is fed
               Answer(EndKeep([y EXCEPT !.raw = left, !.org = "async_answer"]))
               \cup {EndKeep([z EXCEPT !.kept = left]) : z \in Suspend(y, "async_suspend")}
@@ -323,7 +349,8 @@ HeadIn(x0, left) ==
                                       (IF ResumeInFeed /\ ~D /\ Model = "C" /\ ~Tls
                                          THEN {[y EXCEPT !.st = "BODY", !.rq = Append(@, y.gen)]}
                                          ELSE {})}
-                         \cup Stops([y EXCEPT !.st = "BODY"], left, 0, "leftover_suspend"))
+                         \cup Stops([y EXCEPT !.st = "BODY"], left, 0, "leftover_suspend")
+                         \cup Owed([y EXCEPT !.st = "BODY"], left, 0, "leftover_suspend"))
        : k \in BOOLEAN }
 
 \* The head parser is given n units while the connection is not waiting for a head: comp_on_read's
@@ -420,6 +447,7 @@ Resume(t) ==
                      ELSE {})
                \cup (IF x.kept > 0
                        THEN LET k == x.kept IN BodyIn([x EXCEPT !.kept = 0, !.rbr = @ - k, !.st = "BODY"], k)
+                     ELSE IF x.ow THEN Deliver(x)
                      ELSE IF (Stream(x) /\ x.rem > 0) \/ (PastEnd /\ (Stream(x) \/ PlainAwait)) THEN Wait(x)
                      ELSE {}))
 
@@ -461,6 +489,7 @@ ExtResume(g) ==
   /\ LET x == [c EXCEPT !.paused = FALSE] IN
      IF x.kept > 0   \* the kept bytes go to the reader first (kl_async_drive_readiness, comp_feed_kept)
        THEN LET k == x.kept IN Step({Ext(g, w) : w \in BodyIn([x EXCEPT !.kept = 0, !.rbr = @ - k], k)})
+     ELSE IF x.ow THEN Step({Ext(g, w) : w \in Deliver(x)})   \* then an owed on_complete
      ELSE
      Step({Ext(g, IF NoRead(c) THEN x ELSE IF Tls /\ c.eng > 0 /\ Model = "C" /\ c.rq = <<>> THEN [x EXCEPT !.fr = "drive"]
                   ELSE IF Model = "C" /\ c.rq = <<>> THEN [x EXCEPT !.rq = <<c.gen>>] ELSE x)})
@@ -487,7 +516,7 @@ Release ==
   /\ SlotReuse /\ Running /\ c.st = "CLOSED" /\ c.rq = <<>> /\ c.sg = 0 /\ c.cid = 1
   /\ Step({[c EXCEPT !.st = "READING", !.cid = 2, !.gen = @ + 1, !.g2 = c.gen + 1, !.closing = FALSE, !.cm = 3, !.rem = 0,
                      !.cur = Len1, !.kept = 0, !.raw = 0, !.eng = 0, !.keep = FALSE, !.rbc = FALSE, !.rbr = 0,
-                     !.ovr = FALSE, !.disc = FALSE, !.paused = FALSE, !.resp = "none", !.org = "none",
+                     !.ovr = FALSE, !.disc = FALSE, !.paused = FALSE, !.ow = FALSE, !.resp = "none", !.org = "none",
                      !.rq = IF Model = "C" THEN <<c.gen + 1>> ELSE <<>>]})
 DrainBegin == Drain /\ Running /\ ~c.drn /\ Step({[c EXCEPT !.drn = TRUE]})
 StopRun   == Teardown /\ Running /\ Step({[c EXCEPT !.ph = "stopped"]})
@@ -525,9 +554,13 @@ NextStaysNext      == "next_in_body" \notin c.e            \* a request's body c
 BodyWhole          == "body_gap" \notin c.e              \* a body core is given its body without a gap
 KeepOnce           == "keep_rewritten" \notin c.e        \* an ended keep-alive never comes back
 NothingFedPastEnd  == "fed_past_end" \notin c.e          \* the parser is given nothing after its message's end
-PlainNotParked     == ~(c.st = "BODY" /\ c.cm # 0 /\ msg.r[c.cm] = "plain" /\ PDone(c))
-                                       \* a plain route never waits for a body it has had
+PlainNotParked     == ~(c.st = "BODY" /\ c.cm # 0 /\ msg.r[c.cm] = "plain" /\ PDone(c) /\ ~c.ow)
+                                       \* a plain route never waits for a body it has had (but for
+                                       \* its owed on_complete, while its read is paused)
 NotifyOnce         == c.nt <= 1                          \* the reader's on_complete fires once
+NoCompleteWhileStopped == "complete_while_stopped" \notin c.e   \* no on_complete after the on_data that stopped
+OwedNotLost        == ~(c.st = "BODY" /\ c.ow /\ ~c.paused /\ c.fr = "none" /\ c.nest = 0)
+                                       \* an owed on_complete is delivered when the body is awaited unpaused
 NoInputLost        == "input_lost" \notin c.e              \* reuse never skips units of the next request
 (* Reuse only from a valid terminal state. *)
 ReuseFramed        == "unfinished" \notin c.e
@@ -627,4 +660,6 @@ W_PausedBody    == ~(c.st = "BODY" /\ c.paused)
 W_StopSusp      == ~(c.st = "SUSP" /\ c.kept > 0 /\ c.org = "fed_suspend" /\ msg.k[c.cm] = "chunked")
 W_StopPaused    == ~(c.st = "BODY" /\ c.paused /\ c.kept > 0 /\ c.cur > 1)
 W_StopAnswered  == ~(c.st = "SENDING" /\ c.kept > 0 /\ ~c.keep)
+W_OwedSusp      == ~(c.st = "SUSP" /\ c.ow)
+W_OwedPaused    == ~(c.st = "BODY" /\ c.paused /\ c.ow)
 =============================================================================

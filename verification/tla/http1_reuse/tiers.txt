@@ -125,6 +125,9 @@ axes Model Tls
 #   NextStaysNext
 #     holds  subset: Fixed_Expire_CP Fixed_Expire_CT Fixed_Expire_RP Fixed_Handles_C Fixed_Handles_R Main_CP Main_CT Main_NextStaysNext_R Main_RP Main_RT | full tier only: Fixed_Expire_RT Main_NextStaysNext_C
 #     fails  subset: Buggy_Parse_NextStaysNext | full tier only: -
+#   NoCompleteWhileStopped
+#     holds  subset: Main_CP Main_CT Main_RP Main_RT | full tier only: -
+#     fails  subset: Buggy_OweNow_NoCompleteWhileStopped | full tier only: -
 #   NoEarlyHead
 #     holds  subset: Fixed_Expire_CP Fixed_Expire_CT Fixed_Expire_RP Fixed_Handles_C Fixed_Handles_R Main_CP Main_CT Main_RP Main_RT | full tier only: Fixed_Expire_RT Main_NoEarlyHead
 #     fails  subset: Buggy_OffParse_NoEarlyHead | full tier only: -
@@ -149,6 +152,9 @@ axes Model Tls
 #   OneTerminal
 #     holds  subset: Fixed_Expire_CP Fixed_Expire_CT Fixed_Expire_RP Fixed_Handles_C Fixed_Handles_R Main_CP Main_CT Main_OneTerminal Main_RP Main_RT | full tier only: Fixed_Expire_RT
 #     fails  subset: Buggy_LateAwait_OneTerminal | full tier only: -
+#   OwedNotLost
+#     holds  subset: Main_CP Main_CT Main_RP Main_RT | full tier only: -
+#     fails  subset: Buggy_OweDrop_OwedNotLost | full tier only: -
 #   PendingOwns
 #     holds  subset: Fixed_Expire_CP Fixed_Expire_CT Fixed_Expire_RP Fixed_Handles_C Fixed_Handles_R Main_CP Main_CT Main_RP Main_RT | full tier only: Fixed_Expire_RT Main_PendingOwns
 #     fails  subset: Buggy_OffParse_PendingOwns | full tier only: -
@@ -233,6 +239,8 @@ subset MC_Buggy_OffPark_BodyWhole 1.9 mutation: fails BodyWhole; Spec CP body 1/
 subset MC_Buggy_OffPark_NoInputLost 2.0 mutation: fails NoInputLost; Spec CP body 1/0 sus 1
 subset MC_Buggy_OffParse_NoEarlyHead 1.1 mutation: fails NoEarlyHead; Spec CP body 1/0 sus 1
 subset MC_Buggy_OffParse_PendingOwns 1.1 mutation: fails PendingOwns; Spec CP body 1/0 sus 1
+subset MC_Buggy_OweDrop_OwedNotLost 1.0 mutation: fails OwedNotLost; Spec RP body 2/1 sus 2
+subset MC_Buggy_OweNow_NoCompleteWhileStopped 0.6 mutation: fails NoCompleteWhileStopped; Spec RP body 2/1 sus 2
 subset MC_Buggy_Parse_KeepOnce 1.1 mutation: fails KeepOnce; Spec RP body 1/0 sus 1
 subset MC_Buggy_Parse_NextStaysNext 1.0 mutation: fails NextStaysNext; Spec RP body 1/0 sus 1
 subset MC_Buggy_Parse_NotifyOnce 0.9 mutation: fails NotifyOnce; Spec RP body 1/0 sus 1
@@ -358,6 +366,8 @@ full MC_Witness_ReuseStreamed 0.9 witness (main): fails W_ReuseStreamed; Spec RP
 full MC_Witness_SecondDone 2.3 witness (main): fails W_SecondDone; Spec CP body 2/1 sus 2
 full MC_Witness_SlotWaits 0.9 witness (main): fails W_SlotWaits; Spec CP body 2/1 sus 2
 full MC_Witness_SuspInSecond 1.1 witness (main): fails W_SuspInSecond; Spec RP body 2/1 sus 2
+full MC_Witness_OwedPaused 0.6 witness (main): fails W_OwedPaused; Spec CP body 2/1 sus 2
+full MC_Witness_OwedSusp 0.6 witness (main): fails W_OwedSusp; Spec RP body 2/1 sus 2
 full MC_Witness_StopAnswered 0.6 witness (main): fails W_StopAnswered; Spec RT body 2/1 sus 2
 full MC_Witness_StopPaused 0.6 witness (main): fails W_StopPaused; Spec CP body 2/1 sus 2
 full MC_Witness_StopSusp 0.6 witness (main): fails W_StopSusp; Spec RP body 2/1 sus 2
@@ -394,6 +404,8 @@ full-only reach W_ReuseChunked a reachability witness of main only (Witness_Reus
 full-only reach W_ReuseStreamed a reachability witness of main only (Witness_ReuseStreamed); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused
 full-only reach W_SecondDone a reachability witness of main only (Witness_SecondDone); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused
 full-only reach W_SlotWaits a reachability witness of main only (Witness_SlotWaits); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused
+full-only reach W_OwedPaused a reachability witness of main only (Witness_OwedPaused); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused
+full-only reach W_OwedSusp a reachability witness of main only (Witness_OwedSusp); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused
 full-only reach W_StopAnswered a reachability witness of main only (Witness_StopAnswered); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused
 full-only reach W_StopPaused a reachability witness of main only (Witness_StopPaused); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused
 full-only reach W_StopSusp a reachability witness of main only (Witness_StopSusp); the subset keeps the design witnesses and main Witness_Reuse, Witness_SlotReused

@@ -302,6 +302,25 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   connection ended by its timeout. The re-registration now sets exactly the requested interest.
   kqueue only (macOS, the BSDs); epoll, poll, Windows select() and the completion backends were not
   affected. Present in 3.6.1.
+- **`on_complete` no longer runs while a request body is suspended or paused (behaviour change).**
+  When the `on_data` that suspended the connection (`kl_async_suspend`) or paused the read
+  (`kl_http_request_pause_body`) also carried the end of the body (a Content-Length body's last
+  bytes, as when a small POST arrives with its head; or a chunked body's terminal chunk read with
+  it), `on_complete` ran right after it: a suspended request then completed its body while suspended,
+  and the answer `on_complete` selected was refused and never sent, and an application that ended
+  its per-request state in `on_complete` saw the suspension still referring to it. Now
+  `on_complete` is held and runs once, after any kept body bytes, when `on_resume` awaits the body
+  (`kl_http_request_await_body`) or the read is resumed (`kl_http_request_resume_body`); a plain
+  route's handler then runs after it. If the request is answered from `on_data` instead, its reader
+  gets only `destroy`, as for any body ended by an early answer, and the connection is not reused
+  (the answer says `Connection: close`).
+  A client that leaves while the completion is held cancels a suspension (`on_cancel`, then the
+  reader's `destroy`); a paused body's client is seen leaving as before: a reset on epoll and poll
+  at once (`on_error`, then `destroy`); the end of input (a FIN), on every backend, and a reset on
+  kqueue and the completion loops only by the read deadline (a 408, then only `destroy`). Readers that relied on `on_complete` arriving while paused must resume the
+  read to get it. This holds for Keel's chunked decoding and the built-in
+  request parser; a custom `KlHttp1RequestParser` that calls `on_complete` itself is not affected.
+
 - **A chunked request body read in one piece stops at the `on_data` that suspends, answers or
   pauses.** When several chunks of a body arrived in one read (with the head or later), every one of
   them reached `on_data`, and the terminal chunk `on_complete`, even after an earlier `on_data` had

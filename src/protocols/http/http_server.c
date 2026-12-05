@@ -794,9 +794,11 @@ rearm_listen:
             }
 
             /* Its body over, waiting for its answer, and the client is gone (event_parked): close,
-             * reading nothing and telling the reader nothing (it had on_complete). */
+             * reading nothing and telling the reader nothing (it had on_complete). One whose
+             * on_complete is still owed (the read paused) had none: it gets its on_error. */
             if (event_parked[i] && c->state == KL_HTTP_CONN_READING_BODY && kl_http_conn_body_done(c)) {
                 c->state = new_state = KL_HTTP_CONN_CLOSED;
+                if (c->body_complete_owed) kl_http_conn_body_cut(c);
                 goto transition;
             }
 

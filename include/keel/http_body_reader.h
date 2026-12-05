@@ -22,6 +22,17 @@ typedef struct KlHttpRequest KlHttpRequest;
  *
  * Callback order: on_data for each chunk as it arrives, then on_complete once the body's framing
  * ends (the declared Content-Length reached, or the terminal chunk), then destroy at release.
+ * Once an on_data has suspended the connection (kl_async_suspend), selected an answer
+ * (kl_http_request_send_response) or paused the read (kl_http_request_pause_body), the reader gets
+ * no further on_data and no on_complete until the suspension's on_resume awaits the body or the
+ * read is resumed, also when the rest of the body, or its end, was read with that chunk: it is kept
+ * and delivered then, once, in order, and an error in it (malformed framing, a refusal by a later
+ * on_data) reaches on_error only then. An on_data that itself returns -1 refuses the body at once:
+ * its on_error follows in that call, and a suspension it started stands (async.h). An answer selected in
+ * on_data ends body processing (see below): its reader gets no on_complete. The end of the body is
+ * held this way by Keel's chunked decoding and by the built-in request parser
+ * (kl_http1_request_parser_llhttp); a custom KlHttp1RequestParser that calls on_complete itself
+ * calls it when it chooses.
  * An HTTP/1.1 request body that the client cuts short, by ending its input (a FIN, or a TLS
  * close_notify) or resetting the connection before the framing ends, delivers exactly one on_error,
  * then exactly one destroy: no on_complete, and nothing but the destroy after the on_error. This

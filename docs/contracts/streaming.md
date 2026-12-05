@@ -357,7 +357,20 @@ chunks. `on_data` returns `0` to continue or `-1` to **abort** (→ 413 / connec
   (`kl_async_suspend` / `kl_async_complete`). What arrives for a body that is not over while its
   connection is suspended is kept for the resume that awaits it; so is the rest of the input read
   with the chunk whose `on_data` suspended (no further `on_data`, no `on_complete` while suspended).
-  The same holds when `on_data` selects an answer: the rest of that input reaches no callback. A suspended request is exempt from
+  The same holds when `on_data` selects an answer: the rest of that input reaches no callback.
+  The end of the body is held the same way: when the bytes that end it (a Content-Length body's last
+  bytes, a chunked body's terminal chunk) reach the reader with or after the `on_data` that suspended
+  or paused, `on_complete` is owed and runs once, after anything kept, when `on_resume` awaits the
+  body or the read is resumed; after an answer selected in `on_data` the reader gets only its
+  `destroy`. A body error in bytes kept this way (malformed framing, a refusal by `on_data`) is found
+  when they are fed; an `on_data` that itself refuses the body (returns -1) gets its `on_error` at
+  once, and a suspension it started stands (`async.h`). While `on_complete` is owed a client that
+  leaves cancels a suspension (`on_cancel`, the reader gets only its `destroy`); a paused body's
+  client is seen leaving per backend, as before: a reset on epoll and poll at once (`on_error`, then
+  `destroy`); the end of input (a FIN), on every backend, and a reset on kqueue and the completion
+  loops by the read deadline (a 408, then only `destroy`).
+  Covered for Keel's chunked decoding and the built-in request parser; a custom
+  `KlHttp1RequestParser` that calls `on_complete` itself is not. A suspended request is exempt from
   both timeouts above. What bounds it is the op's `deadline_ms`, and the client's hang-up as far as
   `KlHttpServerConfig.suspended_hangup` acts on it (`CANCEL`: a FIN or a reset; `RESET_ONLY`: a reset;
   `OFF`: neither). An op with no deadline whose client does not hang up, or whose hang-up the policy

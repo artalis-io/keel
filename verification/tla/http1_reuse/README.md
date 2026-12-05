@@ -223,6 +223,7 @@ acquisition rule is in force):
 | `RecvDone`, `OffPhase` | `completion_http_server.c:1245-1384`, `894-900`, `823-835` |
 | `SendDoneC` | `completion_http_server.c:1504-1520`, `1390-1502` |
 | `Suspend`, `Resume`, `CancelOp` | `async.c:375-420`, `465-605`, `612-660` |
+| `Owed`, `OwedStop`, `Deliver` | `http_connection.c` (`conn_body_complete`, `kl_http_request_body_complete`, `conn_deliver_owed`, `kl_http_conn_resume_body`); `http1_parser_llhttp.c` (`on_message_complete`) |
 | `ExtSend`, `ExtAwait`, `ExtResume` | `http_server_core.c:1201-1222`, `1099-1118`; kept bytes first: `http_server_core.c:1126-1146`, `async.c:565`, `completion_http_server.c:1590-1595`, `1666-1688` |
 | `BodyTimeout`, `BodyError`, `Die` | `http_server_core.c:900-985`; `http_connection.c:2000-2038`, `1346-1354` |
 | `Release` | `http_server_core.c:680-717`; `http_connection.c:165-206`, `300-357` |
@@ -347,6 +348,14 @@ and an answer. A paused readiness read holding kept units still receives behind 
 the paused arm of `BodyIn`), and with no room left looks at the connection: a reset (which a
 registration with no interest still reports) then ends it at once; a FIN is left to the read deadline. That end is a `Die` step, which the model enables in any state; which reader
 notification follows (`on_error`) is not modelled.
+When the on_data that carried a Content-Length body's last unit stops delivery, the parser's end
+of message reaches the connection (`kl_http_request_body_complete`), which owes `on_complete` (`ow`,
+the code's `body_complete_owed`) instead of running it (`Owed`); the resume that awaits the body or
+the un-pause delivers it once (`Deliver`), and a plain route's handler runs then. `Owe` is the design
+choice: main defers; `MC_Buggy_OweNow_NoCompleteWhileStopped` runs it at once and fails
+`NoCompleteWhileStopped`, `MC_Buggy_OweDrop_OwedNotLost` never delivers it and fails `OwedNotLost`.
+Which terminal callback a reader then gets on teardown (on_cancel's destroy only, a cut's on_error)
+is not modelled: `nt` counts on_complete only, and the tests check the rest.
 `SendProgress` may run whenever the state is SENDING, which is more than readiness arms: an
 over-approximation that adds no violation an armed event could not reach. A frame that re-enters the
 connection's drive is modelled for one case, `NestedDrive`; `ParserGap` is an assumption test, not the

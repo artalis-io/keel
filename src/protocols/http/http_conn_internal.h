@@ -159,6 +159,11 @@ struct KlHttpConn {
      * the connection resumes into READING_BODY, or the read is un-paused (kl_http_conn_resume_body).
      * 0 = none. */
     size_t   body_kept;
+    /* The body's framing ended (request_body_complete) while body delivery was stopped (a reader
+     * callback suspended, answered or paused): the reader's on_complete is owed, and delivered once
+     * by kl_http_conn_resume_body, after any kept bytes. A body cut short while it is owed gets
+     * on_error instead (kl_http_conn_body_cut); a release drops it (the reader gets its destroy). */
+    int      body_complete_owed;
     uint64_t drain_deadline_ms;   /* DRAINING: absolute deadline (0 = not draining) */
     uint32_t drain_window_ms;     /* DRAINING: its time bound, counted from when its output is out
                                    * (kl_http_conn_drain_restart) */
@@ -384,9 +389,9 @@ void kl_http_conn_body_cut(KlHttpConn *c);
 
 /* A suspended connection resumed (kl_async_complete) into READING_BODY, or its paused body read was
  * resumed: refresh its idle clock and feed the body bytes kept across the suspend or the pause
- * (body_kept) to the body core before either axis reads or posts. Returns the next state;
- * READING_BODY means read on (unless the bytes were kept again). Any other entry state is returned
- * unchanged. */
+ * (body_kept) to the body core before either axis reads or posts, then deliver an owed on_complete
+ * (body_complete_owed). Returns the next state; READING_BODY means read on (unless the bytes were
+ * kept again, or the read is still paused). Any other entry state is returned unchanged. */
 KlHttpConnState kl_http_conn_resume_body(KlHttpConn *c);
 
 /* Readiness: 1 if `st` (just returned by a dispatch or a resume) leaves a TLS connection reading a
