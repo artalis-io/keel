@@ -307,10 +307,10 @@ drain deadline bounds the run, not each connection: the model checks that the ru
 deadline, and shows a connection still open when it does. Properties, configs, bounds and what is
 not modeled are in [server_teardown/README.md](server_teardown/README.md).
 
-## dispatch_carry: one drive of held input per connection per iteration (design)
+## dispatch_carry: one drive of held input per connection per iteration
 
 `dispatch_carry/DispatchCarry.tla` models the server loop's iteration over several connections whose
-TLS engines hold pipelined requests or a request body's rest: the carry pass of the design
+TLS engines hold pipelined requests or a request body's rest: the carry pass the server implements
 (`Carry = TRUE`) and, for the negative controls, held input driven inside the frame that answered
 or resumed (`Carry = FALSE`), with the pre-wait callbacks and the due check that must come last before the wait.
 It checks the per-iteration HTTP/1 head bound (`TurnBound`), per-connection order, that no head
@@ -319,13 +319,13 @@ in the iteration the resume was made in, a suspension completed in its own handl
 (`DeferredToNextPass`, `SubsequentIteration`), and that held
 input is always served without relying on the poll timeout and without spinning the loop. The
 design, the properties, the configs and what is not modelled are in
-`docs/architecture/dispatch_carry.md` (with the implementation).
+[docs/architecture/dispatch_carry.md](../../docs/architecture/dispatch_carry.md).
 
 Two limits of the model, stated so a reader does not over-read a passing run:
 - `BodyInOrder` is regression-gated. The body drive always feeds the kept bytes first, so the
   property can fail only under the `keptoverwrite` regression flag (`MC_Buggy_Carry_KeptOverwrite`);
   it guards the rule's statement, not an independent mechanism. The completion family's version of
-  the rule is enforced by code guards and a debug assertion in the design, not by this model.
+  the rule is enforced by code guards and a `KEEL_DEBUG` assertion, not by this model.
 - No config combines kept bytes with a pause: the `await` outcome (kept bytes) and the `pause`
   outcome (an engine-held part, paused) produce separate bodies, so a handler that pauses an awaited
   body before its kept bytes are fed is not explored.
