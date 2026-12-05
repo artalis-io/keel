@@ -1385,7 +1385,13 @@ static KlHttpConn *request_handling_conn(const KlHttpRequest *req, int answer) {
  * dispatch inspects; the actual reads are driven by the existing READING_BODY machinery. */
 int kl_http_request_await_body(const KlHttpRequest *req) {
     KlHttpConn *c = request_handling_conn(req, 0);
-    if (!c) return -1;                               /* refused before any write */
+    if (!c) {                                        /* refused before any write */
+        /* Refused only because the body was refused (a request still handled, in a frame that drives
+         * it): kl_http_conn_answer_refused_body reads that after an on_resume. */
+        KlHttpConn *h = request_handling_conn(req, 1);
+        if (h && h->body_cut) h->await_refused = 1;
+        return -1;
+    }
     /* Only a streaming route reads its body after its handler runs (the dispatch's own discriminator);
      * a plain route's body was read before its handler, and a request with no route had its body, if
      * any, discarded before it was answered: nothing to await, and the request is answered as it

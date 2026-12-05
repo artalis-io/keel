@@ -146,6 +146,16 @@ struct KlHttpConn {
                                          * (conn_body_error): its reader had its one on_error; body
                                          * processing has ended: kl_http_request_await_body is
                                          * refused for the rest of the request (request_handling_conn) */
+    int      body_error_status;         /* the status the server answers a body refused as it was
+                                         * read with where no suspension is involved (413, or 500
+                                         * for a head copy that failed; 0 for a cut or a lost
+                                         * connection): kl_http_conn_answer_refused_body */
+    int      await_refused;             /* an op's on_resume asked for the body
+                                         * (kl_http_request_await_body) and was refused because the
+                                         * body ended in an error (body_cut). Cleared when each
+                                         * on_resume starts and with the request's body state; read
+                                         * only by kl_http_conn_answer_refused_body. It records
+                                         * that refused ask, nothing about who built the response */
     int      drain_framing_usable;     /* DRAINING: the chunked decoder can still report completion;
                                         * cleared on decoder error, after which only the bounds apply */
     int      drain_unframed;           /* the rejection came before the head was parsed (431, a 408
@@ -425,6 +435,8 @@ static inline int kl_http_conn_in_driving_frame(const KlHttpConn *c) {
  * afterwards, and outstanding I/O retires through its own completion. The destroy follows at
  * release. A second call for the same request does nothing. */
 void kl_http_conn_body_cut(KlHttpConn *c);
+/* After an on_resume: answer a refused body that the resume asked for and did not answer. */
+void kl_http_conn_answer_refused_body(KlHttpConn *c);
 
 /* A suspended connection resumed (kl_async_complete) into READING_BODY, or its paused body read was
  * resumed: refresh its idle clock and feed the body bytes kept across the suspend or the pause

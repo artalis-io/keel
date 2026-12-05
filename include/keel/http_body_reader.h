@@ -103,6 +103,9 @@ typedef struct KlHttpRequest KlHttpRequest;
  *
  * Suspension (kl_async_suspend): on a streaming route, on_data may suspend the connection, and so
  * may the on_error of a body refused as it is read (above), to prepare its answer asynchronously.
+ * An op's on_resume that asks for such a body (kl_http_request_await_body, refused) and builds no
+ * answer gets the refusal's own status (413, or 500 where the head could not be copied) instead of
+ * an empty 200; one that does not ask for it is sent as it stands, a bare status 200 included.
  * On a plain route on_data and on_complete must not (see kl_async_suspend), nor may destroy. For a
  * body cut short (above), kl_async_suspend is refused from on_error: the connection is committed to
  * its end before on_error runs, so the call returns -1 and no on_cancel follows.

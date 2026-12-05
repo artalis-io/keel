@@ -366,6 +366,16 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   reader's callbacks, the answer's send and even the connection's release before it returns. Same
   on readiness and completion loops, plain and TLS; the public chunked decoder is unchanged.
 
+- **A resume that asks for a refused body and builds no answer gets the refusal's status.** When a
+  request's body is refused as it is read while the request is suspended (or its `on_error`
+  suspends it), and the resume's `kl_http_request_await_body` is refused for that reason (-1) while
+  the resume leaves the response as initialised, the request is answered with the status the server
+  sends where no suspension is involved: 413, or 500 when the copy of the request head could not be
+  allocated, and the connection is not kept alive. Before, such a resume sent `200 OK` with an empty
+  body. A resume that does not ask for the body is sent as before, including one that only selects
+  a status (a bare 200 stays 200); a response with a status other than 200, a header or a body
+  always stands. (A resume that both asks for the body and selects only a bare 200 gets the
+  refusal's status.)
 - **The innermost frame decides whose request may be advanced or suspended.** `kl_async_suspend`,
   `kl_http_request_send_response` and `kl_http_request_await_body` needed a frame of the connection
   somewhere on the stack. A frame of another connection entered on top of it (a handler that
