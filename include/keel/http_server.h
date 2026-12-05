@@ -498,7 +498,14 @@ void kl_http_server_stop(KlHttpServer *s);
  */
 int  kl_http_server_draining(const KlHttpServer *s);
 
-/** @brief Free all server resources (pool, router, event loop). */
+/**
+ * @brief Free all server resources (pool, router, event loop).
+ *
+ * Suspended ops are cancelled first (on_cancel once each). While that pass runs, an
+ * on_cancel may suspend another connection of this server that is handling a request
+ * (kl_async_suspend needs no frame of it there), and the same pass then cancels that
+ * suspension too, exactly once. Nothing the free runs after that pass may suspend.
+ */
 void kl_http_server_free(KlHttpServer *s);
 
 /** @brief Server load statistics: read-only snapshot for load-shedding decisions. */

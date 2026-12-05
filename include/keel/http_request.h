@@ -143,9 +143,10 @@ void kl_http_request_resume_body(const KlHttpRequest *req);
  * body-reading state; this selects the body-reading state itself. On a route that is not a streaming
  * route it does nothing: that route's body was read before its handler ran.
  *
- * It takes effect only from a frame that drives the request: its handler, a body reader's callback, an
- * op's on_resume, or a thread that frame handed its execution context to. Anywhere else (a timer, a
- * watcher, a thread-pool done_fn, a request whose connection has moved on) the call does nothing.
+ * It takes effect only when the innermost frame on the stack drives the request: its handler, a body
+ * reader's callback, an op's on_resume, or a thread that frame handed its execution context to.
+ * Anywhere else (a timer, a watcher, a thread-pool done_fn, a frame of another connection, a request
+ * whose connection has moved on) the call does nothing.
  * Nor does it once the request's body ended in an error the server found reading it (a chunked framing
  * or parse error, an on_data that returned -1, a 100 Continue or a copy of the request head that
  * failed): body processing has ended and that body is not read again (http_body_reader.h). The
@@ -164,10 +165,14 @@ void kl_http_request_await_body(const KlHttpRequest *req);
  * built on kl_http_conn_response() is ready". Call it (on the event-loop thread, from the handler or its
  * on_data resume) after producing the response, including an error response such as 413.
  *
- * It takes effect only from a frame that drives the request: its handler, a body reader's callback, an
- * op's on_resume, or a thread that frame handed its execution context to. Anywhere else (a timer, a
- * watcher, a thread-pool done_fn, a request whose connection has moved on) the call does nothing; answer
- * from there with kl_async_suspend and kl_async_complete.
+ * It takes effect only when the innermost frame on the stack drives the request: its handler, a body
+ * reader's callback, an op's on_resume, or a thread that frame handed its execution context to.
+ * Anywhere else (a timer, a watcher, a thread-pool done_fn, a frame of another connection, a request
+ * whose connection has moved on) the call does nothing. To answer from there, suspend the request
+ * inside one of its frames, while it is still being handled (kl_async_suspend), keep the op, and
+ * complete it from there with kl_async_complete. Up to 3.6.1 this
+ * documentation described suspending from the timer, watcher or done_fn itself and completing at once;
+ * 3.6.2 withdraws that pattern, and kl_async_suspend refuses it (async.h).
  *
  * This transitions the connection to sending; it does NOT itself flush, unlike kl_http_response_send
  * (which operates on a KlHttpResponse and writes bytes to the fd). The existing write machinery performs

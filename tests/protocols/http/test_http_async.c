@@ -43,6 +43,16 @@ static void cleanup_test_server(KlHttpServer *s) {
     kl_http_conn_pool_free(&s->pool);
 }
 
+/* These unit tests drive a connection by hand, with no server loop and so no frame driving it.
+ * kl_async_suspend is accepted only inside such a frame (the handler, a body callback, an
+ * on_resume): suspend as from one, the way a handler would. */
+static int frame_suspend(KlHttpServer *s, KlHttpConn *c, KlAsyncOp *op) {
+    KlHttpConn *outer = kl_http_conn_frame_enter(c);
+    int rc = kl_async_suspend(s, c, op);
+    kl_http_conn_frame_leave(c, outer);
+    return rc;
+}
+
 /* Pump the event loop until *flag reaches `want` (or attempts run out). Uses
  * kl_event_ctx_run: the portable tick (wait + dispatch watchers) that works on
  * BOTH the readiness and completion event models, so these watcher/async tests are
@@ -115,7 +125,7 @@ UTEST(async, suspend_sets_state) {
         .user_data = &actx,
     };
 
-    ASSERT_EQ(kl_async_suspend(&s, c, &op), 0);
+    ASSERT_EQ(frame_suspend(&s, c, &op), 0);
 
     /* Verify state */
     ASSERT_EQ(c->state, KL_HTTP_CONN_SUSPENDED);
@@ -127,7 +137,7 @@ UTEST(async, suspend_sets_state) {
 
     /* Suspending again should fail */
     KlAsyncOp op2 = {0};
-    ASSERT_EQ(kl_async_suspend(&s, c, &op2), -1);
+    ASSERT_EQ(frame_suspend(&s, c, &op2), -1);
 
     /* Clean up: complete the op before releasing */
     kl_async_complete(&s, &op);
@@ -172,7 +182,7 @@ UTEST(async, complete_calls_on_resume) {
         .user_data = &actx,
     };
 
-    ASSERT_EQ(kl_async_suspend(&s, c, &op), 0);
+    ASSERT_EQ(frame_suspend(&s, c, &op), 0);
     ASSERT_EQ(c->state, KL_HTTP_CONN_SUSPENDED);
 
     /* Complete the op */
@@ -228,7 +238,7 @@ UTEST(async, deadline_fires_on_timeout) {
         .user_data = &actx,
     };
 
-    ASSERT_EQ(kl_async_suspend(&s, c, &op), 0);
+    ASSERT_EQ(frame_suspend(&s, c, &op), 0);
 
     /* Wait for the deadline to pass */
     kl_test_sleep_ms(30);  /* 30ms */
@@ -305,8 +315,8 @@ UTEST(async, deadline_sweep_survives_a_callback_that_releases_the_next_op) {
     KlAsyncOp a = { .deadline_ms = past, .on_resume = sw_noop, .on_deadline = sw_a_deadline,
                     .on_cancel = sw_noop };
     g_sw_victim = &b;
-    ASSERT_EQ(kl_async_suspend(&s, cb, &b), 0);   /* B first: the list is A -> B */
-    ASSERT_EQ(kl_async_suspend(&s, ca, &a), 0);
+    ASSERT_EQ(frame_suspend(&s, cb, &b), 0);   /* B first: the list is A -> B */
+    ASSERT_EQ(frame_suspend(&s, ca, &a), 0);
     ASSERT_TRUE(s.async_ops == &a && a.next == &b);
 
     kl_async_sweep_deadlines(&s, kl_monotonic_ms());
@@ -341,7 +351,7 @@ UTEST(async, deadline_sweep_fires_a_rearmed_deadline_once_per_sweep) {
     g_sw_rearm_fired = 0;
     KlAsyncOp op = { .deadline_ms = 1, .on_resume = sw_noop, .on_deadline = sw_rearm_deadline,
                      .on_cancel = sw_noop };
-    ASSERT_EQ(kl_async_suspend(&s, c, &op), 0);
+    ASSERT_EQ(frame_suspend(&s, c, &op), 0);
     kl_async_sweep_deadlines(&s, kl_monotonic_ms());
     EXPECT_EQ(g_sw_rearm_fired, 1);
     kl_async_sweep_deadlines(&s, kl_monotonic_ms());
@@ -372,8 +382,8 @@ UTEST(async, deadline_sweep_rearm_does_not_starve_the_next_op) {
                     .on_cancel = sw_noop };
     KlAsyncOp a = { .deadline_ms = 1, .on_resume = sw_noop, .on_deadline = sw_rearm_deadline,
                     .on_cancel = sw_noop };
-    ASSERT_EQ(kl_async_suspend(&s, cb, &b), 0);
-    ASSERT_EQ(kl_async_suspend(&s, ca, &a), 0);   /* the list is A -> B; both due, both re-arm */
+    ASSERT_EQ(frame_suspend(&s, cb, &b), 0);
+    ASSERT_EQ(frame_suspend(&s, ca, &a), 0);   /* the list is A -> B; both due, both re-arm */
     for (int i = 0; i < 5; i++)
         kl_async_sweep_deadlines(&s, kl_monotonic_ms());
     EXPECT_EQ(g_sw_rearm_fired, 5);
@@ -414,7 +424,7 @@ UTEST(async, cancel_on_server_free) {
         .user_data = &actx,
     };
 
-    ASSERT_EQ(kl_async_suspend(&s, c, &op), 0);
+    ASSERT_EQ(frame_suspend(&s, c, &op), 0);
 
     /* Server free should cancel the op */
     c->stream.fd = -1;
@@ -466,7 +476,7 @@ UTEST(async, suspend_exempt_from_idle_timeout) {
         .user_data = &actx,
     };
 
-    ASSERT_EQ(kl_async_suspend(&s, c, &op), 0);
+    ASSERT_EQ(frame_suspend(&s, c, &op), 0);
 
     /* Set last_active_ms to far in the past: simulates long idle */
     c->last_active_ms = kl_monotonic_ms() - 60000;  /* 60s ago */
@@ -559,7 +569,7 @@ UTEST(async, watcher_completes_suspended_conn) {
         .on_cancel = test_cancel_cb,
         .user_data = &actx,
     };
-    ASSERT_EQ(kl_async_suspend(&s, c, &op), 0);
+    ASSERT_EQ(frame_suspend(&s, c, &op), 0);
     ASSERT_EQ(c->state, KL_HTTP_CONN_SUSPENDED);
 
     /* Register a watcher on the pipe read end: when the pipe is written to,
@@ -859,7 +869,7 @@ static void terminal_resume_cb(KlAsyncOp *op, void *ud) {
     AsyncCtx actx = {0};                                                       \
     KlAsyncOp op = { .conn = c, .on_resume = terminal_resume_cb,              \
                      .on_cancel = test_cancel_cb, .user_data = &actx };        \
-    ASSERT_EQ(kl_async_suspend(&s, c, &op), 0)
+    ASSERT_EQ(frame_suspend(&s, c, &op), 0)
 
 #define RFC_TERMINAL_TEARDOWN()                                                \
     c->stream.fd = -1; kl_test_closesock(fds[0]); kl_test_closesock(fds[1]);          \
@@ -916,7 +926,7 @@ UTEST(async, resuspend_after_terminal_is_pending) {
     ASSERT_EQ(actx.resume_called, 1);
     ASSERT_TRUE(op._terminal == 1);
     /* Reuse the same op struct for a new suspension (conn is back to PROCESSING). */
-    ASSERT_EQ(kl_async_suspend(&s, c, &op), 0);
+    ASSERT_EQ(frame_suspend(&s, c, &op), 0);
     ASSERT_TRUE(op._terminal == 0);             /* suspend re-armed it */
     kl_async_complete(&s, &op);
     ASSERT_EQ(actx.resume_called, 2);           /* fired again on reuse */

@@ -238,8 +238,23 @@ struct KlHttpConn {
     int served_request;
     /* Frames on the stack that drive this connection (the route handler, a body reader's on_data,
      * kl_async_complete's on_resume). An op ended inside one is left to that frame to drive or close,
-     * so the connection is never driven or released twice. */
+     * so the connection is never driven or released twice. Entered and left only through
+     * kl_http_conn_frame_enter / kl_http_conn_frame_leave. */
     int dispatch_depth;
+    /* The innermost driving frame of the pool, on the pool's first slot only (frame_anchor of every
+     * slot points there): the connection whose frame was entered last and has not been left. The
+     * authority for advancing and suspending a request is that innermost frame
+     * (kl_http_conn_in_driving_frame): a frame of another connection entered on top of this one's
+     * (a handler that completes another connection's op, whose on_resume runs inside it) takes it
+     * over until it returns. Kept in the pool's own allocation, not in KlHttpServer. */
+    struct KlHttpConn *frame_top;
+    struct KlHttpConn *frame_anchor;   /* the pool's first slot (frame_top); NULL outside a pool */
+    /* 1 only while kl_http_server_free cancels its suspended ops (set on every slot of its pool
+     * before the first on_cancel runs, cleared once the list is empty). The free's terminal
+     * callbacks run outside every frame; while this is set kl_async_suspend does not require one,
+     * and the same cancel pass cancels what they suspend. Kept here, not in the caller-allocated
+     * KlHttpServer, whose layout is public. */
+    int free_cancel_pass;
 
     KlFileIO *file_io;
     int file_io_phase;
@@ -344,6 +359,32 @@ static inline int kl_http_conn_body_complete(const KlHttpConn *c) {
  * completion posts no receive, and the idle and body deadlines bound the wait on both. */
 static inline int kl_http_conn_body_read_stopped(const KlHttpConn *c) {
     return c->stream.read_paused || kl_http_conn_body_complete(c);
+}
+
+/* Enter / leave a frame that drives @p c (its route handler, a body reader's callback, an op's
+ * on_resume): the connection's depth, and the pool's innermost frame, restored on the way out. */
+static inline KlHttpConn *kl_http_conn_frame_enter(KlHttpConn *c) {
+    KlHttpConn *outer = c->frame_anchor ? c->frame_anchor->frame_top : NULL;
+    if (c->frame_anchor) c->frame_anchor->frame_top = c;
+    c->dispatch_depth++;
+    return outer;
+}
+static inline void kl_http_conn_frame_leave(KlHttpConn *c, KlHttpConn *outer) {
+    c->dispatch_depth--;
+    if (c->frame_anchor) c->frame_anchor->frame_top = outer;
+}
+
+/* The innermost frame on the stack drives this connection: its route handler, a body reader's
+ * callback, an op's on_resume (kl_async_complete), or a thread one of those handed its execution
+ * context to while it waits. The one authority both for advancing the connection's request (the
+ * request writers, request_writer_conn) and for suspending it (kl_async_suspend): what such a frame
+ * leaves in the connection's state is read when it returns. Outside every one (a timer, a watcher, a
+ * done_fn, on_deadline, on_cancel) and inside a frame of another connection, even one entered on top
+ * of a frame of this connection (an on_resume run by a kl_async_complete the handler made), no frame
+ * acts on this connection when it returns. */
+static inline int kl_http_conn_in_driving_frame(const KlHttpConn *c) {
+    if (c->dispatch_depth <= 0) return 0;
+    return !c->frame_anchor || c->frame_anchor->frame_top == c;
 }
 
 /* READING_BODY with nothing of the body left to come: waiting for the application's answer. */

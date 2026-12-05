@@ -266,6 +266,14 @@ void kl_async_sweep_deadlines(KlHttpServer *s, uint64_t now) {
 int kl_async_suspend(KlHttpServer *s, KlHttpConn *conn, KlAsyncOp *op) {
     if (!s || !conn || !op) return -1;
     if (conn->state == KL_HTTP_CONN_SUSPENDED) return -1;
+    /* And only from inside a frame that drives this connection: the same authority as the request
+     * writers (kl_http_conn_in_driving_frame, read by request_writer_conn too). Outside every
+     * driving frame nothing that drives the connection sees the suspension or the resume: a
+     * streaming route waiting for its body or its answer is between reads, when timers, watchers,
+     * done_fns and other connections' frames run. The one exception is kl_http_server_free's cancel
+     * pass (free_cancel_pass): its terminal callbacks run outside every frame, the loop runs no
+     * further tick, and the same pass cancels a suspension started there. */
+    if (!kl_http_conn_in_driving_frame(conn) && !conn->free_cancel_pass) return -1;
 
     /* Remove client FD from event loop */
     kl_event_del(&s->ev.loop, conn->stream.fd);
@@ -354,9 +362,9 @@ void kl_async_complete(KlHttpServer *s, KlAsyncOp *op) {
      * at once (a cancel because the work could not be started) is left to this function. */
     conn->await_refused = 0;   /* what this resume asks for (kl_http_conn_answer_refused_body) */
     if (op->on_resume) {
-        conn->dispatch_depth++;
+        KlHttpConn *outer = kl_http_conn_frame_enter(conn);
         op->on_resume(op, op->user_data);
-        conn->dispatch_depth--;
+        kl_http_conn_frame_leave(conn, outer);
     }
 
     /* If the handler suspended again, a new op is active, nothing to do */

@@ -42,7 +42,8 @@ enum { G_TOGETHER, G_AFTER, G_SAME_READ };     /* the next input: sent with the 
                                                 * complete / with it, in the body's own last read */
 enum { A_TIMER, A_SUSPEND, A_INLINE, A_NEVER, A_RESUME_THEN_TIMER, A_AWAIT_AGAIN,
        A_RESUME_INSIDE, A_RESUME_INSIDE_SUSPEND, A_SUSPEND_MID, A_SEND_OUTSIDE, A_SUSPEND_MID_ANSWER,
-       A_REFUSE_TIMER, A_REFUSE_DONE_FN, A_REFUSE_SENDING, A_REFUSE_STALE, A_REFUSE_SUSPENDED };
+       A_REFUSE_TIMER, A_REFUSE_DONE_FN, A_REFUSE_SENDING, A_REFUSE_STALE, A_REFUSE_SUSPENDED,
+       A_WITHDRAWN, A_WITHDRAWN_MID };
 enum { S_END, S_NOW, S_DRAIN };                /* stop: at the end / while waiting / with a drain */
 enum { R_ASYNC, R_STREAMING };
 typedef struct {
@@ -68,6 +69,8 @@ typedef struct {
     int slot_state;                            /* the slot's state when they ran */
     int completion;                            /* the loop is a completion loop */
     int body_intact;                           /* the large answer's body arrived byte for byte */
+    int withdrawn_tries, withdrawn_rc;         /* kl_async_suspend from a timer (withdrawn in 3.6.2) */
+    int withdrawn_changed, withdrawn_state;    /* ... changed the slot; the slot's state then */
 } Result;
 
 static KlHttpServer g_srv;
@@ -110,6 +113,7 @@ static void build_answer(KlHttpConn *c) {
     kl_http_response_json(kl_http_conn_response(c), 200, "{\"r\":1}", 7);
 }
 static void answer_timer(void *ud);
+static void suspend_now(void);
 static int g_awaited;
 static void op_resume(KlAsyncOp *op, void *ud) {
     (void)ud;
@@ -122,6 +126,7 @@ static void op_resume(KlAsyncOp *op, void *ud) {
     if (g_c->answer == A_AWAIT_AGAIN && !g_awaited) {   /* asks for more of a body that is complete */
         g_awaited = 1;
         kl_http_request_await_body(g_req);
+        suspend_now();                         /* and answers later: suspended from this frame */
         (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), ANSWER_MS, answer_timer, NULL);
         return;
     }
@@ -139,11 +144,29 @@ static void suspend_now(void) {
     g_op.on_cancel = op_cancel;
     g_r.suspend_rc = kl_async_suspend(&g_srv, g_conn, &g_op);
 }
+/* What 3.6.1 described for code outside a frame, withdrawn in 3.6.2: suspend the request from a timer
+ * (and complete that op). The suspension is refused and changes nothing; the complete of an op that
+ * never became pending does nothing either. */
+static KlAsyncOp g_wop;
+static KlHttpConn g_wslot;
+static void withdrawn_try(void *ud) {
+    (void)ud;
+    if (g_r.destroys) return;
+    memcpy(&g_wslot, g_conn, sizeof g_wslot);
+    g_r.withdrawn_state = (int)g_conn->state;
+    memset(&g_wop, 0, sizeof g_wop);
+    g_wop.on_resume = op_resume;
+    g_r.withdrawn_rc = kl_async_suspend(&g_srv, g_conn, &g_wop);
+    if (g_r.withdrawn_rc == 0) kl_async_complete(&g_srv, &g_wop);
+    g_r.withdrawn_changed = memcmp(&g_wslot, g_conn, sizeof g_wslot) != 0;
+    g_r.withdrawn_tries++;
+    if (g_c->answer == A_WITHDRAWN) T_STORE(g_answered, 1);
+}
+/* The answer: the op the request was suspended with, from inside a frame (on_complete, the handler, a
+ * resume, on_data), is completed from this timer. */
 static void answer_timer(void *ud) {
     (void)ud;
     if (g_r.destroys == 0) {                   /* not if the connection already ended */
-        if (g_c->answer != A_SUSPEND && g_c->answer != A_RESUME_INSIDE_SUSPEND &&
-            g_c->answer != A_REFUSE_SUSPENDED && !(g_c->answer == A_AWAIT_AGAIN && !g_awaited)) suspend_now();
         const int again = g_c->answer == A_AWAIT_AGAIN && !g_awaited;
         kl_async_complete(&g_srv, &g_op);
         if (again) return;
@@ -165,10 +188,9 @@ static void mid_resume(void *ud) {
     else
         T_STORE(g_answered, 1);
 }
-static void mid_suspend(void *ud) {
-    (void)ud;
+static void mid_suspend(void) {             /* from on_data: a frame of the request */
     suspend_now();
-    (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 250, mid_resume, NULL);
+    (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 290, mid_resume, NULL);
 }
 /* Not a frame that drives the connection: the answer may not be sent, but the wait still ends. */
 static void send_outside(void *ud) {
@@ -210,7 +232,9 @@ static int rd_on_data(KlHttpBodyReader *self, const char *d, size_t n) {
     g_r.datas++;
     g_r.bytes += n;
     if ((g_c->answer == A_SUSPEND_MID || g_c->answer == A_SUSPEND_MID_ANSWER) && g_r.datas == 1)
-        (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 40, mid_suspend, NULL);
+        mid_suspend();
+    if (g_c->answer == A_WITHDRAWN_MID && g_r.datas == 1)   /* half the body read, the rest coming */
+        (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 40, withdrawn_try, NULL);
     if (g_c->pause) kl_http_request_pause_body(g_req);
     return 0;
 }
@@ -218,9 +242,10 @@ static void rd_on_complete(KlHttpBodyReader *self) {
     (void)self;
     if (g_r.completes) g_r.after_complete++;
     if (g_r.completes++) return;
-    if (g_c->answer == A_REFUSE_TIMER) {       /* refused at 60 ms, answered at ANSWER_MS */
+    if (g_c->answer == A_REFUSE_TIMER) {       /* refused at 60 ms; no frame answers it: the deadline */
         (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 60, refuse_timer, NULL);
-        (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), ANSWER_MS, answer_timer, NULL);
+    } else if (g_c->answer == A_WITHDRAWN) {   /* the withdrawn answer from a timer; then the deadline */
+        (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 60, withdrawn_try, NULL);
     } else if (g_c->answer == A_REFUSE_SUSPENDED) {   /* in a frame, but the request waits on its op */
         suspend_now();
         try_writers();
@@ -241,13 +266,14 @@ static void rd_on_complete(KlHttpBodyReader *self) {
         (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 300, refuse_timer, NULL);
     } else if (g_c->answer == A_SEND_OUTSIDE) {
         (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 60, send_outside, NULL);
-    } else if (g_c->answer == A_INLINE || g_c->answer == A_SUSPEND_MID) {
+    } else if (g_c->answer == A_INLINE || g_c->answer == A_SUSPEND_MID || g_c->answer == A_WITHDRAWN_MID) {
         build_answer(g_conn);
         kl_http_request_send_response(g_req);
     } else if (g_c->answer != A_NEVER) {
-        if (g_c->answer == A_SUSPEND || g_c->answer == A_AWAIT_AGAIN) suspend_now();
+        /* Answered later: suspended here, while on_complete still handles the request (3.6.2: a
+         * timer can no longer suspend it), and completed from answer_timer. */
         if (g_c->answer == A_RESUME_INSIDE || g_c->answer == A_RESUME_INSIDE_SUSPEND) kl_http_request_resume_body(g_req);
-        if (g_c->answer == A_RESUME_INSIDE_SUSPEND) suspend_now();
+        suspend_now();
         if (g_c->answer == A_RESUME_THEN_TIMER)
             (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), ANSWER_MS / 4, resume_timer, NULL);
         (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), ANSWER_MS, answer_timer, NULL);
@@ -279,8 +305,12 @@ static void up_handler(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
     if (g_c->framing == F_NONE) {              /* no reader: the handler plays its part */
         g_req = req;
         g_conn = kl_http_request_conn(req);
-        if (g_c->answer != A_NEVER)
+        if (g_c->answer == A_WITHDRAWN) {
+            (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 60, withdrawn_try, NULL);
+        } else if (g_c->answer != A_NEVER) {
+            suspend_now();                     /* from the handler's frame */
             (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), ANSWER_MS, answer_timer, NULL);
+        }
         T_STORE(g_complete, 1);
     }
 }
@@ -411,15 +441,20 @@ static Result run_case(Case c) {
     KlHttpServerConfig cfg = { .port = 0, .bind_addr = "127.0.0.1", .max_connections = 4,
                                .tls = c.tls ? &tc : NULL, .alloc = &g_alloc };
     if (c.answer == A_NEVER) cfg.header_timeout_ms = -1;   /* the head's deadline plays no part */
+    /* The answer comes after a suspension: a half-closed client is still answered only under
+     * RESET_ONLY (the default policy cancels a suspension at the client's FIN). */
+    if (c.next == N_FIN) cfg.suspended_hangup = KL_HTTP_SUSPEND_HANGUP_RESET_ONLY;
     if (c.stop == S_DRAIN) cfg.drain_timeout_ms = 2000;
-    cfg.read_timeout_ms = c.answer == A_NEVER || c.answer == A_SEND_OUTSIDE
+    cfg.read_timeout_ms = c.answer == A_NEVER || c.answer == A_SEND_OUTSIDE || c.answer == A_REFUSE_TIMER ||
+                          c.answer == A_WITHDRAWN
                               ? STALL_TIMEOUT_MS : 20000;   /* body_timeout_ms: the same */
     cfg.reject_drain_timeout_ms = 20000;       /* a drain ends by what the client does, not by time */
     /* Plaintext reads what is there; TLS at most this much at a time. */
     size_t unit = c.when == G_SAME_READ ? 4 * UNIT : c.where == W_WITH_HEAD ? 2 * UNIT : UNIT;
     if (c.when == G_SAME_READ && c.where == W_LATER) unit = UNIT + UNIT / 2;   /* head+half, half+next */
     mock_tls_read_max = mock_tls_sock_serve_max = unit;
-    mock_tls_split_record = c.tls && c.answer != A_SUSPEND_MID && c.answer != A_SUSPEND_MID_ANSWER
+    mock_tls_split_record = c.tls && c.answer != A_SUSPEND_MID && c.answer != A_SUSPEND_MID_ANSWER &&
+                            c.answer != A_WITHDRAWN_MID
                             ? together : 0;
 
     if (kl_http_server_init(&g_srv, &cfg) != 0) return g_r;
@@ -447,7 +482,7 @@ static Result run_case(Case c) {
     if (kl_handle_valid(fd)) {
         g_r.setup = 1;
         const int mid = c.answer == A_SUSPEND_MID ||   /* half of the body while suspended */
-                        c.answer == A_SUSPEND_MID_ANSWER;
+                        c.answer == A_SUSPEND_MID_ANSWER || c.answer == A_WITHDRAWN_MID;
         if (mid || (!c.tls && c.where == W_LATER)) {    /* the head alone, then the rest */
             size_t cut = mid || c.when == G_SAME_READ ? UNIT + UNIT / 2 : UNIT;
             (void)kl_test_sockwrite(fd, msg, cut);
@@ -498,12 +533,13 @@ static Result run_case(Case c) {
         g_r.cpu_ms = cpu_ms() - c0;
         if (c.answer == A_SUSPEND_MID_ANSWER) (void)wait_flag(&g_answered, 2000);
         if (c.answer != A_INLINE && c.answer != A_NEVER && c.answer != A_SUSPEND_MID &&
-            c.answer != A_SUSPEND_MID_ANSWER &&
+            c.answer != A_SUSPEND_MID_ANSWER && c.answer != A_WITHDRAWN_MID &&
             c.answer != A_SEND_OUTSIDE && c.stop != S_NOW)
             (void)wait_flag(&g_answered, 2000);
         /* The answers: until the connection ends, or (kept alive) nothing comes for a while. */
         while (kl_handle_valid(fd) && got < sizeof in - 1) {
-            int quiet = c.stop == S_NOW ? 50 : c.answer == A_NEVER ? 3000 : 600;
+            int quiet = c.stop == S_NOW ? 50 : c.answer == A_NEVER || c.answer == A_REFUSE_TIMER ||
+                        c.answer == A_WITHDRAWN ? 3000 : 600;
             if (c.answer == A_NEVER && c.when == G_SAME_READ && count_of(in, " 408 ")) break;
             if (kl_test_poll1(fd, 0, quiet) <= 0) break;
             long n = kl_test_sockread(fd, in + got, sizeof in - 1 - got);
@@ -596,7 +632,8 @@ CASE_SERVED(plain_after_resumed,    1, P(.framing = F_CHUNKED, .next = N_GET, .w
 CASE_SERVED(plain_after_streaming,  1, P(.framing = F_CHUNKED, .next = N_GET, .where = W_LATER, .when = G_AFTER, .route = R_STREAMING))
 CASE_SERVED(plain_after_suspended,  1, P(.framing = F_CHUNKED, .next = N_GET, .where = W_LATER, .when = G_AFTER, .answer = A_SUSPEND))
 CASE_SERVED(plain_after_await_again, 1, P(.framing = F_CHUNKED, .next = N_GET, .where = W_LATER, .when = G_AFTER, .answer = A_AWAIT_AGAIN))
-/* the client finished sending: the answer still reaches it, and the reader is not told of an error */
+/* the client finished sending: the answer still reaches it (suspended_hangup RESET_ONLY), and the reader
+ * is not told of an error */
 CASE_SERVED(plain_fin,              0, P(.next = N_FIN, .where = W_LATER, .when = G_AFTER))
 CASE_SERVED(tls_fin,                0, T(.next = N_FIN, .where = W_LATER, .when = G_AFTER))
 
@@ -702,8 +739,15 @@ UTEST(http_body_complete, writers_refused_outside_a_frame) {
         EXPECT_EQ(1, r.refused);
         EXPECT_EQ(r.st_before, r.st_after);
         EXPECT_EQ(0, r.slot_changed);              /* state, response, request: all as they were */
-        if (m == A_REFUSE_TIMER || m == A_REFUSE_DONE_FN || m == A_REFUSE_SUSPENDED) {
-            if (m == A_REFUSE_TIMER) EXPECT_EQ((int)KL_HTTP_CONN_READING_BODY, r.st_before);
+        if (m == A_REFUSE_TIMER) {                 /* nothing drives it any more: the deadline ends it */
+            EXPECT_EQ((int)KL_HTTP_CONN_READING_BODY, r.st_before);
+            /* The next request is still unread when the 408 closes the connection: the reset may make
+             * a Windows client discard the 408 (see CASE_ENDS), so it is not required to arrive. */
+            EXPECT_LE(r.n408, 1);
+            EXPECT_EQ(0, r.ok200);
+            EXPECT_EQ(1, r.released);
+        }
+        if (m == A_REFUSE_DONE_FN || m == A_REFUSE_SUSPENDED) {
             if (m == A_REFUSE_SUSPENDED) EXPECT_EQ((int)KL_HTTP_CONN_SUSPENDED, r.st_before);
             EXPECT_EQ(2, r.ok200);
             EXPECT_EQ(1, r.r1);
@@ -988,6 +1032,58 @@ UTEST(http_body_complete, inline_answer_serves_next) {
                    .answer = A_INLINE };
         Result r = run_case(c);
         CHECK_READER(r, c);
+        EXPECT_EQ(1, r.r1);
+        EXPECT_EQ(1, r.r2);
+    }
+}
+
+/* Withdrawn in 3.6.2: answering a waiting request from outside its frames by suspending it from a
+ * timer (3.6.1's kl_http_request_send_response documentation) and completing that op. The suspension
+ * is refused (-1) and changes nothing in the slot; the request, which nothing drives any more, ends at
+ * its deadline with a 408 and its slot is released. Every route, framing and transport. */
+UTEST(http_body_complete, withdrawn_timer_suspend_is_refused) {
+    for (int i = 0; i < 8; i++) {
+        Case c = { .tls = i & 1, .framing = (i & 2) ? F_CHUNKED : F_CL, .route = (i & 4) ? R_STREAMING : R_ASYNC,
+                   .next = N_NONE, .where = W_LATER, .answer = A_WITHDRAWN };
+        Result r = run_case(c);
+        CHECK_READER(r, c);
+        EXPECT_EQ(1, r.withdrawn_tries);
+        EXPECT_EQ(-1, r.withdrawn_rc);
+        EXPECT_EQ(0, r.withdrawn_changed);
+        EXPECT_EQ((int)KL_HTTP_CONN_READING_BODY, r.withdrawn_state);
+        EXPECT_EQ(0, r.resumed);
+        EXPECT_EQ(0, r.ok200);
+        EXPECT_EQ(1, r.n408);
+        EXPECT_EQ(1, r.released);
+    }
+}
+/* The same for a streaming request that declares no body (the handler waits for the answer). */
+UTEST(http_body_complete, withdrawn_timer_suspend_no_body_is_refused) {
+    for (int i = 0; i < 4; i++) {
+        Case c = { .tls = i & 1, .framing = F_NONE, .route = (i & 2) ? R_STREAMING : R_ASYNC, .next = N_NONE,
+                   .where = W_WITH_HEAD, .answer = A_WITHDRAWN };
+        Result r = run_case(c);
+        ASSERT_EQ(1, r.setup);
+        EXPECT_EQ(1, r.handler);
+        EXPECT_EQ(1, r.withdrawn_tries);
+        EXPECT_EQ(-1, r.withdrawn_rc);
+        EXPECT_EQ(0, r.withdrawn_changed);
+        EXPECT_EQ(0, r.ok200);
+        EXPECT_EQ(1, r.n408);
+    }
+}
+/* With half of the body read and the rest coming: a timer's suspension is refused and changes
+ * nothing; the body is read on, on_complete answers from its own frame, and the next request is served. */
+UTEST(http_body_complete, withdrawn_timer_suspend_mid_body_is_refused) {
+    for (int i = 0; i < 4; i++) {
+        Case c = { .tls = i & 1, .framing = (i & 2) ? F_CHUNKED : F_CL, .next = N_GET, .where = W_LATER,
+                   .when = G_AFTER, .answer = A_WITHDRAWN_MID };
+        Result r = run_case(c);
+        CHECK_READER(r, c);
+        EXPECT_EQ(1, r.withdrawn_tries);
+        EXPECT_EQ(-1, r.withdrawn_rc);
+        EXPECT_EQ(0, r.withdrawn_changed);
+        EXPECT_EQ((int)KL_HTTP_CONN_READING_BODY, r.withdrawn_state);
         EXPECT_EQ(1, r.r1);
         EXPECT_EQ(1, r.r2);
     }

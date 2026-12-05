@@ -478,6 +478,15 @@ int kl_http_server_init(KlHttpServer *s, const KlHttpServerConfig *config) {
  * (draining its EFI tokens), so after this the socket provider's live count is 0: the
  * precondition for a clean ExitBootServices. Hosted-only pieces (async-op cancel, the
  * self-pipe, the AF_UNIX unlink) are compiled out under KEEL_FREESTANDING. */
+#ifndef KEEL_FREESTANDING
+/* Mark (or unmark) every slot of the pool as inside the free's cancel pass (kl_async_suspend). */
+static void kl_http_server_free_cancel_pass(KlHttpServer *s, int on) {
+    if (!s->pool.conns) return;
+    for (int i = 0; i < s->pool.capacity; i++)
+        s->pool.conns[i].free_cancel_pass = on;
+}
+#endif
+
 void kl_http_server_free(KlHttpServer *s) {
     /* Invalidate the accept liveness token BEFORE any teardown: a slot lease released
      * while connections drain below must see accept_alive == 0 and no-op, never touching the
@@ -487,8 +496,16 @@ void kl_http_server_free(KlHttpServer *s) {
 #ifndef KEEL_FREESTANDING
     /* Cancel all active async ops (idempotent terminal: fires on_cancel once, removes
      * each op from the list). Freestanding has no async suspend (no thread pool). */
+    /* The cancel pass's callbacks (on_cancel, and what they run) run outside every frame; while it
+     * lasts kl_async_suspend admits them on this server's connections (free_cancel_pass), as it
+     * did before it required a driving frame. The loop takes the head of the list until it is
+     * empty, so a suspension started there is linked at the head and cancelled next, exactly once.
+     * It ends: a cancelled slot stays SUSPENDED, which kl_async_suspend refuses, so each slot is
+     * suspended at most once here. Nothing after the pass (the pool's teardown) may suspend. */
+    kl_http_server_free_cancel_pass(s, 1);
     while (s->async_ops)
         kl_async_cancel_detached(s, s->async_ops);
+    kl_http_server_free_cancel_pass(s, 0);
 #endif
 
     if (s->file_io) {                 /* NULL on freestanding (kl_file_io_create guarded) */
@@ -1059,7 +1076,7 @@ void kl_http_conn_ws_request_write(KlHttpConn *c) {
  * else (a timer, a watcher, a pointer kept past the request) is refused: the call does nothing. */
 static KlHttpConn *request_writer_conn(const KlHttpRequest *req) {
     KlHttpConn *c = req ? kl_http_request_conn(req) : NULL;
-    if (!c || c->dispatch_depth == 0) return NULL;
+    if (!c || !kl_http_conn_in_driving_frame(c)) return NULL;
     if (c->state != KL_HTTP_CONN_PROCESSING && c->state != KL_HTTP_CONN_READING_BODY &&
         c->state != KL_HTTP_CONN_SENDING)
         return NULL;
