@@ -109,13 +109,14 @@ typedef struct KlAsyncToken {
  * (kl_http_server_free), with on_cancel.
  *
  * **Three authorities.** Advancing a request (kl_http_request_send_response,
- * kl_http_request_await_body) and suspending it (kl_async_suspend) require a frame that drives that
- * request's connection: its handler, a body reader's callback (for a suspension: a streaming
+ * kl_http_request_await_body) and suspending it (kl_async_suspend) require that the innermost frame
+ * on the stack drives that request's connection: its handler, a body reader's callback (for a suspension: a streaming
  * route's on_data, or a refused body's on_error; see kl_async_suspend), or an op's on_resume,
  * or a thread such a frame has handed its execution context to
  * (kl_http_server_exec_transfer_in/out). Elsewhere (a timer, a watcher, a
- * done_fn, on_deadline, on_cancel, another connection's frame) the call returns
- * -1 and changes nothing; to act from there, suspend in a frame and end the op with its token. The
+ * done_fn, on_deadline, on_cancel, a frame of another connection of the same server, including one
+ * entered on top of a frame of this connection, such as the on_resume of another connection's op
+ * that this connection's handler completes inline) the call returns -1 and changes nothing (a frame of another server's connection entered on top of one of this connection's frames is currently not detected); to act from there, suspend in a frame and end the op with its token. The
  * one exception is a suspension started by kl_http_server_free's terminal callbacks, which the same
  * free cancels (kl_async_suspend; http_server.h). A callback that runs nested inside a
  * frame of the connection (an on_cancel run by a kl_async_cancel that frame made) is inside it.
@@ -168,8 +169,9 @@ struct KlAsyncOp {
  * (kl_async_complete), or, on a streaming route only, of a body reader's on_data (or of the
  * on_error of a body refused as it is read; already suspended,
  * between requests, released or being closed are all refused). The frame is required, not only the
- * state, and it must be a frame driving THIS connection, the same authority the request writers need
- * ("Three authorities" above); a frame of another connection does not count. Refused, even while
+ * state, and the innermost frame must be one driving THIS connection, the same authority the request
+ * writers need ("Three authorities" above); a frame of another connection of the same server does
+ * not count, even when it runs on top of a frame of this one (a frame of another server's connection entered on top of one of this connection's frames is currently not detected). Refused, even while
  * the connection waits for the rest of its body: a call from a timer, a watcher, a thread-pool
  * done_fn other than through on_resume, an on_deadline, or an on_cancel outside kl_http_server_free;
  * and a call from the handler, on_data or on_resume of another connection. A body cut short by the

@@ -366,6 +366,18 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   reader's callbacks, the answer's send and even the connection's release before it returns. Same
   on readiness and completion loops, plain and TLS; the public chunked decoder is unchanged.
 
+- **The innermost frame decides whose request may be advanced or suspended.** `kl_async_suspend`,
+  `kl_http_request_send_response` and `kl_http_request_await_body` needed a frame of the connection
+  somewhere on the stack. A frame of another connection entered on top of it (a handler that
+  completes another connection's op inline runs that op's `on_resume` inside itself) therefore
+  still counted, and a connection pointer kept past its request, naming the slot that handler's
+  connection now uses, could be suspended or answered from that `on_resume`. Now the innermost
+  frame on the stack must drive the connection; such calls return -1 and change nothing. This narrows
+  the request writers too: `kl_http_request_send_response` and `kl_http_request_await_body` called
+  from another connection's frame running on top of this connection's frame now return -1 where they
+  were accepted before. An `on_resume` still suspends or answers its own connection, and
+  `kl_http_server_free`'s cancel pass keeps its exception. The innermost frame is tracked per server:
+  a frame of another server's connection entered on top of one of this connection's frames is currently not detected.
 - **`kl_async_suspend` is refused (-1, nothing changed) outside a frame that drives the connection**,
   the same authority the request writers need (`async.h`, "Three authorities"), not only when the
   connection is in a state that handles a request. Accepted: the connection's handler, a body reader's `on_data` on a streaming route, an op's

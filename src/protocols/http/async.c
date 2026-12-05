@@ -502,9 +502,9 @@ int kl_async_complete(KlHttpServer *s, KlAsyncToken token) {
      * free or reuse the op: nothing below reads it. */
     KlAsyncFn on_resume = op->on_resume;
     if (on_resume) {
-        conn->dispatch_depth++;
+        KlHttpConn *outer = kl_http_conn_frame_enter(conn);
         on_resume(op, op->user_data);
-        conn->dispatch_depth--;
+        kl_http_conn_frame_leave(conn, outer);
     }
 
     /* If the handler suspended again, a new op is active, nothing to do */

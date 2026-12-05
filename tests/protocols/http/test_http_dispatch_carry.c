@@ -1286,9 +1286,9 @@ UTEST(dispatch_carry, marks_never_outlive_their_connection) {
     op.on_resume = w_resume;
     KlAsyncToken tok;
     b->state = KL_HTTP_CONN_PROCESSING;
-    b->dispatch_depth++;                          /* the handler's frame */
+    KlHttpConn *outer = kl_http_conn_frame_enter(b);   /* the handler's frame */
     ASSERT_EQ(0, kl_async_suspend(&s, b, &op, &tok));
-    b->dispatch_depth--;
+    kl_http_conn_frame_leave(b, outer);
     kl_http_conn_carry_mark(b);
     EXPECT_EQ(s.carry_due_count, 1);
     EXPECT_EQ(0, kl_async_cancel(&s, tok));

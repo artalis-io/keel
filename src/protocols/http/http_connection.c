@@ -104,6 +104,7 @@ int kl_http_conn_pool_init(KlHttpConnPool *pool, int capacity, KlAllocator *allo
         pool->conns[i].next_free = (i < capacity - 1) ? &pool->conns[i + 1] : NULL;
         pool->conns[i].state = KL_HTTP_CONN_CLOSED;
         pool->conns[i].stream.alloc = alloc;
+        pool->conns[i].frame_anchor = &pool->conns[0];   /* the pool's innermost frame */
     }
 
     return 0;
@@ -609,12 +610,12 @@ static KlHttpConnState conn_deliver_owed(KlHttpConn *c) {
         return c->state;
     }
     c->body_complete_owed = 0;
-    c->dispatch_depth++;
+    KlHttpConn *outer = kl_http_conn_frame_enter(c);
     if (c->req.body_reader) c->req.body_reader->on_complete(c->req.body_reader);
     KlHttpConnState st = c->state;
     if (!(c->route && c->route->streaming_handler) && c->state == KL_HTTP_CONN_READING_BODY)
         st = conn_run_post_middleware_and_handle(c, c->router);
-    c->dispatch_depth--;
+    kl_http_conn_frame_leave(c, outer);
     return st;
 }
 
@@ -678,9 +679,9 @@ static KlHttpConnState conn_process(KlHttpConn *c) {
     c->state = KL_HTTP_CONN_PROCESSING;
 
     if (c->route_result == 200 && c->route) {
-        c->dispatch_depth++;
+        KlHttpConn *outer = kl_http_conn_frame_enter(c);
         c->route->handler(&c->req, &c->res, c->route->user_data);
-        c->dispatch_depth--;
+        kl_http_conn_frame_leave(c, outer);
     } else if (c->route_result == 405) {
         kl_http_response_error(&c->res, 405, "Method Not Allowed");
     } else {
@@ -743,9 +744,9 @@ static KlHttpConnState conn_invoke_streaming_handler(KlHttpConn *c) {
         return c->state;
     }
     c->state = KL_HTTP_CONN_PROCESSING;
-    c->dispatch_depth++;
+    KlHttpConn *outer = kl_http_conn_frame_enter(c);
     c->route->handler(&c->req, &c->res, c->route->user_data);
-    c->dispatch_depth--;
+    kl_http_conn_frame_leave(c, outer);
 
     /* Yields keep the conn alive without transitioning to SENDING. */
     if (c->state == KL_HTTP_CONN_SUSPENDED) return KL_HTTP_CONN_SUSPENDED;
@@ -929,9 +930,9 @@ static KlHttpConnState conn_dispatch_request_body(KlHttpConn *c, KlHttpRouter *r
 static KlHttpConnState conn_dispatch_request(KlHttpConn *c, KlHttpRouter *router,
                                           const char *leftover_buf,
                                           size_t leftover_len) {
-    c->dispatch_depth++;
+    KlHttpConn *outer = kl_http_conn_frame_enter(c);
     KlHttpConnState st = conn_dispatch_request_body(c, router, leftover_buf, leftover_len);
-    c->dispatch_depth--;
+    kl_http_conn_frame_leave(c, outer);
     return st;
 }
 
@@ -2299,9 +2300,9 @@ static KlHttpConnState conn_ingest_body(KlHttpConn *c, size_t nread);
 /* The body reader's on_data may resume a streaming-async handler, which may end an op: this frame
  * then drives or closes the connection (see dispatch_depth). */
 KlHttpConnState kl_http_conn_ingest_body(KlHttpConn *c, size_t nread) {
-    c->dispatch_depth++;
+    KlHttpConn *outer = kl_http_conn_frame_enter(c);
     KlHttpConnState st = conn_ingest_body(c, nread);
-    c->dispatch_depth--;
+    kl_http_conn_frame_leave(c, outer);
     return st;
 }
 
@@ -2340,9 +2341,9 @@ void kl_http_conn_body_cut(KlHttpConn *c) {
         c->res.tls = NULL;
     }
     if (!c->req.body_reader) return;
-    c->dispatch_depth++;                 /* a frame on the stack drives this connection */
+    KlHttpConn *outer = kl_http_conn_frame_enter(c);   /* a frame on the stack drives it */
     c->req.body_reader->on_error(c->req.body_reader);
-    c->dispatch_depth--;
+    kl_http_conn_frame_leave(c, outer);
 #ifdef KEEL_DEBUG
     assert(c->state == committed && "on_error changed a cut body's committed outcome");
 #endif

@@ -53,9 +53,9 @@ static void cleanup_test_server(KlHttpServer *s) {
  * handler, on_data, a resume), which kl_async_suspend requires. A unit test that drives a connection by
  * hand stands in for that frame. */
 static int frame_suspend(KlHttpServer *s, KlHttpConn *c, KlAsyncOp *op, KlAsyncToken *tok) {
-    if (c) c->dispatch_depth++;
+    KlHttpConn *outer = c ? kl_http_conn_frame_enter(c) : NULL;
     const int rc = kl_async_suspend(s, c, op, tok);
-    if (c) c->dispatch_depth--;
+    if (c) kl_http_conn_frame_leave(c, outer);
     return rc;
 }
 
@@ -2466,6 +2466,128 @@ UTEST(async, a_handler_cannot_suspend_another_connection_waiting_for_its_body) {
     ASSERT_EQ(xc_resumed, 0);
     ASSERT_TRUE(strstr(bbuf, "HTTP/1.1 200") != NULL);
     ASSERT_TRUE(strstr(bbuf, "<hello world>") != NULL);  /* B's body, read as body */
+}
+
+/* ── The innermost frame decides ─────────────────────────────────────────────────────────────────
+ * Z waits on an op. X is answered and leaves; a pointer to its connection is kept. Y is served from
+ * X's slot, and Y's handler completes Z's op inline, so Z's on_resume runs on top of Y's handler. A
+ * frame of Y's slot is on the stack, but the innermost frame is Z's: through the kept pointer Z's
+ * on_resume can neither suspend Y nor answer for it. Its own connection it may suspend again. */
+static KlHttpServer nf_srv;
+static KlPlatThread nf_tid;
+static KlAsyncOp nf_op_z, nf_op_z2, nf_op_k;
+static KlAsyncToken nf_tok_z, nf_tok_z2, nf_tok_k;
+static KlHttpConn *nf_kept, *nf_conn_y;
+static const KlHttpRequest *nf_req_x;
+static int nf_mode, nf_rc, nf_send_rc, nf_k_resumed, nf_z2_resumed;
+static void nf_k_resume(KlAsyncOp *op, void *ud) {
+    (void)ud; nf_k_resumed++;
+    kl_http_response_json(kl_http_conn_response(op->conn), 200, "\"for-X\"", 7);
+}
+static void nf_k_timer(void *ud) { (void)ud; (void)kl_async_complete(&nf_srv, nf_tok_k); }
+static void nf_z2_resume(KlAsyncOp *op, void *ud) {
+    (void)ud; nf_z2_resumed++;
+    kl_http_response_json(kl_http_conn_response(op->conn), 200, "\"for-Z-late\"", 12);
+}
+static void nf_z2_timer(void *ud) { (void)ud; (void)kl_async_complete(&nf_srv, nf_tok_z2); }
+static void nf_z_resume(KlAsyncOp *op, void *ud) {
+    (void)ud;
+    if (nf_mode == 0) {                       /* X's kept pointer names Y's slot */
+        memset(&nf_op_k, 0, sizeof nf_op_k);
+        nf_op_k.on_resume = nf_k_resume;
+        nf_rc = kl_async_suspend(&nf_srv, nf_kept, &nf_op_k, &nf_tok_k);
+        if (nf_rc == 0) (void)kl_timer_add(kl_http_server_event_ctx(&nf_srv), 20, nf_k_timer, NULL);
+        nf_send_rc = kl_http_request_send_response(nf_req_x);   /* X's request names Y's now */
+        kl_http_response_json(kl_http_conn_response(op->conn), 200, "\"for-Z\"", 7);
+    } else {                                  /* its own connection */
+        memset(&nf_op_z2, 0, sizeof nf_op_z2);
+        nf_op_z2.on_resume = nf_z2_resume;
+        nf_rc = kl_async_suspend(&nf_srv, op->conn, &nf_op_z2, &nf_tok_z2);
+        if (nf_rc == 0) (void)kl_timer_add(kl_http_server_event_ctx(&nf_srv), 20, nf_z2_timer, NULL);
+    }
+}
+static void nf_handle_z(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)res; (void)ud;
+    memset(&nf_op_z, 0, sizeof nf_op_z);
+    nf_op_z.on_resume = nf_z_resume;
+    (void)kl_async_suspend(&nf_srv, kl_http_request_conn(req), &nf_op_z, &nf_tok_z);
+}
+static void nf_handle_x(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)ud;
+    nf_kept = kl_http_request_conn(req);
+    nf_req_x = req;
+    kl_http_response_json(res, 200, "\"x-answer\"", 10);
+}
+static void nf_handle_y(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)ud;
+    nf_conn_y = kl_http_request_conn(req);
+    kl_http_response_json(res, 200, "\"y-answer\"", 10);
+    (void)kl_async_complete(&nf_srv, nf_tok_z);   /* complete another connection's op inline */
+}
+static void nf_thread(void *a) { (void)a; kl_http_server_run(&nf_srv); }
+static int nf_count(const char *hay, const char *needle) {
+    int n = 0;
+    for (const char *p = hay; (p = strstr(p, needle)) != NULL; p += strlen(needle)) n++;
+    return n;
+}
+static void nf_round(int mode, char *ry, size_t cy, char *rz, size_t cz) {
+    nf_mode = mode;
+    nf_rc = nf_send_rc = 99;
+    nf_k_resumed = nf_z2_resumed = 0;
+    nf_kept = nf_conn_y = NULL;
+    nf_req_x = NULL;
+    KlHttpServerConfig cfg = { .port = 0, .max_connections = 2 };
+    if (kl_http_server_init(&nf_srv, &cfg) != 0) return;
+    (void)kl_http_server_route(&nf_srv, "GET", "/z", nf_handle_z, NULL, NULL);
+    (void)kl_http_server_route(&nf_srv, "GET", "/x", nf_handle_x, NULL, NULL);
+    (void)kl_http_server_route(&nf_srv, "GET", "/y", nf_handle_y, NULL, NULL);
+    if (kl_plat_thread_create(&nf_tid, nf_thread, NULL) != 0) return;
+    for (int i = 0; i < 200 && kl_http_server_bound_port(&nf_srv) == 0; i++) kl_test_sleep_ms(10);
+    const int port = kl_http_server_bound_port(&nf_srv);
+    int fz = connect_to(port);
+    const char *rqz = "GET /z HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    (void)kl_test_sockwrite(fz, rqz, strlen(rqz));
+    kl_test_sleep_ms(50);
+    int fx = connect_to(port);
+    const char *rqx = "GET /x HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    (void)kl_test_sockwrite(fx, rqx, strlen(rqx));
+    char rx[512];
+    int closed = 0;
+    (void)read_for(fx, rx, sizeof rx, 1000, &closed);
+    kl_test_closesock(fx);
+    kl_test_sleep_ms(80);
+    int fy = connect_to(port);
+    const char *rqy = "GET /y HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    (void)kl_test_sockwrite(fy, rqy, strlen(rqy));
+    (void)read_for(fy, ry, cy, 1000, &closed);
+    (void)read_for(fz, rz, cz, 1000, &closed);
+    kl_test_closesock(fy);
+    kl_test_closesock(fz);
+    kl_http_server_stop(&nf_srv);
+    kl_plat_thread_join(&nf_tid);
+    kl_http_server_free(&nf_srv);
+}
+
+UTEST(async, a_frame_nested_on_another_connections_frame_cannot_suspend_or_answer_it) {
+    char ry[1024] = "", rz[1024] = "";
+    nf_round(0, ry, sizeof ry, rz, sizeof rz);
+    ASSERT_TRUE(nf_kept != NULL && nf_kept == nf_conn_y);   /* the slot was reused */
+    EXPECT_EQ(nf_rc, -1);
+    EXPECT_EQ(nf_send_rc, -1);
+    EXPECT_EQ(nf_k_resumed, 0);
+    EXPECT_EQ(nf_count(ry, "HTTP/1.1 "), 1);
+    EXPECT_EQ(nf_count(ry, "y-answer"), 1);
+    EXPECT_EQ(nf_count(ry, "for-X"), 0);
+    EXPECT_EQ(nf_count(rz, "for-Z"), 1);
+}
+
+UTEST(async, an_on_resume_nested_on_another_connections_frame_may_suspend_its_own) {
+    char ry[1024] = "", rz[1024] = "";
+    nf_round(1, ry, sizeof ry, rz, sizeof rz);
+    EXPECT_EQ(nf_rc, 0);
+    EXPECT_EQ(nf_z2_resumed, 1);
+    EXPECT_EQ(nf_count(ry, "y-answer"), 1);
+    EXPECT_EQ(nf_count(rz, "for-Z-late"), 1);
 }
 
 /* ── A frame of one connection may complete or cancel another connection's suspension ───────────

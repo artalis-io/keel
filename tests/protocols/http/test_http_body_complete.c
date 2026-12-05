@@ -149,9 +149,9 @@ static void resume_timer(void *ud) {
 static void suspend_now(void) {
     memset(&g_op, 0, sizeof g_op);
     g_op.on_resume = op_resume;
-    g_conn->dispatch_depth++;                  /* as from a frame of this connection */
+    KlHttpConn *outer = kl_http_conn_frame_enter(g_conn);   /* as from a frame of this connection */
     g_r.suspend_rc = kl_async_suspend(&g_srv, g_conn, &g_op, &g_tok);
-    g_conn->dispatch_depth--;
+    kl_http_conn_frame_leave(g_conn, outer);
 }
 static void answer_timer(void *ud) {
     (void)ud;

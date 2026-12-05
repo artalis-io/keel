@@ -69,9 +69,11 @@ newer suspension has overwritten names the newer suspension, so the copy must be
    and the op's later complete used to answer the connection's next request too. Pre-body middleware
    (`READING`) is refused as well; it never worked. A released slot used to be accepted, and its next
    acquire dropped the suspension without a terminal.
-   The state is not enough: the call must also come from a frame that drives that same connection
+   The state is not enough: the innermost frame on the stack must also drive that same connection
    (its handler, a streaming route's `on_data`, an op's `on_resume`, or a thread one of them handed
-   its execution context to), the authority the request writers need too (`async.h`, "Three
+   its execution context to); a frame of another connection of the same server does not count, even
+   one running on top of a frame of this connection (the `on_resume` of another connection's op that
+   this connection's handler completes inline; a frame of another server's connection entered on top of one of this connection's frames is currently not detected), the authority the request writers need too (`async.h`, "Three
    authorities"). A timer, a watcher, a thread pool's `done_fn`, `on_deadline`, an `on_cancel`, or a
    frame of another connection is refused, even while the connection waits for its body. The one
    exception is `kl_http_server_free`'s cancel pass: an `on_cancel` it runs (and what that runs) may
