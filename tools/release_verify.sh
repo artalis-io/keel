@@ -111,7 +111,19 @@ run_verify() {
 #include <string.h>
 int main(void){ return strcmp(kl_version(), "$V") == 0 ? 0 : 1; }
 EOF2
-    cc -std=c11 -I"$T/include" "$ex/ver.c" "$T/libkeel.a" -o "$ex/ver" -lpthread 2>/dev/null \
+    # The archive is source, so the allocation alignment belongs to the build that made libkeel.a:
+    # it writes keel_alloc.mk beside the archive (the flags the integrations compile with). A
+    # consumer of the extracted tree takes them from there; include/ alone must be refused.
+    [ -f "$T/keel_alloc.mk" ] || fail "the extracted build wrote no keel_alloc.mk beside libkeel.a"
+    ACF=$(printf 'p:\n\t@echo $(KEEL_ALLOC_CFLAG)\n' |
+          "$MAKE" -s --no-print-directory -f "$T/keel_alloc.mk" -f - KEEL_ROOT="$T" p 2>/dev/null) \
+        || fail "keel_alloc.mk from the extracted build does not evaluate"
+    AV=$(printf '%s\n' "$ACF" | sed -n 's/.*-DKL_ALLOC_ALIGNMENT=\([0-9][0-9]*\).*/\1/p')
+    [ -n "$AV" ] || fail "keel_alloc.mk from the extracted build states no KL_ALLOC_ALIGNMENT: $ACF"
+    if cc -std=c11 -I"$T/include" -c "$ex/ver.c" -o "$ex/ver_unconfigured.o" 2>/dev/null; then
+        fail "a consumer of the unconfigured include/ compiled; keel/allocator.h must refuse it"
+    fi
+    cc -std=c11 $ACF -I"$T/include" "$ex/ver.c" "$T/libkeel.a" -o "$ex/ver" -lpthread 2>/dev/null \
         || fail "kl_version() consumer failed to link against the extracted libkeel.a"
     "$ex/ver" || fail "compiled kl_version() does not equal VERSION"
     ( cd "$T" && "$MAKE" -s "$TEST_TARGET" >/dev/null 2>&1 ) || fail "extracted tree tests fail"
@@ -131,6 +143,15 @@ EOF2
         LF=$(PKG_CONFIG_PATH="$stage/lib/pkgconfig" pkg-config --libs keel)
     else
         CF="-I$stage/include"; LF="-L$stage/lib -lkeel -lpthread"
+    fi
+    # The installed header (and keel.pc, when pkg-config is used) carry the value libkeel.a was built with.
+    grep -q "^#define KL_ALLOC_ALIGNMENT_CONFIGURED $AV\$" "$stage/include/keel/alloc_config.h" \
+        || fail "installed keel/alloc_config.h does not carry the build's KL_ALLOC_ALIGNMENT $AV"
+    if command -v pkg-config >/dev/null 2>&1; then
+        case " $CF " in
+            *" -DKL_ALLOC_ALIGNMENT=$AV "*) : ;;
+            *) fail "pkg-config --cflags keel ($CF) does not carry the build's KL_ALLOC_ALIGNMENT $AV" ;;
+        esac
     fi
     # C consumer
     cat > "$ex/cons.c" <<EOF2
