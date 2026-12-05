@@ -144,7 +144,7 @@ response:
 
 **Producing later: suspend.** A stream belongs to its producer only while the handler runs or the
 connection is suspended (`kl_async_suspend`). To push events later (an SSE feed driven by a timer,
-a watcher or another connection), begin the stream, suspend, write while suspended, and end the
+a watcher or another connection), begin the stream, suspend from the handler, write while suspended, and end the
 stream from the resume (`on_resume`). A suspended connection is out of the event loop for reads (only
 its hang-up, per `KlHttpServerConfig.suspended_hangup`, is watched; on a readiness loop, while stream
 output waits, so is its writability, which moves the output) and exempt from the idle timeout, so
@@ -262,11 +262,16 @@ chunks. `on_data` returns `0` to continue or `-1` to **abort** (→ 413 / connec
   no body has nothing to read and waits the same way. The client's end of input is not looked at
   either: it does not end the request, and the reader gets no `on_error`. The loops differ only in
   what they report unasked: epoll and poll report a hang-up or an error, which closes the connection;
-  kqueue, Windows `select()` and the completion loops report nothing. The answer comes through
-  `kl_async_suspend` / `kl_async_complete` (`kl_http_request_send_response` and
-  `kl_http_request_await_body` take effect only from a frame that drives the request: its handler, a
-  body reader's callback, an op's `on_resume`, or a thread that frame handed its execution context to;
-  elsewhere they do nothing). While suspended, the request is bounded only by the op's
+  kqueue, Windows `select()` and the completion loops report nothing. An answer that comes later
+  comes through `kl_async_suspend` / `kl_async_complete`: suspend from `on_complete` (or the handler),
+  while the request is still being handled, and complete the op later from anywhere on the loop
+  thread. `kl_async_suspend`, `kl_http_request_send_response` and `kl_http_request_await_body` take
+  effect only when the innermost frame on the stack drives the request: its handler, a body reader's
+  callback, an op's `on_resume`, or a thread that frame handed its execution context to; elsewhere
+  the writers do nothing and `kl_async_suspend` returns -1. (Up to 3.6.1 this contract described
+  suspending from a timer, a watcher or a `done_fn` and completing at once; 3.6.2 withdraws that
+  pattern for security reasons. A request left waiting unsuspended can then only end at its deadline.) While suspended,
+  the request is bounded only by the op's
   own deadline and the hang-up policy (`suspended_hangup`), and one with no deadline, whose client
   stays connected, has no bound at all; while not, by the idle deadline
   (`read_timeout_ms`, which is always set) and, for a body read past the head's own read,

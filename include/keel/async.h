@@ -65,9 +65,12 @@ struct KlAsyncOp {
  * on_resume (kl_async_complete), or a thread one of them hands its execution to while
  * it waits for that thread. Anywhere else (a timer, a watcher, a thread pool's done_fn,
  * on_deadline, an on_cancel, a body reader's destroy when the connection is released,
- * a frame of another connection, including one entered on top of a frame of @p conn,
- * such as the on_resume of another connection's op that @p conn's handler completed)
- * the call returns -1 and changes nothing. The one
+ * a frame of another connection of the same server, including one entered on top of a
+ * frame of @p conn, such as the on_resume of another connection's op that @p conn's
+ * handler completed) the call returns -1 and changes nothing. A frame of another
+ * server's connection entered on top of one of @p conn's frames is not detected; that
+ * takes a completion on another server's loop thread, which the threading rules
+ * (kl_async_complete) do not allow, and a connection pointer kept past its request. The one
  * exception is kl_http_server_free: while it cancels the suspended ops, an on_cancel it
  * runs may suspend another connection of @p s without a frame of it, and the same free
  * cancels that suspension (its on_cancel runs once).
@@ -77,8 +80,8 @@ struct KlAsyncOp {
  * anywhere on the loop thread (a timer, a watcher, a done_fn) with kl_async_complete or
  * kl_async_cancel, which need no frame. Up to 3.6.1 the documentation of
  * kl_http_request_send_response also described suspending from such a place and
- * completing at once; 3.6.2 withdraws that pattern: a connection pointer kept past its
- * request may name a slot that already serves another client.
+ * completing at once; 3.6.2 withdraws that pattern for security reasons: a connection
+ * pointer kept past its request may name a slot that already serves another client.
  * Mark the work's context dead where the request ends without the op (its on_cancel,
  * the reader's on_error or destroy) and do not complete it then.
  *

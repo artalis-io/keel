@@ -70,6 +70,34 @@ one mechanism serve opposite semantics (see the `KlAsyncOp` doc in `async.h`).
    same `KlAsyncOp` struct may back a fresh suspension after a prior terminal
    (e.g. a handler that yields repeatedly).
 
+## Who may suspend
+
+`kl_async_suspend()` is accepted only when the innermost frame on the stack drives the connection it
+suspends, the same authority `kl_http_request_send_response` / `kl_http_request_await_body` need:
+the route handler, a body reader's callback for the request being handled, an op's `on_resume`, or a
+thread one of them hands its execution to while it waits. Anywhere else (a timer, a watcher, a thread
+pool's `done_fn`, `on_deadline`, `on_cancel`, a frame of another connection of the same server,
+including one entered on top of a frame of this connection, such as the `on_resume` of another
+connection's op that this connection's handler completes inline) it returns -1 and changes nothing;
+a frame of another server's connection entered on top of one of this connection's frames is not
+detected (it takes a completion on another server's loop thread, which the threading rules of
+`docs/contracts/async_lifecycle.md` do not allow, and a connection pointer kept past its request).
+The one exception is `kl_http_server_free()`: an `on_cancel` its cancel pass runs
+may suspend another connection of the server, and the same pass cancels that suspension once. The
+connection must also be handling a request (the handler, or on a streaming route a body callback or
+a resume while the body is read: not between requests, sending, draining or closed, and not a plain
+route's body callbacks), belong to the server, and the op must not be pending on this server already
+(an op pending on another server is not detected; passing a pending op to any server remains a
+caller error).
+
+The pattern for an answer produced elsewhere: suspend in the handler (or the body callback that
+decides to answer later), keep the op, and end it later from anywhere on the loop thread with
+`kl_async_complete()` or `kl_async_cancel()`, which need no frame. Mark the work's context dead in
+`on_cancel` (and in the reader's `on_error` / `destroy` where the request can end without the op)
+and do not complete it after that. Up to 3.6.1, `kl_http_request_send_response`'s documentation
+described suspending from the timer, watcher or `done_fn` itself and completing at once; 3.6.2
+withdraws that pattern for security reasons (see `docs/migrations/3.6.1-to-3.6.2.md`).
+
 ## Threading
 
 `kl_async_complete()` / `kl_async_cancel()` are **not** thread-safe; they

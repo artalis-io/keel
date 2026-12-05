@@ -172,7 +172,7 @@ void kl_http_request_await_body(const KlHttpRequest *req);
  * inside one of its frames, while it is still being handled (kl_async_suspend), keep the op, and
  * complete it from there with kl_async_complete. Up to 3.6.1 this
  * documentation described suspending from the timer, watcher or done_fn itself and completing at once;
- * 3.6.2 withdraws that pattern, and kl_async_suspend refuses it (async.h).
+ * 3.6.2 withdraws that pattern for security reasons, and kl_async_suspend refuses it (async.h).
  *
  * This transitions the connection to sending; it does NOT itself flush, unlike kl_http_response_send
  * (which operates on a KlHttpResponse and writes bytes to the fd). The existing write machinery performs

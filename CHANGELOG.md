@@ -5,6 +5,47 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ## [Unreleased]
 
+Patch release (3.6.2). No public type, signature or layout change: ABI-compatible with 3.6.0 and
+3.6.1. One documented pattern is withdrawn for security reasons; see
+`docs/migrations/3.6.1-to-3.6.2.md`.
+
+### Changed (behaviour, security)
+
+- **`kl_async_suspend` is accepted only when the innermost frame on the stack drives the connection,
+  while it is handling a request.** The frame is the route handler, a body reader's callback for the
+  request it is handling, an op's `on_resume`, or a thread one of them hands its execution to while it
+  waits, the authority `kl_http_request_send_response` / `kl_http_request_await_body` need (they follow
+  the same innermost-frame rule now). Anywhere else (a timer, a watcher, a thread pool's `done_fn`,
+  `on_deadline`, `on_cancel`, a body reader's `destroy`, a frame of another connection of the same
+  server, including an `on_resume` of another connection's op that runs on top of this connection's
+  handler) the call returns -1 and changes nothing; a frame of another server's connection entered
+  on top of one of this connection's frames is not detected (it takes a completion on another
+  server's loop thread, which the threading rules of `docs/contracts/async_lifecycle.md` do not
+  allow, and a connection pointer kept past its request). This **withdraws**
+  the pattern 3.6.1's documentation of `kl_http_request_send_response` described for code outside a
+  frame: suspending there and completing at once (a connection pointer kept past its request may name
+  a slot that already serves another client). Instead, suspend in the handler (or the body callback
+  that decides to answer later), keep the op, and complete or cancel it later from anywhere on the loop thread;
+  mark the work's context dead in `on_cancel` (and the reader's `on_error` / `destroy`). With the
+  default `suspended_hangup` (`CANCEL`) a client's FIN cancels a suspended request; use `RESET_ONLY`
+  to keep answering half-closed clients. `kl_http_server_free` keeps its teardown exception: an
+  `on_cancel` its cancel pass runs may suspend another connection of the server, and the same pass
+  cancels that suspension once. (3.6.1 listed `kl_async_suspend` as outside its assurance, under
+  Known limitations; it is now covered by the same frame rule as the request writers.)
+- **`kl_http_request_send_response` and `kl_http_request_await_body` do nothing from another
+  connection's frame running on top of this connection's frame.** 3.6.1 accepted them there (a frame
+  of the connection was on the stack, even under another connection's); now the innermost frame must
+  drive the request, as for `kl_async_suspend` (same server; a frame of another server's connection
+  entered on top of one of this connection's frames is not detected (it takes a completion on
+  another server's loop thread, which the threading rules of `docs/contracts/async_lifecycle.md` do
+  not allow, and a connection pointer kept past its request)).
+- **`kl_async_suspend` also refuses** (-1, nothing changed) a connection that is not handling a
+  request (between requests, sending, draining, closed, or already suspended), a plain
+  (non-streaming) route's body callbacks and post-body middleware and the body callbacks that run
+  before any handler (the server answers those requests itself), pre-body middleware, an op still
+  pending on the same server (an op pending on another server is not detected), and a connection
+  that is not one of the server's own.
+
 ### Fixed
 
 - **A request body the server refuses while reading it ends its reader with exactly one `on_error`.**
@@ -17,10 +58,9 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   reader's "`on_complete` XOR `on_error`, then `destroy`" contract. The request itself can still be
   answered as before: from `on_data` before it returned -1, from `on_error` with
   `kl_http_request_send_response` where a handler is driving the request, or asynchronously after
-  `kl_async_suspend` from `on_error`. When the copy of the head fails on a
-  `kl_http_server_route_streaming_async` route (before any handler runs), an answer made after a
-  suspension from `on_error` is now kept instead of a 500 written under it. No public API or ABI
-  change.
+  `kl_async_suspend` from `on_error` while the request is being handled. When the copy of the head
+  fails on a `kl_http_server_route_streaming_async` route, no handler has run yet: a suspension from
+  that `on_error` is refused (see Changed) and the server answers 500. No public API or ABI change.
 - **A resume that asks for a refused body and builds no answer gets the refusal's status.** When a
   request's body is refused while the request is suspended (or `on_error` suspends it), and the
   resume's `kl_http_request_await_body` is refused for that reason while the resume leaves the
@@ -28,7 +68,8 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   suspension is involved: 413, or 500 when the copy of the request head could not be allocated, and
   the connection is not kept alive. Previously such a resume sent `200 OK` with an empty body. A resume
   that does not ask for the body is sent as before, including one that only selects a status (a bare
-  200 stays 200); a response with a status other than 200, a header or a body always stands.
+  200 stays 200); a response with a status other than 200, a header or a body always stands. (A
+  resume that both asks for the body and selects only a bare 200 gets the refusal's status.)
 
 ## [3.6.1]
 

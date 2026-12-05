@@ -12,7 +12,8 @@ extern "C" {
  * @brief An HTTP server connection: an opaque, pool-owned borrowed handle.
  *
  * Application code receives a `KlHttpConn *` from kl_http_request_conn() (or a handler's request) and
- * uses the accessors below; it never constructs, sizes, or dereferences one. The concrete layout, the
+ * uses the accessors below; it never constructs, sizes, or dereferences one. A `KlHttpConn *` is valid only
+ * while its request is being handled; it must not be kept past that request. The concrete layout, the
  * connection-state enum, and the server/driver `kl_http_conn_*` functions are internal, in
  * src/protocols/http/http_conn_internal.h.
  */
