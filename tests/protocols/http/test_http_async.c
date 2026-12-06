@@ -1675,11 +1675,15 @@ UTEST(async, a_body_sent_after_the_head_is_read_alone_when_the_resume_unpauses) 
  *     drive and on_complete answers.
  *   RR_DISPATCH_CONTROL: the same without the pause and the resume_body.
  *   RR_ON_DATA: on_data pauses and suspends; on_resume resumes the read, then answers.
+ *   RR_AWAIT_ANSWER: as RR_DISPATCH, but on_resume answers at once after resuming the read. With
+ *     the dispatch carry the kept body of RR_DISPATCH is fed by the carry pass, whose answer's
+ *     write interest the server transition sets with a modify; this shape still has the resume's
+ *     own drive ask for WRITE after the READ registration, so it keeps the regression.
  * Plain and TLS (the mock engine), on whichever loop this suite is built for. */
 #include "mock_tls.h"
 
 #define RR_BIG (2u * 1024u * 1024u)
-enum { RR_DISPATCH_CONTROL, RR_DISPATCH, RR_ON_DATA };
+enum { RR_DISPATCH_CONTROL, RR_DISPATCH, RR_ON_DATA, RR_AWAIT_ANSWER };
 static struct {
     KlHttpServer srv;
     KlPlatThread tid;
@@ -1705,7 +1709,8 @@ static void rr_on_resume(KlAsyncOp *op, void *ud) {
         return;
     }
     (void)kl_http_request_await_body(rr.req);
-    if (rr.mode == RR_DISPATCH) kl_http_request_resume_body(rr.req);
+    if (rr.mode == RR_DISPATCH || rr.mode == RR_AWAIT_ANSWER) kl_http_request_resume_body(rr.req);
+    if (rr.mode == RR_AWAIT_ANSWER) rr_answer();
 }
 static void rr_timer(void *ud) { (void)ud; (void)kl_async_complete(&rr.srv, rr.tok); }
 static void rr_suspend(void) {
@@ -1725,7 +1730,7 @@ static int rr_on_data(KlHttpBodyReader *self, const char *d, size_t n) {
 static void rr_on_complete(KlHttpBodyReader *self) {
     (void)self;
     rr.completes++;
-    if (rr.mode != RR_ON_DATA) rr_answer();
+    if (rr.mode == RR_DISPATCH_CONTROL || rr.mode == RR_DISPATCH) rr_answer();   /* the others answer in on_resume */
 }
 static void rr_on_error(KlHttpBodyReader *self) { (void)self; }
 static void rr_destroy(KlHttpBodyReader *self) { (void)self; rr.destroys++; }
@@ -1739,7 +1744,7 @@ static KlHttpBodyReader *rr_factory(KlAllocator *a, const KlHttpRequest *req, vo
 static void rr_handler(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
     (void)res; (void)ud;
     if (rr.mode == RR_ON_DATA) { (void)kl_http_request_await_body(req); return; }
-    if (rr.mode == RR_DISPATCH) kl_http_request_pause_body(req);
+    if (rr.mode == RR_DISPATCH || rr.mode == RR_AWAIT_ANSWER) kl_http_request_pause_body(req);
     rr_suspend();
 }
 static void rr_thread(void *a) { (void)a; (void)kl_http_server_run(&rr.srv); }
@@ -1795,7 +1800,7 @@ static size_t rr_run(int mode, int tls) {
 
 UTEST(async, a_large_answer_after_the_read_is_resumed_inside_on_resume) {
     for (int tls = 0; tls <= 1; tls++) {
-        for (int mode = RR_DISPATCH_CONTROL; mode <= RR_ON_DATA; mode++) {
+        for (int mode = RR_DISPATCH_CONTROL; mode <= RR_AWAIT_ANSWER; mode++) {
             const size_t got = rr_run(mode, tls);
             printf(" tls=%d mode=%d got=%zu\n", tls, mode, got);
             EXPECT_EQ(rr.resumes, 1);
