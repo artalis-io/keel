@@ -1846,4 +1846,129 @@ UTEST(dispatch_carry, a_marked_connection_answered_and_drained_leaves_its_slot_c
     }
 }
 
+/* ═══ deferral, order: a body resumed from another connection's frame on top of its own ═══════════
+ * Connection B's handler suspends and keeps its token. Connection A sends a chunked body of three
+ * data chunks in one write. A's first on_data pauses A's body and completes B's suspension, so B's
+ * on_resume runs inside A's on_data. B's on_resume resumes A's body through the request pointer it
+ * kept (directly, or from a thread it hands its execution context to with transfer_in). That call is
+ * made from a frame of another connection, even though it runs on top of a frame of A: it is outside
+ * A's own callbacks, so the rest of A's body is not fed when on_data returns but in a later loop
+ * iteration (the carry pass), whole and in order. */
+static KlHttpRequest *g_nr_a_req;
+static KlAsyncOp g_nr_op;
+static KlAsyncToken g_nr_tok;
+static int g_nr_b_suspended, g_nr_handoff, g_nr_datas, g_nr_completes, g_nr_thread_failed;
+static uint64_t g_nr_iter[8];
+static char g_nr_body[64];
+static size_t g_nr_len;
+static void nr_resume_a(void *ud) {
+    (void)ud;
+    KlHttpServerExecOwner prev = kl_http_server_exec_transfer_in(&srv);
+    kl_http_request_resume_body(g_nr_a_req);   /* the request pointer B kept */
+    kl_http_server_exec_transfer_out(&srv, prev);
+}
+static void nr_b_resume(KlAsyncOp *op, void *ud) {
+    (void)op; (void)ud;
+    if (g_nr_handoff) {
+        KlPlatThread t;               /* a hand-off: this frame blocks until the thread is done */
+        if (kl_plat_thread_create(&t, nr_resume_a, NULL) == 0)
+            kl_plat_thread_join(&t);
+        else
+            g_nr_thread_failed = 1;   /* the body is never resumed; the test reports this first */
+    } else {
+        kl_http_request_resume_body(g_nr_a_req);
+    }
+}
+static void nr_b_handle(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)ud;
+    kl_http_response_status(res, 200);
+    (void)kl_http_response_body_copy(res, "[b]", 3);
+    memset(&g_nr_op, 0, sizeof g_nr_op);
+    g_nr_op.on_resume = nr_b_resume;
+    if (kl_async_suspend(&srv, kl_http_request_conn(req), &g_nr_op, &g_nr_tok) == 0)
+        kl_atomic_store_int(&g_nr_b_suspended, 1);
+}
+static int nr_on_data(KlHttpBodyReader *self, const char *d, size_t n) {
+    (void)self;
+    if (g_nr_datas < 8) g_nr_iter[g_nr_datas] = srv.carry_iter;
+    if (g_nr_len + n >= sizeof g_nr_body) return -1;
+    memcpy(g_nr_body + g_nr_len, d, n);
+    g_nr_len += n;
+    if (g_nr_datas++ == 0) {
+        kl_http_request_pause_body(g_nr_a_req);
+        (void)kl_async_complete(&srv, g_nr_tok);   /* B's on_resume runs here, on top of A's frame */
+    }
+    return 0;
+}
+static void nr_on_complete(KlHttpBodyReader *self) {
+    (void)self;
+    g_nr_completes++;
+    char out[80];
+    int n = snprintf(out, sizeof out, "[%.*s]", (int)g_nr_len, g_nr_body);
+    KlHttpResponse *res = kl_http_conn_response(kl_http_request_conn(g_nr_a_req));
+    kl_http_response_status(res, 200);
+    (void)kl_http_response_body_copy(res, out, (size_t)n);
+    (void)kl_http_request_send_response(g_nr_a_req);
+}
+static void nr_noop(KlHttpBodyReader *self) { (void)self; }
+static KlHttpBodyReader g_nr_reader = { .on_data = nr_on_data, .on_complete = nr_on_complete,
+                                        .on_error = nr_noop, .destroy = nr_noop };
+static KlHttpBodyReader *nr_factory(KlAllocator *alloc, const KlHttpRequest *req, void *ud) {
+    (void)alloc; (void)ud;
+    g_nr_a_req = (KlHttpRequest *)req;
+    return &g_nr_reader;
+}
+static void nr_a_handle(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)res; (void)ud;
+    (void)kl_http_request_await_body(req);
+}
+
+static void nr_run(int tls, int handoff, char *ra, char *rb, size_t cap) {
+    g_nr_a_req = NULL;
+    kl_atomic_store_int(&g_nr_b_suspended, 0);
+    g_nr_handoff = handoff;
+    g_nr_datas = g_nr_completes = g_nr_thread_failed = 0;
+    g_nr_len = 0;
+    memset(g_nr_iter, 0, sizeof g_nr_iter);
+    engine(0, 0, 0, 0);
+    ra[0] = rb[0] = '\0';
+    if (srv_init(tls, 4, 8000, 0, 0) != 0) return;
+    kl_http_server_route(&srv, "GET", "/b", nr_b_handle, NULL, NULL);
+    kl_http_server_route_streaming_async(&srv, "POST", "/a", nr_a_handle, NULL, nr_factory);
+    int port = srv_run(0);
+    if (port <= 0) return;
+    KlSocketHandle cb = cli_connect(port);
+    const char *hb = "GET /b HTTP/1.1\r\nHost: x\r\n\r\n";
+    cli_write(cb, hb, strlen(hb));
+    for (int i = 0; i < 200 && !kl_atomic_load_int(&g_nr_b_suspended); i++) kl_test_sleep_ms(5);
+    KlSocketHandle ca = cli_connect(port);
+    const char *ha = "POST /a HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+                     "5\r\nAAAAA\r\n5\r\nBBBBB\r\n5\r\nCCCCC\r\n0\r\n\r\n";
+    cli_write(ca, ha, strlen(ha));
+    int cl = 0;
+    cli_read(ca, ra, cap, 1, 3000, &cl);
+    cli_read(cb, rb, cap, 1, 3000, &cl);
+    kl_test_closesock(ca);
+    kl_test_closesock(cb);
+    srv_join();
+    kl_http_server_free(&srv);
+}
+
+UTEST(dispatch_carry, a_body_resumed_from_another_connections_frame_on_top_of_its_own_waits) {
+    static char ra[1024], rb[1024];
+    for (int tls = 0; tls <= 1; tls++) {
+        for (int handoff = 0; handoff <= 1; handoff++) {
+            nr_run(tls, handoff, ra, rb, sizeof ra);
+            printf(" tls=%d handoff=%d datas=%d iters=%llu,%llu\n", tls, handoff, g_nr_datas,
+                   (unsigned long long)g_nr_iter[0], (unsigned long long)g_nr_iter[1]);
+            ASSERT_EQ(g_nr_thread_failed, 0);                           /* the hand-off thread started */
+            EXPECT_TRUE(strstr(rb, "[b]") != NULL);                     /* B's answer, sent after its resume */
+            EXPECT_TRUE(strstr(ra, "[AAAAABBBBBCCCCC]") != NULL);       /* whole, in order */
+            EXPECT_EQ(g_nr_completes, 1);
+            ASSERT_GE(g_nr_datas, 2);
+            EXPECT_GT(g_nr_iter[1], g_nr_iter[0]);                      /* the rest: a later iteration */
+        }
+    }
+}
+
 UTEST_MAIN();
