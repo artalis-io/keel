@@ -143,8 +143,9 @@ Abstraction:
   - **Native-tested execution-transfer properties.** That `kl_http_server_exec_transfer_in`
     installs the server's innermost frame on the receiving thread, that `_out` restores the thread's
     own (an empty context included, round after round, across two servers), that an unannotated
-    hand-off thread is refused, and that hand-offs ended out of order leave no frame, never a stale
-    one, for every ordering of two nested hand-offs (one from a server in no frame included):
+    hand-off thread is refused, and that hand-offs ended out of order leave the thread in no frame,
+    or in its own earlier frame; never a stale one, for every ordering of two nested hand-offs (one
+    from a server in no frame, and both from the thread's own server, included):
     `test_http_async` (`async_exec.*`, `async.a_handler_regains_its_authority_after_a_nested_frame_returns`).
   - **Mutation-qualified authority restoration.** Removing the restore in `transfer_out`, or the
     check before it, or the install in `transfer_in`, installing NULL for a server in no frame, or

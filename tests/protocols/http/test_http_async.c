@@ -341,25 +341,26 @@ UTEST(async_exec, balanced_transfers_restore_the_frame_every_time) {
     cleanup_test_server(&s2);
 }
 
-/* Every ordering of two nested transfers on one thread: the outer hand-off from a server in frame a
- * or from a server in no frame (a hand-off from a timer, say), the inner one from a server in frame
- * b, from a server in no frame, or from the outer's server again; the thread first in no frame or in
- * its own frame c; the two ends in reverse order (balanced) or in the order begun (misuse).
- * Balanced, each end gives back exactly the frame before it. Misordered, the thread ends in no frame,
- * never in a or b. The main thread is in a's frame and, above it, b's (two servers), blocked in the
+/* Every ordering of two nested transfers on one thread: the outer hand-off from a server in frame a,
+ * from a server in no frame (a hand-off from a timer, say) or from the thread's own server (c's), the
+ * inner one from a server in frame b, from a server in no frame, from the thread's own server, or from
+ * the outer's server again; the thread first in no frame or in its own frame c; the two ends in
+ * reverse order (balanced) or in the order begun (misuse). Balanced, each end gives back exactly the
+ * frame before it. Misordered, the thread ends in no frame or in its own earlier frame (both
+ * hand-offs from its own server), never in a or b. The main thread is in a's frame and, above it, b's (two servers), blocked in the
  * join; a third server has a connection and no frame. */
 static KlHttpServer *ox_srv[4];     /* a's, b's, a server in no frame, the helper's own (c) */
 static KlHttpConn *ox_a, *ox_b, *ox_c;
 static int ox_cases, ox_bad, ox_first_bad = -1;
 static void ox_helper(void *u) {
     (void)u;
-    static const int outer[2] = { 0, 2 };            /* a's server, the frameless one */
-    static const int inner[3] = { 1, 2, -1 };        /* b's server, the frameless one, the outer's */
-    for (int o = 0; o < 2; o++)
-        for (int i = 0; i < 3; i++)
+    static const int outer[3] = { 0, 2, 3 };         /* a's server, the frameless one, its own */
+    static const int inner[4] = { 1, 2, 3, -1 };     /* b's, the frameless one, its own, the outer's */
+    for (int o = 0; o < 3; o++)
+        for (int i = 0; i < 4; i++)
             for (int own = 0; own < 2; own++)
                 for (int misorder = 0; misorder < 2; misorder++) {
-                    const int id = ((o * 3 + i) * 2 + own) * 2 + misorder;
+                    const int id = ((o * 4 + i) * 2 + own) * 2 + misorder;
                     KlHttpServer *s1 = ox_srv[outer[o]];
                     KlHttpServer *s2 = inner[i] < 0 ? s1 : ox_srv[inner[i]];
                     KlHttpFrame f = { 0 };
@@ -369,10 +370,12 @@ static void ox_helper(void *u) {
                     KlHttpServerExecOwner p1 = kl_http_server_exec_transfer_in(s1);
                     void *in1 = kl_http_frame_innermost;
                     if (outer[o] == 0) ok &= in1 == (void *)ox_a;                /* a's frame installed */
+                    if (outer[o] == 3 && own) ok &= in1 == (void *)ox_c;         /* its own, published */
                     KlHttpServerExecOwner p2 = kl_http_server_exec_transfer_in(s2);
                     void *in2 = kl_http_frame_innermost;
                     if (inner[i] == 1) ok &= in2 == (void *)ox_b;
                     if (inner[i] == 2) ok &= in2 != (void *)ox_a && in2 != (void *)ox_b && in2 != (void *)ox_c;
+                    if (inner[i] == 3 && own) ok &= in2 == (void *)ox_c;
                     if (!misorder) {
                         kl_http_server_exec_transfer_out(s2, p2);
                         ok &= kl_http_frame_innermost == in1;           /* the outer hand-off's */
@@ -383,7 +386,8 @@ static void ox_helper(void *u) {
                         void *mid = kl_http_frame_innermost;
                         ok &= mid == NULL || mid == before;             /* none, or its own */
                         kl_http_server_exec_transfer_out(s2, p2);
-                        ok &= kl_http_frame_innermost == NULL;          /* none: not a, not b */
+                        ok &= kl_http_frame_innermost == NULL ||         /* none, or its own: */
+                              kl_http_frame_innermost == before;          /* never a, never b */
                     }
                     ok &= kl_http_frame_innermost != (void *)ox_a && kl_http_frame_innermost != (void *)ox_b;
                     if (!ok && ox_bad++ == 0) ox_first_bad = id;
@@ -411,7 +415,7 @@ UTEST(async_exec, every_ordering_of_two_nested_transfers_ends_in_the_right_frame
     kl_plat_thread_join(&t);
     kl_http_conn_frame_leave(ox_b, fb);
     kl_http_conn_frame_leave(ox_a, fa);
-    EXPECT_EQ(ox_cases, 24);
+    EXPECT_EQ(ox_cases, 48);
     EXPECT_EQ(ox_bad, 0);
     EXPECT_EQ(ox_first_bad, -1);           /* the first case that failed, if any */
     for (int k = 0; k < 4; k++) {

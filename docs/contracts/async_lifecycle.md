@@ -160,13 +160,14 @@ Balancing the annotations is the caller's obligation: every `transfer_in` is mat
 end in reverse order. `transfer_out` makes one cheap check: that the thread is still in the frame its
 `transfer_in` installed.
 - What the check closes: hand-offs ended out of order, and an inner `transfer_in` on the same thread
-  left unmatched. The thread is left in no frame, never in a stale one (restoring each saved frame in
-  that order would leave the first server's frame installed after both hand-offs ended), and the
+  left unmatched. The thread is left in no frame, or in its own earlier frame (when both hand-offs
+  came from the thread's own server); never in a stale one (restoring each saved frame in that order
+  would leave the first server's frame installed after both hand-offs ended). In no frame, the
   three calls return -1 until the thread enters a frame of its own. This holds when either hand-off
   installed no frame too: `transfer_in` then installs a value that is no connection rather than
   NULL, so the check can tell it from a frame the check cleared. Every ordering of two nested
-  hand-offs (from a server in a frame, from one in no frame, or from the same server twice; the
-  thread first in no frame or in its own) is tested.
+  hand-offs (from a server in a frame, from one in no frame, from the thread's own server, or from
+  the same server twice; the thread first in no frame or in its own) is tested.
 - What it cannot close, and stays the caller's obligation:
   - a `transfer_out` that is never called: the thread keeps the installed frame and can act in it
     until it calls one. No check inside `transfer_out` can see a call that is not made. (A
@@ -236,7 +237,8 @@ cover the following:
   (`the_transfer_carries_the_frame_outside_a_run`), and balanced transfers restore it, round after
   round, from an empty context and across two servers, while hand-offs ended out of order leave no
   frame (`balanced_transfers_restore_the_frame_every_time`), and every ordering of two nested
-  transfers ends in the right frame or in none, never in a stale one
+  transfers ends in the right frame, in none, or in the thread's own earlier frame, never in a stale
+  one
   (`every_ordering_of_two_nested_transfers_ends_in_the_right_frame_or_none`);
 - a plain route's body reader that tries to suspend in `on_data`, on a keep-alive connection: refused,
   one response per request;
