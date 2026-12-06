@@ -247,10 +247,11 @@ KlHupAction kl_async_hup_on_report(int mode, int write_watched, KlEventMask read
 KlHupAction kl_async_hup_on_probe(int mode, int probe);
 /* The hang-up sweep's timer body: probe every swept connection once, cancel the hits, re-arm. */
 void kl_async_hup_sweep_run(KlHttpServer *s);
-/* Readiness: drive a connection that no frame drives, out of the state it was left in (a resume, or
- * an un-paused body read holding kept body bytes): the kept bytes go to the body core first, then
- * the fd is registered for what the resulting state needs (async_rearm, whether or not it is still
- * in the loop), or the connection is released. */
+/* Readiness: the drive of kl_async_complete (its only caller) for a resumed connection that no frame
+ * drives: the answer the resume selected is sent, what the connection holds (kept body bytes, an
+ * owed on_complete, engine-held records) is marked for the carry pass, and the fd is registered for
+ * what the resulting state needs (async_rearm: an add, then a modify), or the connection is
+ * released. */
 void kl_async_drive_readiness(KlHttpServer *s, KlHttpConn *conn);
 
 /* The completion run-loop tick lives in the freestanding-safe

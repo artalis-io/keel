@@ -97,7 +97,9 @@ a loop-level drive of their own connection, never inside a callback frame. In pa
 - `kl_async_complete` sends the answer of the request it resumes but never dispatches the next held
   head and never feeds a held body;
 - `kl_http_request_resume_body` (and the completion `kl_http_comp_post_read` it calls) called
-  outside a frame of the connection marks it due instead of driving the body.
+  outside the connection's own callbacks (the innermost frame decides: a frame of another
+  connection running on top of one of this connection's is outside) marks it due instead of
+  driving the body.
 And the work a resume leaves to the loop is not done in the iteration the resume was made in: not
 by that iteration's carry pass (a resume during the pass makes its target ineligible for the rest of
 the pass), and not by that iteration's batch (input that reaches the resumed connection in the same

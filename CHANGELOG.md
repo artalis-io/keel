@@ -293,8 +293,10 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 - **Execution order: `kl_async_complete` may still invoke the resume callback within the call, but
   further request dispatch and processing of body input awaiting the resumed request are deferred
-  to a subsequent server-loop iteration.** `kl_http_request_resume_body`, called outside a callback
-  of the request's own connection, likewise no longer runs the body's callbacks inside the call.
+  to a subsequent server-loop iteration.** `kl_http_request_resume_body` never runs the body's
+  callbacks inside the call, and called outside a callback of the request's own connection (a frame
+  of another connection counts as outside, even one running on top of a frame of the request's
+  connection) it defers the body to a later iteration as well.
   This holds on every event loop, for input that reaches the connection in the iteration the resume
   was made in, and whatever the caller of `kl_async_complete`, a callback of the request's own
   connection included: when the handler or `on_data` completes its own suspension and the resume
@@ -405,10 +407,10 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   read is paused, input still received (the rest of a TLS record, a receive already posted on a
   completion loop) is kept for the resume as well, instead of reaching `on_data`. As a consequence, a
   reader that pauses in the `on_data` of a chunked body's last chunk gets `on_complete` once it
-  resumes the read, not while the read is paused. `kl_http_request_resume_body` called outside a
-  frame of the connection (a timer, a watcher) feeds what was kept itself, so it may run the
-  reader's callbacks, the answer's send and even the connection's release before it returns. Same
-  on readiness and completion loops, plain and TLS; the public chunked decoder is unchanged.
+  resumes the read, not while the read is paused. The kept input is fed by the server loop after
+  the resume (see "Execution order" under Changed: `kl_http_request_resume_body` never runs the
+  reader's callbacks inside the call). Same on readiness and completion loops, plain and TLS; the
+  public chunked decoder is unchanged.
 
 - **A resume that asks for a refused body and builds no answer gets the refusal's status.** When a
   request's body is refused as it is read while the request is suspended (or its `on_error`

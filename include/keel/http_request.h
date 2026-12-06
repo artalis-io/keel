@@ -142,7 +142,14 @@ static inline KlHttpConn *kl_http_request_conn(const KlHttpRequest *req) {
  *    resume; the resumed read delivers what was kept, then reads on.
  *  - Called outside a callback of the request's own connection, kl_http_request_resume_body()
  *    schedules the body read; the body's callbacks run from the server loop in a later iteration,
- *    never inside this call.
+ *    never inside this call. Outside means as for the writers' frame rule below: a timer, a
+ *    watcher, a thread-pool done_fn, on_deadline, on_cancel, a thread that did not take the
+ *    execution context with kl_http_server_exec_transfer_in, and a frame of another connection of
+ *    this server or another, even one running on top of a frame of this connection (an on_resume
+ *    run by a kl_async_complete this connection's on_data made, resuming this body through a kept
+ *    request pointer): the frame of this connection beneath it does not feed the rest of the body
+ *    when it returns either. A callback that runs nested inside a frame of this connection (an
+ *    on_cancel run by a kl_async_cancel that frame made, for instance) is inside that frame.
  *  - Body bytes read with the headers and kept while a streaming-async handler that suspended at
  *    dispatch waited are delivered first once the resumed body is read, before anything read after
  *    them. A pause in effect keeps them until the body is resumed.
@@ -155,12 +162,12 @@ static inline KlHttpConn *kl_http_request_conn(const KlHttpRequest *req) {
  *    once and the reader gets on_error, then destroy; the end of input (a FIN) is seen only by the
  *    read deadline, on every backend, as is a reset on kqueue and the completion loops: a 408, and
  *    the reader gets only destroy.
- *  - kl_http_request_resume_body called outside a frame that drives the connection (a timer, a
- *    watcher, a thread pool's done_fn) drives the connection before it returns: within the call it
- *    may run on_data and on_complete, a plain route's handler, the send of the answer, the reset for
- *    the next request or the release of the connection, and the reader's destroy. After the call,
- *    the reader's state and the request may be touched only if the application knows they are still
- *    alive (e.g. its destroy has not run).
+ *  - kl_http_request_resume_body never drives the connection inside the call, from any caller: no
+ *    on_data, on_complete, handler, send, reset or release runs before it returns. What the
+ *    connection holds (kept body bytes, an owed on_complete, records held in the TLS engine) is
+ *    marked for the server loop's carry pass, and input still to arrive is read by the loop. The
+ *    reader and the request stay valid across the call; after the loop has run, touch them only if
+ *    the application knows they are still alive (e.g. its destroy has not run).
  *  - Pausing before/outside KL_HTTP_CONN_READING_BODY is a no-op-safe state set; resume only re-arms
  *    when a pause is in effect, and only while the body is being read.
  *  - While a suspension of the connection is pending (kl_async_suspend), both only record the flag:
