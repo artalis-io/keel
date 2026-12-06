@@ -345,17 +345,16 @@ static KlHttpConn *async_retire(KlHttpServer *s, KlAsyncOp *op) {
     return conn;
 }
 
-/* Register a resumed connection's fd for `mask`. A nested complete inside on_resume may already
- * have registered it, and epoll refuses a second add: modify it instead. An add for no interest
- * (a paused body read) need not clear what that nested complete registered (on kqueue it is an
- * empty change list, leaving READ enabled), so set it explicitly with a modify as well. 0, or -1
- * if neither worked. */
+/* Register a resumed connection's fd for exactly `mask`: an add, then a modify. The add may land on
+ * a registration made while the op ran: a nested complete inside on_resume, or an on_resume that
+ * resumed the body read, registers the fd again. epoll refuses that second add; kqueue takes it in
+ * place without enabling a filter the earlier registration disabled (WRITE, after a READ-only
+ * registration), and an add for no interest (a paused body read) is an empty change list there,
+ * leaving READ enabled. The modify enables and disables each filter as asked. poll and select
+ * update in place either way. One extra call per re-arm on a readiness loop, never per I/O; a
+ * completion loop does not come here. 0, or -1 if the modify failed. */
 static int async_rearm(KlHttpServer *s, KlHttpConn *conn, KlEventMask mask) {
-    if (kl_event_add(&s->ev.loop, conn->stream.fd, mask, &conn->stream) == 0) {
-        if (mask == 0)
-            return kl_event_mod(&s->ev.loop, conn->stream.fd, mask, &conn->stream);
-        return 0;
-    }
+    (void)kl_event_add(&s->ev.loop, conn->stream.fd, mask, &conn->stream);
     return kl_event_mod(&s->ev.loop, conn->stream.fd, mask, &conn->stream);
 }
 

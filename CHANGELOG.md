@@ -48,6 +48,16 @@ Patch release (3.6.2). No public type, signature or layout change: ABI-compatibl
 
 ### Fixed
 
+- **kqueue: an answer resumed after the body read was re-registered no longer stalls.** When an
+  op's `on_resume` called `kl_http_request_resume_body` (or `kl_http_request_await_body` and then
+  `kl_http_request_resume_body`), the connection's descriptor was registered for reading while the
+  suspension had it out of the loop, and the resume's own re-registration then asked for write
+  readiness with a plain add. kqueue took that add in place without enabling the write filter the
+  earlier registration had disabled, so any answer larger than the socket buffer stopped once the
+  buffer was full (plaintext or TLS) and the connection ended by its timeout. The re-registration
+  now sets exactly the requested interest. kqueue only (macOS, the BSDs); epoll, poll, Windows
+  select() and the completion backends were not affected. Present in 3.6.1.
+
 - **A request body the server refuses while reading it ends its reader with exactly one `on_error`.**
   The body ends in an error when its chunked framing or its parse fails, when the reader's `on_data`
   returns -1, or when a 100 Continue cannot be written or the copy of the request head cannot be
