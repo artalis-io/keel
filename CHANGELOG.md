@@ -5,7 +5,9 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ## [Unreleased]
 
-Patch release (3.6.2). No public type, signature or layout change: ABI-compatible with 3.6.0 and
+## [3.6.2]
+
+Patch release. No public type, signature or layout change: ABI-compatible with 3.6.0 and
 3.6.1. One documented pattern is withdrawn for security reasons; see
 `docs/migrations/3.6.1-to-3.6.2.md`.
 
