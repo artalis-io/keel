@@ -145,7 +145,12 @@ response:
 **Producing later: suspend.** A stream belongs to its producer only while the handler runs or the
 connection is suspended (`kl_async_suspend`). To push events later (an SSE feed driven by a timer,
 a watcher or another connection), begin the stream, suspend, write while suspended, and end the
-stream from the resume (`on_resume`). A suspended connection is out of the event loop for reads (only
+stream from the resume (`on_resume`). The begin may come later too: while the suspension is
+pending, a producer holding the loop's execution context may begin the stream out of frame on the
+response of the connection the token names (fetched again with `kl_async_conn` and
+`kl_http_conn_response` for each access, never kept), setting its headers first, as it may write
+and end it; such a begin is refused exactly as one in a frame of the request.
+A suspended connection is out of the event loop for reads (only
 its hang-up, per `KlHttpServerConfig.suspended_hangup`, is watched; on a readiness loop, while stream
 output waits, so is its writability, which moves the output) and exempt from the idle timeout, so
 a quiet stream costs nothing and is not cut off at `read_timeout_ms`. A

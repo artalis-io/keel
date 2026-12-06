@@ -242,6 +242,12 @@ int kl_http_response_enable_drain(KlHttpResponse *res, KlAllocator *alloc,
  * One stream per response: refused (-1, nothing written or changed) once the response's head was
  * sent or a stream was begun or ended on it, and on a server connection's response between requests.
  *
+ * On a server connection it may be called as in a frame of the request or, like the body writes
+ * and kl_http_response_end_stream(), out of frame while the connection is suspended: on the
+ * response of the connection the pending suspension's token names (kl_async_conn(),
+ * kl_http_conn_response(), fetched again for each access and never kept), with the loop's
+ * execution context held (docs/contracts/streaming.md, "Producing later").
+ *
  * @param res       Response.
  * @param status    HTTP status code.
  * @param out_write Receives the write callback function.
