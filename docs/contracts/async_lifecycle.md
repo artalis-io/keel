@@ -182,6 +182,12 @@ end in reverse order. `transfer_out` makes one cheap check: that the thread is s
 Outside `kl_http_server_run` there is no loop owner and the owner checks below do not apply. This
 covers a callback reached from `kl_http_server_free`, from `kl_thread_pool_free` after the run
 returned, or on a server driven by hand. The frame authority is still installed and restored there.
+A response completed in such a callback is not guaranteed to reach the client. Once
+`kl_http_server_run` has returned, no further event-loop progress is guaranteed. Some backends may
+initiate or perform writes synchronously, but subsequent completion handling, connection reuse,
+drain and close processing are not guaranteed. An embedder requiring response delivery must
+complete the response while the server loop is still being driven, for example during graceful
+drain. This does not guarantee delivery to the peer.
 An embedder that serves several servers from one hand-off thread annotates the hand-off for each
 server whose loop handed control to it.
 
