@@ -248,6 +248,17 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ### Fixed
 
+- **kqueue: an answer resumed after the body read was re-registered no longer stalls.** When an
+  op's `on_resume` called `kl_http_request_resume_body` after `kl_http_request_await_body` (a
+  handler that paused the body read and suspended, with the body read alongside its head), the
+  connection's descriptor was registered for reading while the suspension had it out of the loop,
+  and the resume's own re-registration then asked for write readiness with a plain add. kqueue took
+  that add in place without enabling the write filter the earlier registration had disabled, so an
+  answer larger than the socket buffer stopped once the buffer was full (plaintext or TLS) and the
+  connection ended by its timeout. The re-registration now sets exactly the requested interest.
+  kqueue only (macOS, the BSDs); epoll, poll, Windows select() and the completion backends were not
+  affected. Present in 3.6.1.
+
 - **`kl_http_request_await_body` is also refused (-1, nothing changed) outside a frame that drives
   the request's connection**, as `kl_http_request_send_response` is: one rule now covers both request
   writers. Outside such a frame (a timer, a watcher, a thread pool's `done_fn`, `on_deadline`,

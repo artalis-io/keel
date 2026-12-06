@@ -1649,6 +1649,147 @@ UTEST(async, a_body_sent_after_the_head_is_read_alone_when_the_resume_unpauses) 
     ASSERT_TRUE(ch);                                       /* was (completion): 413 */
 }
 
+/* ── A large answer after the read is resumed inside on_resume ─────────────────────────────────────
+ * The suspension takes the fd out of the loop; kl_http_request_resume_body inside on_resume
+ * registers it again for READ, and the resume's drive then asks for WRITE to send the answer. On
+ * kqueue that READ registration left the write filter added but disabled, and a plain add does not
+ * enable it: an answer larger than the socket buffers stopped once they were full. The re-arm now
+ * enables exactly the interest it asks for. Shapes:
+ *   RR_DISPATCH: the handler pauses the body read and suspends (the body came with the head and is
+ *     kept); on_resume awaits the body and resumes the read; the kept body is fed in the resume's
+ *     drive and on_complete answers.
+ *   RR_DISPATCH_CONTROL: the same without the pause and the resume_body.
+ *   RR_ON_DATA: on_data pauses and suspends; on_resume resumes the read, then answers.
+ * Plain and TLS (the mock engine), on whichever loop this suite is built for. */
+#include "mock_tls.h"
+
+#define RR_BIG (2u * 1024u * 1024u)
+enum { RR_DISPATCH_CONTROL, RR_DISPATCH, RR_ON_DATA };
+static struct {
+    KlHttpServer srv;
+    KlPlatThread tid;
+    int mode;
+    const KlHttpRequest *req;
+    KlAsyncOp op;
+    KlAsyncToken tok;
+    char *big;
+    int resumes, completes, destroys, datas;
+} rr;
+static void rr_answer(void) {
+    KlHttpResponse *res = kl_http_conn_response(kl_http_request_conn(rr.req));
+    kl_http_response_status(res, 200);
+    (void)kl_http_response_body_copy(res, rr.big, RR_BIG);
+    (void)kl_http_request_send_response(rr.req);
+}
+static void rr_on_resume(KlAsyncOp *op, void *ud) {
+    (void)op; (void)ud;
+    rr.resumes++;
+    if (rr.mode == RR_ON_DATA) {
+        kl_http_request_resume_body(rr.req);
+        rr_answer();
+        return;
+    }
+    (void)kl_http_request_await_body(rr.req);
+    if (rr.mode == RR_DISPATCH) kl_http_request_resume_body(rr.req);
+}
+static void rr_timer(void *ud) { (void)ud; (void)kl_async_complete(&rr.srv, rr.tok); }
+static void rr_suspend(void) {
+    memset(&rr.op, 0, sizeof rr.op);
+    rr.op.on_resume = rr_on_resume;
+    if (kl_async_suspend(&rr.srv, kl_http_request_conn(rr.req), &rr.op, &rr.tok) == 0)
+        (void)kl_timer_add(kl_http_server_event_ctx(&rr.srv), 60, rr_timer, NULL);
+}
+static int rr_on_data(KlHttpBodyReader *self, const char *d, size_t n) {
+    (void)self; (void)d; (void)n;
+    if (rr.datas++ == 0 && rr.mode == RR_ON_DATA) {
+        kl_http_request_pause_body(rr.req);
+        rr_suspend();
+    }
+    return 0;
+}
+static void rr_on_complete(KlHttpBodyReader *self) {
+    (void)self;
+    rr.completes++;
+    if (rr.mode != RR_ON_DATA) rr_answer();
+}
+static void rr_on_error(KlHttpBodyReader *self) { (void)self; }
+static void rr_destroy(KlHttpBodyReader *self) { (void)self; rr.destroys++; }
+static KlHttpBodyReader rr_reader = { .on_data = rr_on_data, .on_complete = rr_on_complete,
+                                      .on_error = rr_on_error, .destroy = rr_destroy };
+static KlHttpBodyReader *rr_factory(KlAllocator *a, const KlHttpRequest *req, void *ud) {
+    (void)a; (void)ud;
+    rr.req = req;
+    return &rr_reader;
+}
+static void rr_handler(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)res; (void)ud;
+    if (rr.mode == RR_ON_DATA) { (void)kl_http_request_await_body(req); return; }
+    if (rr.mode == RR_DISPATCH) kl_http_request_pause_body(req);
+    rr_suspend();
+}
+static void rr_thread(void *a) { (void)a; (void)kl_http_server_run(&rr.srv); }
+
+/* Runs one request; returns the bytes the client received (head included) within 5 s. */
+static size_t rr_run(int mode, int tls) {
+    memset(&rr, 0, sizeof rr);
+    rr.mode = mode;
+    rr.big = malloc(RR_BIG);
+    if (!rr.big) return 0;
+    memset(rr.big, 'x', RR_BIG);
+    KlTlsConfig tc = { .factory = mock_tls_create };
+    KlHttpServerConfig cfg = { .port = 0, .bind_addr = "127.0.0.1", .max_connections = 4,
+                               .read_timeout_ms = 5000, .tls = tls ? &tc : NULL };
+    size_t got = 0;
+    if (kl_http_server_init(&rr.srv, &cfg) != 0) { free(rr.big); return 0; }
+    (void)kl_http_server_route_streaming_async(&rr.srv, "POST", "/rr", rr_handler, NULL, rr_factory);
+    kl_plat_thread_create(&rr.tid, rr_thread, NULL);
+    for (int i = 0; i < 200 && kl_http_server_bound_port(&rr.srv) == 0; i++) kl_test_sleep_ms(5);
+    /* A small receive buffer, set before connecting (so the window is sized for it), keeps most of
+     * the answer in the server's hands until the client reads. */
+    int fd = (int)socket(AF_INET, SOCK_STREAM, 0);
+    if (fd >= 0) {
+        int rb = 4096;
+        (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, (const char *)&rb, sizeof rb);
+        struct sockaddr_in sa = { .sin_family = AF_INET,
+                                  .sin_port = htons((uint16_t)kl_http_server_bound_port(&rr.srv)) };
+        inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+        if (connect(fd, (struct sockaddr *)&sa, sizeof sa) < 0) { kl_test_closesock(fd); fd = -1; }
+    }
+    if (fd >= 0) {
+        const char *rq = "POST /rr HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nAAAAABBBBB";
+        (void)kl_test_sockwrite(fd, rq, strlen(rq));
+        kl_test_sleep_ms(300);                 /* the answer fills the socket buffers first */
+        (void)kl_test_set_rcvtimeo(fd, 500);
+        static char buf[65536];
+        const uint64_t until = kl_monotonic_ms() + 5000;
+        while (got <= RR_BIG && kl_monotonic_ms() < until) {
+            long n = kl_test_sockread(fd, buf, sizeof buf);
+            if (n > 0) got += (size_t)n;
+            else if (n == 0) break;            /* closed */
+        }
+        kl_test_closesock(fd);
+    }
+    kl_test_sleep_ms(30);
+    kl_http_server_stop(&rr.srv);
+    kl_plat_thread_join(&rr.tid);
+    kl_http_server_free(&rr.srv);
+    free(rr.big);
+    rr.big = NULL;
+    return got;
+}
+
+UTEST(async, a_large_answer_after_the_read_is_resumed_inside_on_resume) {
+    for (int tls = 0; tls <= 1; tls++) {
+        for (int mode = RR_DISPATCH_CONTROL; mode <= RR_ON_DATA; mode++) {
+            const size_t got = rr_run(mode, tls);
+            printf(" tls=%d mode=%d got=%zu\n", tls, mode, got);
+            EXPECT_EQ(rr.resumes, 1);
+            EXPECT_EQ(rr.destroys, 1);
+            EXPECT_TRUE(got > (size_t)RR_BIG);     /* the whole body, and its head */
+        }
+    }
+}
+
 /* ── A paused body read stays paused after a nested complete inside the resume ──────────────────
  * on_resume completes a second op of its own (which registers the fd for READ), then awaits the
  * body with the read still paused; a timer un-pauses it later. The outer complete registered the
