@@ -12,7 +12,8 @@
 \*   src/protocols/http/http_response.c: kl_http_response_reset kl_http_response_begin_stream kl_http_response_end_stream kl_http_response_stream_open stream_ended
 \*   src/protocols/http/http1_chunked.c: kl_http1_chunked_decode_used KL_HTTP1_CHUNK_DONE KL_HTTP1_CHUNKED_STOPPED
 \*   src/protocols/http/http1_parser_llhttp.c: on_headers_complete on_message_complete llhttp_parse kl_http_request_body_complete
-\*   include/keel/http_request.h: kl_http_request_conn _server_ctx keep_alive
+\*   include/keel/http_request.h: kl_http_request_conn _server_ctx keep_alive kl_http_request_end_keepalive
+\*   src/protocols/websocket/http_server_ws.c: kl_ws_server_upgrade keepalive_ended
 \* End of models.
 \*
 \* The input stream is fixed at the start: for each message a head unit, then its body units. The
@@ -47,6 +48,11 @@
 \*     kl_async_cancel; ExtSend / ExtAwait / ExtSuspend / ExtResume / ExtStream = a timer, watcher or
 \*     worker callback of request g calling kl_http_request_send_response, _await_body,
 \*     kl_async_suspend, kl_http_request_resume_body, or a stream writer, outside any dispatch frame;
+\*   End = kl_http_request_end_keepalive from a frame that drives the request (the dispatch frame: its
+\*     middleware or handler, HeadIn; an op's on_resume, Resume); ExtEnd = the same call from outside
+\*     any frame (a timer, watcher, done_fn, on_cancel, another connection's frame), through a request
+\*     pointer; Upgraded = the WebSocket or h2c upgrade taken at the dispatch (the connection leaves
+\*     HTTP/1.1 and lives on);
 \*   BodyTimeout = the sweep's reject (kl_http_server_sweep_conn_timeouts); BodyError = a framing or
 \*     reader error (kl_http_conn_reject_final, or the on_error chain's own answer or suspension);
 \*   Die = peer end, idle timeout, write failure; StopRun = kl_http_server_run returned; FreeBegin ..
@@ -102,6 +108,8 @@ CONSTANTS
 LateAwait,     \* awaiting the body is refused outside a frame once the answer is being sent
   PlainAwait,    \* awaiting the body takes effect on a plain route too (main: FALSE, the call is refused there)
   CarryPass,     \* held input after an answer, and a resume's deferred work, go to the carry pass (main: TRUE)
+  EndApi,        \* kl_http_request_end_keepalive: "off" (not called), "main" (frame-gated, upgrades
+                 \* declined), "noframe" (accepted outside a frame), "nogate" (upgrades not declined)
   \* Regressions (never in a design; each makes one property fail).
   EarlyReuse,    \* completion: the answer's end is taken before its send completed
   TokenBySlot,   \* a token is accepted for whatever suspension is pending
@@ -115,6 +123,7 @@ ASSUME Owe \in {"defer", "now", "drop", "selfnomark"}
 Predicates == {"framing", "parsed", "flag", "count", "noover", "kept", "nodisc", "op", "frame", "recv",
                "recvp", "send", "eng", "live", "livefree", "never"}
 ASSUME Guard \subseteq Predicates
+ASSUME EndApi \in {"off", "main", "noframe", "nogate"}
 
 VARIABLES msg, c
 vars == <<msg, c>>
@@ -132,7 +141,17 @@ Chunked(x) == msg.k[x.cm] = "chunked"
 
 Tag(x, t)      == [x EXCEPT !.e = @ \cup {t}]
 TagIf(x, p, t) == IF p THEN Tag(x, t) ELSE x
+Closed0(x) == [x EXCEPT !.st = "CLOSED", !.op = 0, !.keep = FALSE, !.fr = "none",
+                        !.closing = x.rq # <<>> \/ x.sg # 0]
+
 EndKeep(x)     == IF Flags THEN [x EXCEPT !.keep = FALSE] ELSE x
+(* kl_http_request_end_keepalive accepted for the request in progress: keep-alive ends (monotone). *)
+EndCall(x)     == [x EXCEPT !.keep = FALSE, !.eg = @ \cup {x.gen}]
+EndChoices(x)  == IF EndApi = "off" THEN {x} ELSE {x, EndCall(x)}
+(* The upgrade taken at the dispatch: the connection leaves HTTP/1.1 and lives on. After an accepted
+ * call that is a reuse the call said would not happen. "main" declines it then. *)
+Upgraded(x)    == TagIf([Closed0(x) EXCEPT !.died = TRUE], x.gen \in x.eg, "reused_after_end")
+UpgradeTaken(x) == EndApi # "off" /\ (EndApi = "nogate" \/ x.gen \notin x.eg)
 
 Init ==
   /\ \E b1 \in 0..MaxBody, b2 \in 0..MaxBody2, r1, r2 \in {"plain", "stream", "astream"}, k1 \in {"cl", "chunked"} :
@@ -146,7 +165,8 @@ Init ==
           op |-> 0, own |-> <<>>, work |-> {}, fr |-> "none", ph |-> "run",
           disp |-> <<0, 0, 0, 0>>, ans |-> <<0, 0, 0, 0>>, org |-> "none", g2 |-> 0,
           want |-> FALSE, died |-> FALSE, hn |-> FALSE, pd |-> FALSE, nt |-> 0, nest |-> 0, drn |-> FALSE, lr |-> "none", e |-> {},
-          carry |-> FALSE, fh |-> 0, cf |-> FALSE, ch |-> 0]
+          carry |-> FALSE, fh |-> 0, cf |-> FALSE, ch |-> 0,
+          eg |-> {}]   \* eg: the requests whose kl_http_request_end_keepalive returned 0
 
 (* ---------------- the guard of the one transition into the next request ---------------- *)
 GuardOK(x) ==
@@ -178,7 +198,7 @@ Reuse(x) ==
       t3 == TagIf(t2, x.rq # <<>>,             "recv_posted")
       t4 == TagIf(t3, x.sg # 0,                "send_posted")
       t5 == TagIf(t4, pos > EndOf(x.cm),       "input_lost")
-      t6 == TagIf(t5, x.rem > 0,               x.org)
+      t6 == TagIf(TagIf(t5, x.rem > 0, x.org), x.gen \in x.eg, "reused_after_end")
       y  == [t6 EXCEPT !.st = "READING", !.gen = @ + 1, !.rem = 0, !.keep = FALSE, !.cur = pos,
                        !.kept = 0, !.raw = 0, !.rbc = FALSE, !.rbr = 0, !.ovr = FALSE, !.disc = FALSE,
                        !.paused = FALSE, !.ow = FALSE, !.resp = "none", !.org = "none",
@@ -352,7 +372,8 @@ HeadIn(x0, left) ==
                        !.disp[x0.gen] = @ + 1, !.resp = "none", !.pd = FALSE, !.nt = 0,
                        !.fh = @ + 1, !.ch = IF x0.cf THEN x0.gen ELSE @]
   IN IF u.i # 0 THEN {Tag(x0, "body_as_head")}
-     ELSE UNION { LET y == [x EXCEPT !.keep = k /\ ~x.drn, !.want = k /\ ~x.drn] IN
+     ELSE UNION { LET y0 == [x EXCEPT !.keep = k /\ ~x.drn, !.want = k /\ ~x.drn] IN
+       UNION { UNION { IF up /\ UpgradeTaken(y) THEN {Upgraded(y)} ELSE
        CASE msg.b[m] = 0 ->
               LET z == Take(y, left) IN
               IF msg.r[m] = "plain" THEN Invoke(z, "none")
@@ -379,6 +400,7 @@ HeadIn(x0, left) ==
                                          ELSE {})}
                          \cup Stops([y EXCEPT !.st = "BODY"], left, 0, "leftover_suspend")
                          \cup Owed([y EXCEPT !.st = "BODY"], left, 0, "leftover_suspend"))
+       : y \in EndChoices(y0) } : up \in (IF EndApi = "off" THEN {FALSE} ELSE BOOLEAN) }
        : k \in BOOLEAN }
 
 \* The head parser is given n units while the connection is not waiting for a head: comp_on_read's
@@ -474,7 +496,7 @@ Resume(t) ==
   /\ \E again \in BOOLEAN :    \* another holder of the same token may present it again later
      LET x0 == IF again /\ c.op = t THEN NewFrame(c) ELSE [NewFrame(c) EXCEPT !.work = @ \ {t}] IN
      IF c.op # t /\ ~(TokenBySlot /\ c.op # 0) THEN Step({x0})
-     ELSE LET x == [TagIf(x0, c.own[t] # c.gen, "token_foreign") EXCEPT !.op = 0] IN
+     ELSE \E x \in EndChoices([TagIf(x0, c.own[t] # c.gen, "token_foreign") EXCEPT !.op = 0]) :
           Step(Answer(x) \cup Suspend(x, "resumed_suspend")
                \cup (IF NestedDrive /\ ~D /\ Tls /\ Model = "C" /\ Stream(x) /\ x.rem > 0 /\ x.kept = 0
                           /\ x.eng > 0 /\ x.rq = <<>>
@@ -553,6 +575,13 @@ ExtStream(g) ==
   /\ Callable /\ May(g) /\ c.st \in {"SUSP", "BODY"} /\ c.resp # "ended"
   /\ Step({Ext(g, Resp(c, r)) : r \in IF c.resp = "none" THEN {"open", "ended"} ELSE {"ended"}})
 
+(* The call from outside any frame, through request g's pointer. "main" refuses it (no step: -1,
+ * nothing changed); "noframe" accepts it and ends the keep-alive of whatever request the slot now
+ * handles, promising no reuse after request g, which may already have happened. *)
+ExtEnd(g) ==
+  /\ Callable /\ EndApi = "noframe" /\ May(g) /\ c.st # "CLOSED"
+  /\ Step({TagIf([Ext(g, c) EXCEPT !.keep = FALSE, !.eg = @ \cup {g}], g < c.gen, "reused_after_end")})
+
 BodyTimeout ==
   /\ Running /\ c.st = "BODY"
   /\ LET x == [c EXCEPT !.keep = FALSE, !.died = TRUE] IN
@@ -586,7 +615,7 @@ Next ==
   \/ ReadEvent \/ RecvDone \/ Redrive \/ Carry \/ SendProgress \/ SendDoneC
   \/ \E t \in 1..MaxSus : Resume(t)
   \/ CancelOp \/ FrameEnd \/ DrainBegin
-  \/ \E g \in Gens : ExtSend(g) \/ ExtAwait(g) \/ ExtSuspend(g) \/ ExtResume(g) \/ ExtStream(g)
+  \/ \E g \in Gens : ExtSend(g) \/ ExtAwait(g) \/ ExtSuspend(g) \/ ExtResume(g) \/ ExtStream(g) \/ ExtEnd(g)
   \/ BodyTimeout \/ BodyError \/ Die \/ Release \/ StopRun \/ FreeBegin \/ FreeEnd
 Spec == Init /\ [][Next]_vars
 
@@ -612,6 +641,8 @@ BodyStaysBody      == "body_as_head" \notin c.e            \* a head is parsed o
 NextStaysNext      == "next_in_body" \notin c.e            \* a request's body core takes only its body
 BodyWhole          == "body_gap" \notin c.e              \* a body core is given its body without a gap
 KeepOnce           == "keep_rewritten" \notin c.e        \* an ended keep-alive never comes back
+NoReuseAfterEnd    == "reused_after_end" \notin c.e      \* a request whose end_keepalive returned 0 is
+                                                         \* the connection's last: no reuse, no upgrade
 NothingFedPastEnd  == "fed_past_end" \notin c.e          \* the parser is given nothing after its message's end
 PlainNotParked     == ~(c.st = "BODY" /\ c.cm # 0 /\ msg.r[c.cm] = "plain" /\ PDone(c) /\ ~c.ow)
                                        \* a plain route never waits for a body it has had (but for
@@ -725,4 +756,5 @@ W_StopPaused    == ~(c.st = "BODY" /\ c.paused /\ c.kept > 0 /\ c.cur > 1)
 W_StopAnswered  == ~(c.st = "SENDING" /\ c.kept > 0 /\ ~c.keep)
 W_OwedSusp      == ~(c.st = "SUSP" /\ c.ow)
 W_OwedPaused    == ~(c.st = "BODY" /\ c.paused /\ c.ow)
+W_Ended         == c.eg = {}                            \* the call is accepted somewhere
 =============================================================================

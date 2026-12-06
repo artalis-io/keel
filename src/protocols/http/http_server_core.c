@@ -1419,6 +1419,35 @@ int kl_http_request_send_response(const KlHttpRequest *req) {
     return 0;
 }
 
+/* End keep-alive (http_request.h). The authority is the writers' frame rule and nothing else: the
+ * innermost frame on the calling thread drives the request's connection. Then the request must
+ * still name an HTTP/1.1 connection handling it; an upgraded one is refused, one already draining or
+ * closing has the outcome already (0, nothing changed). A refusal changes nothing. The effect is
+ * stores only (kl_http_conn_end_keepalive_request): no I/O, no state change, no callback. */
+int kl_http_request_end_keepalive(const KlHttpRequest *req) {
+    KlHttpConn *c = req ? kl_http_request_conn(req) : NULL;
+    if (!c || !kl_http_conn_in_driving_frame(c)) return -1;
+    switch (c->state) {
+    case KL_HTTP_CONN_READING:        /* the dispatch of its head: pre-body middleware */
+    case KL_HTTP_CONN_PROCESSING:
+    case KL_HTTP_CONN_READING_BODY:
+    case KL_HTTP_CONN_SENDING:
+    case KL_HTTP_CONN_SUSPENDED:
+        break;
+    case KL_HTTP_CONN_DRAINING:
+    case KL_HTTP_CONN_CLOSED:
+        return 0;                                   /* not reused already: nothing to change */
+    case KL_HTTP_CONN_WEBSOCKET:
+    case KL_HTTP_CONN_HTTP2:
+    case KL_HTTP_CONN_PROXY_HEADER:
+    case KL_HTTP_CONN_TLS_HANDSHAKE:
+        return -1;
+    }
+    if (c->comp_closing) return 0;                  /* released with ops outstanding: closing */
+    kl_http_conn_end_keepalive_request(c);
+    return 0;
+}
+
 /* ── Read-only load snapshot ──────────────────────────────────────────────── */
 void kl_http_server_stats(const KlHttpServer *s, KlHttpServerStats *out) {
     if (!out) return;

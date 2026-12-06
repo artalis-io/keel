@@ -70,6 +70,14 @@ static void handle_close(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
     kl_http_response_json(res, 200, SMOKE_BODY, sizeof(SMOKE_BODY) - 1);
 }
 
+/* kl_http_request_end_keepalive over real TLS: the response is the connection's last. */
+static int g_end_rc = 99;
+static void handle_end(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
+    (void)ctx;
+    g_end_rc = kl_http_request_end_keepalive(req);
+    kl_http_response_json(res, 200, SMOKE_BODY, sizeof(SMOKE_BODY) - 1);
+}
+
 static KlHttpServer g_srv;
 
 static int is_connection(const char *name) {
@@ -170,6 +178,7 @@ int main(void) {
     }
     kl_http_server_route(&g_srv, "GET", "/", handle_ok, NULL, NULL);
     kl_http_server_route(&g_srv, "GET", "/close", handle_close, NULL, NULL);
+    kl_http_server_route(&g_srv, "GET", "/end", handle_end, NULL, NULL);
 
 #ifdef SMOKE_TLS_COMPLETION
     /* Guard: this gate is meaningless unless the loop really is completion: fail loudly if built
@@ -203,9 +212,36 @@ int main(void) {
         close_ok = smoke_get(&alloc, "/close", &last_rc, &last_status, &last_len, &last_err,
                              &conn_fields);
 
+    /* End keep-alive: the answer says Connection: close (the client sees it closes). */
+    int end_ok = 0, end_status = -1, end_closes = -1;
+    if (ok) {
+        KlTlsCtx *cli_ctx = kl_tls_mbedtls_client_ctx_create_insecure(&alloc);
+        if (cli_ctx) {
+            KlTlsConfig cli_tls = { .ctx = cli_ctx, .factory = kl_tls_mbedtls_create,
+                                    .ctx_destroy = kl_tls_mbedtls_ctx_destroy };
+            KlHttpClientConfig ccfg = { .timeout_ms = 2000, .tls = &cli_tls };
+            KlHttpClientResponse resp;
+            memset(&resp, 0, sizeof(resp));
+            char url[48];
+            snprintf(url, sizeof(url), "https://127.0.0.1:%d/end", SMOKE_PORT);
+            if (kl_http_client_request(&alloc, &ccfg, "GET", url, NULL, 0, NULL, 0, &resp) == 0) {
+                end_status = resp.status;
+                end_closes = resp.closes;
+                end_ok = resp.status == 200 && resp.closes == 1;
+                kl_http_client_response_free(&resp);
+            }
+            kl_tls_mbedtls_ctx_destroy(cli_ctx);
+        }
+    }
+
     kl_http_server_stop(&g_srv);
     pthread_join(th, NULL);
     kl_http_server_free(&g_srv);
+    if (ok && (!end_ok || g_end_rc != 0)) {
+        fprintf(stderr, "smoke-tls: end keep-alive FAILED (status=%d closes=%d rc=%d)\n",
+                end_status, end_closes, g_end_rc);
+        return 1;
+    }
 
     if (!ok) {
         fprintf(stderr, "smoke-tls: HTTPS roundtrip FAILED (rc=%d status=%d body_len=%zu err=%d)\n",

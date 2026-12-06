@@ -156,6 +156,10 @@ struct KlHttpConn {
                                          * on_resume starts and with the request's body state; read
                                          * only by kl_http_conn_answer_refused_body. It records
                                          * that refused ask, nothing about who built the response */
+    int      keepalive_ended;           /* kl_http_request_end_keepalive was accepted for this
+                                         * request: the connection is not reused after it, and
+                                         * neither upgrade (WebSocket, h2c) is taken. Monotone for
+                                         * the request; cleared with the request's body state */
     int      drain_framing_usable;     /* DRAINING: the chunked decoder can still report completion;
                                         * cleared on decoder error, after which only the bounds apply */
     int      drain_unframed;           /* the rejection came before the head was parsed (431, a 408
@@ -383,6 +387,11 @@ static inline int kl_http_conn_body_done(const KlHttpConn *c) {
  * ends. Bytes of a body that is not over are kept for a resume that awaits it (body_kept); anything
  * else is accounted as an overrun. */
 void kl_http_conn_stray_input(KlHttpConn *c, size_t n);
+
+/* kl_http_request_end_keepalive's effect, once the caller is accepted: the request's response is
+ * the connection's last (req.keep_alive 0; while the head is uncommitted, res.keep_alive 0 and the
+ * Connection: close notice), and neither upgrade is taken for the request (keepalive_ended). */
+void kl_http_conn_end_keepalive_request(KlHttpConn *c);
 
 /* READING_BODY, but no input may be read for the body: it is paused (kl_http_request_pause_body), or
  * it is over and the connection only waits for the application's answer. What the client sends

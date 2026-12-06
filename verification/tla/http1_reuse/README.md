@@ -63,6 +63,7 @@ they were the witnesses `OutRecvSafe` and `OutOp` at `8d5075f3`).
 | `WriteInFrame` | acquisition | as `AcquireInFrame`, for the request writers |
 | `EligibleWant` | temporal | as `EligibleKept`, judged by what the client asked rather than by the per-path calls |
 | `BodyEnds`, `SendEnds` | temporal | the sweep's bounds on READING_BODY and SENDING |
+| `NoReuseAfterEnd` | end keep-alive | a request whose `kl_http_request_end_keepalive` returned 0 is its connection's last: no reuse after it, and no upgrade (WebSocket, h2c) at its dispatch |
 
 Acquisition and expiration are separate tags and separate invariants: acquiring outside the frame is
 never counted as a survival into another request, nor the reverse.
@@ -140,7 +141,7 @@ held after a reuse is marked, and the carry pass dispatches it.
 
 The limits are unchanged:
 `MC_Limit_CallbackOwn_req`, `MC_Limit_SlotOwn` (a kept handle, `http_request.h`),
-`MC_Limit_EligibleWant` (a conservative end after an early suspension) and `MC_Limit_ParserGap`
+`MC_Limit_EligibleWant_Owed` (a conservative end after an answer selected before the body's end was delivered: by the on_data that ended it, or by an early suspension's resume) and `MC_Limit_ParserGap`
 (an assumption test of the design).
 
 Non-vacuity of main's constants, each removed alone (`MC_Buggy_Main_*`, `MaxBody = 1`): `SuspendFrame` ->
@@ -160,6 +161,37 @@ outstanding under the constants of `8d5075f3` (`MC_Witness_Main8d50_OutOp`,
 the other elements in place no completion receive lands outside READING / READING_BODY with
 something to parse, and none is posted twice. The properties they protect keep the design mutations
 as their controls (`MC_Buggy_OffParse_*`, `MC_Buggy_OffPark_*`, `MC_Buggy_NoPost_RecvOwn`).
+
+### End keep-alive (`kl_http_request_end_keepalive`)
+
+`EndApi` selects the call's design. `"off"` (every config before it) adds no step and no state.
+`"main"`, the tree: `EndCall` is taken only in a frame that drives the request (the dispatch frame,
+`HeadIn`: pre-body middleware or the handler; an op's `on_resume`, `Resume`). It ends `keep` and
+records the request in `eg`, the requests whose call returned 0. A head may ask for an upgrade; it is
+taken (`Upgraded`: the connection leaves HTTP/1.1 and lives on) unless the request's call was accepted
+(`UpgradeTaken`). An out-of-frame call is refused, so `"main"` has no `ExtEnd` step (-1, nothing
+changed). `NoReuseAfterEnd` tags a reuse (`Reuse`) or an upgrade after a request in `eg`.
+
+| Config | Expect | What it shows |
+| --- | --- | --- |
+| `MC_Main_EndReuse_RP`, `MC_Main_EndReuse_CP` | ok | main with the call from both frames and upgrades possible: `NoReuseAfterEnd`, `KeepOnce` (monotone), and the identity properties |
+| `MC_Buggy_EndNoFrame_NoReuseAfterEnd` | violates `NoReuseAfterEnd` (trace `ExtEnd`) | the call accepted outside a frame (`"noframe"`): a kept pointer of the first request gets 0 after the connection was reused |
+| `MC_Buggy_EndNoGate_NoReuseAfterEnd` | violates `NoReuseAfterEnd` (trace `ReadEvent`) | upgrades not declined (`"nogate"`): a pre-body call is overridden by the upgrade |
+| `MC_Witness_Ended` | violates `W_Ended` | the call is accepted: `NoReuseAfterEnd` is not vacuous |
+
+Abstracted: the call from the other frames that drive a request. A body reader's `on_data` and
+`on_error` (`BodyIn`, `BodyError`) and a frame that calls it after suspending its request (the
+handler after `kl_async_suspend`, a `SUSP` state) take no `EndCall` step of their own. Under main
+the call only ends `keep` and adds the request to `eg`, and `keep` never comes back (`KeepOnce`).
+`keep` decides reuse only when the request's answer finishes (`Finish`), and an upgrade is decided
+only at the dispatch, where `HeadIn` already explores the call. Every one of those frames runs
+before its request's `Finish`, so a call there leads to the same reuse decision as the call made in
+the dispatch frame: `NoReuseAfterEnd` covers them by monotonicity. The C tests exercise them (a cut and a refused body's `on_error`, a call
+after the suspension, a completion nested in the request's own frame).
+
+Not modelled: the head's bytes (the `Connection` line, and that a committed head is left as it is):
+the C tests (`test_http_end_keepalive`, `end_keepalive.a_committed_head_keeps_its_fields` and the
+stream case) and the head-guard mutation cover them.
 
 ### The defects at 8d5075f3 (history)
 

@@ -295,6 +295,14 @@ int kl_ws_server_upgrade(KlHttpConn *c, const char *leftover,
                           size_t leftover_len) {
     KlWsServerConfig *cfg = c->route->ws_config;
 
+    /* A frame ended this request's keep-alive (kl_http_request_end_keepalive, from pre-body
+     * middleware): the connection must not live on as a WebSocket. Refused as an invalid handshake
+     * is, and closed. */
+    if (c->keepalive_ended) {
+        best_effort_conn_write(c, ws_400_response, sizeof(ws_400_response) - 1);
+        return KL_HTTP_CONN_CLOSED;
+    }
+
     /* Validate required headers */
     size_t conn_len = 0, upgrade_len = 0, ver_len = 0, key_len = 0;
     const char *conn_hdr = kl_http_request_header_len(&c->req, "Connection",

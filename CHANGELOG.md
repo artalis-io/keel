@@ -215,6 +215,25 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   optional `fail` op (HTTP/2 implements it). See `docs/contracts/streaming.md`, "Failing a stream on
   purpose".
 
+- **`kl_http_request_end_keepalive(req)`: the response to this request is its connection's last.**
+  The response is sent as it would be otherwise; then the connection ends (the bounded drain of
+  unread input, then the close) instead of reading another request, and input already received past
+  the request, or held in the TLS engine, is never dispatched. While no byte of the head is out, the
+  head says `Connection: close` (a Connection header the handler set is sent as set); once the head
+  is committed (a stream head, a partial send, a head posted to a completion loop) its bytes stay as
+  they were and only the reuse changes. A request whose keep-alive was ended is not upgraded: a
+  WebSocket route refuses the handshake (400, then the close), and an `Upgrade: h2c` is declined
+  (served over HTTP/1.1). The call only records the decision: no I/O, no state change, no callback,
+  no dispatch; idempotent and monotone. Authority is the request writers' frame rule: the innermost
+  frame on the calling thread drives the request's connection (its handler, its middleware, a body
+  reader's callback, an op's `on_resume`, or a thread after `kl_http_server_exec_transfer_in`);
+  elsewhere it returns -1 and changes nothing. Work that ends with `kl_async_complete` (a done_fn, a
+  timer, a done_fn run by `kl_thread_pool_free` after the run returned) calls it from the op's
+  `on_resume`. Returns 0 also when the connection is already draining or closing (nothing changes),
+  and -1 for an upgraded connection (WebSocket, HTTP/2) or a request that names no HTTP/1.1
+  connection handling it. Keel decides reuse from `req.keep_alive` and `res.close_notice`; the call
+  is the way to change them.
+
 - **The server loop's execution context, and an annotation for handing it to another thread.**
   Every `kl_async_*` call requires the loop's execution context. That is either the thread running
   `kl_http_server_run`, or a thread that thread has handed control to through a synchronizing

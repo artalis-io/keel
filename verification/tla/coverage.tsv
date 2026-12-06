@@ -93,6 +93,8 @@ h2_linger	MC_Witness_ProgressAtDeadline	subset	invariant W_ProgressAtDeadline	Sp
 h2_linger	MC_Witness_StaleEvent	subset	invariant W_StaleEvent	Spec	Model=R	W_StaleEvent	-	RCapture
 h2_linger	MC_Witness_TriesCapReached	subset	invariant W_TriesCapReached	Spec	Model=R	W_TriesCapReached	-	Enter RDispatch
 http1_reuse	MC_Buggy_EarlyReuse_SendOwn	subset	invariant SendOwn	Spec	Model=C,Tls=FALSE	SendOwn	-	SendDoneC
+http1_reuse	MC_Buggy_EndNoFrame_NoReuseAfterEnd	subset	invariant NoReuseAfterEnd	Spec	Model=R,Tls=FALSE	NoReuseAfterEnd	-	ExtEnd
+http1_reuse	MC_Buggy_EndNoGate_NoReuseAfterEnd	subset	invariant NoReuseAfterEnd	Spec	Model=R,Tls=FALSE	NoReuseAfterEnd	-	ReadEvent
 http1_reuse	MC_Buggy_FlagOnly_OneDispatch	subset	invariant OneDispatch	Spec	Model=R,Tls=FALSE	OneDispatch	-	Resume ReadEvent
 http1_reuse	MC_Buggy_Flag_NothingFedPastEnd	subset	invariant NothingFedPastEnd	Spec	Model=R,Tls=FALSE	NothingFedPastEnd	-	ReadEvent
 http1_reuse	MC_Buggy_FreeOnly_AfterRun	subset	invariant NoStartAfterRun	Spec	Model=R,Tls=TRUE	NoStartAfterRun	-	Redrive
@@ -198,7 +200,8 @@ http1_reuse	MC_Fixed_Witness_OutWorkSafe	subset	invariant W_OutWorkSafe	Spec	Mod
 http1_reuse	MC_Fixed_Witness_ReuseHead	subset	invariant W_ReuseHead	Spec	Model=R,Tls=FALSE	W_ReuseHead	-	ReadEvent
 http1_reuse	MC_Fixed_Witness_SlotReused	subset	invariant W_SlotReused	Spec	Model=C,Tls=FALSE	W_SlotReused	-	Release
 http1_reuse	MC_Limit_CallbackOwn_req	subset	invariant CallbackOwn	Spec	Model=R,Tls=FALSE	CallbackOwn	-	(ExtStream|ExtResume)
-http1_reuse	MC_Limit_EligibleWant	subset	temporal EligibleWant	ReuseSpec	Model=R,Tls=FALSE	EligibleWant	-	ReadEvent Resume
+http1_reuse	MC_Limit_EligibleWant	dropped	temporal EligibleWant	ReuseSpec	Model=R,Tls=FALSE	EligibleWant	-	ReadEvent Resume
+http1_reuse	MC_Limit_EligibleWant_Owed	subset	temporal EligibleWant	ReuseSpec	Model=R,Tls=FALSE	EligibleWant	-	ReadEvent SendProgress
 http1_reuse	MC_Limit_ParserGap	subset	invariant BodyStaysBody	Spec	Model=R,Tls=FALSE	BodyStaysBody	-	ReadEvent
 http1_reuse	MC_Limit_SlotOwn	subset	invariant SlotOwn	Spec	Model=R,Tls=FALSE	SlotOwn	-	Release (ExtStream|ExtResume)
 http1_reuse	MC_Main_AcquireInFrame	subset	ok	Spec	Model=R,Tls=FALSE	AcquireInFrame	-	-
@@ -209,6 +212,8 @@ http1_reuse	MC_Main_BodyStaysBody_R	subset	ok	Spec	Model=R,Tls=FALSE	BodyStaysBo
 http1_reuse	MC_Main_BodyStaysBody_RT	full	ok	Spec	Model=R,Tls=TRUE	BodyStaysBody	-	-
 http1_reuse	MC_Main_CP	subset	ok	Spec	Model=C,Tls=FALSE	AcquireInFrame BodyStaysBody BodyWhole CallbackOwn DriveOnce FrameOwn From_async_answer From_async_suspend From_early From_error From_ext_send From_ext_suspend From_fed_suspend From_leftover_suspend From_resumed_suspend KeepOnce NextStaysNext NoCompleteWhileStopped NoEarlyHead NoInputLost NothingFedPastEnd NotifyOnce OneDispatch OneHeadPerFrame OneTerminal OwedNotLost PendingOwns PlainNotParked RecvOwn ReleaseOnce ReuseFramed SendOwn SlotOwn TokenOwn TypeOK WriteInFrame	-	-
 http1_reuse	MC_Main_CT	subset	ok	Spec	Model=C,Tls=TRUE	AcquireInFrame BodyStaysBody BodyWhole CallbackOwn DriveOnce FrameOwn From_async_answer From_async_suspend From_early From_error From_ext_send From_ext_suspend From_fed_suspend From_leftover_suspend From_resumed_suspend KeepOnce NextStaysNext NoCompleteWhileStopped NoEarlyHead NoInputLost NothingFedPastEnd NotifyOnce OneDispatch OneHeadPerFrame OneTerminal OwedNotLost PendingOwns PlainNotParked RecvOwn ReleaseOnce ReuseFramed SendOwn SlotOwn TokenOwn TypeOK WriteInFrame	-	-
+http1_reuse	MC_Main_EndReuse_CP	subset	ok	Spec	Model=C,Tls=FALSE	FrameOwn KeepOnce NoReuseAfterEnd OneDispatch OneTerminal PendingOwns TokenOwn TypeOK	-	-
+http1_reuse	MC_Main_EndReuse_RP	subset	ok	Spec	Model=R,Tls=FALSE	FrameOwn KeepOnce NoReuseAfterEnd OneDispatch OneTerminal PendingOwns TokenOwn TypeOK	-	-
 http1_reuse	MC_Main_From_early	subset	ok	Spec	Model=R,Tls=FALSE	From_early	-	-
 http1_reuse	MC_Main_From_ext_send	subset	ok	Spec	Model=R,Tls=FALSE	From_ext_send	-	-
 http1_reuse	MC_Main_From_ext_suspend	subset	ok	Spec	Model=R,Tls=FALSE	From_ext_suspend	-	-
@@ -262,6 +267,7 @@ http1_reuse	MC_Witness_CarryHead	subset	invariant W_CarryHead	Spec	Model=R,Tls=T
 http1_reuse	MC_Witness_Discard	full	invariant W_Discard	Spec	Model=C,Tls=FALSE	W_Discard	-	RecvDone
 http1_reuse	MC_Witness_DoneStream	full	invariant W_DoneStream	Spec	Model=C,Tls=FALSE	W_DoneStream	-	RecvDone
 http1_reuse	MC_Witness_DrainAnswered	full	invariant W_DrainAnswered	Spec	Model=R,Tls=FALSE	W_DrainAnswered	-	ReadEvent
+http1_reuse	MC_Witness_Ended	subset	invariant W_Ended	Spec	Model=R,Tls=FALSE	W_Ended	-	ReadEvent
 http1_reuse	MC_Witness_FreeAnswered	full	invariant W_FreeAnswered	Spec	Model=R,Tls=FALSE	W_FreeAnswered	-	FreeBegin
 http1_reuse	MC_Witness_FreeHeld	full	invariant W_FreeHeld	Spec	Model=C,Tls=TRUE	W_FreeHeld	-	FreeBegin
 http1_reuse	MC_Witness_FreeSusp	full	invariant W_FreeSusp	Spec	Model=C,Tls=FALSE	W_FreeSusp	-	FreeBegin

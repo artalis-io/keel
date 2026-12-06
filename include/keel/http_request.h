@@ -73,7 +73,7 @@ struct KlHttpRequest {
     size_t query_len;            /**< Query string length. */
     int version_major;           /**< HTTP major version. */
     int version_minor;           /**< HTTP minor version. */
-    int keep_alive;              /**< 1 if connection is keep-alive. */
+    int keep_alive;              /**< 1 if connection is keep-alive. Keel's: read it; end it with kl_http_request_end_keepalive. */
 
     struct {
         const char *name;  size_t name_len;
@@ -282,6 +282,58 @@ int kl_http_request_await_body(const KlHttpRequest *req);
  * @return 0 if the connection now sends its response; -1 if the call was refused (see above).
  */
 int kl_http_request_send_response(const KlHttpRequest *req);
+
+/**
+ * @brief End keep-alive: the connection is not reused after this request's response (4.0).
+ *
+ * One intent: the response to @p req is its connection's last. The response is finished and sent as
+ * it would be otherwise (nothing is cut short, cancelled or closed now); once it is complete the
+ * connection ends as an HTTP/1.1 connection that is not kept alive does (the bounded drain of unread
+ * request input, then the close) instead of reading another request. Request input already received
+ * past this request, or held for later (a TLS record decrypted ahead), is never dispatched.
+ *
+ * The head: while no byte of the response head has been written, the head says `Connection: close`
+ * (unless the handler set a Connection header itself, which is sent as set) and never
+ * `Connection: keep-alive`. Once any byte of the head is out (a stream head, a partial buffered send),
+ * or the head is already posted to a completion loop, the head stays exactly as committed and only
+ * the reuse changes.
+ *
+ * Upgrades: a request whose keep-alive was ended is not upgraded. On a WebSocket route the handshake
+ * is refused as an invalid one is (400, then the close); an `Upgrade: h2c` is declined, and the
+ * request is served over HTTP/1.1. A request on which the call is never made upgrades as before.
+ *
+ * The call only records the decision: it sends nothing, does no I/O, changes no connection state,
+ * dispatches nothing, completes or cancels no op and calls no callback. It does not take over the
+ * response, restart body processing or revive a request that ended. It is idempotent and monotone:
+ * nothing makes the connection reusable again. Keel decides reuse from its own state
+ * (req.keep_alive and res.close_notice); the call is the way to change it, not writes to those
+ * fields. It composes with every other reason keep-alive ends (the client's `Connection: close`, an
+ * HTTP/1.0 request, a graceful drain, an unread body); a graceful drain and kl_http_server_stop
+ * behave exactly as without it.
+ *
+ * Authority (the writers' frame rule; no other): the innermost frame on the calling thread must drive
+ * @p req's connection: its handler, its pre- or post-body middleware, a body reader's callback, an
+ * op's on_resume, or a thread such a frame has handed its execution context to with
+ * kl_http_server_exec_transfer_in. A frame of the connection that has just suspended it may call it
+ * too: the op's completion sends its answer and then ends the connection. Work that ends with
+ * kl_async_complete (a thread-pool done_fn, a timer, a watcher, a done_fn run by
+ * kl_thread_pool_free after kl_http_server_run returned) cannot call it directly: give the op an
+ * on_resume and call it there. kl_async_complete runs on_resume in a frame of the connection
+ * before it sends the response or reads anything more from the connection.
+ *
+ * @param req The request (NULL is refused).
+ * @return 0 when the connection will not be reused after this request: ended now, or already (a
+ *         repeated call, or a connection already draining after its final answer or closing,
+ *         changes nothing).
+ *         -1, nothing changed: the innermost frame on the calling thread does not drive the request's
+ *         connection (a timer, a watcher, a done_fn, on_deadline, an on_cancel outside a frame of
+ *         the connection, a frame of another connection even one entered on top of this
+ *         connection's, a hand-off thread that did not call kl_http_server_exec_transfer_in);
+ *         @p req is NULL or names no HTTP/1.1 connection handling it (an HTTP/2 stream's request, a
+ *         request whose connection was released or has moved on to its next request); or the
+ *         connection was upgraded (WebSocket, HTTP/2).
+ */
+int kl_http_request_end_keepalive(const KlHttpRequest *req);
 
 /** @brief Find header by name (case-insensitive).
  *  @return Null-terminated value pointer, or NULL if not found. */

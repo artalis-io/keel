@@ -16,6 +16,7 @@ tests/protocols/http/test_http_body_complete.c
 tests/protocols/http/test_http_body_reader.c
 tests/protocols/http/test_http_body_reader_vtable.c
 tests/protocols/http/test_http_body_truncated.c
+tests/protocols/http/test_http_end_keepalive.c
 tests/protocols/http/test_http_client.c
 tests/protocols/http/test_http_client_free_in_done.c
 tests/protocols/http/test_http_client_happy_eyeballs.c

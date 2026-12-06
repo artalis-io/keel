@@ -168,6 +168,7 @@ static void conn_request_body_reset(KlHttpConn *c) {
     c->body_cut              = 0;   /* so does a cut */
     c->body_error_status     = 0;
     c->await_refused         = 0;
+    c->keepalive_ended       = 0;   /* an ended keep-alive belongs to its request (never reused) */
     c->stream.read_paused    = 0;   /* a pause belongs to the request that asked for it */
 }
 
@@ -493,6 +494,21 @@ static void conn_end_keepalive(KlHttpConn *c) {
 static void conn_end_keepalive_answered(KlHttpConn *c) {
     conn_end_keepalive(c);
     if (!conn_head_committed(c)) c->res.close_notice = 1;
+}
+
+/* kl_http_request_end_keepalive's effect (http_server_core.c checks the caller first): this
+ * request's response is its connection's last. The same effect an answer a reader callback selected
+ * has (conn_end_keepalive_answered): conn_end_keepalive decides reuse (req.keep_alive) and, while no
+ * byte of the head is out, the head's Connection line; the notice makes that line say close, and is
+ * the second reuse source conn_send_complete reads (as for the handler's own Connection: close, which
+ * the head's assembly notes the same way: http_response.c, res_head_app_close). Both only ever end
+ * reuse, so they agree. Once the head is committed only reuse changes, never its bytes. The mark
+ * makes both upgrade branches decline for this request (conn_dispatch_request, the WebSocket
+ * handshake). Only stores: no I/O, no state change, no callback. Monotone: nothing here raises
+ * keep-alive again. */
+void kl_http_conn_end_keepalive_request(KlHttpConn *c) {
+    conn_end_keepalive_answered(c);
+    c->keepalive_ended = 1;
 }
 
 /*
@@ -1012,7 +1028,9 @@ static KlHttpConnState conn_dispatch_request_body(KlHttpConn *c, KlHttpRouter *r
      * reuses read_buf from offset 0 and overwrites the request line they point into. */
     c->post_mw_matched = kl_http_router_post_match(router, &c->req);
 
-    /* WebSocket upgrade: branch before body reading */
+    /* WebSocket upgrade: branch before body reading. A request whose keep-alive a frame ended
+     * (kl_http_request_end_keepalive, from pre-body middleware) takes the branch too, and the
+     * handshake refuses it there (kl_ws_server_upgrade): the connection must not live on. */
     const KlWsServerHooks *wsh = kl_ws_server_hooks();
     if (c->route_result == 200 && c->route &&
         c->route->ws_config && wsh && wsh->upgrade) {
@@ -1022,8 +1040,10 @@ static KlHttpConnState conn_dispatch_request_body(KlHttpConn *c, KlHttpRouter *r
     }
 
     /* HTTP/2 cleartext upgrade (Upgrade: h2c). Cleartext only (RFC 7540 3.2): over TLS, HTTP/2 is
-     * chosen by ALPN, and an h2c Upgrade is ignored (the request is served as HTTP/1.1). */
-    if (c->h2_config != NULL && !c->tls) {
+     * chosen by ALPN, and an h2c Upgrade is ignored (the request is served as HTTP/1.1). A request
+     * whose keep-alive a frame ended is not upgraded either: as when the upgrade is declined, it is
+     * served over HTTP/1.1, and the connection ends after its response. */
+    if (c->h2_config != NULL && !c->tls && !c->keepalive_ended) {
         size_t ug_len;
         const char *ug = kl_http_request_header_len(
             &c->req, "Upgrade", &ug_len);
