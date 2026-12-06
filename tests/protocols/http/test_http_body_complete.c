@@ -994,20 +994,33 @@ UTEST(http_body_complete, undriven_slot_is_reclaimed) {
 
 /* Readiness: a READ report captured before the body was over is stale, not a hang-up. The loop is held
  * in a timer while the watcher's and the connection's reports gather for one wait; the watcher, reported
- * first, ends the body (white box). The connection is then still there to be answered. */
+ * first, ends the body (white box). The connection is then still there to be answered.
+ * The hold lasts until the wakeup and the client's bytes are both pending, not a fixed time: bytes that
+ * came only after that wait would be reported in a later one, to a connection that already waits for
+ * its answer with READ still registered (only the white box leaves it so), and that report is rightly
+ * taken as a hang-up. The watcher's report comes first: on epoll and kqueue because the client
+ * signals before it sends; on poll and Windows select() because the watcher holds the older fairness
+ * lap and the earlier slot. Whether the case ran as described is counted, not assumed. */
 static KlWakeup g_wk;
 static int g_hold;
+static int g_gathered;                         /* the held wait had both reports pending */
+static int g_ended;                            /* the watcher ended the body */
+static void stale_answer(void *ud) { answer_timer(ud); }
 static void stale_watcher(KlSocketHandle fd, KlEventMask m, void *ud) {
     (void)fd; (void)m; (void)ud;
     kl_wakeup_drain(&g_wk);
-    if (g_conn && g_conn->state == KL_HTTP_CONN_READING_BODY) g_conn->request_body_complete = 1;
+    if (g_conn && g_conn->state == KL_HTTP_CONN_READING_BODY && g_r.datas == 0) {
+        g_conn->request_body_complete = 1;
+        g_ended++;
+    }
 }
 static void hold_timer(void *ud) {
     (void)ud;
     T_STORE(g_hold, 1);
-    kl_test_sleep_ms(150);
+    g_gathered = g_conn && kl_test_poll1(g_wk.rd, 0, 2000) > 0 &&
+                 kl_test_poll1(g_conn->stream.fd, 0, 2000) > 0;
+    (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 250, stale_answer, NULL);   /* after that wait */
 }
-static void stale_answer(void *ud) { answer_timer(ud); }
 static int stale_on_data(KlHttpBodyReader *self, const char *d, size_t n) {
     (void)self; (void)d; (void)n;
     g_r.datas++;
@@ -1018,7 +1031,6 @@ static KlHttpBodyReader *stale_factory(KlAllocator *a, const KlHttpRequest *req,
     rd->on_data = stale_on_data;
     T_STORE(g_complete, 1);
     (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 100, hold_timer, NULL);
-    (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 400, stale_answer, NULL);
     return rd;
 }
 UTEST(http_body_complete, stale_report_is_not_a_hangup) {
@@ -1030,6 +1042,7 @@ UTEST(http_body_complete, stale_report_is_not_a_hangup) {
     g_conn = NULL;
     T_STORE(g_complete, 0);
     T_STORE(g_hold, 0);
+    g_gathered = g_ended = 0;
     KlHttpServerConfig cfg = { .port = 0, .bind_addr = "127.0.0.1", .max_connections = 4 };
     ASSERT_EQ(0, kl_http_server_init(&g_srv, &cfg));
     const int completion = (kl_event_caps(&g_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
@@ -1069,6 +1082,9 @@ UTEST(http_body_complete, stale_report_is_not_a_hangup) {
     kl_watcher_del(kl_http_server_event_ctx(&g_srv), g_wk.rd);
     kl_wakeup_close(&g_wk);
     kl_http_server_free(&g_srv);
+    ASSERT_EQ(1, g_gathered);                          /* both reports were there for one wait */
+    ASSERT_EQ(1, g_ended);                             /* the watcher came first and ended the body */
+    EXPECT_EQ(0, g_r.datas);                           /* the connection's report read nothing */
     EXPECT_EQ(0, g_r.errors);
     EXPECT_EQ(1, count_of(in, "{\"r\":1}"));
     EXPECT_EQ(0, count_of(in, "Connection: close"));   /* what it reported was not taken */
