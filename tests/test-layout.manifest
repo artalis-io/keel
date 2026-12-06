@@ -28,6 +28,7 @@ tests/protocols/http/test_http_client_proxy.c
 tests/protocols/http/test_http_client_stream.c
 tests/protocols/http/test_http_connection.c
 tests/protocols/http/test_http_cors.c
+tests/protocols/http/test_http_dispatch_carry.c
 tests/protocols/http/test_http_integration.c
 tests/protocols/http/test_http_multipart_stream.c
 tests/protocols/http/test_http_overflow.c
