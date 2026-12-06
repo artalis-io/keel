@@ -114,6 +114,14 @@ struct KlTls {
      * Critical for edge-triggered event loops: TLS may decrypt multiple
      * application records in one read. Without pending(), buffered plaintext
      * stalls until the next TCP segment arrives.
+     *
+     * Contract (readiness loops), as the count above already implies: pending() is nonzero whenever
+     * a read would return data without another socket read, and zero otherwise; it should count
+     * every byte the engine can yield that way.
+     * The server reads one request at a time and leaves what pending() reports to a later pass of
+     * its loop; input an engine holds but does not report (one that reads ahead past the current
+     * record and counts only that record) is never read until more bytes arrive on the socket.
+     * Completion loops do not use it: their drive reads until the engine asks for the network.
      */
     size_t (*pending)(KlTls *self);
 

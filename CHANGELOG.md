@@ -247,6 +247,34 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ### Changed
 
+- **Execution order: `kl_async_complete` may still invoke the resume callback within the call, but
+  further request dispatch and processing of body input awaiting the resumed request are deferred
+  to a subsequent server-loop iteration.** `kl_http_request_resume_body`, called outside a callback
+  of the request's own connection, likewise no longer runs the body's callbacks inside the call.
+  This holds on every event loop, for input that reaches the connection in the iteration the resume
+  was made in, and whatever the caller of `kl_async_complete`, a callback of the request's own
+  connection included: when the handler or `on_data` completes its own suspension and the resume
+  awaits the body, the rest of the body (for a chunked body read in one piece, the chunks after the
+  one being delivered) and the body's `on_complete` are delivered in a later iteration, never in the
+  iteration of that resume. A connection's input that the server already holds (a TLS engine's
+  decrypted or buffered records, body bytes kept across a suspension) is driven by the server loop
+  at most one request head per drive, before each wait; the loop does not block while such a
+  connection can be driven. Per-connection order and the content of each answer are unchanged;
+  other connections' events, timers and deadline callbacks may now run between two requests a
+  client sent together. A server stop or a graceful drain that begins while a client has further
+  requests queued on its connection now answers fewer of them: none after an immediate stop, and at
+  most one more (with `Connection: close`) during a drain. Body bytes kept across a suspension are
+  delivered before anything read after them, and a pause in effect now keeps them until the body is
+  resumed. Input held when a read stopped at its per-read bound, or behind an upgrade, is read on by
+  the loop instead of waiting for the read timeout. `KlTls.pending()` now states the contract the
+  readiness loops rely on (a clarification of its existing definition: nonzero whenever a read would
+  return data without another socket read, zero otherwise).
+
+- **Binary:** `KlHttpServer` has grown: `carry_due_count`, `carry_pass_running` and `carry_iter`
+  (INTERNAL) are appended at its end. Code that allocates or embeds a `KlHttpServer` must be rebuilt
+  against the new headers. Measured: 1200 -> 1216 bytes on macOS arm64 (LP64), 1216 -> 1232 on
+  x86-64 Linux, 884 -> 900 on i386 Linux; other targets may differ.
+
 - **Binary:** `KlHttpResponse`, `KlHttp2ServerSession` and `KlHttp2ServerCallbacks` have grown
   (appended fields, `KlHttp2ServerSession::stream_activity` and `receiving_headers` among them).
   Recompile everything, including custom HTTP/2 sessions: the vtable has no size or version field,

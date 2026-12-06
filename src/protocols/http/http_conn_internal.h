@@ -217,6 +217,23 @@ struct KlHttpConn {
                                             * readiness dispatch drops a batched event of a released conn) */
     int            comp_tls_driving;       /* comp_tls_drive is running for this connection */
     int            comp_tls_redrive;       /* asked to drive again while it ran: the running drive loops */
+    int            comp_drive_head;        /* the running comp_tls_drive call has dispatched a request head */
+    /* Dispatch carry (http_server_core.c; docs/architecture/dispatch_carry.md). carry_due: the
+     * connection may hold input (in its TLS engine, or body bytes kept across a suspension) that no
+     * socket readiness and no posted receive will report; the carry pass drives it once it is
+     * drivable. Written only by kl_http_conn_carry_mark / kl_http_conn_carry_clear, which keep the
+     * server's carry_due_count with it. carry_fired: not eligible again in the current carry pass (it
+     * was carried in it, or resumed during it); cleared for every slot at each pass's start, and when
+     * the slot is acquired (kl_http_conn_acquire). */
+    int            carry_due;
+    int            carry_fired;
+    /* The loop iteration in which a resume entry point last reached this connection (the server's
+     * carry_iter then; 0 = none). Input the connection receives in that same iteration is left to the
+     * next iteration's carry pass: a read event is turned into a mark (carry_read), and on a
+     * completion loop no receive is posted for it. carry_read: the carry drive reads the socket even
+     * with nothing held in the engine (the read event it stands for was not acted on). */
+    uint64_t       carry_resume_iter;
+    int            carry_read;
 
     KlWsServerConn *ws;
 
@@ -482,6 +499,5 @@ KlHttpConnState kl_http_conn_discard_step(KlHttpConn *c, uint64_t now_ms);
 KlHttpConnState kl_http_conn_drain_hangup(KlHttpConn *c, KlEventMask ready);
 KlHttpConnState kl_http_conn_discard_ingest(KlHttpConn *c, size_t n, uint64_t now_ms);
 
-KlHttpConnState kl_http_conn_redrive_tls(KlHttpConn *c, KlHttpRouter *router, KlHttpConnState st);
 
 #endif /* KEEL_SRC_HTTP_CONN_INTERNAL_H */

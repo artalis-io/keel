@@ -84,9 +84,15 @@ void kl_http_comp_resume(struct KlHttpServer *server, KlHttpConn *conn);
  * tick's wait must not block), else 0. */
 int kl_http_comp_stream_edges(struct KlHttpServer *server);
 
-/* Re-arm a body read on a completion loop after read-side flow control resumes: post a fresh recv.
- * */
+/* Re-arm a body read on a completion loop after read-side flow control resumes: post a fresh recv,
+ * or, when the body has input held (TLS, or bytes kept across a suspension), mark it for the carry
+ * pass. Inside a frame that drives the connection it does nothing (that frame posts or drives). */
 void kl_http_comp_post_read(KlHttpConn *conn);
+
+/* The completion family's carry drive (KlHttpCarryDriveFn): drive a marked connection as a READ
+ * completion in its state would (the TLS engine read on; a resumed body's kept bytes fed first, then
+ * the engine or the next receive). */
+void kl_http_comp_carry_drive(struct KlHttpServer *server, KlHttpConn *conn);
 
 /* Send a final response a TLS connection's engine holds (written outside a completion: the sweep's
  * 408), then, once it is out, half-close for the drain (`draining`) or close. */

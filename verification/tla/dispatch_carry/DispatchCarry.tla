@@ -2,18 +2,18 @@
 \* Dispatch scheduling of input a connection already holds: how many HTTP/1 request heads the server
 \* loop dispatches per iteration, which connection's input each drive consumes and in what order, and
 \* from which frame a drive runs (a head dispatch, or the continuation of a request body).
-\* A design model (docs/architecture/dispatch_carry.md): with Carry = TRUE the carry_due mark and
-\* carry pass of the design; Carry = FALSE selects, for the negative controls, held input driven
-\* inside the frame that answered or resumed (up to Cap heads). The Models: block cites the current
-\* symbols only.
+\* The model of docs/architecture/dispatch_carry.md. With Carry = TRUE it is the carry_due mark and
+\* carry pass the code implements; Carry = FALSE selects, for the negative controls, held input driven
+\* inside the frame that answered or resumed (up to Cap heads). The Models: block cites the
+\* implementation.
 \*
 \* Models:
-\*   src/protocols/http/http_connection.c: kl_http_conn_redrive_tls KL_TLS_DRAIN_MAX conn_dispatch_request_body conn_body_feed_stop conn_body_complete conn_deliver_owed kl_http_conn_on_readable kl_http_conn_on_writable conn_dispatch_request dispatch_depth kl_http_conn_tls_body_pending kl_http_conn_resume_body body_kept
-\*   src/protocols/http/http_server.c: kl_http_conn_redrive_tls kl_http_server_settle_h2 kl_async_sync_stream_interest kl_event_wait kl_http_server_sweep_conn_timeouts kl_timer_fire KL_POLL_TIMEOUT_MS
-\*   src/protocols/http/http_server_core.c: kl_http_server_run_completion_loop kl_http_server_settle_h2 kl_http_server_settle_h2_due kl_http_server_drain_wait kl_http_request_resume_body
-\*   src/protocols/http/completion_http_server.c: comp_after_send_complete comp_tls_drive comp_tls_redrive comp_tls_send_stream comp_start_body_read comp_tls_drive_once kl_comp_post_recv kl_http_comp_resume kl_http_comp_post_read kl_http_comp_stream_edges comp_edge_fired body_kept
-\*   src/protocols/http/async.c: kl_async_complete kl_async_suspend kl_http_conn_redrive_tls kl_http_conn_tls_body_pending kl_http_conn_resume_body dispatch_depth
-\*   src/protocols/http/http_conn_internal.h: body_kept body_complete_owed
+\*   src/protocols/http/http_connection.c: KL_TLS_DRAIN_MAX conn_dispatch_request_body conn_body_feed_stop conn_body_complete conn_deliver_owed kl_http_conn_on_readable kl_http_conn_on_writable conn_dispatch_request dispatch_depth kl_http_conn_tls_body_pending kl_http_conn_resume_body body_kept
+\*   src/protocols/http/http_server.c: server_conn_transition server_carry_drive kl_http_conn_resumed_this_iteration carry_read kl_http_server_carry kl_http_server_carry_due kl_http_server_settle_h2 kl_async_sync_stream_interest kl_event_wait kl_http_server_sweep_conn_timeouts kl_timer_fire KL_POLL_TIMEOUT_MS
+\*   src/protocols/http/http_server_core.c: kl_http_server_run_completion_loop kl_http_server_carry kl_http_server_carry_due kl_http_conn_carry_mark kl_http_conn_carry_clear kl_http_conn_carry_mark_held kl_http_conn_carry_resumed kl_http_conn_resumed_this_iteration kl_http_conn_carry_drivable kl_http_server_conn_release carry_due_count carry_pass_running carry_iter kl_http_server_settle_h2 kl_http_server_settle_h2_due kl_http_server_drain_wait kl_http_request_resume_body
+\*   src/protocols/http/completion_http_server.c: comp_after_send_complete comp_tls_drive comp_tls_redrive comp_drive_head comp_tls_send_stream comp_start_body_read comp_tls_drive_once kl_comp_post_recv kl_http_conn_resumed_this_iteration kl_http_comp_resume kl_http_comp_post_read kl_http_comp_carry_drive kl_http_comp_stream_edges comp_edge_fired body_kept
+\*   src/protocols/http/async.c: kl_async_complete kl_async_suspend kl_http_conn_carry_resumed kl_http_conn_carry_mark_held dispatch_depth
+\*   src/protocols/http/http_conn_internal.h: carry_due carry_fired carry_resume_iter carry_read comp_drive_head body_kept body_complete_owed kl_http_conn_body_read_stopped
 \*   src/completion_core.c: kl_comp_run KL_COMP_MAX_EVENTS
 \* End of models.
 \*

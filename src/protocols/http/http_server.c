@@ -276,6 +276,7 @@ static void server_accept_on_accept(void *ctx, KlSocketHandle fd, KlSlotLease le
         return;
     }
     nc->slot_lease = lease;                             /* consumed once on close (after conn return) */
+    kl_http_conn_carry_clear(s, nc);                   /* a slot never starts marked */
     nc->peer_source = KL_HTTP_PEER_SOCKET;
     nc->stream.peer_addr = s->accept_pending_peer;
     nc->res.alloc = &s->alloc_storage;
@@ -324,6 +325,145 @@ static int server_start_failed(KlHttpServer *s) {
 }
 
 static int server_run(KlHttpServer *s);
+
+/* Act on the state a drive of `c` left it in: register the interest that state needs, or release
+ * it. Shared by the batch (a connection's own event) and the carry pass (a drive of input the
+ * connection already holds), so both register and release identically. First the drive's exit
+ * rule: input it leaves held where no readiness will report it (the TLS engine's plaintext, body
+ * bytes kept across a suspension) marks the connection for the next carry pass; the drive never
+ * reads on to a further request itself. */
+static void server_conn_transition(KlHttpServer *s, KlHttpConn *c, KlHttpConnState new_state) {
+    kl_http_conn_carry_mark_held(c, new_state);
+    switch (new_state) {
+    case KL_HTTP_CONN_TLS_HANDSHAKE: {
+        if (kl_event_mod(&s->ev.loop, c->stream.fd,
+                         (KlEventMask)c->tls_want, &c->stream) < 0) {
+            kl_event_del(&s->ev.loop, c->stream.fd);
+            kl_http_server_conn_release(s,c);
+        }
+        break;
+    }
+    case KL_HTTP_CONN_SENDING: {
+        if (c->file_io_phase == 1) {
+            /* FILE_IO_READING: async read pending, no WRITE event */
+        } else if (kl_event_mod(&s->ev.loop, c->stream.fd,
+                         (KlEventMask)(KL_EVENT_WRITE |
+                             ((c->reject_discard && !c->reject_input_done) ? KL_EVENT_READ : 0)),
+                         &c->stream) < 0) {
+            kl_event_del(&s->ev.loop, c->stream.fd);
+            kl_http_server_conn_release(s,c);
+        }
+        break;
+    }
+    case KL_HTTP_CONN_WEBSOCKET: {
+        KlEventMask ws_mask = KL_EVENT_READ;
+        const KlWsServerHooks *wsh = kl_ws_server_hooks();
+        if (wsh && wsh->drain_pending && wsh->drain_pending(c))
+            ws_mask = (KlEventMask)(KL_EVENT_READ | KL_EVENT_WRITE);
+        if (kl_event_mod(&s->ev.loop, c->stream.fd, ws_mask, &c->stream) < 0) {
+            kl_event_del(&s->ev.loop, c->stream.fd);
+            kl_http_server_conn_release(s,c);
+        }
+        break;
+    }
+    case KL_HTTP_CONN_HTTP2: {
+        KlEventMask mask = KL_EVENT_READ;
+        const KlHttp2ServerHooks *h2h = kl_http2_server_hooks();
+        if (h2h && h2h->want_write && h2h->want_write(c))
+            mask = (KlEventMask)(KL_EVENT_READ | KL_EVENT_WRITE);
+        if (kl_event_mod(&s->ev.loop, c->stream.fd, mask, &c->stream) < 0) {
+            kl_event_del(&s->ev.loop, c->stream.fd);
+            kl_http_server_conn_release(s,c);
+        }
+        break;
+    }
+    case KL_HTTP_CONN_READING:
+    case KL_HTTP_CONN_READING_BODY:
+    case KL_HTTP_CONN_PROXY_HEADER: {
+        /* Read-side flow control: a paused body consumer keeps READ interest OFF (0)
+         * so the level-triggered loop stops delivering body bytes; kl_http_request_resume_body
+         * re-arms READ. So does a complete body whose answer is pending, until the answer's
+         * own transition. Only READING_BODY stops. */
+        KlEventMask rm = (new_state == KL_HTTP_CONN_READING_BODY &&
+                          kl_http_conn_body_read_stopped(c))
+                             ? 0 : KL_EVENT_READ;
+        if (kl_event_mod(&s->ev.loop, c->stream.fd, rm, &c->stream) < 0) {
+            kl_event_del(&s->ev.loop, c->stream.fd);
+            kl_http_server_conn_release(s,c);
+        }
+        break;
+    }
+    case KL_HTTP_CONN_DRAINING: {
+        /* Post-rejection drain (#278): the response is flushed and SEND is half-closed; keep
+         * READ armed so each readable tick discards one bounded chunk. The sweep enforces the
+         * deadline, so a client that simply stops sending still gets closed. */
+        /* A lingering drain past its cap reads no more: only the hang-up is watched (where
+         * the loop can), else no interest at all until the deadline. */
+        if (kl_event_mod(&s->ev.loop, c->stream.fd, kl_http_server_drain_mask(s, c),
+                         &c->stream) < 0) {
+            kl_event_del(&s->ev.loop, c->stream.fd);
+            kl_http_server_conn_release(s, c);
+        }
+        break;
+    }
+    case KL_HTTP_CONN_SUSPENDED: {
+        /* Handler suspended for async I/O; FD already removed
+         * from event loop by kl_async_suspend. */
+        break;
+    }
+    case KL_HTTP_CONN_CLOSED: {
+        kl_event_del(&s->ev.loop, c->stream.fd);
+        kl_http_server_conn_release(s,c);
+        break;
+    }
+    case KL_HTTP_CONN_PROCESSING:
+        /* Transient inside dispatch, and normalised away before any drive path sees it:
+         * conn_process() and kl_async_complete() both convert a left-over PROCESSING into
+         * SENDING or CLOSED precisely because no drive path acts on it. Arriving here would
+         * be a bug upstream, not something to recover from, and doing nothing is exactly
+         * what the previous if-chain did. The arm exists so the state is named rather than
+         * matched by nothing. */
+        break;
+    }   /* no default: a new KlHttpConnState must fail to compile here */
+}
+
+/* The readiness family's carry drive (KlHttpCarryDriveFn): the code the batch runs for a READ event
+ * in the connection's state, then the same transition. A mark whose input was taken meanwhile (by a
+ * read event of the connection) drives nothing: the mark is already cleared, and an empty read would
+ * only start a header deadline for bytes that never came. */
+static void server_carry_drive(KlHttpServer *s, KlHttpConn *c) {
+    const int held = (c->state == KL_HTTP_CONN_READING_BODY && (c->body_kept > 0 || c->body_complete_owed)) ||
+                     (c->tls && c->tls->pending && c->tls->pending(c->tls) > 0) || c->carry_read;
+    c->carry_read = 0;
+    if (!held) return;
+    KlHttpConnState st = c->state;
+    switch (c->state) {
+    case KL_HTTP_CONN_READING:
+    case KL_HTTP_CONN_READING_BODY:
+        st = kl_http_conn_on_readable(c, &s->router);
+        if (st == KL_HTTP_CONN_SENDING) st = kl_http_conn_on_writable(c);
+        break;
+    case KL_HTTP_CONN_WEBSOCKET: {
+        const KlWsServerHooks *wsh = kl_ws_server_hooks();
+        st = wsh ? (KlHttpConnState)wsh->on_readable(c) : KL_HTTP_CONN_CLOSED;
+        break;
+    }
+    case KL_HTTP_CONN_HTTP2: {
+        const KlHttp2ServerHooks *h2h = kl_http2_server_hooks();
+        st = h2h ? (KlHttpConnState)h2h->on_readable(c) : KL_HTTP_CONN_CLOSED;
+        break;
+    }
+    case KL_HTTP_CONN_PROXY_HEADER:
+    case KL_HTTP_CONN_TLS_HANDSHAKE:
+    case KL_HTTP_CONN_PROCESSING:
+    case KL_HTTP_CONN_SENDING:
+    case KL_HTTP_CONN_DRAINING:
+    case KL_HTTP_CONN_SUSPENDED:
+    case KL_HTTP_CONN_CLOSED:
+        return;   /* not drivable: the pass never calls this for these */
+    }
+    server_conn_transition(s, c, st);
+}
 
 /* KEEL_DEBUG: while the run is in progress, its thread holds the loop's execution context, unless
  * it has handed it on (kl_http_server_exec_transfer_in/out). The kl_async_* checks in async.c compare
@@ -542,13 +682,20 @@ static int server_run(KlHttpServer *s) {
             }
             continue;
         }
-        /* Last thing before the wait: everything that can write ran in the previous tick (dispatch,
-         * sweep, deadlines, timers), so a suspended stream whose output is waiting is now watched for
+        kl_http_server_carry_check(s);
+        /* The pre-wait block, in order: the carry pass (held input marked in the previous
+         * iteration, one drive per marked connection), the HTTP/2 settle pass, the stream write
+         * watch, then the due checks, last, so a mark a callback of those passes sets keeps the wait
+         * from blocking (docs/architecture/dispatch_carry.md, 4.3). */
+        kl_http_server_carry(s, server_carry_drive);
+        /* Everything that can write ran in the previous tick (dispatch, sweep, deadlines, timers)
+         * or in the carry pass, so a suspended stream whose output is waiting is now watched for
          * writability, and one whose output went is not. HTTP/2 output written outside its
          * connection's events is flushed first, since a producer it notifies may write. */
         kl_http_server_settle_h2(s);
         kl_async_sync_stream_interest(s);
         const int h2_due = kl_http_server_settle_h2_due(s);
+        const int carry_due = kl_http_server_carry_due(s);
 
         /* Compute dynamic timeout based on nearest async op deadline */
         server_accept_backoff_check(s);
@@ -568,7 +715,7 @@ static int server_run(KlHttpServer *s) {
             }
         }
 
-        if (h2_due) wait_timeout = 0;
+        if (h2_due || carry_due) wait_timeout = 0;
         wait_timeout = kl_timer_next_timeout(&s->ev, wait_timeout);
         wait_timeout = kl_http_server_drain_wait(s, now, wait_timeout);
 
@@ -621,6 +768,7 @@ static int server_run(KlHttpServer *s) {
                     }
                 } else if (fstate == KL_HTTP_CONN_READING) {
                     kl_event_mod(&s->ev.loop, fc->stream.fd, KL_EVENT_READ, &fc->stream);
+                    kl_http_conn_carry_mark_held(fc, fstate);   /* the next request, held in the engine */
                 } else if (fstate == KL_HTTP_CONN_DRAINING) {
                     kl_event_mod(&s->ev.loop, fc->stream.fd, kl_http_server_drain_mask(s, fc),
                                  &fc->stream);
@@ -809,7 +957,20 @@ rearm_listen:
                     new_state = kl_http_conn_discard_step(c, kl_monotonic_ms());
                 if (new_state == KL_HTTP_CONN_CLOSED) goto transition;
             } else if (events[i].ready & KL_EVENT_READ) {
-                new_state = kl_http_conn_on_readable(c, &s->router);
+                /* Resumed in this iteration (its pre-wait block resumed it, after the batch was
+                 * awaited): what arrived is the next iteration's to read. The event becomes a mark,
+                 * and the carry drive reads the socket (edge-triggered loops report the bytes once).
+                 * A paused body's reset is reported as READ too (epoll and poll report a hang-up or an
+                 * error on a registration with no interest) and becomes a mark the same way; the
+                 * transition re-arms the registration, the loop reports the reset again, and the next
+                 * iteration's read sees it (the reader's on_error then). */
+                if (kl_http_conn_resumed_this_iteration(c) &&
+                    (c->state == KL_HTTP_CONN_READING || c->state == KL_HTTP_CONN_READING_BODY)) {
+                    c->carry_read = 1;
+                    kl_http_conn_carry_mark(c);
+                } else {
+                    new_state = kl_http_conn_on_readable(c, &s->router);
+                }
             }
 
             if (events[i].ready & KL_EVENT_WRITE) {
@@ -823,101 +984,7 @@ rearm_listen:
             }
 
 transition:
-            /* A kept-alive TLS connection whose engine already holds its next request. */
-            if (new_state == KL_HTTP_CONN_READING)
-                new_state = kl_http_conn_redrive_tls(c, &s->router, new_state);
-            /* Transition */
-            switch (new_state) {
-            case KL_HTTP_CONN_TLS_HANDSHAKE: {
-                if (kl_event_mod(&s->ev.loop, c->stream.fd,
-                                 (KlEventMask)c->tls_want, &c->stream) < 0) {
-                    kl_event_del(&s->ev.loop, c->stream.fd);
-                    kl_http_server_conn_release(s,c);
-                }
-                break;
-            }
-            case KL_HTTP_CONN_SENDING: {
-                if (c->file_io_phase == 1) {
-                    /* FILE_IO_READING: async read pending, no WRITE event */
-                } else if (kl_event_mod(&s->ev.loop, c->stream.fd,
-                                 (KlEventMask)(KL_EVENT_WRITE |
-                                     ((c->reject_discard && !c->reject_input_done) ? KL_EVENT_READ : 0)),
-                                 &c->stream) < 0) {
-                    kl_event_del(&s->ev.loop, c->stream.fd);
-                    kl_http_server_conn_release(s,c);
-                }
-                break;
-            }
-            case KL_HTTP_CONN_WEBSOCKET: {
-                KlEventMask ws_mask = KL_EVENT_READ;
-                const KlWsServerHooks *wsh = kl_ws_server_hooks();
-                if (wsh && wsh->drain_pending && wsh->drain_pending(c))
-                    ws_mask = (KlEventMask)(KL_EVENT_READ | KL_EVENT_WRITE);
-                if (kl_event_mod(&s->ev.loop, c->stream.fd, ws_mask, &c->stream) < 0) {
-                    kl_event_del(&s->ev.loop, c->stream.fd);
-                    kl_http_server_conn_release(s,c);
-                }
-                break;
-            }
-            case KL_HTTP_CONN_HTTP2: {
-                KlEventMask mask = KL_EVENT_READ;
-                const KlHttp2ServerHooks *h2h = kl_http2_server_hooks();
-                if (h2h && h2h->want_write && h2h->want_write(c))
-                    mask = (KlEventMask)(KL_EVENT_READ | KL_EVENT_WRITE);
-                if (kl_event_mod(&s->ev.loop, c->stream.fd, mask, &c->stream) < 0) {
-                    kl_event_del(&s->ev.loop, c->stream.fd);
-                    kl_http_server_conn_release(s,c);
-                }
-                break;
-            }
-            case KL_HTTP_CONN_READING:
-            case KL_HTTP_CONN_READING_BODY:
-            case KL_HTTP_CONN_PROXY_HEADER: {
-                /* Read-side flow control: a paused body consumer keeps READ interest OFF (0)
-                 * so the level-triggered loop stops delivering body bytes; kl_http_request_resume_body
-                 * re-arms READ. So does a complete body whose answer is pending, until the answer's
-                 * own transition. Only READING_BODY stops. */
-                KlEventMask rm = (new_state == KL_HTTP_CONN_READING_BODY &&
-                                  kl_http_conn_body_read_stopped(c))
-                                     ? 0 : KL_EVENT_READ;
-                if (kl_event_mod(&s->ev.loop, c->stream.fd, rm, &c->stream) < 0) {
-                    kl_event_del(&s->ev.loop, c->stream.fd);
-                    kl_http_server_conn_release(s,c);
-                }
-                break;
-            }
-            case KL_HTTP_CONN_DRAINING: {
-                /* Post-rejection drain (#278): the response is flushed and SEND is half-closed; keep
-                 * READ armed so each readable tick discards one bounded chunk. The sweep enforces the
-                 * deadline, so a client that simply stops sending still gets closed. */
-                /* A lingering drain past its cap reads no more: only the hang-up is watched (where
-                 * the loop can), else no interest at all until the deadline. */
-                if (kl_event_mod(&s->ev.loop, c->stream.fd, kl_http_server_drain_mask(s, c),
-                                 &c->stream) < 0) {
-                    kl_event_del(&s->ev.loop, c->stream.fd);
-                    kl_http_server_conn_release(s, c);
-                }
-                break;
-            }
-            case KL_HTTP_CONN_SUSPENDED: {
-                /* Handler suspended for async I/O; FD already removed
-                 * from event loop by kl_async_suspend. */
-                break;
-            }
-            case KL_HTTP_CONN_CLOSED: {
-                kl_event_del(&s->ev.loop, c->stream.fd);
-                kl_http_server_conn_release(s,c);
-                break;
-            }
-            case KL_HTTP_CONN_PROCESSING:
-                /* Transient inside dispatch, and normalised away before any drive path sees it:
-                 * conn_process() and kl_async_complete() both convert a left-over PROCESSING into
-                 * SENDING or CLOSED precisely because no drive path acts on it. Arriving here would
-                 * be a bug upstream, not something to recover from, and doing nothing is exactly
-                 * what the previous if-chain did. The arm exists so the state is named rather than
-                 * matched by nothing. */
-                break;
-            }   /* no default: a new KlHttpConnState must fail to compile here */
+            server_conn_transition(s, c, new_state);
         }
         kl_event_ctx_dispatch_end(&s->ev);   /* reclaim watchers deferred during this batch */
 

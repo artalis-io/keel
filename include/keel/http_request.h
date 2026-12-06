@@ -139,10 +139,13 @@ static inline KlHttpConn *kl_http_request_conn(const KlHttpRequest *req) {
  *    delivered, until the resume.
  *  - Completion: pause stops posting the next recv; the one already-submitted recv may still
  *    complete (bounded to ≤1 in flight), and what it brings is kept, not delivered, until the
- *    resume; resume feeds what was kept, then posts a fresh recv.
+ *    resume; the resumed read delivers what was kept, then reads on.
+ *  - Called outside a callback of the request's own connection, kl_http_request_resume_body()
+ *    schedules the body read; the body's callbacks run from the server loop in a later iteration,
+ *    never inside this call.
  *  - Body bytes read with the headers and kept while a streaming-async handler that suspended at
- *    dispatch waited are fed on the resume that awaits the body, or, if a pause is in effect then,
- *    when the read is resumed.
+ *    dispatch waited are delivered first once the resumed body is read, before anything read after
+ *    them. A pause in effect keeps them until the body is resumed.
  *  - A conn that stays paused is NOT exempt from the idle-read timeout: an indefinitely paused
  *    consumer is eventually timed out (slowloris/backpressure defense). What a paused connection
  *    holds is bounded by its read buffer (read_cap; on a completion loop, plus the one receive

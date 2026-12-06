@@ -14,6 +14,7 @@
 #include <keel/http_server.h>
 #include <keel/tls.h>
 #include <errno.h>            /* freestanding: supplied by the UEFI/cross shim */
+#include <assert.h>
 /* No <unistd.h> or <sys/types.h>: this header reached for them only to obtain ssize_t, and the I/O
  * helpers below now use kl_ssize_t from <keel/handle.h>, which every build already has. Dropping it
  * also stops a POSIX-only header leaking into every protocol TU that includes this one, which is what
@@ -122,6 +123,65 @@ KlEventMask kl_http_server_drain_mask(const KlHttpServer *s, const KlHttpConn *c
  * that precedes the wait: 1 = output became due since, and the wait must not block. */
 void kl_http_server_settle_h2(KlHttpServer *s);
 int  kl_http_server_settle_h2_due(const KlHttpServer *s);
+
+/* ── Dispatch carry (http_server_core.c; docs/architecture/dispatch_carry.md) ──────────────────
+ * A drive of a connection dispatches at most one request head. Input it leaves held where no socket
+ * readiness and no posted receive will report it (the TLS engine; body bytes kept across a
+ * suspension) marks the connection carry due, and so does a resume or a body resume, which never
+ * dispatches or feeds the body inside its caller. Once per loop iteration, before the wait, the carry
+ * pass drives each marked connection that is drivable once, in pool order; a connection marked
+ * during the pass (or resumed during it) waits for the next pass. The due check, computed last before
+ * the wait, keeps the wait from blocking while a drivable connection is marked. */
+
+/* The server whose pool a connection belongs to: every pooled connection's event context is the
+ * server's embedded one (kl_http_server_init). NULL for a connection with no event context (a bare
+ * pool built by a unit test). */
+static inline KlHttpServer *kl_http_server_of_conn(const KlHttpConn *c) {
+    if (!c->stream.ctx) return NULL;
+    KlHttpServer *s = (KlHttpServer *)((char *)c->stream.ctx - offsetof(KlHttpServer, ev));
+#ifdef KEEL_DEBUG
+    /* The context is the server's own only if the connection is one of its pool's slots. */
+    assert(c >= s->pool.conns && c < s->pool.conns + s->pool.capacity &&
+           "a connection's event context is not its server's");
+#endif
+    return s;
+}
+
+/* Mark / clear carry due. The only writers of carry_due and of the server's carry_due_count. The
+ * mark does nothing for a connection with no server. */
+void kl_http_conn_carry_mark(KlHttpConn *c);
+void kl_http_conn_carry_clear(KlHttpServer *s, KlHttpConn *c);
+
+/* Readiness: mark `c` if, left in `st`, it holds input the socket will not report: body bytes kept
+ * across a suspension (READING_BODY), or plaintext the TLS engine holds (KlTls.pending() > 0) in a
+ * state a read drives (READING, READING_BODY, WEBSOCKET, HTTP2). Nothing on a completion-driven
+ * connection (that family marks at its own sites). */
+void kl_http_conn_carry_mark_held(KlHttpConn *c, KlHttpConnState st);
+
+/* A resume entry point (kl_async_complete, kl_http_request_resume_body) reached `c`: it records the
+ * iteration, so the input `c` receives in the rest of it is left to the next iteration; while the
+ * carry pass runs, `c` is also not eligible again in it, marked or not. */
+void kl_http_conn_carry_resumed(KlHttpConn *c);
+
+/* 1 if a resume entry point reached `c` in the current loop iteration: what `c` receives now is the
+ * next iteration's carry pass's to process (a readiness read event becomes a mark; a completion loop
+ * posts no receive and marks instead). */
+int kl_http_conn_resumed_this_iteration(const KlHttpConn *c);
+
+/* 1 if a marked connection in this state can be driven now: READING, a body being read (not paused,
+ * not complete), WEBSOCKET, HTTP2; and not a completion connection being released. */
+int kl_http_conn_carry_drivable(const KlHttpConn *c);
+
+/* One carry drive of a marked connection, as its family drives a read event in that state. */
+typedef void (*KlHttpCarryDriveFn)(KlHttpServer *s, KlHttpConn *c);
+
+/* The carry pass (skipped when no connection is marked) and the due check (1 = a drivable
+ * connection is marked: the wait must not block). The check runs last before the wait. */
+void kl_http_server_carry(KlHttpServer *s, KlHttpCarryDriveFn drive);
+int  kl_http_server_carry_due(const KlHttpServer *s);
+
+/* KEEL_DEBUG: carry_due_count equals the number of marked connections (a no-op otherwise). */
+void kl_http_server_carry_check(const KlHttpServer *s);
 
 /* Write all bytes, retrying on short writes (TLS WANT_WRITE, etc.). A refusal nothing can clear
  * while this runs (a completion output queue at its producer bound) fails at once: retrying it

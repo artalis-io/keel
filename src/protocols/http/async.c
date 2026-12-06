@@ -481,6 +481,10 @@ int kl_async_complete(KlHttpServer *s, KlAsyncToken token) {
     if (!conn) return -1;
     KlAsyncOp *op = conn->async_op;
     if (!async_retire(s, conn, op)) return -1;
+    /* During the carry pass (a handler the pass runs completes another connection's suspension):
+     * the connection is not carried in this pass, marked or not, so the work this completion leaves
+     * to the loop runs in a subsequent iteration. */
+    kl_http_conn_carry_resumed(conn);
 
     /* The absolute body deadline measures the client's upload, not the server's own work: move its
      * start past the time spent suspended, so a resume that awaits the body is not 408'd for it. */
@@ -553,26 +557,19 @@ int kl_async_complete(KlHttpServer *s, KlAsyncToken token) {
 }
 
 void kl_async_drive_readiness(KlHttpServer *s, KlHttpConn *conn) {
+    /* A suspension is exempt from the idle timeout; what follows it starts a fresh one. */
+    conn->last_active_ms = kl_monotonic_ms();
     KlHttpConnState new_state = conn->state;
 
-    /* Resumed into the body phase (kl_http_request_await_body), or a paused body read resumed: the
-     * body bytes kept across the suspend or the pause go to the body core first; they may finish
-     * the body, or end the request. */
-    if (new_state == KL_HTTP_CONN_READING_BODY)
-        new_state = kl_http_conn_resume_body(conn);
-
-    /* With TLS, the rest of the record the headers came in may be held decrypted in the engine,
-     * where no socket readiness will report it: read it on now. */
-    if (kl_http_conn_tls_body_pending(conn, new_state))
-        new_state = kl_http_conn_on_readable(conn, &s->router);
-
-    /* Try immediate send if response is ready */
+    /* The answer the resume selected goes out now. Nothing else of the connection runs
+     * inside this call: body input awaiting the resumed request (the bytes kept across the suspend,
+     * an owed on_complete, engine-held records) and a next request already held in the TLS engine
+     * are marked, and the server loop's carry pass drives them in a subsequent iteration (every drive
+     * of the body feeds the kept bytes first). */
     if (new_state == KL_HTTP_CONN_SENDING)
         new_state = kl_http_conn_on_writable(conn);
 
-    /* Kept alive with the next request already decrypted in the TLS engine: read it now. */
-    if (new_state == KL_HTTP_CONN_READING)
-        new_state = kl_http_conn_redrive_tls(conn, &s->router, new_state);
+    kl_http_conn_carry_mark_held(conn, new_state);
 
     /* Re-register FD with appropriate mask. Exhaustive over KlHttpConnState with no default: a new
      * member must be a compile error here, not a connection that matches no arm (which is precisely

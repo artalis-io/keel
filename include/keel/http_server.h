@@ -401,6 +401,12 @@ typedef struct KlHttpServer {
      * driving the connection (the free's terminal callbacks run outside every frame); every other
      * refusal still applies, and the free's cancel pass cancels whatever is suspended then. */
     int      freeing;              /**< 1 = kl_http_server_free is in progress (loop thread only) */
+    /* Appended in 4.0. INTERNAL: the dispatch carry (http_server_core.c). The number of connections
+     * marked as holding input only a carry drive reads, and whether the carry pass is running (a
+     * resume made during the pass waits for the next one). Loop thread only. */
+    int      carry_due_count;      /**< connections marked carry due (0 = the pass is skipped) */
+    int      carry_pass_running;   /**< 1 while the carry pass runs */
+    uint64_t carry_iter;           /**< the current loop iteration (advanced as each one's pre-wait block starts) */
 } KlHttpServer;
 
 /**

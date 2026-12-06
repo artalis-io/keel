@@ -32,9 +32,9 @@
 #include <keel/proxy_protocol.h> /* KlCidr / kl_cidr_parse_list (PROXY allowlist) */
 #include <keel/file_io.h>        /* kl_file_io_create (async file I/O backend) */
 #endif
-#include <stddef.h>   /* offsetof: the server that embeds a connection's ctx */
 #include <string.h>
 #include <stdint.h>
+#include <assert.h>
 #include "kl_atomic.h"    /* lock-free int atomics for the running/draining flags */
 
 /* Layout guard for KlHttpServer.unix_node. The storage itself needs only
@@ -586,6 +586,10 @@ void kl_http_server_free(KlHttpServer *s) {
     }
     kl_http_conn_pool_free(&s->pool);      /* closes every live accepted-child socket; its
                                             * sessions already ended above */
+    /* No carry pass runs during the free (it runs only inside the loop), and the pool's marks went
+     * with it: the count returns to 0. */
+    s->carry_due_count = 0;
+    s->carry_pass_running = 0;
     kl_http_router_free(&s->router);
     if (s->config.tls && s->config.tls->ctx_destroy) {
         s->config.tls->ctx_destroy(s->config.tls->ctx);
@@ -629,6 +633,128 @@ int kl_http_server_settle_h2_due(const KlHttpServer *s) {
     return 0;
 }
 
+/* ── Dispatch carry ────────────────────────────────────────────────────────────
+ * docs/architecture/dispatch_carry.md; declarations in http_internal.h. Freestanding-safe: the EFI
+ * server's completion loop runs the same pass and due check. */
+
+void kl_http_conn_carry_mark(KlHttpConn *c) {
+    KlHttpServer *s = kl_http_server_of_conn(c);
+    if (!s || c->carry_due) return;
+    c->carry_due = 1;
+    s->carry_due_count++;
+}
+
+void kl_http_conn_carry_clear(KlHttpServer *s, KlHttpConn *c) {
+    if (!c->carry_due) return;
+    c->carry_due = 0;
+    if (s->carry_due_count > 0) s->carry_due_count--;
+}
+
+void kl_http_conn_carry_mark_held(KlHttpConn *c, KlHttpConnState st) {
+    if (c->comp_driven) return;
+    switch (st) {
+    case KL_HTTP_CONN_READING_BODY:
+        if (c->body_kept > 0 || c->body_complete_owed) { kl_http_conn_carry_mark(c); return; }
+        break;
+    case KL_HTTP_CONN_READING:
+    case KL_HTTP_CONN_WEBSOCKET:
+    case KL_HTTP_CONN_HTTP2:
+        break;
+    case KL_HTTP_CONN_PROXY_HEADER:
+    case KL_HTTP_CONN_TLS_HANDSHAKE:
+    case KL_HTTP_CONN_PROCESSING:
+    case KL_HTTP_CONN_SENDING:
+    case KL_HTTP_CONN_DRAINING:
+    case KL_HTTP_CONN_SUSPENDED:
+    case KL_HTTP_CONN_CLOSED:
+        return;
+    }
+    /* KlTls.pending() is nonzero whenever a read would return data without another socket read
+     * (tls.h): what it counts no readiness event will report. */
+    if (c->tls && c->tls->pending && c->tls->pending(c->tls) > 0)
+        kl_http_conn_carry_mark(c);
+}
+
+void kl_http_conn_carry_resumed(KlHttpConn *c) {
+    const KlHttpServer *s = kl_http_server_of_conn(c);
+    if (!s) return;
+    c->carry_resume_iter = s->carry_iter;
+    if (s->carry_pass_running) c->carry_fired = 1;
+}
+
+int kl_http_conn_resumed_this_iteration(const KlHttpConn *c) {
+    const KlHttpServer *s = kl_http_server_of_conn(c);
+    return s && s->carry_iter != 0 && c->carry_resume_iter == s->carry_iter;
+}
+
+int kl_http_conn_carry_drivable(const KlHttpConn *c) {
+    if (c->comp_closing) return 0;
+    switch (c->state) {
+    case KL_HTTP_CONN_READING:
+    case KL_HTTP_CONN_WEBSOCKET:
+    case KL_HTTP_CONN_HTTP2:
+        return 1;
+    case KL_HTTP_CONN_READING_BODY:
+        /* Not paused, and not complete (parked) unless kept bytes or an owed on_complete remain. */
+        return !c->stream.read_paused &&
+               (!kl_http_conn_body_done(c) || c->body_kept > 0 || c->body_complete_owed);
+    case KL_HTTP_CONN_PROXY_HEADER:
+    case KL_HTTP_CONN_TLS_HANDSHAKE:
+    case KL_HTTP_CONN_PROCESSING:
+    case KL_HTTP_CONN_SENDING:
+    case KL_HTTP_CONN_DRAINING:
+    case KL_HTTP_CONN_SUSPENDED:
+    case KL_HTTP_CONN_CLOSED:
+        return 0;
+    }
+    return 0;
+}
+
+/* The carry pass: in pool order, each marked, drivable connection not already fired in this pass is
+ * fired, cleared and driven once, from no frame of its own (dispatch_depth 0), with the same authority
+ * an event drive has. A drive's own exit marks again what it leaves held; carry_fired keeps it from a
+ * second drive in this pass. A handler a drive runs may resume another connection: the resume entry
+ * points fire it (kl_http_conn_carry_resumed), so it waits for the next pass even when its slot comes
+ * later. A marked connection that is not drivable (sending, suspended, paused, parked, closing) keeps
+ * its mark and is skipped. */
+void kl_http_server_carry(KlHttpServer *s, KlHttpCarryDriveFn drive) {
+    s->carry_iter++;              /* a new iteration starts with its pre-wait block */
+    if (s->carry_due_count == 0) return;
+    for (int i = 0; i < s->pool.capacity; i++) s->pool.conns[i].carry_fired = 0;
+    s->carry_pass_running = 1;
+    for (int i = 0; i < s->pool.capacity; i++) {
+        KlHttpConn *c = &s->pool.conns[i];
+        if (!c->carry_due || c->carry_fired) continue;
+        if (!kl_http_conn_carry_drivable(c)) continue;
+        c->carry_fired = 1;
+        kl_http_conn_carry_clear(s, c);
+        drive(s, c);
+    }
+    s->carry_pass_running = 0;
+}
+
+/* Unlike the writable-edge rule, a connection fired in this pass and marked again counts: its next
+ * drive needs the next pass, and each drive consumes held input or clears the mark, so the zero
+ * waits this asks for end with the input. A marked connection that is not drivable does not count. */
+int kl_http_server_carry_due(const KlHttpServer *s) {
+    if (s->carry_due_count == 0) return 0;
+    for (int i = 0; i < s->pool.capacity; i++) {
+        const KlHttpConn *c = &s->pool.conns[i];
+        if (c->carry_due && kl_http_conn_carry_drivable(c)) return 1;
+    }
+    return 0;
+}
+
+void kl_http_server_carry_check(const KlHttpServer *s) {
+#ifdef KEEL_DEBUG
+    int marks = 0;
+    for (int i = 0; i < s->pool.capacity; i++) marks += s->pool.conns[i].carry_due ? 1 : 0;
+    assert(marks == s->carry_due_count && "carry_due_count out of step with the marks");
+#else
+    (void)s;
+#endif
+}
+
 /* ── Completion run-loop tick (the freestanding server's whole loop body) ──────
  * One iteration of the completion event loop, factored out of kl_http_server_run so
  * BOTH the hosted completion backends (io_uring/IOCP/pollcomp) and a freestanding
@@ -639,6 +765,12 @@ int kl_http_server_run_completion_loop(KlHttpServer *s) {
     /* Bound the tick by the nearest async-op deadline / timer so they fire on time
      * (the completion loop is a full event loop; watchers relayed via
      * KL_COMP_WATCHER; timers + async deadlines serviced here). */
+    kl_http_server_carry_check(s);
+    /* The pre-wait block, in order: the carry pass (held input marked in the previous iteration,
+     * one drive per marked connection), the HTTP/2 settle pass, the writable stream edges, then the
+     * due checks, last, so a mark or an output a callback of the passes sets keeps the wait from
+     * blocking (docs/architecture/dispatch_carry.md, 4.3). */
+    kl_http_server_carry(s, kl_http_comp_carry_drive);
     /* HTTP/2 output written outside its connection's events goes first: a producer it notifies
      * may install a writable callback, whose edge the pass below fires. */
     kl_http_server_settle_h2(s);
@@ -648,8 +780,9 @@ int kl_http_server_run_completion_loop(KlHttpServer *s) {
      * the settle check below then does not leave waiting for the next wake-up. */
     const int edge_due = kl_http_comp_stream_edges(s);
     const int h2_due = kl_http_server_settle_h2_due(s);
+    const int carry_due = kl_http_server_carry_due(s);
     uint64_t cnow = kl_monotonic_ms();
-    int cwait = (edge_due || h2_due) ? 0 : KL_POLL_TIMEOUT_MS;
+    int cwait = (edge_due || h2_due || carry_due) ? 0 : KL_POLL_TIMEOUT_MS;
     for (const KlAsyncOp *aop = s->async_ops; aop; aop = aop->next) {
         if (aop->deadline_ms > 0) {
             if (cnow >= aop->deadline_ms) { cwait = 0; break; }
@@ -683,6 +816,9 @@ int kl_http_server_run_completion_loop(KlHttpServer *s) {
 /* Release a connection and resume the listen socket if it was paused due to pool
  * exhaustion. Called from the event loop, timeout sweep, and async completion. */
 void kl_http_server_conn_release(KlHttpServer *s, KlHttpConn *c) {
+    /* A mark never outlives its connection: cleared here, on a direct release and again on the
+     * deferred one (the last completion calls this a second time). */
+    kl_http_conn_carry_clear(s, c);
     /* Completion loop: an op still posted on this connection will complete against it, so the slot
      * cannot go back to the pool yet. Cancel what is posted and let the last completion release it
      * (completion_http_server.c). A second release meanwhile is the same request: a no-op. */
@@ -890,7 +1026,7 @@ void kl_http_server_sweep_conn_timeouts(KlHttpServer *s, uint64_t now, int compl
          * on a reused connection it finds closed. A connection that has not sent its first request
          * yet is left to send it (or to its read timeout, or the drain's deadline). */
         if (draining && tc->state == KL_HTTP_CONN_READING && tc->served_request &&
-            tc->stream.read_len == 0 &&
+            tc->stream.read_len == 0 && !tc->carry_due &&
             !(tc->tls && tc->tls->pending && tc->tls->pending(tc->tls) > 0)) {
             if (completion_loop) {
                 kl_comp_cancel(&s->ev, tc->stream.fd);   /* abort the receive → released by its completion */
@@ -935,14 +1071,18 @@ void kl_http_server_sweep_conn_timeouts(KlHttpServer *s, uint64_t now, int compl
             const int unanswered = completion_loop && tc->state == KL_HTTP_CONN_READING_BODY &&
                                    !tc->comp_recv_posted && kl_http_conn_body_done(tc) &&
                                    !tc->comp_closing;   /* that one ends by its last completion */
+            /* A body marked for the carry pass (resumed, or holding input in its engine) is read on
+             * by that pass, as a posted receive would read it: it is owed the 408 below, not a
+             * silent release. */
             if (completion_loop && tc->state == KL_HTTP_CONN_READING_BODY && !tc->comp_recv_posted &&
-                !unanswered) {
+                !tc->carry_due && !unanswered) {
                 kl_http_server_conn_release(s, tc);
                 continue;
             }
             /* Best-effort 408 (skip for TLS handshake, no HTTP framing yet). */
             if (tc->state == KL_HTTP_CONN_READING ||
                 tc->state == KL_HTTP_CONN_READING_BODY) {
+                kl_http_conn_carry_clear(s, tc);   /* answered now: nothing held is read on */
                 /* 408 is a final response too, so it goes through the same ownership point; a
                  * timed-out upload is precisely the case with unread body left (#278). A partial
                  * head (a slow drip cut off by the header deadline) has no framing yet, and its
@@ -1125,26 +1265,23 @@ void kl_http_request_pause_body(const KlHttpRequest *req) {
 
 void kl_http_request_resume_body(const KlHttpRequest *req) {
     KlHttpConn *c = req ? kl_http_request_conn(req) : NULL;
-    if (!c || !c->stream.read_paused) return;                /* idempotent */
+    if (!c) return;
+    if (!c->stream.read_paused) return;                      /* idempotent: a no-op, defers nothing */
     c->stream.read_paused = 0;
+    /* A pause lifted from outside the connection's own callbacks: its body waits for a later
+     * iteration. Inside them (on_data pausing and resuming at once) nothing is deferred. */
+    if (!kl_http_conn_in_driving_frame(c)) kl_http_conn_carry_resumed(c);
     if (c->state != KL_HTTP_CONN_READING_BODY) return;       /* applied when the body is read */
     if (kl_http_conn_body_done(c) && !c->body_complete_owed) return;   /* nothing left to deliver */
+    /* The body's callbacks never run inside this call: input the connection holds (kept bytes, an
+     * owed on_complete, engine-held records) is marked for the carry pass, and a read the loop
+     * reports is driven by the loop. */
     if (kl_event_caps(&c->stream.ctx->loop) & KL_EVENT_CAP_COMPLETION) {
-        kl_http_comp_post_read(c);                    /* completion: kept bytes, then the body recv */
-        return;
+        kl_http_comp_post_read(c);                    /* completion: re-post the body recv, or mark */
+    } else {
+        (void)kl_event_mod(&c->stream.ctx->loop, c->stream.fd, KL_EVENT_READ, &c->stream);   /* readiness: re-arm READ */
+        kl_http_conn_carry_mark_held(c, c->state);    /* engine-held records, kept bytes: no event reports them */
     }
-#ifndef KEEL_FREESTANDING
-    /* Body bytes kept while paused are already off the connection: no readiness reports them. Feed
-     * them now unless a frame driving the connection is on the stack (it feeds them when it returns:
-     * an op's on_resume, through kl_async_complete), or the server is being freed (nothing is driven
-     * then; the connection is released with the rest). */
-    KlHttpServer *s = (KlHttpServer *)((char *)c->stream.ctx - offsetof(KlHttpServer, ev));
-    if ((c->body_kept || c->body_complete_owed) && !kl_http_conn_in_driving_frame(c) && !s->freeing) {
-        kl_async_drive_readiness(s, c);
-        return;
-    }
-#endif
-    (void)kl_event_mod(&c->stream.ctx->loop, c->stream.fd, KL_EVENT_READ, &c->stream);   /* readiness: re-arm READ */
 }
 
 /* ── Connection output seam (http_internal.h) ──────────────────────────────────────────────── */

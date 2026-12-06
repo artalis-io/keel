@@ -212,6 +212,10 @@ int  kl_async_suspend(KlHttpServer *s, KlHttpConn *conn, KlAsyncOp *op, KlAsyncT
  * started, say), a body reader's on_data, or another op's on_resume: on_resume runs, and the
  * response is sent once that callback returns.
  *
+ * Completing a suspension may invoke its resume callback within this call. Further request
+ * dispatch and processing of body input awaiting the resumed request are deferred to a subsequent
+ * server-loop iteration.
+ *
  * Requires the server loop's execution context (see kl_async_cancel).
  *
  * @param s     Server instance.
