@@ -1783,7 +1783,7 @@ check-alloc-align:
 # Both first validate the manifests and the coverage record (verification/tla/coverage.tsv) without
 # TLC; check-tla-manifest does only that (no JDK). check-tla-record rewrites the record after a
 # reviewed change. TLC_JOBS processes run at once (default: one per CPU, capped by RAM); each is TLC
-# -workers 1 -fp 0 -seed 0, so the results do not depend on it. check-tla-sync is the
+# -workers 1 -fp 0 -seed 0 -lncheck final, so the results do not depend on it. check-tla-sync is the
 # dependency-free drift gate: every symbol a spec's Models: block cites still exists, and no modeled
 # file changed since its reviewed base (verification/tla/*/model-sync.txt) without the spec or a
 # recorded "model unchanged" reason. Self-tested.

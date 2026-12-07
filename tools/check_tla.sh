@@ -69,8 +69,12 @@
 # default ~/.cache/keel-tla), downloaded there when missing; its SHA-256 is verified either way.
 # Needs a JDK 11+ (`java`, or $JAVA). TLC_TIMEOUT (seconds, default 600) bounds each config through
 # timeout(1) or gtimeout, and the run fails if neither exists (TLC_TIMEOUT=0: no bound, explicitly).
-# Every TLC run is `-workers 1 -fp 0 -seed 0`: one checking thread, a fixed fingerprint polynomial
-# and a fixed seed, so a config's outcome and state counts do not depend on the job count or the run.
+# Every TLC run is `-workers 1 -fp 0 -seed 0 -lncheck final`: one checking thread, a fixed fingerprint
+# polynomial, a fixed seed, and temporal properties checked once, on the whole state space, so a
+# config's outcome, state counts and counterexample do not depend on the job count, the machine or
+# its load. (By default TLC also checks temporal properties during the search, on the part of the
+# state space found by then, at times its clock sets; a temporal counterexample then depended on how
+# fast the run went.)
 #
 # The configs are independent, so they run concurrently, each in its own working directory with its
 # own java.io.tmpdir:
@@ -85,7 +89,8 @@
 # The verdicts print in config order (models, then their configs, sorted bytewise) whatever order the
 # runs finish in: each prints once it and every verdict before it are in.
 #
-# --selftest checks the manifest and coverage validation on generated fixtures (no TLC), then runs
+# --selftest checks the manifest and coverage validation on generated fixtures (no TLC) and that a
+# canary log of a temporal check on a partial state space is caught (no TLC), then runs
 # this checker over the fixtures in tools/tla_fixtures/ (not KEEL models), with one job and with four,
 # and checks that a trace step seen only in a lasso's "Back to state" line counts, that a trace naming
 # a step the counterexample lacks fails and keeps its log, that each run parses TLC's standard modules
@@ -155,11 +160,26 @@ if [ "${1:-}" = --verdict ]; then
     exit $?
 fi
 
+# partial_temporal_check <log>: true when TLC checked temporal properties on a part of the state space
+# (its periodic check during the search). Every run is -lncheck final, so such a log fails its config:
+# the verdict and the counterexample would depend on the run's speed.
+partial_temporal_check() {
+    grep -q 'temporal properties for the current state space' "$1"
+}
+
 if [ "${1:-}" = --selftest ]; then
     st=$(mktemp -d "${TMPDIR:-/tmp}/keel-tla-selftest.XXXXXX")
     trap 'rm -rf "$st"' EXIT
     trap 'exit 130' INT TERM
     fail=0
+
+    # ---- the partial temporal check gate (no TLC): a canary log line must be caught ----
+    printf '%s\n' 'Checking 2 branches of temporal properties for the current state space with 15582 total distinct states at (2026-12-07 12:43:34)' > "$st/partial.log"
+    printf '%s\n' 'Checking 2 branches of temporal properties for the complete state space with 39376 total distinct states at (2026-12-07 12:53:38)' > "$st/final.log"
+    partial_temporal_check "$st/partial.log" \
+        || { echo "check-tla selftest: FAIL: a temporal check on the current (partial) state space was not caught"; fail=1; }
+    ! partial_temporal_check "$st/final.log" \
+        || { echo "check-tla selftest: FAIL: the check on the complete state space was taken for a partial one"; fail=1; }
 
     # ---- manifest and coverage validation (no TLC) ----
     # A tiered model m: two ok configs on two axis assignments, a control, a witness.
@@ -359,7 +379,7 @@ order/MC_B_Fast ok'
     fi
     echo "check-tla selftest: OK (manifest and coverage validation: demotion, dropped config, property and"
     echo "  model, identity and trace change, stale full-only, naming, TLS axis, hand-edited record, property"
-    echo "  floor; lasso step accepted; a missing"
+    echo "  floor; a partial temporal check caught; lasso step accepted; a missing"
     echo "  step rejected and its log kept; private tmpdirs; four concurrent runs printed in config order;"
     echo "  a completion marker only after every verdict, none from an interrupted run; COMPLETE-PASS,"
     echo "  FAILED and INCOMPLETE verdicts)"
@@ -847,7 +867,7 @@ else
     heap=""                                   # the RAM is unknown: the JVM's default
 fi
 if [ -n "$heap" ]; then heapdesc="${heap} MB heap"; else heapdesc="the JVM's default heap"; fi
-echo "check-tla: $tdesc: $n configs, $jobs at a time, each TLC -workers 1 -fp 0 -seed 0 with $heapdesc ($ncpu CPUs, $ram MB usable RAM)"
+echo "check-tla: $tdesc: $n configs, $jobs at a time, each TLC -workers 1 -fp 0 -seed 0 -lncheck final with $heapdesc ($ncpu CPUs, $ram MB usable RAM)"
 echo "check-tla: tla2tools v$TLA_VERSION (sha256 verified), $jver"
 
 if [ -n "$KEEL_TLA_LOGS" ]; then logs=$KEEL_TLA_LOGS; mkdir -p "$logs"
@@ -878,7 +898,7 @@ run_one() {
     mkdir "$run/tmp"
     # shellcheck disable=SC2086
     (cd "$run" && exec $TO "$JAVA" -XX:+UseParallelGC ${heap:+-Xmx${heap}m} -Djava.io.tmpdir="$run/tmp" \
-        -cp "$jar" tlc2.TLC -workers 1 -fp 0 -seed 0 -metadir "$run/states" -config "$name.cfg" "$spec.tla") \
+        -cp "$jar" tlc2.TLC -workers 1 -fp 0 -seed 0 -lncheck final -metadir "$run/states" -config "$name.cfg" "$spec.tla") \
         > "$log" 2>&1 &
     tlc=$!
     wait "$tlc"
@@ -912,6 +932,10 @@ run_one() {
     *)
         why="no '\\* expect:' line" ;;
     esac
+    # -lncheck final: a temporal check on a part of the state space would make the verdict and the
+    # counterexample depend on the run's speed.
+    [ -n "$why" ] || ! partial_temporal_check "$log" \
+        || why="TLC checked temporal properties on a partial state space (want -lncheck final)"
     if [ -z "$why" ] && [ "$expect" != ok ]; then
         [ -n "$trace" ] || why="no '\\* trace:' line for an expected violation"
         for tok in $trace; do

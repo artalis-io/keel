@@ -10,16 +10,20 @@ the spec (`<Spec>.tla`), its TLC configs (`*.cfg`) and its reviewed base (`model
 | `make check-tla-manifest` | Validates the manifests and the coverage record without TLC (both TLC targets do this first; see [Tiers](#tiers)). | POSIX sh, awk |
 | `make check-tla-record` | Rewrites `coverage.tsv` and each `tiers.txt` coverage matrix from the configs, after a reviewed change. A tombstone still needs its line in `coverage-waivers.txt`. | POSIX sh, awk |
 | `make check-tla-scope` | Prints `full` or `subset`, with the reasons, for the change from `TLA_BASE` (default `origin/main`) to the working tree: whether it needs the full tier (see [Tiers](#tiers)). `TLA_LABELS` passes pull request labels. | POSIX sh, git |
-| `make check-tla-selftest` | Checks the manifest and coverage validation on generated fixtures (a demotion, a dropped config and property, an identity change, a TLS-keyed hold, a hand-edited record against its base, the property floor), then runs the checker over `tools/tla_fixtures/`, once with one job and once with four: a step that appears only in a lasso's `Back to state` line counts; a trace naming a step the counterexample lacks fails and its log is kept; each run parses TLC's standard modules from its own directory and runs `-workers 1 -fp 0 -seed 0`; the four runs overlap, and a fast config that finishes before a slow one still prints after it; a run writes its completion marker only after every config has a verdict, an interrupted run writes none, and `--verdict` reports COMPLETE-PASS, FAILED and INCOMPLETE. Then the scope decision's rules over prepared inputs and over a git fixture (`tools/tla_scope.sh --selftest`). | As `check-tla`, and git |
+| `make check-tla-selftest` | Checks the manifest and coverage validation on generated fixtures (a demotion, a dropped config and property, an identity change, a TLS-keyed hold, a hand-edited record against its base, the property floor) and that a canary log line of a temporal check on the current (partial) state space is caught, then runs the checker over `tools/tla_fixtures/`, once with one job and once with four: a step that appears only in a lasso's `Back to state` line counts; a trace naming a step the counterexample lacks fails and its log is kept; each run parses TLC's standard modules from its own directory and runs `-workers 1 -fp 0 -seed 0` (with `-lncheck final`); the four runs overlap, and a fast config that finishes before a slow one still prints after it; a run writes its completion marker only after every config has a verdict, an interrupted run writes none, and `--verdict` reports COMPLETE-PASS, FAILED and INCOMPLETE. Then the scope decision's rules over prepared inputs and over a git fixture (`tools/tla_scope.sh --selftest`). | As `check-tla`, and git |
 | `make check-tla-sync` | Dependency-free drift gate (see below), with its selftest. | POSIX sh |
 
 TLC is `tla2tools.jar` **v1.7.4**, SHA-256
 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`. It is pinned in
 `tools/check_tla.sh` and verified on every run, whether it comes from `KEEL_TLA_JAR`, from the cache
 (`KEEL_TLA_CACHE`, default `~/.cache/keel-tla`), or from a fresh download. Every run is TLC
-`-workers 1 -fp 0 -seed 0`: one checking thread, a fixed fingerprint polynomial and a fixed seed (TLC
-picks both at random by default), so a config's outcome and state counts do not depend on the job
-count or the run. The opening lines of a run print the tier, the job count, the heap, and the TLC and
+`-workers 1 -fp 0 -seed 0 -lncheck final`: one checking thread, a fixed fingerprint polynomial and a
+fixed seed (TLC picks both at random by default), and temporal properties checked once, on the whole
+state space. By default TLC also checks them during the search, on the part of the state space found
+by then, at times its clock sets, so a temporal counterexample depended on how fast the run went (the
+machine, its load, the job count); a log that shows such a partial check fails its config. A
+config's outcome, state counts and counterexample therefore do not depend on the job count or the
+run. The opening lines of a run print the tier, the job count, the heap, and the TLC and
 JDK versions.
 
 ## Tiers
