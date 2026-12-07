@@ -141,7 +141,7 @@ held after a reuse is marked, and the carry pass dispatches it.
 
 The limits are unchanged:
 `MC_Limit_CallbackOwn_req`, `MC_Limit_SlotOwn` (a kept handle, `http_request.h`),
-`MC_Limit_EligibleWant_Owed` (a conservative end after an answer selected before the body's end was delivered: by the on_data that ended it, or by an early suspension's resume) and `MC_Limit_ParserGap`
+`MC_Limit_EligibleWant` (a conservative end after an early suspension's resume; also reached by the witness `MC_Witness_SuspendedNotReused`), `MC_Limit_EligibleWant_Owed` (with no suspension: a conservative end after an answer selected by the on_data that carried a Content-Length body's last unit) and `MC_Limit_ParserGap`
 (an assumption test of the design).
 
 Non-vacuity of main's constants, each removed alone (`MC_Buggy_Main_*`, `MaxBody = 1`): `SuspendFrame` ->

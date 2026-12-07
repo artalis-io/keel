@@ -200,7 +200,7 @@ http1_reuse	MC_Fixed_Witness_OutWorkSafe	subset	invariant W_OutWorkSafe	Spec	Mod
 http1_reuse	MC_Fixed_Witness_ReuseHead	subset	invariant W_ReuseHead	Spec	Model=R,Tls=FALSE	W_ReuseHead	-	ReadEvent
 http1_reuse	MC_Fixed_Witness_SlotReused	subset	invariant W_SlotReused	Spec	Model=C,Tls=FALSE	W_SlotReused	-	Release
 http1_reuse	MC_Limit_CallbackOwn_req	subset	invariant CallbackOwn	Spec	Model=R,Tls=FALSE	CallbackOwn	-	(ExtStream|ExtResume)
-http1_reuse	MC_Limit_EligibleWant	dropped	temporal EligibleWant	ReuseSpec	Model=R,Tls=FALSE	EligibleWant	-	ReadEvent Resume
+http1_reuse	MC_Limit_EligibleWant	subset	temporal EligibleWant	ReuseSpec	Model=R,Tls=FALSE	EligibleWant	-	ReadEvent Resume
 http1_reuse	MC_Limit_EligibleWant_Owed	subset	temporal EligibleWant	ReuseSpec	Model=R,Tls=FALSE	EligibleWant	-	ReadEvent SendProgress
 http1_reuse	MC_Limit_ParserGap	subset	invariant BodyStaysBody	Spec	Model=R,Tls=FALSE	BodyStaysBody	-	ReadEvent
 http1_reuse	MC_Limit_SlotOwn	subset	invariant SlotOwn	Spec	Model=R,Tls=FALSE	SlotOwn	-	Release (ExtStream|ExtResume)
@@ -303,6 +303,7 @@ http1_reuse	MC_Witness_StopAnswered	full	invariant W_StopAnswered	Spec	Model=R,T
 http1_reuse	MC_Witness_StopPaused	full	invariant W_StopPaused	Spec	Model=C,Tls=FALSE	W_StopPaused	-	RecvDone
 http1_reuse	MC_Witness_StopSusp	full	invariant W_StopSusp	Spec	Model=R,Tls=FALSE	W_StopSusp	-	ReadEvent
 http1_reuse	MC_Witness_SuspInSecond	full	invariant W_SuspInSecond	Spec	Model=R,Tls=FALSE	W_SuspInSecond	-	ReadEvent
+http1_reuse	MC_Witness_SuspendedNotReused	subset	invariant W_SuspendedNotReused	Spec	Model=R,Tls=FALSE	W_SuspendedNotReused	-	ReadEvent Resume
 server_teardown	MC_Buggy_ActiveOpenOnly	subset	invariant DrainWaitsForClosing	Spec	Model=C	DrainWaitsForClosing	-	ConnEnd EndTick
 server_teardown	MC_Buggy_CancelSinglePass	subset	invariant NoSuspensionOutlivesCancel	Spec	Model=R	NoSuspensionOutlivesCancel	-	FCancel CbBody FCancelDone
 server_teardown	MC_Buggy_DeadlineIgnored	subset	invariant RunStopsAtDeadline	Spec	Model=R	RunStopsAtDeadline	-	StopStep Tick EndTick

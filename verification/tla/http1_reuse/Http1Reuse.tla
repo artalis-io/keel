@@ -757,4 +757,9 @@ W_StopAnswered  == ~(c.st = "SENDING" /\ c.kept > 0 /\ ~c.keep)
 W_OwedSusp      == ~(c.st = "SUSP" /\ c.ow)
 W_OwedPaused    == ~(c.st = "BODY" /\ c.paused /\ c.ow)
 W_Ended         == c.eg = {}                            \* the call is accepted somewhere
+(* A request whose handler suspended before its body (keep-alive ended there) is resumed, reads its
+ * body and is answered, and its connection ends although the client wanted keep-alive: the early
+ * suspension's conservative end, as a reachability witness (the same shape as EligibleWant's limit
+ * counterexample in MC_Limit_EligibleWant; MC_Limit_EligibleWant_Owed is its on_data shape). *)
+W_SuspendedNotReused == ~(c.st = "CLOSED" /\ c.want /\ ~c.died /\ c.org = "async_suspend" /\ c.rem = 0 /\ c.resp = "ended" /\ c.gen = 1)
 =============================================================================

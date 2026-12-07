@@ -38,7 +38,7 @@
 #   - every negative control: every design mutation (MC_Buggy_*), every mutation of main's constants
 #     (MC_Buggy_Main_*), every open defect of main (MC_Defect_*; none at present) and every
 #     limit (MC_Limit_*), each by name with its expected violation and trace steps. Among them the
-#     non-vacuity of progress: MC_Buggy_NeverReuse and MC_Limit_EligibleWant_Owed fail EligibleWant;
+#     non-vacuity of progress: MC_Buggy_NeverReuse, MC_Limit_EligibleWant and MC_Limit_EligibleWant_Owed fail EligibleWant;
 #   - what main no longer reaches (MC_Main_No*: a nested drive, a reuse with an op or a receive
 #     outstanding);
 #   - every design witness (MC_Fixed_Witness_*) and main's Witness_Reuse and Witness_SlotReused;
@@ -89,7 +89,7 @@ subset MC_Witness_CarryHead 1.0 witness: W_CarryHead; the carry pass dispatches 
 #     fails  subset: - | full tier only: -
 #   EligibleWant
 #     holds  subset: Fixed_Live_RP | full tier only: Fixed_Live_CP Fixed_Live_CT Fixed_Live_RT
-#     fails  subset: Buggy_NeverReuse Limit_EligibleWant_Owed | full tier only: -
+#     fails  subset: Buggy_NeverReuse Limit_EligibleWant Limit_EligibleWant_Owed | full tier only: -
 #   FrameOwn
 #     holds  subset: Fixed_Expire_CP Fixed_Expire_CT Fixed_Expire_RP Fixed_Handles_C Fixed_Handles_R Main_CP Main_CT Main_EndReuse_CP Main_EndReuse_RP Main_RP Main_RT | full tier only: Fixed_Expire_RT
 #     fails  subset: Buggy_NoD_FrameOwn | full tier only: -
@@ -295,7 +295,8 @@ subset MC_Fixed_Witness_OutWorkSafe 1.3 witness (design): fails W_OutWorkSafe; S
 subset MC_Fixed_Witness_ReuseHead 0.8 witness (design): fails W_ReuseHead; Spec RP body 2/0 sus 1
 subset MC_Fixed_Witness_SlotReused 1.4 witness (design): fails W_SlotReused; Spec CP body 2/0 sus 1
 subset MC_Limit_CallbackOwn_req 1.5 limit (main): fails CallbackOwn; Spec RP body 2/1 sus 2
-subset MC_Limit_EligibleWant_Owed 12.5 limit (main): fails EligibleWant; ReuseSpec RP body 1/0 sus 1
+subset MC_Limit_EligibleWant 9 limit (main): fails EligibleWant; ReuseSpec RP body 1/0 sus 1
+subset MC_Limit_EligibleWant_Owed 2 limit (main): fails EligibleWant; ReuseSpec RP body 1/0 sus 0
 subset MC_Limit_ParserGap 1.1 limit (main): fails BodyStaysBody; Spec RP body 2/0 sus 1
 subset MC_Limit_SlotOwn 1.0 limit (main): fails SlotOwn; Spec RP body 0/0 sus 1
 subset MC_Main_AcquireInFrame 12 safety: main holds the former defect AcquireInFrame; its own bounds and callers
@@ -357,6 +358,7 @@ full MC_Witness_Discard 2.2 witness (main): fails W_Discard; Spec CP body 2/1 su
 full MC_Witness_DoneStream 3.4 witness (main): fails W_DoneStream; Spec CP body 2/1 sus 2
 full MC_Witness_DrainAnswered 1.9 witness (main): fails W_DrainAnswered; Spec RP body 2/1 sus 2
 subset MC_Witness_Ended 1 witness (main): fails W_Ended; Spec RP body 1/0 sus 1
+subset MC_Witness_SuspendedNotReused 1 witness (main): fails W_SuspendedNotReused; Spec RP body 1/0 sus 1
 full MC_Witness_FreeAnswered 2.8 witness (main): fails W_FreeAnswered; Spec RP body 2/1 sus 2
 full MC_Witness_FreeHeld 3.4 witness (main): fails W_FreeHeld; Spec CT body 2/1 sus 2
 full MC_Witness_FreeSusp 2.6 witness (main): fails W_FreeSusp; Spec CP body 2/1 sus 2
