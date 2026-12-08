@@ -173,7 +173,7 @@ both axes, and a connection is never reused while its response holds unsent outp
 request-body rejection must not inject another response or discard pending response output merely
 because the response is buffered, file-backed or streamed. When a streaming handler already sent its
 answer's head (a stream, or a buffered or file-backed response sent directly with
-`kl_http_response_send`) and the request body then fails (a reader's limit, the body deadline), no
+`kl_http_response_send`) and the request body then fails (`max_body_size`, a reader's limit, the body deadline), no
 error response follows it: the answer is finished, never kept alive, and meanwhile the rest of the body is read and discarded within the post-rejection
 drain's bounds (`reject_drain_max_bytes`, `reject_drain_timeout_ms`), so a client that uploads before
 it reads is not left blocked behind it. Past those bounds the server stops reading, never sending:

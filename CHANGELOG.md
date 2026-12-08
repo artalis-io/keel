@@ -196,6 +196,37 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   - Migration: check the result where the call is not made from the handler, its body reader or
     its `on_resume`. On -1, fail whatever waits on the body or the send (no `on_data` follows a
     refused await), and leave the answer to the pending op's completion if there is one.
+- **`KlHttpServerConfig.max_body_size` applies to every route, on HTTP/1.1 as on HTTP/2.** It is
+  now the server-wide request-body limit for routes with a body reader too (buffered, multipart,
+  streaming, streaming-async, custom). HTTP/1.1 used to apply it only to routes without a reader
+  (the discard path), so the default 1 MB cap now also applies to HTTP/1.1 uploads on routes with
+  a body reader. HTTP/2 already applied it to every route; it is unchanged.
+  - HTTP/1.1: a `Content-Length` over the limit is answered 413 before the body reader is created
+    (no factory call, no `100 Continue`, no handler), after the pre-body middleware, as the discard
+    path did. A chunked body is counted as it is decoded and refused at the chunk that would cross
+    the limit, before the reader receives a byte beyond it: the reader gets `on_error` and the
+    request is answered 413, or, on a streaming route that already chose its answer, that answer
+    stands and the connection is not kept alive (the existing rejection paths). A body of exactly
+    `max_body_size` bytes is accepted.
+  - A reader's own limit (the buffer reader's `max_size`, the multipart caps) still applies and can
+    only be tighter. A reader limit of 0 means "no reader limit", not "no limit": the server's
+    still holds.
+  - `max_body_size` 0 still selects the 1 MB default (`KL_HTTP_SERVER_DEFAULT_MAX_BODY_SIZE`); there
+    is no "unlimited" value.
+  - Migration: an application that accepts larger uploads raises `max_body_size` to the largest
+    body any route accepts, or sets it to `SIZE_MAX` for no practical server limit and relies on
+    each reader's own limit. A larger value also raises the post-answer linger's discard bound
+    (max(`reject_drain_max_bytes`, `max_body_size`)), which `read_timeout_ms` still ends.
+
+    ```c
+    static KlHttpMultipartConfig mp = { .max_total_size = 64 << 20 };   /* 64 MB uploads */
+    KlHttpServerConfig cfg = {
+        .port = 8080,
+        .max_body_size = 64 << 20,   /* was the 1 MB default: uploads over it would now get 413 */
+    };
+    /* ... */
+    kl_http_server_route(&s, "POST", "/upload", handle_upload, &mp, kl_http_body_reader_multipart);
+    ```
 
 ### Added
 

@@ -35,7 +35,7 @@ static int chunk_field_byte(unsigned char ch) {
  */
 int kl_http1_chunked_decode_used(KlHttp1ChunkedDecoder *dec, const char *data, size_t len,
                                  KlHttpBodyReader *reader, size_t *used,
-                                 KlHttp1ChunkedStopFn stop, void *stop_ctx) {
+                                 KlHttp1ChunkedStopFn stop, void *stop_ctx, size_t max_body) {
     if (used) *used = len;
     size_t i = 0;
 
@@ -126,6 +126,13 @@ int kl_http1_chunked_decode_used(KlHttp1ChunkedDecoder *dec, const char *data, s
             size_t avail = len - i;
             size_t forward = avail < dec->chunk_remaining
                              ? avail : dec->chunk_remaining;
+
+            /* The body limit, before the reader sees any of these bytes. */
+            if (max_body > 0 &&
+                (dec->total_body > max_body || forward > max_body - dec->total_body)) {
+                dec->state = KL_HTTP1_CHUNK_ERROR;
+                return -1;
+            }
 
             if (forward > 0 && reader) {
                 if (reader->on_data(reader, data + i, forward) < 0) {
@@ -238,5 +245,5 @@ int kl_http1_chunked_decode_used(KlHttp1ChunkedDecoder *dec, const char *data, s
 
 int kl_http1_chunked_decode(KlHttp1ChunkedDecoder *dec, const char *data, size_t len,
                       KlHttpBodyReader *reader) {
-    return kl_http1_chunked_decode_used(dec, data, len, reader, NULL, NULL, NULL);
+    return kl_http1_chunked_decode_used(dec, data, len, reader, NULL, NULL, NULL, 0);
 }

@@ -27,6 +27,10 @@ static KlHttpServer rd_server;
 static KlPlatThread    rd_tid;
 static int          rd_port;
 static int          rd_live;
+/* The server's body limit for the next rd_start (0: the suite's 4096). It bounds every route,
+ * readers included, so a case that must reach a route's reader or handler with a larger declared
+ * body raises it. */
+static size_t       rd_max_body;
 
 static void rd_echo(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
     (void)ctx;
@@ -113,7 +117,7 @@ static int rd_start(size_t drain_bytes, uint32_t drain_ms) {
     rd_stop();
 
     KlHttpServerConfig cfg = {
-        .port = 0, .bind_addr = "127.0.0.1", .max_body_size = 4096,
+        .port = 0, .bind_addr = "127.0.0.1", .max_body_size = rd_max_body ? rd_max_body : 4096,
         .reject_drain_max_bytes = drain_bytes,
         .reject_drain_timeout_ms = drain_ms,
     };
@@ -523,7 +527,12 @@ UTEST(reject_drain, chunked_terminal_chunk_ends_drain_before_deadline) {
  * client polls for the handler before reading), now enrolled on the completion axis. Keep this case
  * for the path coverage on BOTH axes; do not read a pass here as proof the defect is absent. */
 UTEST(reject_drain, early_handler_response_survives_on_both_axes) {
-    ASSERT_EQ(0, rd_start(1024 * 1024, 500));
+    /* The declared 200000 bytes must reach the streaming route (the server limit applies to it):
+     * 256 KiB, under the 1 MiB drain budget, so the linger bound max(budget, limit) is unchanged. */
+    rd_max_body = 256 * 1024;
+    int started = rd_start(1024 * 1024, 500);
+    rd_max_body = 0;
+    ASSERT_EQ(0, started);
     int fd = rd_connect();
     ASSERT_TRUE(fd >= 0);
 

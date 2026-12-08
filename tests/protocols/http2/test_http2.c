@@ -1047,6 +1047,119 @@ UTEST(h2, over_limit_body_answers_413_on_its_stream_only) {
     ASSERT_EQ(rd2, 0);
 }
 
+/* max_body_size is the server-wide limit for every route, readers included, as on HTTP/1.1: a
+ * reader route whose declared content-length is over it is answered 413 at the DATA that crosses
+ * it, before the reader receives any of that DATA. */
+UTEST(h2, body_limit_reader_route_content_length_over_limit) {
+    test_setup();
+    MockH2Session mock; mock_init(&mock); g_mock_session = &mock;
+    int pfd[2]; ASSERT_EQ(kl_test_socketpair(pfd), 0);
+    KlHttpConn conn; memset(&conn, 0, sizeof(conn));
+    conn.stream.fd = pfd[1]; conn.stream.alloc = &test_alloc;
+    conn.max_body_size = 8;
+    kl_http_router_add(&test_router, "POST", "/data", test_handler, NULL, test_br_factory);
+    kl_http2_server_upgrade(&conn, &test_router, &test_h2_cfg, NULL, 0);
+
+    const char *hn[] = {"content-length"}; const char *hv[] = {"10"};
+    size_t hnl[] = {14}; size_t hvl[] = {2};
+    int rq = mock.callbacks.on_request(mock.cb_user_data, 1, "POST", 4, "/data", 5,
+                                       NULL, 0, hn, hv, hnl, hvl, 1);
+    int rd = mock.callbacks.on_data(mock.cb_user_data, 1, "0123456789", 10);
+    int status = mock.last_status;
+    size_t got = g_test_br.data_len;
+    int errs = g_test_br.error_count, completes = g_test_br.complete_count;
+
+    kl_http2_server_cleanup(&conn);
+    kl_test_closesock(pfd[0]);
+    kl_test_closesock(pfd[1]);
+    test_teardown();
+    ASSERT_EQ(rq, 0);
+    ASSERT_EQ(rd, 0);
+    ASSERT_EQ(status, 413);
+    ASSERT_EQ(got, (size_t)0);                    /* nothing of the crossing DATA */
+    ASSERT_EQ(errs, 1);
+    ASSERT_EQ(completes, 0);
+    ASSERT_EQ(handler_called, 0);
+}
+
+/* A length-less body (HTTP/2's counterpart of chunked) crossing the limit in its third DATA frame:
+ * 413, and the reader holds exactly the bytes up to the limit, none beyond it. */
+UTEST(h2, body_limit_reader_route_crossing_no_byte_beyond) {
+    test_setup();
+    MockH2Session mock; mock_init(&mock); g_mock_session = &mock;
+    int pfd[2]; ASSERT_EQ(kl_test_socketpair(pfd), 0);
+    KlHttpConn conn; memset(&conn, 0, sizeof(conn));
+    conn.stream.fd = pfd[1]; conn.stream.alloc = &test_alloc;
+    conn.max_body_size = 10;
+    kl_http_router_add(&test_router, "POST", "/data", test_handler, NULL, test_br_factory);
+    kl_http2_server_upgrade(&conn, &test_router, &test_h2_cfg, NULL, 0);
+
+    mock.callbacks.on_request(mock.cb_user_data, 1, "POST", 4, "/data", 5,
+                              NULL, 0, NULL, NULL, NULL, NULL, 0);   /* no content-length */
+    int r1 = mock.callbacks.on_data(mock.cb_user_data, 1, "0123", 4);
+    int r2 = mock.callbacks.on_data(mock.cb_user_data, 1, "4567", 4);
+    int s2 = mock.last_status;
+    int r3 = mock.callbacks.on_data(mock.cb_user_data, 1, "89ab", 4);   /* 12 > 10 */
+    int status = mock.last_status;
+    size_t got = g_test_br.data_len;
+    int same = got == 8 && memcmp(g_test_br.data, "01234567", 8) == 0;
+    int errs = g_test_br.error_count;
+
+    kl_http2_server_cleanup(&conn);
+    kl_test_closesock(pfd[0]);
+    kl_test_closesock(pfd[1]);
+    test_teardown();
+    ASSERT_EQ(r1, 0);
+    ASSERT_EQ(r2, 0);
+    ASSERT_NE(s2, 413);                            /* 8 of 10: still within it */
+    ASSERT_EQ(r3, 0);
+    ASSERT_EQ(status, 413);
+    ASSERT_TRUE(same);
+    ASSERT_EQ(errs, 1);
+}
+
+/* A reader's tighter limit (the test reader holds 4096 bytes) still refuses first under a larger
+ * server limit (1 MiB), and a body within both reaches the handler whole. */
+UTEST(h2, body_limit_tighter_reader_wins_within_limit_passes) {
+    static char big[5000];
+    memset(big, 'z', sizeof big);
+    for (int raised = 0; raised <= 1; raised++) {
+        test_setup();
+        MockH2Session mock; mock_init(&mock); g_mock_session = &mock;
+        int pfd[2]; ASSERT_EQ(kl_test_socketpair(pfd), 0);
+        KlHttpConn conn; memset(&conn, 0, sizeof(conn));
+        conn.stream.fd = pfd[1]; conn.stream.alloc = &test_alloc;
+        conn.max_body_size = 1u << 20;
+        kl_http_router_add(&test_router, "POST", "/data", test_handler, NULL, test_br_factory);
+        kl_http2_server_upgrade(&conn, &test_router, &test_h2_cfg, NULL, 0);
+
+        mock.callbacks.on_request(mock.cb_user_data, 1, "POST", 4, "/data", 5,
+                                  NULL, 0, NULL, NULL, NULL, NULL, 0);
+        size_t n = raised ? 3000 : sizeof big;    /* 5000: past the reader's 4096 */
+        int rd = mock.callbacks.on_data(mock.cb_user_data, 1, big, n);
+        int re = mock.callbacks.on_stream_end(mock.cb_user_data, 1);
+        int status = mock.last_status;
+        size_t got = g_test_br.data_len;
+        int errs = g_test_br.error_count;
+
+        kl_http2_server_cleanup(&conn);
+        kl_test_closesock(pfd[0]);
+        kl_test_closesock(pfd[1]);
+        test_teardown();
+        ASSERT_EQ(rd, 0);
+        ASSERT_EQ(re, 0);
+        if (raised) {
+            ASSERT_EQ(status, 200);
+            ASSERT_EQ(got, (size_t)3000);
+            ASSERT_EQ(errs, 0);
+        } else {
+            ASSERT_EQ(status, 413);               /* the reader refused, under a 1 MiB server limit */
+            ASSERT_EQ(got, (size_t)0);
+            ASSERT_EQ(errs, 1);
+        }
+    }
+}
+
 /* With the stream table full, a new stream is refused with a 503 on that stream, and the call
  * succeeds: a -1 there was fatal to the connection, and its streams with it. */
 UTEST(h2, stream_table_full_refuses_the_new_stream_only) {

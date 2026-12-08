@@ -510,7 +510,10 @@ static void start_server(void) {
     if (server_tid_live)
         stop_server();
 
-    KlHttpServerConfig cfg = {.port = 0, .max_body_size = 4096};
+    /* The server's body limit bounds every route, readers included: 128 KiB, above the /echo
+     * reader's own 64 KiB, so its large-body cases (16 KiB, 32 KiB) fit and post_413 (100000
+     * bytes) is still refused by the reader mid-body; /no-reader is held to the 128 KiB. */
+    KlHttpServerConfig cfg = {.port = 0, .max_body_size = 128 * 1024};
     kl_http_server_init(&test_server, &cfg);
     kl_http_server_route(&test_server, "GET", "/hello", handle_hello, NULL, NULL);
     kl_http_server_route(&test_server, "POST", "/echo", handle_echo,
@@ -2428,10 +2431,10 @@ UTEST(integration, global_body_limit_413) {
     int fd = connect_to(test_port);
     ASSERT_TRUE(fd >= 0);
 
-    /* POST to route with no body reader, Content-Length exceeds 4KB limit */
+    /* POST to route with no body reader, Content-Length exceeds the 128KB limit */
     const char *req = "POST /no-reader HTTP/1.1\r\n"
                       "Host: localhost\r\n"
-                      "Content-Length: 100000\r\n"
+                      "Content-Length: 200000\r\n"
                       "Connection: close\r\n"
                       "\r\n";
     (void)kl_test_sockwrite(fd, req, strlen(req));
@@ -2451,7 +2454,7 @@ UTEST(integration, global_body_limit_ok) {
     int fd = connect_to(test_port);
     ASSERT_TRUE(fd >= 0);
 
-    /* POST to route with no body reader, body within 4KB limit */
+    /* POST to route with no body reader, body within the 128KB limit */
     char body[100];
     memset(body, 'X', sizeof(body));
 
@@ -2474,14 +2477,13 @@ UTEST(integration, global_body_limit_ok) {
     stop_server();
 }
 
-UTEST(integration, per_route_limit_unaffected) {
+UTEST(integration, reader_route_within_server_limit) {
     start_server();
 
     int fd = connect_to(test_port);
     ASSERT_TRUE(fd >= 0);
 
-    /* POST to /echo with 32KB body, has 64KB body reader, should succeed
-     * even though global max_body_size is 4KB (only applies to discard path) */
+    /* POST to /echo with a 32KB body: within both the 64KB reader and the 128KB server limit */
     size_t body_len = 32768;
     char *body = malloc(body_len);
     ASSERT_TRUE(body != NULL);
@@ -2511,6 +2513,30 @@ UTEST(integration, per_route_limit_unaffected) {
     ASSERT_EQ(resp_body_len, body_len);
 
     free(body);
+    stop_server();
+}
+
+/* The server limit applies to a route WITH a body reader too (it used to bind only the discard
+ * path): a Content-Length over it is answered 413 before the reader is made. */
+UTEST(integration, server_limit_applies_to_reader_route) {
+    start_server();
+
+    int fd = connect_to(test_port);
+    ASSERT_TRUE(fd >= 0);
+
+    const char *req = "POST /echo HTTP/1.1\r\n"
+                      "Host: localhost\r\n"
+                      "Content-Length: 200000\r\n"
+                      "Connection: close\r\n"
+                      "\r\n";
+    (void)kl_test_sockwrite(fd, req, strlen(req));
+
+    char buf[4096];
+    read_response(fd, buf, sizeof(buf));
+    kl_test_closesock(fd);
+
+    ASSERT_TRUE(strstr(buf, "413") != NULL);
+
     stop_server();
 }
 

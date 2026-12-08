@@ -1063,6 +1063,17 @@ static KlHttpConnState conn_dispatch_request_body(KlHttpConn *c, KlHttpRouter *r
     /* Determine if there's a body to read */
     int has_body = (c->req.content_length > 0 || c->req.chunked);
 
+    /* The server's body limit (max_body_size) holds for every route, with a body reader or
+     * without. A declared Content-Length past it is refused here, before a reader is made (no
+     * factory, no 100 Continue, no handler): 413, then the drain. A chunked body is counted as it
+     * is decoded (kl_http1_chunked_decode_used), and refused when the limit is crossed. A reader
+     * may enforce a tighter limit of its own. */
+    if (has_body && !c->req.chunked &&
+        c->max_body_size > 0 &&
+        c->req.content_length > c->max_body_size) {
+        return kl_http_conn_reject_final(c, kl_413_response, sizeof(kl_413_response) - 1);
+    }
+
     if (has_body && c->route && c->route->body_reader) {
         /* Create body reader: factory can inspect headers */
         KlHttpBodyReader *br = c->route->body_reader(
@@ -1182,7 +1193,8 @@ static KlHttpConnState conn_dispatch_request_body(KlHttpConn *c, KlHttpRouter *r
                 ConnBodyFeed feed = { c, c->state, c->carry_resume_iter };
                 int rc = kl_http1_chunked_decode_used(&c->chunked_dec,
                             leftover_buf, leftover_len,
-                            c->req.body_reader, &used, conn_body_feed_stop, &feed);
+                            c->req.body_reader, &used, conn_body_feed_stop, &feed,
+                            c->max_body_size);
                 if (rc == 1) conn_note_overrun(c, leftover_buf + used, leftover_len - used);
                 if (rc == KL_HTTP1_CHUNKED_STOPPED) {
                     kept_buf = leftover_buf + used;
@@ -1330,21 +1342,17 @@ static KlHttpConnState conn_dispatch_request_body(KlHttpConn *c, KlHttpRouter *r
         return conn_run_post_middleware_and_handle(c, router);
 
     } else {
-        /* Body present but no reader: discard body */
-
-        /* Content-Length early reject */
-        if (!c->req.chunked &&
-            c->max_body_size > 0 &&
-            c->req.content_length > c->max_body_size) {
-            return kl_http_conn_reject_final(c, kl_413_response, sizeof(kl_413_response) - 1);
-        }
+        /* Body present but no reader: discard body (a Content-Length past max_body_size was
+         * refused above, as for a reader route) */
 
         if (c->req.chunked) {
             kl_http1_chunked_init(&c->chunked_dec);
             if (leftover_len > 0) {
                 size_t used = leftover_len;
+                /* No reader to protect: the limit is checked after the decode (below), which
+                 * leaves the decoder framing the body for the drain that follows a 413. */
                 int rc = kl_http1_chunked_decode_used(&c->chunked_dec,
-                            leftover_buf, leftover_len, NULL, &used, NULL, NULL);
+                            leftover_buf, leftover_len, NULL, &used, NULL, NULL, 0);
                 if (rc == 1) conn_note_overrun(c, leftover_buf + used, leftover_len - used);
                 if (rc < 0) {
                     /* Bytes that came with the headers fail as they would in a later read: 413,
@@ -2433,8 +2441,12 @@ static KlHttpConnState conn_ingest_body(KlHttpConn *c, size_t nread) {
     if (c->req.chunked) {
         size_t used = nread;
         ConnBodyFeed feed = { c, KL_HTTP_CONN_READING_BODY, c->carry_resume_iter };
+        /* With a reader, the decoder enforces max_body_size before the reader sees a byte past
+         * it (a -1, answered below as any refused body is); without one, the check after the
+         * decode does, leaving the decoder framing the body for the drain. */
         int rc = kl_http1_chunked_decode_used(&c->chunked_dec, c->stream.read_buf, nread,
-                                              c->req.body_reader, &used, conn_body_feed_stop, &feed);
+                                              c->req.body_reader, &used, conn_body_feed_stop, &feed,
+                                              c->req.body_reader ? c->max_body_size : 0);
         if (rc == 1) conn_note_overrun(c, c->stream.read_buf + used, nread - used);
         /* A reader callback stopped the feed: the rest waits, in order, for the resume. */
         if (rc == KL_HTTP1_CHUNKED_STOPPED)
@@ -2453,7 +2465,7 @@ static KlHttpConnState conn_ingest_body(KlHttpConn *c, size_t nread) {
             }
             return kl_http_conn_reject_final(c, kl_413_response, sizeof(kl_413_response) - 1);
         }
-        /* Discard-path chunked limit */
+        /* The chunked limit without a reader (with one, the decoder enforced it above) */
         if (!c->req.body_reader && c->max_body_size > 0 &&
             c->chunked_dec.total_body > c->max_body_size) {
             return kl_http_conn_reject_final(c, kl_413_response, sizeof(kl_413_response) - 1);

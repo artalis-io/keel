@@ -256,11 +256,13 @@ The factory is called after `KL_HTTP1_PARSE_HEADERS_OK`, while header pointers a
 
 If `on_data` returns `-1`, the parse is aborted and KEEL sends 413 Payload Too Large.
 
+The server-wide `KlHttpServerConfig.max_body_size` (default 1 MB) bounds every route's body, with a reader or without, on HTTP/1.1 and HTTP/2; the reader never receives a byte beyond it. A reader's own limit can only be tighter.
+
 **Built-in readers:**
 
 | Reader | Factory | user_data | Behavior |
 |--------|---------|-----------|----------|
-| `KlHttpBufReader` | `kl_http_body_reader_buffer` | `(void *)(size_t)max_size` | Accumulates into growable buffer. 0 = unlimited. |
+| `KlHttpBufReader` | `kl_http_body_reader_buffer` | `(void *)(size_t)max_size` | Accumulates into growable buffer. 0 = no reader limit (`max_body_size` still applies). |
 | `KlHttpMultipartReader` | `kl_http_body_reader_multipart` | `KlHttpMultipartConfig *` | RFC 2046 multipart/form-data parser. NULL = defaults. |
 
 ## Multipart State Machine
@@ -301,7 +303,7 @@ If `on_data` returns `-1`, the parse is aborted and KEEL sends 413 Payload Too L
 | Limit | Field | Default | Effect when exceeded |
 |-------|-------|---------|---------------------|
 | Per-part size | `max_part_size` | unlimited | `on_data` returns -1 → 413 |
-| Total body size | `max_total_size` | unlimited | `on_data` returns -1 → 413 |
+| Total body size | `max_total_size` | no reader limit (the server's `max_body_size`, default 1 MB, still applies) | `on_data` returns -1 → 413 |
 | Number of parts | `max_parts` | unlimited | `on_data` returns -1 → 413 |
 
 ## Response Modes

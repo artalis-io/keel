@@ -416,6 +416,8 @@ kl_http_server_route(&s, "POST", "/api/data", handle_post,
 
 Pass `NULL` as the body reader factory for routes that don't accept a body. If a request with a body arrives on a route with no reader, KEEL discards the body. If the reader factory returns NULL, KEEL sends 415 Unsupported Media Type.
 
+Every route, with a reader or without, is bound by the server-wide `KlHttpServerConfig.max_body_size` (default 1 MB; 0 selects the default), on HTTP/1.1 and HTTP/2: a larger body is answered 413. A reader's own limit (the buffer reader's `max_size`, the multipart caps) can only be tighter, so a route that accepts larger bodies needs `max_body_size` raised as well.
+
 **Custom readers**: implement the `KlHttpBodyReader` vtable (`on_data`, `on_complete`, `on_error`, `destroy`) and provide a factory function.
 
 ## Middleware
@@ -529,6 +531,8 @@ void handle_upload(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
 kl_http_server_route(&s, "POST", "/upload", handle_upload,
                 &mp_config, kl_http_body_reader_multipart);
 ```
+
+The server-wide body limit still applies to this route: for 16 MB uploads, set `.max_body_size = 16 << 20` (or more) in the `KlHttpServerConfig`; with the 1 MB default, a larger upload is answered 413.
 
 ```bash
 curl -F "name=Alice" -F "file=@photo.jpg" localhost:8080/upload

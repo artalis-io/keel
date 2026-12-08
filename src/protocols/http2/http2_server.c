@@ -838,10 +838,15 @@ static int h2_cb_on_data(void *ud, uint32_t stream_id,
         stream->req.body_reader = br;
     }
 
-    /* Enforce body size limit (mirrors HTTP/1.1 path in http_connection.c). An over-limit body, or
-     * a reader that refuses the data, is answered 413 on THIS stream and the stream is dropped; a
-     * -1 here would fail the whole session, and every other stream multiplexed on it. Later DATA
-     * for the stream finds no stream and is ignored (above). */
+    /* The server's body limit (max_body_size), the same one HTTP/1.1 applies: it holds for every
+     * route, with a body reader or without, counts the body as received, and is checked before the
+     * reader sees the DATA that would cross it, so a reader never receives a byte beyond it; a
+     * reader may refuse sooner with a tighter limit of its own. (HTTP/1.1 also refuses a declared
+     * Content-Length past it before the body; here the DATA that crosses it is refused.) An
+     * over-limit body, or a reader that refuses the data, is answered 413 on THIS stream (reset, if
+     * its response already began) and the stream is dropped; a -1 here would fail the whole
+     * session, and every other stream multiplexed on it. Later DATA for the stream finds no stream
+     * and is ignored (above). */
     size_t max = h2c->conn->max_body_size;
     int refuse = 0;
     if (max > 0) {

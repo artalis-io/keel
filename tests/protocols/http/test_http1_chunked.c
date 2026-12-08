@@ -429,7 +429,7 @@ static int run_with_stops(const char *in, size_t n, size_t piece, unsigned mask,
         size_t avail = n - pos;
         if (piece && avail > piece) avail = piece;
         size_t used = 0;
-        rc = kl_http1_chunked_decode_used(&dec, in + pos, avail, &r.m.base, &used, stop_pred, &r);
+        rc = kl_http1_chunked_decode_used(&dec, in + pos, avail, &r.m.base, &used, stop_pred, &r, 0);
         if (rc == KL_HTTP1_CHUNKED_STOPPED) {
             if (used == 0 || used >= avail) return 0;            /* a stop always splits the input */
             if (dec.state != KL_HTTP1_CHUNK_DATA_CR) return 0;   /* only after a chunk's bytes */
@@ -528,7 +528,7 @@ UTEST(chunked_stop, asked_only_after_a_delivery_with_input_left) {
     const char *ends = "5\r\nhello";             /* the delivery ends the input */
     kl_http1_chunked_init(&dec);
     r = make_stop_reader(~0u);
-    ASSERT_EQ(kl_http1_chunked_decode_used(&dec, ends, strlen(ends), &r.m.base, &used, stop_pred, &r), 0);
+    ASSERT_EQ(kl_http1_chunked_decode_used(&dec, ends, strlen(ends), &r.m.base, &used, stop_pred, &r, 0), 0);
     ASSERT_EQ(r.asked, 0);
     ASSERT_EQ(used, strlen(ends));
     ASSERT_EQ(dec.state, KL_HTTP1_CHUNK_DATA_CR);
@@ -536,7 +536,7 @@ UTEST(chunked_stop, asked_only_after_a_delivery_with_input_left) {
     const char *two = "1\r\na\r\n1\r\nb\r\n0\r\n\r\n";
     kl_http1_chunked_init(&dec);                 /* no reader: nothing is delivered, nothing asked */
     r = make_stop_reader(~0u);
-    ASSERT_EQ(kl_http1_chunked_decode_used(&dec, two, strlen(two), NULL, &used, stop_pred, &r), 1);
+    ASSERT_EQ(kl_http1_chunked_decode_used(&dec, two, strlen(two), NULL, &used, stop_pred, &r, 0), 1);
     ASSERT_EQ(r.asked, 0);
 
     kl_http1_chunked_init(&dec);                 /* a refused on_data is an error, not a stop */
@@ -544,7 +544,7 @@ UTEST(chunked_stop, asked_only_after_a_delivery_with_input_left) {
     MockReader rej = make_mock();
     rej.reject_after = 1;
     const char *big = "2\r\nab\r\n0\r\n\r\n";
-    ASSERT_EQ(kl_http1_chunked_decode_used(&dec, big, strlen(big), &rej.base, &used, stop_pred, &r), -1);
+    ASSERT_EQ(kl_http1_chunked_decode_used(&dec, big, strlen(big), &rej.base, &used, stop_pred, &r, 0), -1);
     ASSERT_EQ(r.asked, 0);
     ASSERT_EQ(dec.state, KL_HTTP1_CHUNK_ERROR);
 
@@ -560,7 +560,7 @@ static int feed_through_stops(KlHttp1ChunkedDecoder *dec, StopReader *r, const c
                               size_t *end, int *bad) {
     size_t pos = 0, used = 0;
     for (;;) {
-        int rc = kl_http1_chunked_decode_used(dec, in + pos, n - pos, &r->m.base, &used, stop_pred, r);
+        int rc = kl_http1_chunked_decode_used(dec, in + pos, n - pos, &r->m.base, &used, stop_pred, r, 0);
         if (rc != KL_HTTP1_CHUNKED_STOPPED) {
             *end = pos + used;
             return rc;
@@ -618,6 +618,59 @@ UTEST(chunked_stop, stop_from_every_state) {
         ASSERT_EQ(r.m.len, ref.len);
         ASSERT_TRUE(memcmp(r.m.data, ref.data, ref.len) == 0);
     }
+}
+
+/* --- The body limit (max_body): chunk data that would take the decoded body past it fails the
+ * decode before any of it reaches the reader; exactly the limit passes. --- */
+
+UTEST(chunked, max_body_exact_passes) {
+    KlHttp1ChunkedDecoder dec;
+    kl_http1_chunked_init(&dec);
+    MockReader m = make_mock();
+    const char *in = "4\r\nabcd\r\n6\r\nefghij\r\n0\r\n\r\n";
+    ASSERT_EQ(kl_http1_chunked_decode_used(&dec, in, strlen(in), &m.base, NULL, NULL, NULL, 10), 1);
+    ASSERT_EQ(m.len, (size_t)10);
+    ASSERT_EQ(dec.total_body, (size_t)10);
+}
+
+UTEST(chunked, max_body_crossing_chunk_not_delivered) {
+    KlHttp1ChunkedDecoder dec;
+    kl_http1_chunked_init(&dec);
+    MockReader m = make_mock();
+    const char *in = "4\r\nabcd\r\n7\r\nefghijk\r\n0\r\n\r\n";   /* 11 > 10 at the second chunk */
+    ASSERT_EQ(kl_http1_chunked_decode_used(&dec, in, strlen(in), &m.base, NULL, NULL, NULL, 10), -1);
+    ASSERT_EQ(m.len, (size_t)4);                  /* the first chunk only */
+    ASSERT_TRUE(memcmp(m.data, "abcd", 4) == 0);
+    ASSERT_EQ(dec.state, KL_HTTP1_CHUNK_ERROR);
+}
+
+/* The crossing chunk split across two reads: the part that fits is delivered (still within the
+ * limit), and the read that would pass it fails with nothing more delivered. */
+UTEST(chunked, max_body_crossing_across_reads) {
+    KlHttp1ChunkedDecoder dec;
+    kl_http1_chunked_init(&dec);
+    MockReader m = make_mock();
+    const char *a = "c\r\nabcdef";                 /* a 12-byte chunk, 6 of its bytes */
+    const char *b = "ghijkl\r\n0\r\n\r\n";
+    ASSERT_EQ(kl_http1_chunked_decode_used(&dec, a, strlen(a), &m.base, NULL, NULL, NULL, 10), 0);
+    ASSERT_EQ(m.len, (size_t)6);
+    ASSERT_EQ(kl_http1_chunked_decode_used(&dec, b, strlen(b), &m.base, NULL, NULL, NULL, 10), -1);
+    ASSERT_EQ(m.len, (size_t)6);
+    ASSERT_TRUE(m.len <= 10);
+}
+
+/* 0 is no limit; the public kl_http1_chunked_decode() applies none. */
+UTEST(chunked, max_body_zero_is_unbounded) {
+    KlHttp1ChunkedDecoder dec;
+    kl_http1_chunked_init(&dec);
+    MockReader m = make_mock();
+    const char *in = "4\r\nabcd\r\n7\r\nefghijk\r\n0\r\n\r\n";
+    ASSERT_EQ(kl_http1_chunked_decode_used(&dec, in, strlen(in), &m.base, NULL, NULL, NULL, 0), 1);
+    ASSERT_EQ(m.len, (size_t)11);
+    kl_http1_chunked_init(&dec);
+    m = make_mock();
+    ASSERT_EQ(kl_http1_chunked_decode(&dec, in, strlen(in), &m.base), 1);
+    ASSERT_EQ(m.len, (size_t)11);
 }
 
 UTEST_MAIN();

@@ -151,6 +151,10 @@ int main(void) {
     KlHttpServerConfig cfg = {
         .port = 8080,
         .install_signal_handlers = 1,
+        /* The server's body limit applies to every route, readers included (default 1 MB): raise
+         * it to the largest body a route accepts, the 16 MB multipart total. The readers' own
+         * limits (MAX_BODY_SIZE on /echo, mp_config on /upload) stay the per-route bounds. */
+        .max_body_size = 16 << 20,
     };
     if (kl_http_server_init(&s, &cfg) < 0) return 1;
 

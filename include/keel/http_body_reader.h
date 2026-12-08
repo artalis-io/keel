@@ -137,8 +137,10 @@ typedef KlHttpBodyReader *(*KlHttpBodyReaderFactory)(KlAllocator *alloc,
  * @brief Built-in buffer reader: accumulates body into a growable buffer.
  *
  * Pass max_size as user_data via cast: (void *)(size_t)max_size.
- * Pass NULL (0) for unlimited.  Exceeding max_size returns -1 from
- * on_data, which aborts the parse and sends 413.
+ * Pass NULL (0) for no reader limit.  Exceeding max_size returns -1 from
+ * on_data, which aborts the parse and sends 413. The server's
+ * KlHttpServerConfig.max_body_size bounds every route as well, so the
+ * effective limit is the smaller of the two.
  */
 typedef struct {
     KlHttpBodyReader base;  /**< Base body reader vtable */
@@ -146,14 +148,14 @@ typedef struct {
     char *data;         /**< Accumulated body data */
     size_t len;         /**< Current data length */
     size_t cap;         /**< Buffer capacity */
-    size_t max_size;    /**< 0 = unlimited */
+    size_t max_size;    /**< 0 = no reader limit (the server's max_body_size still applies) */
 } KlHttpBufReader;
 
 /**
  * @brief Factory: create a buffer body reader.
  *
  * Pass max_size as user_data via cast: (void *)(size_t)max_size.
- * Pass NULL (0) for unlimited.
+ * Pass NULL (0) for no reader limit (the server's max_body_size still applies).
  *
  * @param alloc     Allocator for buffer growth.
  * @param req       Parsed request (headers inspectable).

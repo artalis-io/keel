@@ -139,7 +139,19 @@ typedef struct KlHttpServerConfig {
     int drain_timeout_ms;        /**< graceful shutdown drain timeout (0 = immediate) */
     KlTlsConfig *tls;           /**< TLS config: NULL = plaintext (default) */
     KlHttp2ServerConfig *h2;             /**< HTTP/2 config: NULL = disabled (default) */
-    size_t max_body_size;       /**< discard-path body limit; default: 1 MB */
+    size_t max_body_size;       /**< server-wide request-body limit, on HTTP/1.1 and HTTP/2, for
+                                 *   EVERY route: with a body reader (buffered, multipart,
+                                 *   streaming, custom) or without one. A body over it is answered
+                                 *   413 (HTTP/1.1: a Content-Length over it before the body reader
+                                 *   is created; a chunked body when its decoded size crosses it,
+                                 *   before the reader receives a byte beyond it. HTTP/2: when the
+                                 *   received DATA crosses it, on that stream). A body reader may
+                                 *   enforce a tighter limit of its own; a looser one has no effect
+                                 *   past this. Default: 1 MB (KL_HTTP_SERVER_DEFAULT_MAX_BODY_SIZE),
+                                 *   and 0 selects that default: there is no "unlimited" value. An
+                                 *   application that accepts larger uploads raises it (SIZE_MAX for
+                                 *   no practical server limit, leaving the bound to the readers).
+                                 *   Also bounds the post-answer linger (below) */
     /* Post-rejection drain (see docs: early-response teardown). When the server answers a request
      * EARLY, while the client is still uploading, the request body is left unread. Closing a socket
      * with unread received data makes TCP send RST, and the peer then discards the response it had

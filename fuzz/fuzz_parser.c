@@ -55,7 +55,7 @@ static int fz_decode(const unsigned char *in, size_t n, size_t piece, FzReader *
         if (piece && avail > piece) avail = piece;
         size_t used = 0;
         rc = kl_http1_chunked_decode_used(&dec, (const char *)in + pos, avail, &r->base, &used,
-                                          r->mask ? fz_stop : NULL, r);
+                                          r->mask ? fz_stop : NULL, r, 0);
         if (rc == KL_HTTP1_CHUNKED_STOPPED) {
             /* A stop splits the input, after a delivery, at the end of that chunk's bytes. */
             if (used == 0 || used >= avail || dec.state != KL_HTTP1_CHUNK_DATA_CR) abort();

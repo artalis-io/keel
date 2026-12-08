@@ -96,7 +96,8 @@ typedef struct {
  */
 typedef struct {
     size_t max_part_size;     /**< per-part body bytes; 0 = unlimited */
-    size_t max_total_size;    /**< total bytes received; 0 = unlimited */
+    size_t max_total_size;    /**< total bytes received; 0 = no reader limit (the server's
+                               *   KlHttpServerConfig.max_body_size still bounds the body) */
     int    max_parts;         /**< distinct parts; 0 = unlimited */
     size_t max_headers_size;  /**< per-part header bytes; 0 = KL_HTTP_MP_DEFAULT_MAX_HEADERS_SIZE
                                *   (8 KiB); SIZE_MAX = no practical limit */

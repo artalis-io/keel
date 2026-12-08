@@ -607,6 +607,7 @@ static size_t   g_cfg_drain_bytes;
 static uint32_t g_cfg_drain_ms;
 static int      g_cfg_read_to, g_cfg_body_to;
 static int      g_cfg_max_conns;
+static size_t   g_cfg_max_body;   /* 0: the server default (1 MB) */
 static const KlEventProvider *g_cfg_provider;
 static void handle_where(KlHttpRequest *req, KlHttpResponse *res, void *ctx);
 static void handle_app_close(KlHttpRequest *req, KlHttpResponse *res, void *ctx);
@@ -629,7 +630,8 @@ static int server_start(size_t capacity, int tls) {
                                .tls = tls ? &tls_cfg : NULL,
                                .reject_drain_max_bytes = g_cfg_drain_bytes,
                                .reject_drain_timeout_ms = g_cfg_drain_ms,
-                               .read_timeout_ms = g_cfg_read_to, .body_timeout_ms = g_cfg_body_to };
+                               .read_timeout_ms = g_cfg_read_to, .body_timeout_ms = g_cfg_body_to,
+                               .max_body_size = g_cfg_max_body };
     if (kl_http_server_init(&g_srv, &cfg) < 0) return -1;
     kl_http_server_route(&g_srv, "GET", "/stream", handle_stream, NULL, NULL);
     kl_http_server_route(&g_srv, "GET", "/hello", handle_hello, NULL, NULL);
@@ -1302,10 +1304,17 @@ static void upload_then_read_case(int *utest_result, size_t body, size_t budget,
     g_cfg_drain_bytes = budget;
     g_cfg_drain_ms = 10000;
     g_cfg_read_to = within ? 5000 : 1500;
+    /* The server's body limit binds this streaming route too. Within the budget the declared body
+     * must reach the handler, whose reader then refuses it: the limit is raised to the body (the
+     * linger's max(budget, limit) stays the 8 MiB budget). Past the budget the body is sent
+     * chunked under the default limit, so the linger bound stays max(budget, 1 MB) as before; the
+     * reader's 8-byte cap refuses it first either way. */
+    g_cfg_max_body = within ? body : 0;
     int port = server_start(8u * 1024u * 1024u, 0);
     g_cfg_drain_bytes = 0;
     g_cfg_drain_ms = 0;
     g_cfg_read_to = 0;
+    g_cfg_max_body = 0;
     ASSERT_GT(port, 0);
     Pair p;
     memset(&p, 0, sizeof p);
@@ -1321,7 +1330,10 @@ static void upload_then_read_case(int *utest_result, size_t body, size_t budget,
     uint64_t t0 = kl_monotonic_ms(), t1 = t0;
     if (fd >= 0 && p.wire && p.body) {
         char rq[160];
-        snprintf(rq, sizeof rq, "POST /await2 HTTP/1.1\r\nHost: x\r\nContent-Length: %zu\r\n\r\n", body);
+        if (within)
+            snprintf(rq, sizeof rq, "POST /await2 HTTP/1.1\r\nHost: x\r\nContent-Length: %zu\r\n\r\n", body);
+        else   /* one chunk of the whole body: the bytes that follow are its data */
+            snprintf(rq, sizeof rq, "POST /await2 HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n%zx\r\n", body);
         (void)kl_test_sockwrite(fd, rq, strlen(rq));
         kl_test_sleep_ms(100);                       /* the answer is begun, buffered, awaiting the body */
         (void)kl_test_set_nonblock(fd);
@@ -1397,7 +1409,10 @@ UTEST(stream_termination, a_client_uploading_while_reading_gets_the_whole_answer
     int fd = connect_rcvbuf(port, 8192);              /* the answer takes a while to arrive */
     if (fd >= 0 && p.wire && p.body) {
         char rq[160];
-        snprintf(rq, sizeof rq, "POST /await2 HTTP/1.1\r\nHost: x\r\nContent-Length: %zu\r\n\r\n", body);
+        /* Chunked, one chunk of the whole body: a Content-Length over the server's body limit
+         * (default 1 MB, which binds this streaming route too) would be refused before the
+         * handler; chunked, the reader's 8-byte cap refuses the body after the answer began. */
+        snprintf(rq, sizeof rq, "POST /await2 HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n%zx\r\n", body);
         (void)kl_test_sockwrite(fd, rq, strlen(rq));
         kl_test_sleep_ms(100);
         (void)kl_test_set_nonblock(fd);
@@ -1467,7 +1482,10 @@ static void fast_upload_slow_read_case(int *utest_result, int flood_ms, size_t b
     int fd = connect_rcvbuf(port, half_close ? 65536 : 0);
     if (fd >= 0 && p.wire && p.body) {
         char rq[160];
-        snprintf(rq, sizeof rq, "POST %s HTTP/1.1\r\nHost: x\r\nContent-Length: %zu\r\n\r\n",
+        /* Chunked, one chunk of the whole body (see the case above): a Content-Length past the
+         * default limit would be refused before the handler, and raising the limit would raise the
+         * linger's bound max(reject_drain_max_bytes, max_body_size) these cases measure. */
+        snprintf(rq, sizeof rq, "POST %s HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n%zx\r\n",
                  half_close ? "/await3" : "/await2", body);
         (void)kl_test_sockwrite(fd, rq, strlen(rq));
         kl_test_sleep_ms(100);
