@@ -585,4 +585,89 @@ UTEST(iouring_sqe_fail, cancel_never_submits_the_ops_queued_request) {
     kl_sockdef_close(re); kl_sockdef_close(rp); kl_sockdef_close(se); kl_sockdef_close(sp);
 }
 
+/* The same, in each order a cancel can meet its op's queued request: the cancel finds an SQE for
+ * itself; the cancel finds none (it is recorded and posted by the next drain); and the cancel finds
+ * the submission queue full, so taking its SQE submits the queue first. In each, the request is never
+ * submitted, nothing reaches the peer, and the loop goes on. */
+static int ord_listener(KlSocketHandle *lis, KlSockAddr *bound) {
+    *lis = kl_sockdef_socket(AF_INET, SOCK_STREAM, 0);
+    if (!kl_handle_valid(*lis)) return -1;
+    uint8_t lo[4] = { 127, 0, 0, 1 };
+    KlSockAddr addr;
+    kl_sockaddr_from_ipv4(&addr, lo, 0);
+    if (kl_sockdef_bind(*lis, &addr) < 0 || kl_sockdef_listen(*lis, 64) < 0 ||
+        kl_sockdef_get_local_addr(*lis, bound) < 0)
+        return -1;
+    fcntl((int)*lis, F_SETFL, fcntl((int)*lis, F_GETFL) | O_NONBLOCK);
+    return 0;
+}
+static int ord_reached(KlSocketHandle lis, KlSocketHandle cs) {
+    struct sockaddr_storage pa;
+    socklen_t pl = sizeof pa;
+    int n = getpeername((int)cs, (struct sockaddr *)&pa, &pl) == 0;
+    int acc;
+    while ((acc = accept((int)lis, NULL, NULL)) >= 0) { n++; close(acc); }
+    return n;
+}
+UTEST(iouring_sqe_fail, queued_request_stays_unsubmitted_in_every_cancel_ordering) {
+    signal(SIGPIPE, SIG_IGN);
+    KlAllocator a = kl_allocator_default();
+    KlEventCtx ctx;
+    ASSERT_EQ(kl_event_ctx_init(&ctx, &a), 0);
+    if (!(kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
+    ctx.comp_conn_dispatch = ub_dispatch;
+    KlSocketHandle lis;
+    KlSockAddr bound;
+    ASSERT_EQ(ord_listener(&lis, &bound), 0);
+
+    /* 1. The cancel finds an SQE: it is queued in the same batch the request would have gone in. */
+    (void)kl_event_ctx_run(&ctx, 16, 0);
+    KlSocketHandle c1 = kl_sockdef_socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_EQ(kl_comp_post_connect(&ctx, c1, &bound, NULL), 0);
+    kl_comp_cancel(&ctx, c1);
+    EXPECT_EQ(kl_iou_test_unconsumed(&ctx, IORING_OP_CONNECT), 0);
+    EXPECT_EQ(kl_iou_test_unconsumed(&ctx, IORING_OP_ASYNC_CANCEL), 1);
+
+    /* 2. The cancel finds no SQE: nothing is queued for it now, and the request is still never
+     * submitted, neither by the drain that posts the cancel nor later. */
+    (void)kl_event_ctx_run(&ctx, 16, 0);
+    KlSocketHandle c2 = kl_sockdef_socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_EQ(kl_comp_post_connect(&ctx, c2, &bound, NULL), 0);
+    kl_iou_test_fail_next_sqe(&ctx, 1);
+    kl_comp_cancel(&ctx, c2);
+    EXPECT_EQ(kl_iou_test_unconsumed(&ctx, IORING_OP_CONNECT), 0);
+    EXPECT_EQ(kl_iou_test_unconsumed(&ctx, IORING_OP_ASYNC_CANCEL), 0);
+
+    /* 3. The cancel finds the queue full: taking its SQE submits what is queued first. */
+    (void)kl_event_ctx_run(&ctx, 16, 0);
+    KlSocketHandle re, rp;
+    ASSERT_EQ(make_pair(&re, &rp), 0);
+    KlStream rs;
+    memset(&rs, 0, sizeof rs); rs.fd = re; rs.ctx = &ctx; rs.alloc = &a;
+    KlSocketHandle c3 = kl_sockdef_socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_EQ(kl_comp_post_connect(&ctx, c3, &bound, NULL), 0);
+    static char fill[2048][8];
+    int filled = 0;
+    while (filled < 2048 && kl_iou_test_unconsumed(&ctx, -1) < 1024) {
+        ASSERT_EQ(kl_comp_post_recv_raw(&rs, fill[filled], sizeof fill[filled]), 0);
+        filled++;
+    }
+    EXPECT_EQ(kl_iou_test_unconsumed(&ctx, -1), 1024);   /* the queue is full */
+    kl_comp_cancel(&ctx, c3);
+    EXPECT_EQ(kl_iou_test_unconsumed(&ctx, IORING_OP_CONNECT), 0);
+    EXPECT_LT(kl_iou_test_unconsumed(&ctx, -1), 1024);  /* the queue was submitted to make room */
+
+    for (int i = 0; i < 20; i++) (void)kl_event_ctx_run(&ctx, 64, 2);
+    EXPECT_EQ(kl_iou_test_unconsumed(&ctx, IORING_OP_CONNECT), 0);
+    EXPECT_EQ(ord_reached(lis, c1), 0);
+    EXPECT_EQ(ord_reached(lis, c2), 0);
+    EXPECT_EQ(ord_reached(lis, c3), 0);
+
+    kl_comp_cancel(&ctx, re);
+    for (int i = 0; i < 20; i++) (void)kl_event_ctx_run(&ctx, 64, 2);
+    kl_event_ctx_free(&ctx);
+    kl_sockdef_close(c1); kl_sockdef_close(c2); kl_sockdef_close(c3);
+    kl_sockdef_close(re); kl_sockdef_close(rp); kl_sockdef_close(lis);
+}
+
 UTEST_MAIN()
