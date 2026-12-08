@@ -286,6 +286,21 @@ void kl_iou_test_submit_skip_next(struct KlEventCtx *ctx, int rc) {
     KlIouState *st = ctx->loop._backend;
     st->test_submit_skip_rc = rc;
 }
+/* Test-only: how many requests the kernel has not consumed yet are of `opcode`; with `opcode` < 0,
+ * of any opcode that names a descriptor (all but NOP, ASYNC_CANCEL and POLL_REMOVE). */
+int kl_iou_test_unconsumed(struct KlEventCtx *ctx, int opcode) {
+    KlIouState *st = ctx->loop._backend;
+    struct io_uring_sq *sq = &st->ring.sq;
+    int n = 0;
+    for (unsigned i = io_uring_smp_load_acquire(sq->khead); i != sq->sqe_tail; i++) {
+        unsigned op = sq->sqes[i & *sq->kring_mask].opcode;
+        if (opcode >= 0 ? op == (unsigned)opcode
+                        : (op != IORING_OP_NOP && op != IORING_OP_ASYNC_CANCEL &&
+                           op != IORING_OP_POLL_REMOVE))
+            n++;
+    }
+    return n;
+}
 #endif
 
 static unsigned iou_poll_mask(KlEventMask mask) {
