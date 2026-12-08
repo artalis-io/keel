@@ -1390,7 +1390,7 @@ UTEST(iouring_retire, cancelled_datagram_ops_never_run_on_a_reused_descriptor) {
     struct sockaddr_in unat;
     int recvr = udp_bound(&raddr, NULL);                     /* the stale send's destination */
     ASSERT_TRUE(recvr >= 0);
-    int sent_stale = 0, stolen = 0, buf_written = 0, unfinished = 0, setup_bad = 0;
+    int sent_stale = 0, stolen = 0, buf_written = 0, unfinished = 0, setup_bad = 0, completed_ok = 0;
     static char rbuf[256];
     for (int it = 0; it < CANCEL_ITERS; it++) {
         KlCompletionEvent evs[16];
@@ -1425,6 +1425,7 @@ UTEST(iouring_retire, cancelled_datagram_ops_never_run_on_a_reused_descriptor) {
             for (int e = 0; e < n; e++)
                 if (evs[e].kind == KL_COMP_DGRAM_SEND || evs[e].kind == KL_COMP_DGRAM_RECV) {
                     seen++;
+                    completed_ok += evs[e].ok;
                     if (evs[e].life && !evs[e].retain_life) kl_comp_life_release(evs[e].life);
                 }
         }
@@ -1442,6 +1443,7 @@ UTEST(iouring_retire, cancelled_datagram_ops_never_run_on_a_reused_descriptor) {
                 sent_stale, stolen, buf_written, CANCEL_ITERS);
     EXPECT_EQ(setup_bad, 0);
     EXPECT_EQ(unfinished, 0);                           /* both ops completed (as cancelled) */
+    EXPECT_EQ(completed_ok, 0);                         /* neither reported success */
     EXPECT_EQ(sent_stale, 0);
     EXPECT_EQ(stolen, 0);
     EXPECT_EQ(buf_written, 0);
@@ -1659,14 +1661,16 @@ UTEST(iouring_retire, queued_request_stays_unsubmitted_in_every_cancel_ordering)
     ASSERT_EQ(kl_event_ctx_init(&ctx, &a), 0);
     if (!(kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
     ctx.comp_conn_dispatch = ub_dispatch;
-    KlSocketHandle lis;
-    KlSockAddr bound;
-    ASSERT_EQ(ord_listener(&lis, &bound), 0);
+    KlSocketHandle lis1, lis2, lis3;                 /* one listener per ordering */
+    KlSockAddr b1, b2, b3;
+    ASSERT_EQ(ord_listener(&lis1, &b1), 0);
+    ASSERT_EQ(ord_listener(&lis2, &b2), 0);
+    ASSERT_EQ(ord_listener(&lis3, &b3), 0);
 
     /* 1. The cancel finds an SQE: it is queued in the same batch the request would have gone in. */
     (void)kl_event_ctx_run(&ctx, 16, 0);
     KlSocketHandle c1 = kl_sockdef_socket(AF_INET, SOCK_STREAM, 0);
-    ASSERT_EQ(kl_comp_post_connect(&ctx, c1, &bound, NULL), 0);
+    ASSERT_EQ(kl_comp_post_connect(&ctx, c1, &b1, NULL), 0);
     kl_comp_cancel(&ctx, c1);
     EXPECT_EQ(kl_iou_test_unconsumed(&ctx, IORING_OP_CONNECT), 0);
     EXPECT_EQ(kl_iou_test_unconsumed(&ctx, IORING_OP_ASYNC_CANCEL), 1);
@@ -1675,7 +1679,7 @@ UTEST(iouring_retire, queued_request_stays_unsubmitted_in_every_cancel_ordering)
      * submitted, neither by the drain that posts the cancel nor later. */
     (void)kl_event_ctx_run(&ctx, 16, 0);
     KlSocketHandle c2 = kl_sockdef_socket(AF_INET, SOCK_STREAM, 0);
-    ASSERT_EQ(kl_comp_post_connect(&ctx, c2, &bound, NULL), 0);
+    ASSERT_EQ(kl_comp_post_connect(&ctx, c2, &b2, NULL), 0);
     kl_iou_test_fail_next_sqe(&ctx, 1);
     kl_comp_cancel(&ctx, c2);
     EXPECT_EQ(kl_iou_test_unconsumed(&ctx, IORING_OP_CONNECT), 0);
@@ -1688,7 +1692,7 @@ UTEST(iouring_retire, queued_request_stays_unsubmitted_in_every_cancel_ordering)
     KlStream rs;
     memset(&rs, 0, sizeof rs); rs.fd = re; rs.ctx = &ctx; rs.alloc = &a;
     KlSocketHandle c3 = kl_sockdef_socket(AF_INET, SOCK_STREAM, 0);
-    ASSERT_EQ(kl_comp_post_connect(&ctx, c3, &bound, NULL), 0);
+    ASSERT_EQ(kl_comp_post_connect(&ctx, c3, &b3, NULL), 0);
     static char fill[2048][8];
     int filled = 0;
     while (filled < 2048 && kl_iou_test_unconsumed(&ctx, -1) < 1024) {
@@ -1702,15 +1706,106 @@ UTEST(iouring_retire, queued_request_stays_unsubmitted_in_every_cancel_ordering)
 
     for (int i = 0; i < 20; i++) (void)kl_event_ctx_run(&ctx, 64, 2);
     EXPECT_EQ(kl_iou_test_unconsumed(&ctx, IORING_OP_CONNECT), 0);
-    EXPECT_EQ(ord_reached(lis, c1), 0);
-    EXPECT_EQ(ord_reached(lis, c2), 0);
-    EXPECT_EQ(ord_reached(lis, c3), 0);
+    EXPECT_EQ(ord_reached(lis1, c1), 0);
+    EXPECT_EQ(ord_reached(lis2, c2), 0);
+    EXPECT_EQ(ord_reached(lis3, c3), 0);
 
     kl_comp_cancel(&ctx, re);
     for (int i = 0; i < 20; i++) (void)kl_event_ctx_run(&ctx, 64, 2);
     kl_event_ctx_free(&ctx);
     kl_sockdef_close(c1); kl_sockdef_close(c2); kl_sockdef_close(c3);
-    kl_sockdef_close(re); kl_sockdef_close(rp); kl_sockdef_close(lis);
+    kl_sockdef_close(re); kl_sockdef_close(rp);
+    kl_sockdef_close(lis1); kl_sockdef_close(lis2); kl_sockdef_close(lis3);
+}
+
+/* A cancelled op whose request never ran completes as failed, whatever the request that replaced it
+ * would otherwise report: an accept hands out no descriptor, and a datagram receive and send report
+ * no success. */
+static int cf_udp(KlSockAddr *bound) {
+    int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (s < 0) return -1;
+    struct sockaddr_in in;
+    memset(&in, 0, sizeof in);
+    in.sin_family = AF_INET;
+    in.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t l = sizeof in;
+    if (bind(s, (struct sockaddr *)&in, sizeof in) < 0 ||
+        getsockname(s, (struct sockaddr *)&in, &l) < 0) { close(s); return -1; }
+    fcntl(s, F_SETFL, fcntl(s, F_GETFL) | O_NONBLOCK);
+    uint8_t lo[4] = { 127, 0, 0, 1 };
+    kl_sockaddr_from_ipv4(bound, lo, ntohs(in.sin_port));
+    return s;
+}
+UTEST(iouring_retire, cancelled_unsubmitted_ops_complete_as_failed) {
+    KlAllocator a = kl_allocator_default();
+    KlEventCtx ctx;
+    ASSERT_EQ(kl_event_ctx_init(&ctx, &a), 0);
+    if (!(kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
+    KlCompletionEvent evs[16];
+    (void)kl_comp_drain(&ctx, evs, 16, 0);
+
+    /* An accept on a listening socket. */
+    KlSocketHandle lis = kl_sockdef_socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_TRUE(kl_handle_valid(lis));
+    uint8_t lo[4] = { 127, 0, 0, 1 };
+    KlSockAddr addr;
+    kl_sockaddr_from_ipv4(&addr, lo, 0);
+    ASSERT_EQ(kl_sockdef_bind(lis, &addr), 0);
+    ASSERT_EQ(kl_sockdef_listen(lis, 8), 0);
+    ASSERT_TRUE(kl_comp_prime_accepts_raw(&ctx, lis) >= 0);
+    ASSERT_EQ(kl_comp_post_accept_raw(&ctx), 0);
+    EXPECT_EQ(kl_iou_test_unconsumed(&ctx, IORING_OP_ACCEPT), 1);
+    kl_comp_cancel(&ctx, lis);
+    EXPECT_EQ(kl_iou_test_unconsumed(&ctx, IORING_OP_ACCEPT), 0);
+    int accepts = 0, accept_ok = 0;
+    for (int k = 0; k < 20 && !accepts; k++) {
+        int n = kl_comp_drain(&ctx, evs, 16, 5);
+        for (int e = 0; e < n; e++)
+            if (evs[e].kind == KL_COMP_ACCEPT) { accepts++; accept_ok += evs[e].ok; }
+    }
+    EXPECT_EQ(accepts, 1);                             /* it completed */
+    EXPECT_EQ(accept_ok, 0);                           /* as failed: no descriptor handed out */
+
+    /* A datagram receive and send on one socket. */
+    if (kl_comp_dgram_available(&ctx)) {
+        KlSockAddr self;
+        int s = cf_udp(&self);
+        ASSERT_TRUE(s >= 0);
+        KlCompLife *life = kl_comp_life_create(&a, &ctx, NULL, NULL, NULL);
+        ASSERT_TRUE(life != NULL);
+        static char rbuf[64];
+        memset(rbuf, 0, sizeof rbuf);
+        kl_comp_life_retain(life);
+        KlDgramRecvOp rop = { .fd = (KlSocketHandle)s, .buf = rbuf, .cap = sizeof rbuf,
+                              .capture = 0, .life = life };
+        ASSERT_EQ(kl_comp_post_dgram_recv(&ctx, &rop), 0);
+        kl_comp_life_retain(life);
+        KlDgramSendOp sop = { .fd = (KlSocketHandle)s, .data = "SELF", .len = 4, .dest = &self,
+                              .src = NULL, .tos = -1, .life = life };
+        ASSERT_EQ(kl_comp_post_dgram_send(&ctx, &sop), 0);
+        (void)kl_comp_cancel_dgram(&ctx, life, KL_DGRAM_OP_SEND);
+        (void)kl_comp_cancel_dgram(&ctx, life, KL_DGRAM_OP_RECV);
+        EXPECT_EQ(kl_iou_test_unconsumed(&ctx, -1), 0);
+        int seen = 0, seen_ok = 0;
+        for (int k = 0; k < 20 && seen < 2; k++) {
+            int n = kl_comp_drain(&ctx, evs, 16, 5);
+            for (int e = 0; e < n; e++)
+                if (evs[e].kind == KL_COMP_DGRAM_SEND || evs[e].kind == KL_COMP_DGRAM_RECV) {
+                    seen++;
+                    seen_ok += evs[e].ok;
+                    if (evs[e].life && !evs[e].retain_life) kl_comp_life_release(evs[e].life);
+                }
+        }
+        EXPECT_EQ(seen, 2);                            /* both completed */
+        EXPECT_EQ(seen_ok, 0);                         /* as failed */
+        EXPECT_EQ(rbuf[0], 0);
+        char got[16];
+        EXPECT_LT(recv(s, got, sizeof got, MSG_DONTWAIT), 1);   /* nothing was sent */
+        close(s);
+        kl_comp_life_release(life);
+    }
+    kl_event_ctx_free(&ctx);
+    kl_sockdef_close(lis);
 }
 
 UTEST_MAIN();

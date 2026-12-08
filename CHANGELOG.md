@@ -608,12 +608,13 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   as soon as the cancel returned (the async HTTP client does, when it drops a connect attempt or is
   freed while connecting) left that request queued, so the drain, or during `kl_http_server_free`
   the accept shutdown's flush, ran it against whatever socket had taken the number since: a client
-  freed in the same tick it started connected an unrelated socket to its target, and a cancelled
-  datagram send or receive sent from, or read the waiting datagram of, an unrelated socket (200 of
-  200 runs each). A cancel now first turns the op's still-unconsumed request into a NOP that keeps
-  its user_data, the way the loop close does; the op completes as cancelled, exactly as after a
-  successful cancel, and the cancel queued behind it finds nothing. A request the kernel has already
-  taken is cancelled as before. Server connections, the accept listener and datagrams close their
+  freed in the same tick it started connected an unrelated socket to its target, and a datagram send
+  or receive cancelled through the backend and closed at once sent from, or read the waiting
+  datagram of, an unrelated socket (200 of 200 runs each; `KlDatagram` itself closes only after the
+  cancelled op completes). A cancel now first turns the op's still-unconsumed request into a NOP
+  that keeps its user_data, the way the loop close does; the op completes as cancelled, exactly as
+  after a successful cancel, and the cancel queued behind it finds nothing. A request the kernel has
+  already taken is cancelled as before. Server connections, the accept listener and datagrams close their
   descriptor only after the cancelled op completes, so they were not exposed; for them a cancelled
   request that was still queued now never runs instead of running once before its cancel.
 - **A slow reader now gets the whole tail of a finished HTTP/2 session on a completion loop.** On
