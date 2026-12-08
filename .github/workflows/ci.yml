@@ -62,7 +62,8 @@ jobs:
       - name: Test
         # make test compiles every suite before running it, and the suites now include multi-second
         # request-head deadline drips: 5 minutes left no headroom (the no-completion lane reached it).
-        timeout-minutes: 10
+        # The hosted macOS runner needs more than 10 minutes for the full suite.
+        timeout-minutes: ${{ matrix.os == 'macos-latest' && 20 || 10 }}
         run: make test ${{ matrix.backend }}
 
       - name: Smoke test examples
@@ -965,7 +966,8 @@ jobs:
           path: dist
 
       - name: Verify checksum, extract, and build/test from the extracted tree
-        timeout-minutes: 10
+        # The hosted macOS runner needs more than 10 minutes for the build and full suite.
+        timeout-minutes: ${{ matrix.os == 'macos-latest' && 20 || 10 }}
         run: |
           set -e
           cd dist
