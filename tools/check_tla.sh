@@ -94,8 +94,9 @@
 # this checker over the fixtures in tools/tla_fixtures/ (not KEEL models), with one job and with four,
 # and checks that a trace step seen only in a lasso's "Back to state" line counts, that a trace naming
 # a step the counterexample lacks fails and keeps its log, that each run parses TLC's standard modules
-# from its private tmpdir, that the four runs overlap, and that a fast config finishing before a slow
-# one still prints after it. KEEL_TLA_MODELS overrides the directory of models (default
+# from its private tmpdir, that the four runs overlap, that each config runs exactly once (also with
+# a mkdir(1) on PATH that exits 0 for an existing directory), and that a fast config finishing before
+# a slow one still prints after it. KEEL_TLA_MODELS overrides the directory of models (default
 # verification/tla); KEEL_TLA_SCHEDLOG names a file that gets a "start <model>/<config>" and an
 # "end <model>/<config>" line per run (for the self-test).
 set -eu
@@ -301,7 +302,7 @@ if [ "${1:-}" = --selftest ]; then
             || { echo "check-tla selftest: FAIL (jobs $j): the failing config's TLC log was not kept"; fail=1; }
         # The race a shared java.io.tmpdir allows is rare, so check its cause, not its symptom: TLC
         # parsed its standard modules from the run's own directory.
-        grep -q '^Parsing file .*/run/[0-9]*/tmp/Naturals\.tla$' "$st/logs$j/lasso-MC_Lasso_MissingStep/tlc.log" \
+        grep -q '^Parsing file .*/run/[0-9]*/attempt\.[^/]*/tmp/Naturals\.tla$' "$st/logs$j/lasso-MC_Lasso_MissingStep/tlc.log" \
             || { echo "check-tla selftest: FAIL (jobs $j): TLC did not read its standard modules from the run's private tmpdir"; fail=1; }
         grep -q '^Running breadth-first search Model-Checking with fp 0 and seed 0 with 1 worker' \
             "$st/logs$j/lasso-MC_Lasso_MissingStep/tlc.log" \
@@ -335,6 +336,22 @@ order/MC_B_Fast ok'
     b=$(grep -n '^end order/MC_B_Fast$' "$st/sched4" | cut -d: -f1)
     [ -n "$a" ] && [ -n "$b" ] && [ "$b" -lt "$a" ] \
         || { echo "check-tla selftest: FAIL (jobs 4): MC_B_Fast did not finish before MC_A_Slow, so the order check proved nothing"; fail=1; }
+    # Each config runs exactly once, however the workers race for it. The second pass puts a mkdir
+    # first on PATH that exits 0 for a directory that already exists, as Rust coreutils' mkdir does
+    # when it loses a creation race: a claim taken with mkdir(1) lets every worker run every config.
+    mkdir "$st/shim"
+    realmkdir=$(command -v mkdir)
+    printf '#!/bin/sh\nexec %s -p "$@"\n' "$realmkdir" > "$st/shim/mkdir"
+    chmod +x "$st/shim/mkdir"
+    mkdir "$st/logs-shim"
+    PATH="$st/shim:$PATH" KEEL_TLA_MODELS="$ROOT/tools/tla_fixtures" TLC_JOBS=4 KEEL_TLA_LOGS="$st/logs-shim" \
+        KEEL_TLA_SCHEDLOG="$st/sched-shim" sh "$0" > "$st/out-shim" 2>&1 || true
+    for j in 1 4 -shim; do
+        nst=$(grep -c '^start ' "$st/sched$j" 2>/dev/null || true)
+        dup=$(grep '^start ' "$st/sched$j" 2>/dev/null | sort | uniq -d | tr '\n' ' ')
+        [ "${nst:-0}" -eq 4 ] && [ -z "$dup" ] \
+            || { echo "check-tla selftest: FAIL (jobs $j): $nst starts for 4 configs, not one each (run more than once: ${dup:-none})"; fail=1; }
+    done
 
     # An interrupted run (what a step timeout or a cancelled job does) fails and writes no marker, and
     # a marker left by an earlier run is gone.
@@ -369,7 +386,7 @@ order/MC_B_Fast ok'
     vcheck 'complete, step failed'   "$okm" full failure   1 'FAILED'
     vcheck 'complete with failures'  'tier full;configs 4;verdicts 4;failed 2;result FAILED' full failure 1 'FAILED: 2 of 4'
     if [ $fail -ne 0 ]; then
-        for j in 1 4; do
+        for j in 1 4 -shim; do
             [ -f "$st/out$j" ] || continue
             echo "  jobs $j:"
             sed 's/^/    /' "$st/out$j"
@@ -381,6 +398,7 @@ order/MC_B_Fast ok'
     echo "  model, identity and trace change, stale full-only, naming, TLS axis, hand-edited record, property"
     echo "  floor; a partial temporal check caught; lasso step accepted; a missing"
     echo "  step rejected and its log kept; private tmpdirs; four concurrent runs printed in config order;"
+    echo "  each config run exactly once, even with a mkdir that does not fail on an existing directory;"
     echo "  a completion marker only after every verdict, none from an interrupted run; COMPLETE-PASS,"
     echo "  FAILED and INCOMPLETE verdicts)"
     exit 0
@@ -888,17 +906,28 @@ run_one() {
     cfg="$run/$name.cfg"
     expect=$(sed -n 's/^\\\* expect: *//p' "$cfg" | head -1)
     trace=$(sed -n 's/^\\\* trace: *//p' "$cfg" | head -1)
-    log="$run/tlc.log"
+    # Every attempt runs in a fresh directory of its own (mktemp -d): its copy of the spec and the
+    # cfg, its log, its java.io.tmpdir and its TLC metadir. Nothing an attempt writes can meet another
+    # attempt's files, whatever runs it, and TLC's time-named states directory is always new.
+    att=$(mktemp -d "$run/attempt.XXXXXX") || att=""
+    if [ -z "$att" ] || ! cp "$run/$spec.tla" "$cfg" "$att/" || ! mkdir "$att/tmp"; then
+        {
+            echo FAIL
+            echo "check-tla: FAIL $model/$name: could not prepare a run directory under $run"
+        } > "$work/res/$i.tmp"
+        mv "$work/res/$i.tmp" "$work/res/$i"
+        return
+    fi
+    log="$att/tlc.log"
     sched "start $model/$name"
     t0=$(now)
     # In the background so that the worker's TERM trap can stop it (a trap waits for a foreground
     # command to end); `exec` makes $tlc the timeout (or java) process itself. The private
     # java.io.tmpdir matters: TLC extracts its standard modules (Naturals.tla, ...) there, and two
     # runs sharing one (the default, /tmp) overwrite each other's copy while the other parses it.
-    mkdir "$run/tmp"
     # shellcheck disable=SC2086
-    (cd "$run" && exec $TO "$JAVA" -XX:+UseParallelGC ${heap:+-Xmx${heap}m} -Djava.io.tmpdir="$run/tmp" \
-        -cp "$jar" tlc2.TLC -workers 1 -fp 0 -seed 0 -lncheck final -metadir "$run/states" -config "$name.cfg" "$spec.tla") \
+    (cd "$att" && exec $TO "$JAVA" -XX:+UseParallelGC ${heap:+-Xmx${heap}m} -Djava.io.tmpdir="$att/tmp" \
+        -cp "$jar" tlc2.TLC -workers 1 -fp 0 -seed 0 -lncheck final -metadir "$att/states" -config "$name.cfg" "$spec.tla") \
         > "$log" 2>&1 &
     tlc=$!
     wait "$tlc"
@@ -944,11 +973,11 @@ run_one() {
                 || { why="trace lacks a $tok step"; break; }
         done
     fi
-    rm -rf "$run/states" "$run/tmp"              # TLC's scratch, not evidence
+    rm -rf "$att/states" "$att/tmp"              # TLC's scratch, not evidence
     if [ -n "$why" ]; then
         kept="$logs/$model-$name"
         rm -rf "$kept"
-        cp -R "$run" "$kept" || kept="(not kept: the copy failed)"
+        cp -R "$att" "$kept" || kept="(not kept: the copy failed)"
         {
             echo FAIL
             echo "check-tla: FAIL $model/$name: $why (expect: $expect); TLC log (full: $kept/tlc.log):"
@@ -963,15 +992,23 @@ run_one() {
     mv "$work/res/$i.tmp" "$work/res/$i"
 }
 
-# A worker claims the next unclaimed config (mkdir is atomic) until none is left. It runs without
-# errexit: a step that fails yields a FAIL verdict or no verdict, and no verdict is a failure too.
+# A worker claims the next unclaimed config until none is left. It runs without errexit: a step that
+# fails yields a FAIL verdict or no verdict, and no verdict is a failure too.
+#
+# The claim is the shell's own exclusive create: with noclobber (set -C) a `>` of a file that does not
+# exist opens it O_CREAT|O_EXCL, so exactly one worker creates claim/<k> and every other one fails.
+# Not mkdir(1): its exit status is no lock everywhere. Rust coreutils' mkdir (uutils 0.10.0, /usr/bin/mkdir
+# on Ubuntu 26.04 and so on the hosted runner) checks for the directory first and exits 0 when its
+# mkdir(2) then fails with EEXIST, so workers starting together all "claimed" the first config: the
+# same config ran up to four times at once in one directory, and TLC refused the second states
+# directory of the same second.
 worker() {
     set +e
     tlc=""
     trap '[ -z "$tlc" ] || kill "$tlc" 2>/dev/null; exit 1' TERM
     k=1
     while [ $k -le $n ]; do
-        if mkdir "$work/claim/$k" 2>/dev/null; then run_one $k; fi
+        if ( set -C; : > "$work/claim/$k" ) 2>/dev/null; then run_one $k; fi
         k=$((k + 1))
     done
 }

@@ -145,6 +145,13 @@ own working directory with its own `java.io.tmpdir`. TLC extracts its standard m
 (`Naturals.tla`, ...) into that tmpdir, and two runs that share one (the default, `/tmp`) can overwrite
 each other's copy while the other is parsing it.
 
+A worker claims a config with the shell's exclusive create (`set -C`, an `O_EXCL` open), so each
+config runs exactly once. Not with `mkdir`: Rust coreutils' `mkdir` (on Ubuntu 26.04 and the hosted
+runner) exits 0 when it loses a creation race, and workers starting together ran the first config
+several times at once. Each run also gets a fresh directory (`mktemp -d`) for its log, its tmpdir
+and TLC's metadir, so no two runs ever share one. `check_tla.sh --selftest` checks both, with a
+`mkdir` on `PATH` that exits 0 for an existing directory.
+
 | Knob | Default | Meaning |
 | --- | --- | --- |
 | `TLC_JOBS` (or `--jobs N`) | one per CPU, at most one per 1280 MB of 3/4 of the RAM, at most one per config | TLC processes at a time. `TLC_JOBS=1` runs them one by one. |
