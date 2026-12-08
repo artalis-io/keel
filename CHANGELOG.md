@@ -5,6 +5,21 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ## [Unreleased]
 
+## [3.6.3]
+
+Patch release. No public type, signature or layout change: ABI-compatible with 3.6.0, 3.6.1 and
+3.6.2. No migration is needed.
+
+### Fixed (security)
+
+- **io_uring: a cancelled outbound connect is no longer issued on a reused descriptor**
+  (GHSA-6mw4-xvvh-c4gx). On builds with the io_uring completion backend (`BACKEND=iouring`), a cancelled
+  outbound connect whose request was still queued, not yet submitted to the kernel, could later be
+  issued on a descriptor the application had reused for another socket after the cancel returned.
+  A cancel now neuters the cancelled operation's queued request before it returns, so that request
+  is never submitted; the operation still completes as cancelled. A request the kernel has
+  already taken is cancelled as before. The other event backends are not affected.
+
 ## [3.6.2]
 
 Patch release. No public type, signature or layout change: ABI-compatible with 3.6.0 and

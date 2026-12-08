@@ -6,8 +6,8 @@
     "component": {
       "type": "library",
       "name": "keel",
-      "version": "3.6.2",
-      "purl": "pkg:github/artalis-io/keel@3.6.2",
+      "version": "3.6.3",
+      "purl": "pkg:github/artalis-io/keel@3.6.3",
       "licenses": [
         {
           "license": {
