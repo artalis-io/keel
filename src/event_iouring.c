@@ -333,6 +333,10 @@ int kl_event_init_builtin(KlEventLoop *loop) {
     memset(st, 0, sizeof(*st));
     st->alloc = loop->alloc;
     st->listen_fd = KL_INVALID_SOCKET;
+    /* No SQPOLL, and no request is queued with IOSQE_ASYNC, a link or a drain: every request is issued
+     * inline by the io_uring_enter that submits it, which is when the kernel resolves its descriptor.
+     * Rewriting an unconsumed SQE before that enter (iou_neuter_unconsumed) therefore keeps the
+     * descriptor from ever being resolved. */
     if (io_uring_queue_init(KL_IOU_RING_SIZE, &st->ring, 0) < 0) {
         kl_free(loop->alloc, st, sizeof(*st));
         return -1;
