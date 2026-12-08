@@ -62,8 +62,11 @@ jobs:
       - name: Test
         # make test compiles every suite before running it, and the suites now include multi-second
         # request-head deadline drips: 5 minutes left no headroom (the no-completion lane reached it).
-        # The hosted macOS runner needs more than 10 minutes for the full suite.
-        timeout-minutes: ${{ matrix.os == 'macos-latest' && 20 || 10 }}
+        # The hosted macOS runner needs more than 10 minutes for the full suite, and the Linux lanes now
+        # do too: on PR #589 Linux (epoll) was cut off at 10 minutes (608 s) with every suite started,
+        # and Linux (no completion) and Linux (poll fallback) took 571 s and 568 s. 20 minutes for every
+        # lane.
+        timeout-minutes: 20
         run: make test ${{ matrix.backend }}
 
       - name: Smoke test examples
@@ -197,7 +200,8 @@ jobs:
       - name: Build completion backend (io_uring)
         run: make BACKEND=iouring
       - name: Unit-test suites over io_uring completion
-        timeout-minutes: 10
+        # 550 s of the 600 s it had on PR #589: raised with the full-suite lanes.
+        timeout-minutes: 20
         run: make BACKEND=iouring test-iouring
 
   windows:
@@ -258,8 +262,8 @@ jobs:
       # Part C; expand WIN_TEST_SUITES in the Makefile as more suites are ported.
       - name: Run Windows unit-test subset
         # Builds and runs the whole Windows suite set: it took 4m20s-4m40s on main before this round's
-        # longer tests, so 5 minutes no longer left room. Same budget as the IOCP suite step.
-        timeout-minutes: 15
+        # longer tests, so 5 minutes no longer left room. It then took 754 s of 15 minutes on PR #589.
+        timeout-minutes: 20
         run: make OS=windows CC=gcc test-win
 
       # Real TLS (the OpenSSL adapter, an OpenSSL client) over the Winsock select() loop: HTTP/2 and
@@ -305,8 +309,8 @@ jobs:
 
       - name: Run the MSVC runtime probes (PAL socket runtime, PAL threads, C11 atomics)
         # These run the whole MSVC suite set (about 4:40 on main before the stream-termination suite,
-        # which adds about 30 s): 5 minutes left no headroom.
-        timeout-minutes: 10
+        # which adds about 30 s): 5 minutes left no headroom, and on PR #589 it took 575 s of 10.
+        timeout-minutes: 20
         run: |
           source scripts/msvc-env.sh
           make CC=cl test-msvc
@@ -333,7 +337,8 @@ jobs:
       # The completion backend through the same toolchain mapping. Proves the MSVC path is not tied to
       # one event backend, and that the per-toolchain object tree keeps the two archives apart.
       - name: Native MSVC library build + probes (IOCP)
-        timeout-minutes: 10
+        # The IOCP build plus the whole MSVC suite set: 599 s of 600 s on PR #589.
+        timeout-minutes: 20
         run: |
           source scripts/msvc-env.sh
           make CC=cl BACKEND=iocp
@@ -415,7 +420,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Build and test with sanitizers
-        timeout-minutes: 10
+        # The whole suite under ASan + UBSan: 578 s of 600 s on PR #589.
+        timeout-minutes: 20
         run: make debug-test
 
   linux-i386:
@@ -750,8 +756,10 @@ jobs:
 
       - name: Test
         # make test compiles every suite before running it (about 90-145 s on a shared runner,
-        # depending on the runner) and the suites take about 155 s: 5 minutes left no headroom.
-        timeout-minutes: 10
+        # depending on the runner) and the suites take about 155 s: 5 minutes left no headroom. The
+        # suite has since grown past 10 minutes too (cut off at 600 s on PR #589): 20, as the other
+        # full-suite lanes.
+        timeout-minutes: 20
         run: make test
 
       - name: Smoke test examples
@@ -1040,8 +1048,9 @@ jobs:
           path: dist
 
       - name: Verify checksum, extract, and build/test from the extracted tree
-        # The hosted macOS runner needs more than 10 minutes for the build and full suite.
-        timeout-minutes: ${{ matrix.os == 'macos-latest' && 20 || 10 }}
+        # The build and full suite: more than 10 minutes on the hosted macOS runner, and 597 s of 600 s
+        # on Ubuntu on PR #589. 20 for both.
+        timeout-minutes: 20
         run: |
           set -e
           cd dist
@@ -1074,7 +1083,8 @@ jobs:
           merge-multiple: true
           path: dist
       - name: Verify checksum, extract, and build from the extracted tree (Winsock/select)
-        timeout-minutes: 15
+        # The build plus the whole Windows suite set: 873 s of 900 s on PR #589.
+        timeout-minutes: 25
         run: |
           set -e
           cd dist
