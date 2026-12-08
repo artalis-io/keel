@@ -872,6 +872,124 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   and best effort on readiness. The teardown order and what these callbacks may do are documented
   on `kl_http_server_free`.
 
+## [3.6.2]
+
+Patch release. No public type, signature or layout change: ABI-compatible with 3.6.0 and
+3.6.1. One documented pattern is withdrawn for security reasons; see
+`docs/migrations/3.6.1-to-3.6.2.md`.
+
+### Changed (behaviour, security)
+
+- **`kl_async_suspend` is accepted only when the innermost frame on the stack drives the connection,
+  while it is handling a request.** The frame is the route handler, a body reader's callback for the
+  request it is handling, an op's `on_resume`, or a thread one of them hands its execution to while it
+  waits, the authority `kl_http_request_send_response` / `kl_http_request_await_body` need (they follow
+  the same innermost-frame rule now). Anywhere else (a timer, a watcher, a thread pool's `done_fn`,
+  `on_deadline`, `on_cancel`, a body reader's `destroy`, a frame of another connection of the same
+  server, including an `on_resume` of another connection's op that runs on top of this connection's
+  handler) the call returns -1 and changes nothing; a frame of another server's connection entered
+  on top of one of this connection's frames is not detected (it takes a completion on another
+  server's loop thread, which the threading rules of `docs/contracts/async_lifecycle.md` do not
+  allow, and a connection pointer kept past its request). This **withdraws**
+  the pattern 3.6.1's documentation of `kl_http_request_send_response` described for code outside a
+  frame: suspending there and completing at once (a connection pointer kept past its request may name
+  a slot that already serves another client). Instead, suspend in the handler (or the body callback
+  that decides to answer later), keep the op, and complete or cancel it later from anywhere on the loop thread;
+  mark the work's context dead in `on_cancel` (and the reader's `on_error` / `destroy`). With the
+  default `suspended_hangup` (`CANCEL`) a client's FIN cancels a suspended request; use `RESET_ONLY`
+  to keep answering half-closed clients. `kl_http_server_free` keeps its teardown exception: an
+  `on_cancel` its cancel pass runs may suspend another connection of the server, and the same pass
+  cancels that suspension once. (3.6.1 listed `kl_async_suspend` as outside its assurance, under
+  Known limitations; it is now covered by the same frame rule as the request writers.)
+- **`kl_http_request_send_response` and `kl_http_request_await_body` do nothing from another
+  connection's frame running on top of this connection's frame.** 3.6.1 accepted them there (a frame
+  of the connection was on the stack, even under another connection's); now the innermost frame must
+  drive the request, as for `kl_async_suspend` (same server; a frame of another server's connection
+  entered on top of one of this connection's frames is not detected (it takes a completion on
+  another server's loop thread, which the threading rules of `docs/contracts/async_lifecycle.md` do
+  not allow, and a connection pointer kept past its request)).
+- **`kl_async_suspend` also refuses** (-1, nothing changed) a connection that is not handling a
+  request (between requests, sending, draining, closed, or already suspended), a plain
+  (non-streaming) route's body callbacks and post-body middleware and the body callbacks that run
+  before any handler (the server answers those requests itself), pre-body middleware, an op still
+  pending on the same server (an op pending on another server is not detected), and a connection
+  that is not one of the server's own.
+
+### Fixed
+
+- **`on_complete` no longer runs while a request body is suspended or paused (behaviour change).**
+  When the `on_data` that suspended the connection (`kl_async_suspend`) or paused the read
+  (`kl_http_request_pause_body`) also carried the end of the body (a Content-Length body's last
+  bytes, as when a small POST arrives with its head; or a chunked body's terminal chunk read with
+  it), `on_complete` ran right after it: a suspended request then completed its body while suspended,
+  and the answer `on_complete` selected was refused and never sent, and an application that ended
+  its per-request state in `on_complete` saw the suspension still referring to it. Now
+  `on_complete` is held and runs once, after any kept body bytes, when `on_resume` awaits the body
+  (`kl_http_request_await_body`; it runs after `on_resume` returns) or the read is resumed
+  (`kl_http_request_resume_body`); a plain route's handler then runs after it. If the request is
+  answered from `on_data` instead, its reader gets only `destroy`, as for any body ended by an early
+  answer, and the connection is not reused (the answer says `Connection: close`). A client that leaves
+  while the completion is held cancels a suspension (`on_cancel`, then the reader's `destroy`); a
+  paused body's client is seen leaving as before: a reset on epoll and poll at once (`on_error`, then
+  `destroy`); the end of input (a FIN), on every backend, and a reset on kqueue and the completion
+  loops only by the read deadline (a 408, then only `destroy`). Readers that relied on `on_complete`
+  arriving while paused must resume the read to get it. This holds for Keel's chunked decoding and
+  the built-in request parser; a custom `KlHttp1RequestParser` that calls `on_complete` itself is not
+  affected. The new state lives only in the opaque connection: no public type or layout changes.
+
+- **A chunked request body read in one piece stops at the `on_data` that suspends, answers or
+  pauses.** When several chunks of a body arrived in one read (with the head or later), every one of
+  them reached `on_data`, and the terminal chunk `on_complete`, even after an earlier `on_data` had
+  suspended the connection (`kl_async_suspend`), selected an answer (`kl_http_request_send_response`)
+  or paused the read (`kl_http_request_pause_body`). A suspended request then completed its body while
+  suspended and the answer `on_complete` selected was never sent; a paused one went on to the end of
+  the read. Now nothing more reaches the reader from that point: the rest of the input is kept in
+  order and fed first when `on_resume` awaits the body or the read is resumed, and decoding goes on
+  where it stopped. A body error past that point (malformed framing, a later `on_data` that refuses)
+  is found then, with the one `on_error`, so a resume that awaits the body may meet it after
+  `on_resume` returns and the request is answered 413 unless that `on_error` answers. While a read is
+  paused, input still received (the rest of a TLS record, a receive already posted on a completion
+  loop) is kept for the resume as well, instead of reaching `on_data`; a reader that pauses in the
+  `on_data` of a chunked body's last chunk gets `on_complete` once it resumes the read.
+  `kl_http_request_resume_body` called outside a frame of the connection (a timer, a watcher) feeds
+  what was kept itself, so it may run the reader's callbacks, the answer's send and even the
+  connection's release before it returns; inside an op's `on_resume`, before the resume has awaited
+  the body, it no longer touches the event registration, which the resume itself sets. Same on
+  readiness and completion loops, plain and TLS; the public chunked decoder is unchanged.
+
+- **kqueue: an answer resumed after the body read was re-registered no longer stalls.** When an
+  op's `on_resume` called `kl_http_request_resume_body` (or `kl_http_request_await_body` and then
+  `kl_http_request_resume_body`), the connection's descriptor was registered for reading while the
+  suspension had it out of the loop, and the resume's own re-registration then asked for write
+  readiness with a plain add. kqueue took that add in place without enabling the write filter the
+  earlier registration had disabled, so any answer larger than the socket buffer stopped once the
+  buffer was full (plaintext or TLS) and the connection ended by its timeout. The re-registration
+  now sets exactly the requested interest. kqueue only (macOS, the BSDs); epoll, poll, Windows
+  select() and the completion backends were not affected. Present in 3.6.1.
+
+- **A request body the server refuses while reading it ends its reader with exactly one `on_error`.**
+  The body ends in an error when its chunked framing or its parse fails, when the reader's `on_data`
+  returns -1, or when a 100 Continue cannot be written or the copy of the request head cannot be
+  allocated. Body processing ends there: from then on, for that request,
+  `kl_http_request_await_body` does nothing. Previously a resume that awaited the body (after a
+  suspension made from that `on_error`, or one `on_data` made before the error) read it again, and
+  the reader got a second `on_error`, or `on_data` and `on_complete` after its `on_error`, against the
+  reader's "`on_complete` XOR `on_error`, then `destroy`" contract. The request itself can still be
+  answered as before: from `on_data` before it returned -1, from `on_error` with
+  `kl_http_request_send_response` where a handler is driving the request, or asynchronously after
+  `kl_async_suspend` from `on_error` while the request is being handled. When the copy of the head
+  fails on a `kl_http_server_route_streaming_async` route, no handler has run yet: a suspension from
+  that `on_error` is refused (see Changed) and the server answers 500. No public API or ABI change.
+- **A resume that asks for a refused body and builds no answer gets the refusal's status.** When a
+  request's body is refused while the request is suspended (or `on_error` suspends it), and the
+  resume's `kl_http_request_await_body` is refused for that reason while the resume leaves the
+  response as it was initialised, the request is answered with the status the server sends where no
+  suspension is involved: 413, or 500 when the copy of the request head could not be allocated, and
+  the connection is not kept alive. Previously such a resume sent `200 OK` with an empty body. A resume
+  that does not ask for the body is sent as before, including one that only selects a status (a bare
+  200 stays 200); a response with a status other than 200, a header or a body always stands. (A
+  resume that both asks for the body and selects only a bare 200 gets the refusal's status.)
+
 ## [3.6.1]
 
 Patch release. No public API or ABI change: a drop-in replacement for 3.6.0.
