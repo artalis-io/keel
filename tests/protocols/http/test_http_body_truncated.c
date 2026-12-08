@@ -333,6 +333,12 @@ static void read_to_close(int fd, int ms) {
     kl_test_set_rcvtimeo(fd, 100);
     for (int waited = 0; waited < ms; waited += 100) {
         long n = kl_test_sockread(fd, buf, sizeof buf);
+        if (n < 0 && kl_test_poll1(fd, 0, 0) != 0) {
+            /* The receive timed out, yet the socket is readable: bytes that arrived since (kept
+             * like any other read), the close (0), or a reset (< 0, over). */
+            n = kl_test_sockread(fd, buf, sizeof buf);
+            if (n < 0) return;
+        }
         if (n == 0) return;
         if (n > 0 && g_got_len < sizeof g_got - 1) {
             size_t room = sizeof g_got - 1 - g_got_len;
@@ -340,11 +346,6 @@ static void read_to_close(int fd, int ms) {
             memcpy(g_got + g_got_len, buf, k);
             g_got_len += k;
             g_got[g_got_len] = '\0';
-        }
-        if (n < 0 && kl_test_poll1(fd, 0, 0) != 0) {
-            /* An error other than the timeout (a reset): over. */
-            n = kl_test_sockread(fd, buf, sizeof buf);
-            if (n <= 0) return;
         }
     }
 }

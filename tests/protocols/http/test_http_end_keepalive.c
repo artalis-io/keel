@@ -572,6 +572,12 @@ static void read_until(int fd, int ms) {
     kl_test_set_rcvtimeo(fd, 100);
     for (int waited = 0; waited < ms; waited += 100) {
         long n = kl_test_sockread(fd, buf, sizeof buf);
+        if (n < 0 && kl_test_poll1(fd, 0, 0) != 0) {
+            /* The receive timed out, yet the socket is readable: bytes that arrived since (kept
+             * like any other read), the close (0), or a reset (< 0, over). */
+            n = kl_test_sockread(fd, buf, sizeof buf);
+            if (n < 0) { g_closed = 1; return; }
+        }
         if (n == 0) { g_closed = 1; return; }
         if (n > 0) {
             g_total += (size_t)n;
@@ -580,10 +586,6 @@ static void read_until(int fd, int ms) {
             waited -= 100;                                  /* data: keep reading */
             if (waited < -100000) return;
             continue;
-        }
-        if (kl_test_poll1(fd, 0, 0) != 0) {
-            n = kl_test_sockread(fd, buf, sizeof buf);
-            if (n <= 0) { g_closed = 1; return; }
         }
     }
 }
@@ -629,15 +631,17 @@ static void read_response(int fd, int head_only, int ms) {
         }
         char buf[4096];
         long n = kl_test_sockread(fd, buf, sizeof buf);
+        if (n < 0 && kl_test_poll1(fd, 0, 0) != 0) {
+            /* The receive timed out, yet the socket is readable: bytes that arrived since (kept
+             * like any other read), the close (0), or a reset (< 0, over). */
+            n = kl_test_sockread(fd, buf, sizeof buf);
+            if (n < 0) { g_first_closed = 1; return; }
+        }
         if (n == 0) { g_first_closed = 1; return; }
         if (n > 0) {
             size_t room = sizeof g_first - 1 - g_first_len, k = (size_t)n < room ? (size_t)n : room;
             memcpy(g_first + g_first_len, buf, k); g_first_len += k; g_first[g_first_len] = '\0';
             continue;
-        }
-        if (kl_test_poll1(fd, 0, 0) != 0) {
-            n = kl_test_sockread(fd, buf, sizeof buf);
-            if (n <= 0) { g_first_closed = 1; return; }
         }
         waited += 100;
     }
