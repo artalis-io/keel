@@ -5,7 +5,7 @@ the spec (`<Spec>.tla`), its TLC configs (`*.cfg`) and its reviewed base (`model
 
 | Target | What it does | Needs |
 | --- | --- | --- |
-| `make check-tla` (`check-tla-full`) | **The full qualification.** Runs TLC over every config of every model, negative controls and witnesses included. CI runs it on a pull request or push to `main` whose scope requires it, nightly, on every push to a `release/**` branch and on manual dispatch (see [Tiers](#tiers)). Required before a release. Each config's leading `\* expect:` line must hold: `ok` (completes, no error), `invariant <Name>` (exactly that invariant violated) or `temporal <Name>` (that one property violated). For a violation, every `\* trace:` token must name a step of the counterexample: a `State N:` step, or the step that closes a liveness lasso (`Back to state N:`). A parse error, a tool failure, a timeout (`TLC_TIMEOUT`, default 600 s per config) or any other outcome fails it. | A JDK 11+ (`JAVA`). The first run needs network to fetch the jar. |
+| `make check-tla` (`check-tla-full`) | **The full qualification.** Runs TLC over every config of every model, negative controls and witnesses included. CI runs it on a pull request or push to `main` whose scope requires it, nightly, on every push to a `release/**` branch and on manual dispatch (see [Tiers](#tiers)). Required before a release. Each config's leading `\* expect:` line must hold: `ok` (completes, no error), `invariant <Name>` (exactly that invariant violated) or `temporal <Name>` (that one property violated). For a violation, every `\* trace:` token must name a step of the counterexample: a `State N:` step, or the step that closes a liveness lasso (`Back to state N:`). A parse error, a tool failure, a timeout (`TLC_TIMEOUT`, default 600 s per config, or the config's own `\* timeout: <seconds>` allowance when larger) or any other outcome fails it. | A JDK 11+ (`JAVA`). The first run needs network to fetch the jar. |
 | `make check-tla-subset` | **The subset**, the fast verification tier: a bounded subset of the full tier, run by CI on every pull request and push to `main` that does not run the full tier, and for fast feedback while editing. Never a substitute for the full tier where that is required. A model with a `tiers.txt` manifest runs only its `subset` configs; a model without one runs every config. It does not check the claims the manifests list `full-only` (see [Tiers](#tiers)). Same per-config checks as `check-tla`. | As `check-tla` |
 | `make check-tla-manifest` | Validates the manifests and the coverage record without TLC (both TLC targets do this first; see [Tiers](#tiers)). | POSIX sh, awk |
 | `make check-tla-record` | Rewrites `coverage.tsv` and each `tiers.txt` coverage matrix from the configs, after a reviewed change. A tombstone still needs its line in `coverage-waivers.txt`. | POSIX sh, awk |
@@ -71,8 +71,8 @@ There are two tiers, and only one of them is a qualification.
   summary records the commit and tree hash.
 
 Each TLC job runs in its own temporary directory under `$RUNNER_TEMP` (its `TMPDIR`, failure logs and
-completion marker), kept as the job's artifact. The full job has a 60-minute timeout and its TLC step
-a 50-minute one, so an overrun fails the step and the final verdict step still runs. The runner
+completion marker), kept as the job's artifact. The full job has an 80-minute timeout and its TLC step
+a 70-minute one (the subset: 60 and 50), so an overrun fails the step and the final verdict step still runs. The runner
 writes its completion marker (`KEEL_TLA_DONE`) only after every config produced a verdict; a config
 without a verdict also fails the run itself. The verdict step (`check_tla.sh --verdict`, run whatever
 happened before it) writes one of these to the job summary and fails the job unless it is the first:
@@ -157,7 +157,7 @@ and TLC's metadir, so no two runs ever share one. `check_tla.sh --selftest` chec
 | `TLC_JOBS` (or `--jobs N`) | one per CPU, at most one per 1280 MB of 3/4 of the RAM, at most one per config | TLC processes at a time. `TLC_JOBS=1` runs them one by one. |
 | `TLC_HEAP_MB` | 3/4 of the RAM / jobs, less 256 MB, capped at 1/4 of the RAM. On Linux "the RAM" is `MemAvailable` when that is lower than `MemTotal` | Each process's `-Xmx`. |
 | `KEEL_TLA_LOGS` | a fresh `keel-tla-failed.*` directory under `$TMPDIR`, named in the output on a failure and removed when nothing failed | Where each failing config's directory is kept: its full `tlc.log`, its spec and cfg, and any trace file TLC wrote. |
-| `TLC_TIMEOUT` | 600 | Seconds per config. |
+| `TLC_TIMEOUT` | 600 | Seconds per config, as a whole number with no unit suffix (`600`, not `10m`). A config that needs more on the CI runner states its own allowance in a `\* timeout: <seconds>` line, which replaces a smaller `TLC_TIMEOUT` for that config only (`TLC_TIMEOUT=0` still means no bound). |
 
 Each verdict line ends with the config's wall time.
 

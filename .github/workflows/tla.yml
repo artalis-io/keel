@@ -150,7 +150,7 @@ jobs:
     needs: gates
     if: needs.gates.outputs.tier == 'subset'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Run directory (this run's own temporary directory)
@@ -161,7 +161,11 @@ jobs:
       # The runner itself, not a make target, so that a Makefile edit cannot narrow what CI runs.
       - name: TLC subset (pinned tla2tools v1.7.4, SHA-256 verified)
         id: tlc
-        timeout-minutes: 20
+        # The subset holds http1_reuse's MC_Main_NoNestedDrive and _NoNestedReuse (about 21 minutes
+        # each on the runner, their cfgs' `\* timeout:` allowances 40). Scheduled from the per-config
+        # times of PR #589's full-tier run, 4 jobs take about 33 minutes (22 with those two cut off at
+        # 10 minutes, already past the old 20).
+        timeout-minutes: 55
         shell: bash
         run: sh tools/check_tla.sh --tier subset 2>&1 | tee "$TLA_RUN/tlc.out"
       - name: Verdict (COMPLETE-PASS / FAILED / INCOMPLETE)
@@ -191,7 +195,7 @@ jobs:
     needs: gates
     if: needs.gates.outputs.tier == 'full'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 80
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Run directory (this run's own temporary directory) and the exact tree
@@ -207,7 +211,10 @@ jobs:
       # Makefile edit cannot narrow what CI runs.
       - name: TLC full tier (every config; pinned tla2tools v1.7.4, SHA-256 verified)
         id: tlc
-        timeout-minutes: 50
+        # PR #589's full tier took 2140 s with the two NoNested configs cut off at 600 s; run to the
+        # end (about 1280 s each on the runner) the same schedule takes about 2540 s, 2760 s if they
+        # take 1500. 70 minutes leaves room above that.
+        timeout-minutes: 70
         shell: bash
         run: sh tools/check_tla.sh --tier full 2>&1 | tee "$TLA_RUN/tlc.out"
       - name: Verdict (COMPLETE-PASS / FAILED / INCOMPLETE)

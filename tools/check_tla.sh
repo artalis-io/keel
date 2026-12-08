@@ -11,6 +11,10 @@
 #   \* trace: <tok> <tok> ...        - every token (an action name, or (A|B) alternatives) appears as a
 #                                      step of the counterexample: a "State N:" step, or the step that
 #                                      closes a liveness lasso ("Back to state N:")
+#   \* timeout: <seconds>            - optional: this config's time allowance, its bound instead of
+#                                      TLC_TIMEOUT when larger (for a config measured to need more
+#                                      than the default on the CI runner; the bound only, never a
+#                                      smaller model)
 # Anything else fails: a parse error, a tool failure, a timeout, a violation of another property, a
 # missing trace step, a config without an expect line, a config whose run left no verdict.
 #
@@ -67,8 +71,9 @@
 #
 # TLC is the pinned tla2tools.jar below, taken from $KEEL_TLA_JAR, or a cache ($KEEL_TLA_CACHE,
 # default ~/.cache/keel-tla), downloaded there when missing; its SHA-256 is verified either way.
-# Needs a JDK 11+ (`java`, or $JAVA). TLC_TIMEOUT (seconds, default 600) bounds each config through
-# timeout(1) or gtimeout, and the run fails if neither exists (TLC_TIMEOUT=0: no bound, explicitly).
+# Needs a JDK 11+ (`java`, or $JAVA). TLC_TIMEOUT (whole seconds, no unit suffix, default 600) bounds each config through
+# timeout(1) or gtimeout, and the run fails if neither exists (TLC_TIMEOUT=0: no bound, explicitly). A
+# config's `\* timeout:` allowance replaces TLC_TIMEOUT for that config when it is larger.
 # Every TLC run is `-workers 1 -fp 0 -seed 0 -lncheck final`: one checking thread, a fixed fingerprint
 # polynomial, a fixed seed, and temporal properties checked once, on the whole state space, so a
 # config's outcome, state counts and counterexample do not depend on the job count, the machine or
@@ -285,6 +290,13 @@ if [ "${1:-}" = --selftest ]; then
     mkfix; sub_tier MC_Safe_A full; echo 'full-only holds P@Model=R,Tls=TRUE x' >> "$v/m/tiers.txt"
     echo 'full-only holds Q@Model=R,Tls=TRUE x' >> "$v/m/tiers.txt"
     vcase 'the last subset hold of a property waived' fail 'no subset config holds P'
+    # A time allowance: one line, a positive count of seconds.
+    mkfix; printf '%s\n' '\* timeout: 900' >> "$v/m/MC_Safe_A.cfg"
+    vcase 'a time allowance' ok ''
+    mkfix; printf '%s\n' '\* timeout: 15m' >> "$v/m/MC_Safe_A.cfg"
+    vcase 'a time allowance that is not a count' fail 'want one .* timeout: <seconds>. line'
+    mkfix; printf '%s\n' '\* timeout: 900' '\* timeout: 1200' >> "$v/m/MC_Safe_A.cfg"
+    vcase 'two time allowances' fail 'want one .* timeout: <seconds>. line'
 
     # ---- the TLC runner over tools/tla_fixtures/ ----
     for j in 1 4; do
@@ -346,6 +358,21 @@ order/MC_B_Fast ok'
     mkdir "$st/logs-shim"
     PATH="$st/shim:$PATH" KEEL_TLA_MODELS="$ROOT/tools/tla_fixtures" TLC_JOBS=4 KEEL_TLA_LOGS="$st/logs-shim" \
         KEEL_TLA_SCHEDLOG="$st/sched-shim" sh "$0" > "$st/out-shim" 2>&1 || true
+    # A config's time allowance replaces a smaller TLC_TIMEOUT for that config only. Each TLC run
+    # starts 3 s late (a JAVA that sleeps first), so with a 2 s bound every fixture times out but the
+    # one allowed 300 s.
+    cp -R "$ROOT/tools/tla_fixtures" "$st/fx"
+    printf '%s\n' '\* timeout: 300' >> "$st/fx/order/MC_A_Slow.cfg"
+    realjava=$(command -v "$JAVA" || echo "$JAVA")
+    printf '#!/bin/sh\n[ "$1" = -version ] || sleep 3\nexec "%s" "$@"\n' "$realjava" > "$st/slowjava"
+    chmod +x "$st/slowjava"
+    out=$(KEEL_TLA_MODELS="$st/fx" JAVA="$st/slowjava" TLC_TIMEOUT=2 TLC_JOBS=4 KEEL_TLA_LOGS="$st/logs-to" \
+          sh "$0" 2>&1) || true
+    printf '%s\n' "$out" > "$st/out-to"
+    printf '%s\n' "$out" | grep -q '^check-tla: ok   order/MC_A_Slow: ' \
+        || { echo "check-tla selftest: FAIL: a config's '\\* timeout:' allowance did not replace a smaller TLC_TIMEOUT"; fail=1; }
+    printf '%s\n' "$out" | grep -q '^check-tla: FAIL order/MC_B_Fast: .*its 2s bound ran out' \
+        || { echo "check-tla selftest: FAIL: TLC_TIMEOUT did not bound a config without an allowance"; fail=1; }
     for j in 1 4 -shim; do
         nst=$(grep -c '^start ' "$st/sched$j" 2>/dev/null || true)
         dup=$(grep '^start ' "$st/sched$j" 2>/dev/null | sort | uniq -d | tr '\n' ' ')
@@ -386,7 +413,7 @@ order/MC_B_Fast ok'
     vcheck 'complete, step failed'   "$okm" full failure   1 'FAILED'
     vcheck 'complete with failures'  'tier full;configs 4;verdicts 4;failed 2;result FAILED' full failure 1 'FAILED: 2 of 4'
     if [ $fail -ne 0 ]; then
-        for j in 1 4 -shim; do
+        for j in 1 4 -shim -to; do
             [ -f "$st/out$j" ] || continue
             echo "  jobs $j:"
             sed 's/^/    /' "$st/out$j"
@@ -399,6 +426,7 @@ order/MC_B_Fast ok'
     echo "  floor; a partial temporal check caught; lasso step accepted; a missing"
     echo "  step rejected and its log kept; private tmpdirs; four concurrent runs printed in config order;"
     echo "  each config run exactly once, even with a mkdir that does not fail on an existing directory;"
+    echo "  a cfg's '\\* timeout:' allowance over a smaller TLC_TIMEOUT, and its validation;"
     echo "  a completion marker only after every verdict, none from an interrupted run; COMPLETE-PASS,"
     echo "  FAILED and INCOMPLETE verdicts)"
     exit 0
@@ -506,6 +534,13 @@ for dir in "$MODELS"/*/; do
         if grep -Eq '^(INVARIANTS?|PROPERT(Y|IES))[[:space:]]*$' "$cfg"; then
             echo "check-tla: FAILED: $model/$name.cfg: write its INVARIANT(S)/PROPERT(Y|IES) names on the keyword's line"
             bad=1
+        fi
+        # A time allowance is a whole number of seconds, stated at most once.
+        if grep -q '^\\\* timeout:' "$cfg"; then
+            ta=$(grep -c '^\\\* timeout:' "$cfg")
+            tv=$(sed -n 's/^\\\* timeout: *//p' "$cfg" | head -1)
+            case "$ta $tv" in "1 "*[!0-9]*|"1 "|"1 0"*) ta=bad ;; esac
+            [ "$ta" = 1 ] || { echo "check-tla: FAILED: $model/$name.cfg: want one '\\* timeout: <seconds>' line, a positive count"; bad=1; }
         fi
         t=subset
         if [ -n "$manifest" ]; then
@@ -816,9 +851,10 @@ fi
 jver=$("$JAVA" -version 2>&1 | head -1)
 # The per-config bound needs timeout(1) (GNU coreutils; `gtimeout` from Homebrew coreutils on macOS).
 # Without one the run fails rather than go unbounded, unless TLC_TIMEOUT=0 asks for no bound.
+case $TLC_TIMEOUT in ''|*[!0-9]*) echo "check-tla: FAILED: TLC_TIMEOUT=$TLC_TIMEOUT is not a count of seconds"; exit 1 ;; esac
 if [ "$TLC_TIMEOUT" = 0 ]; then TO=""
-elif command -v timeout >/dev/null 2>&1; then TO="timeout $TLC_TIMEOUT"
-elif command -v gtimeout >/dev/null 2>&1; then TO="gtimeout $TLC_TIMEOUT"
+elif command -v timeout >/dev/null 2>&1; then TO=timeout
+elif command -v gtimeout >/dev/null 2>&1; then TO=gtimeout
 else
     echo "check-tla: FAILED: no timeout(1) or gtimeout to bound each TLC run; install coreutils, or set"
     echo "  TLC_TIMEOUT=0 to run without a bound"
@@ -906,6 +942,10 @@ run_one() {
     cfg="$run/$name.cfg"
     expect=$(sed -n 's/^\\\* expect: *//p' "$cfg" | head -1)
     trace=$(sed -n 's/^\\\* trace: *//p' "$cfg" | head -1)
+    # The bound: TLC_TIMEOUT, or the cfg's own allowance when larger (validated with the configs).
+    allow=$(sed -n 's/^\\\* timeout: *//p' "$cfg" | head -1)
+    bound=$TLC_TIMEOUT
+    [ -z "$allow" ] || [ "$allow" -le "$bound" ] || bound=$allow
     # Every attempt runs in a fresh directory of its own (mktemp -d): its copy of the spec and the
     # cfg, its log, its java.io.tmpdir and its TLC metadir. Nothing an attempt writes can meet another
     # attempt's files, whatever runs it, and TLC's time-named states directory is always new.
@@ -926,7 +966,7 @@ run_one() {
     # java.io.tmpdir matters: TLC extracts its standard modules (Naturals.tla, ...) there, and two
     # runs sharing one (the default, /tmp) overwrite each other's copy while the other parses it.
     # shellcheck disable=SC2086
-    (cd "$att" && exec $TO "$JAVA" -XX:+UseParallelGC ${heap:+-Xmx${heap}m} -Djava.io.tmpdir="$att/tmp" \
+    (cd "$att" && exec $TO ${TO:+$bound} "$JAVA" -XX:+UseParallelGC ${heap:+-Xmx${heap}m} -Djava.io.tmpdir="$att/tmp" \
         -cp "$jar" tlc2.TLC -workers 1 -fp 0 -seed 0 -lncheck final -metadir "$att/states" -config "$name.cfg" "$spec.tla") \
         > "$log" 2>&1 &
     tlc=$!
@@ -961,6 +1001,7 @@ run_one() {
     *)
         why="no '\\* expect:' line" ;;
     esac
+    [ $rc -ne 124 ] || [ -z "$TO" ] || why="$why; its ${bound}s bound ran out (TLC_TIMEOUT, or the cfg's '\\* timeout:')"
     # -lncheck final: a temporal check on a part of the state space would make the verdict and the
     # counterexample depend on the run's speed.
     [ -n "$why" ] || ! partial_temporal_check "$log" \
