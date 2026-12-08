@@ -8,11 +8,18 @@
 static int buf_on_data(KlHttpBodyReader *self, const char *data, size_t len) {
     KlHttpBufReader *br = (KlHttpBufReader *)self;
 
+    /* br->len + len must be representable. Checked for both modes: the limit test below
+     * bounds the sum only while br->len <= max_size holds, and the unlimited mode
+     * (max_size == 0) has no other bound. Same -1 as the limit, so the caller answers
+     * the same way; no valid input reaches it. */
+    if (len > SIZE_MAX - br->len)
+        return -1;
+
     if (br->max_size > 0 && len > br->max_size - br->len)
         return -1;  /* exceeded limit */
 
     if (len > br->cap - br->len) {
-        size_t need = br->len + len;  /* safe: checked above or cap >= len */
+        size_t need = br->len + len;  /* no wrap: checked above */
         size_t new_cap;
         if (br->cap > SIZE_MAX / 2)
             new_cap = need;
