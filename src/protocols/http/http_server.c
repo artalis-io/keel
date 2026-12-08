@@ -436,22 +436,24 @@ static void server_carry_drive(KlHttpServer *s, KlHttpConn *c) {
                      (c->tls && c->tls->pending && c->tls->pending(c->tls) > 0) || c->carry_read;
     c->carry_read = 0;
     if (!held) return;
-    KlHttpConnState st = c->state;
+    /* Each drivable arm transitions with its own outcome; the rest return. */
     switch (c->state) {
     case KL_HTTP_CONN_READING:
-    case KL_HTTP_CONN_READING_BODY:
-        st = kl_http_conn_on_readable(c, &s->router);
+    case KL_HTTP_CONN_READING_BODY: {
+        KlHttpConnState st = kl_http_conn_on_readable(c, &s->router);
         if (st == KL_HTTP_CONN_SENDING) st = kl_http_conn_on_writable(c);
-        break;
+        server_conn_transition(s, c, st);
+        return;
+    }
     case KL_HTTP_CONN_WEBSOCKET: {
         const KlWsServerHooks *wsh = kl_ws_server_hooks();
-        st = wsh ? (KlHttpConnState)wsh->on_readable(c) : KL_HTTP_CONN_CLOSED;
-        break;
+        server_conn_transition(s, c, wsh ? (KlHttpConnState)wsh->on_readable(c) : KL_HTTP_CONN_CLOSED);
+        return;
     }
     case KL_HTTP_CONN_HTTP2: {
         const KlHttp2ServerHooks *h2h = kl_http2_server_hooks();
-        st = h2h ? (KlHttpConnState)h2h->on_readable(c) : KL_HTTP_CONN_CLOSED;
-        break;
+        server_conn_transition(s, c, h2h ? (KlHttpConnState)h2h->on_readable(c) : KL_HTTP_CONN_CLOSED);
+        return;
     }
     case KL_HTTP_CONN_PROXY_HEADER:
     case KL_HTTP_CONN_TLS_HANDSHAKE:
@@ -461,8 +463,7 @@ static void server_carry_drive(KlHttpServer *s, KlHttpConn *c) {
     case KL_HTTP_CONN_SUSPENDED:
     case KL_HTTP_CONN_CLOSED:
         return;   /* not drivable: the pass never calls this for these */
-    }
-    server_conn_transition(s, c, st);
+    }   /* no default: a new KlHttpConnState must fail to compile here */
 }
 
 /* KEEL_DEBUG: while the run is in progress, its thread holds the loop's execution context, unless
