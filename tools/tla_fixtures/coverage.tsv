@@ -5,6 +5,9 @@
 # dropped and lost entry is explained in coverage-waivers.txt.
 model	config	tier	expect	spec	axes	checks	lost	trace
 lasso	MC_Lasso	subset	temporal Settles	Spec	-	Settles	-	Go Fwd Ret
+lasso	MC_Lasso_ActionWrong	subset	action Settles	Spec	-	Settles	-	Go Fwd Ret
 lasso	MC_Lasso_MissingStep	subset	temporal Settles	Spec	-	Settles	-	Go Nope
-order	MC_A_Slow	subset	ok	Spec	-	Bounded	-	-
-order	MC_B_Fast	subset	ok	Spec	-	Bounded	-	-
+order	MC_A_Slow	subset	ok	Order!Spec	Module=Order	Bounded	-	-
+order	MC_B_Fast	subset	ok	Order!Spec	Module=Order	Bounded	-	-
+order	MC_C_Frozen	subset	action Frozen	Order!Spec	Module=Order	Frozen	-	Next
+order	MC_C_FrozenInv	subset	action Frozen	Order!Spec	Module=Order	Bounded Frozen	-	Next

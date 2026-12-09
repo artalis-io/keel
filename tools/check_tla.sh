@@ -2,15 +2,23 @@
 # tools/check_tla.sh - run the TLA+ models under verification/tla/ with TLC and check each config
 # against the outcome it declares (verification/tla/README.md).
 #
-# Each model is a directory verification/tla/<model>/ holding one <Spec>.tla and its *.cfg files.
+# Each model is a directory verification/tla/<model>/ holding its modules (*.tla) and its *.cfg files.
+# A model with one module runs every config on it. A model with several (a common module and the
+# refinements that instance it, say) names each config's root module in a `\* module: <Name>` line;
+# every module of the directory is copied next to each run, and the root's name is part of the
+# config's identity (its spec is recorded as <Name>!<SPECIFICATION>, its axes with Module=<Name>).
 # Each cfg declares its expected outcome in leading comment lines:
 #   \* expect: ok                    - TLC completes with no error (exit 0)
 #   \* expect: invariant <Name>      - TLC reports exactly "Invariant <Name> is violated" (exit 12)
 #   \* expect: temporal <Name>       - TLC reports a temporal violation (exit 13); the cfg must check
 #                                      exactly that one PROPERTY and no invariant
+#   \* expect: action <Name>         - TLC reports an action property violated (exit 13): a refinement
+#                                      (PROPERTY Abstract!Spec) a step breaks; the cfg must check
+#                                      exactly that one PROPERTY and no invariant
 #   \* trace: <tok> <tok> ...        - every token (an action name, or (A|B) alternatives) appears as a
 #                                      step of the counterexample: a "State N:" step, or the step that
 #                                      closes a liveness lasso ("Back to state N:")
+#   \* module: <Name>                - the root module (required when the model has more than one)
 #   \* timeout: <seconds>            - optional: this config's time allowance, its bound instead of
 #                                      TLC_TIMEOUT when larger (for a config measured to need more
 #                                      than the default on the CI runner; the bound only, never a
@@ -100,8 +108,10 @@
 # and checks that a trace step seen only in a lasso's "Back to state" line counts, that a trace naming
 # a step the counterexample lacks fails and keeps its log, that each run parses TLC's standard modules
 # from its private tmpdir, that the four runs overlap, that each config runs exactly once (also with
-# a mkdir(1) on PATH that exits 0 for an existing directory), and that a fast config finishing before
-# a slow one still prints after it. KEEL_TLA_MODELS overrides the directory of models (default
+# a mkdir(1) on PATH that exits 0 for an existing directory), that a fast config finishing before
+# a slow one still prints after it, that a model of two modules runs each config on its named root
+# with the other module next to it, and that an action property violation (expect: action) counts,
+# but neither a temporal violation nor a cfg that also checks an invariant does. KEEL_TLA_MODELS overrides the directory of models (default
 # verification/tla); KEEL_TLA_SCHEDLOG names a file that gets a "start <model>/<config>" and an
 # "end <model>/<config>" line per run (for the self-test).
 set -eu
@@ -291,6 +301,13 @@ if [ "${1:-}" = --selftest ]; then
     echo 'full-only holds Q@Model=R,Tls=TRUE x' >> "$v/m/tiers.txt"
     vcase 'the last subset hold of a property waived' fail 'no subset config holds P'
     # A time allowance: one line, a positive count of seconds.
+    # Several modules: each config names its root, an existing module, which is part of its identity.
+    mkfix; : > "$v/m/N.tla"
+    vcase 'two modules, no root named' fail 'holds more than one module'
+    mkfix; printf '%s\n' '\* module: Q' >> "$v/m/MC_Safe_A.cfg"
+    vcase 'a root module that does not exist' fail 'its module Q has no Q.tla'
+    mkfix; printf '%s\n' '\* module: M' >> "$v/m/MC_Safe_A.cfg"
+    vcase 'a root named later changes the identity' fail 'identity'
     mkfix; printf '%s\n' '\* timeout: 900' >> "$v/m/MC_Safe_A.cfg"
     vcase 'a time allowance' ok ''
     mkfix; printf '%s\n' '\* timeout: 15m' >> "$v/m/MC_Safe_A.cfg"
@@ -310,6 +327,11 @@ if [ "${1:-}" = --selftest ]; then
         printf '%s\n' "$out" | grep -q '^check-tla: FAIL lasso/MC_Lasso_MissingStep: trace lacks a Nope step' \
             || { echo "check-tla selftest: FAIL (jobs $j): a trace step the counterexample lacks was not rejected"; fail=1; }
         [ "$rc" -ne 0 ] || { echo "check-tla selftest: FAIL (jobs $j): the run with a failing fixture exited 0"; fail=1; }
+        # expect: action is not met by a temporal violation, nor by a cfg that also checks an invariant.
+        printf '%s\n' "$out" | grep -q '^check-tla: FAIL lasso/MC_Lasso_ActionWrong: no action property violation reported' \
+            || { echo "check-tla selftest: FAIL (jobs $j): a temporal violation was taken for an action property one"; fail=1; }
+        printf '%s\n' "$out" | grep -q '^check-tla: FAIL order/MC_C_FrozenInv: the cfg must check exactly PROPERTY Frozen and no invariant' \
+            || { echo "check-tla selftest: FAIL (jobs $j): an action expectation with an invariant in its cfg was accepted"; fail=1; }
         [ -s "$st/logs$j/lasso-MC_Lasso_MissingStep/tlc.log" ] \
             || { echo "check-tla selftest: FAIL (jobs $j): the failing config's TLC log was not kept"; fail=1; }
         # The race a shared java.io.tmpdir allows is rare, so check its cause, not its symptom: TLC
@@ -322,18 +344,21 @@ if [ "${1:-}" = --selftest ]; then
         [ ! -e "$st/logs$j/lasso-MC_Lasso" ] \
             || { echo "check-tla selftest: FAIL (jobs $j): a passing config's directory was kept"; fail=1; }
         # A complete run with a failing config: the marker says so, and the verdict is FAILED.
-        [ "$(tr '\n' ' ' < "$st/done$j" 2>/dev/null | sed 's/ elapsed .*//')" = 'tier full configs 4 verdicts 4 failed 1 result FAILED' ] \
+        [ "$(tr '\n' ' ' < "$st/done$j" 2>/dev/null | sed 's/ elapsed .*//')" = 'tier full configs 7 verdicts 7 failed 3 result FAILED' ] \
             || { echo "check-tla selftest: FAIL (jobs $j): the completion marker is not 'every config has a verdict, one failed'"; fail=1; }
         v=$(sh "$0" --verdict "$st/done$j" full failure) && vrc=0 || vrc=$?
-        case "$vrc $v" in "1 FAILED: 1 of 4 "*) ;; *)
+        case "$vrc $v" in "1 FAILED: 3 of 7 "*) ;; *)
             echo "check-tla selftest: FAIL (jobs $j): a complete run with a failure gave '$v' (status $vrc)"; fail=1 ;; esac
         # The verdicts in the order printed, as "<model>/<config> <verdict>".
         printf '%s\n' "$out" | sed -En 's/^check-tla: (ok|FAIL) +([^:]+):.*/\2 \1/p' > "$st/order$j"
     done
     want='lasso/MC_Lasso ok
+lasso/MC_Lasso_ActionWrong FAIL
 lasso/MC_Lasso_MissingStep FAIL
 order/MC_A_Slow ok
-order/MC_B_Fast ok'
+order/MC_B_Fast ok
+order/MC_C_Frozen ok
+order/MC_C_FrozenInv FAIL'
     for j in 1 4; do
         [ "$(cat "$st/order$j")" = "$want" ] \
             || { echo "check-tla selftest: FAIL (jobs $j): the verdicts are not in config order"; fail=1; }
@@ -343,7 +368,7 @@ order/MC_B_Fast ok'
     first_end=$(grep -n '^end ' "$st/sched4" | head -1 | cut -d: -f1)
     starts=$(head -n "$((${first_end:-1} - 1))" "$st/sched4" | grep -c '^start ' || true)
     [ "$starts" -eq 4 ] \
-        || { echo "check-tla selftest: FAIL (jobs 4): the four fixtures did not run concurrently"; fail=1; }
+        || { echo "check-tla selftest: FAIL (jobs 4): four of the fixtures did not run concurrently"; fail=1; }
     a=$(grep -n '^end order/MC_A_Slow$' "$st/sched4" | cut -d: -f1)
     b=$(grep -n '^end order/MC_B_Fast$' "$st/sched4" | cut -d: -f1)
     [ -n "$a" ] && [ -n "$b" ] && [ "$b" -lt "$a" ] \
@@ -376,8 +401,8 @@ order/MC_B_Fast ok'
     for j in 1 4 -shim; do
         nst=$(grep -c '^start ' "$st/sched$j" 2>/dev/null || true)
         dup=$(grep '^start ' "$st/sched$j" 2>/dev/null | sort | uniq -d | tr '\n' ' ')
-        [ "${nst:-0}" -eq 4 ] && [ -z "$dup" ] \
-            || { echo "check-tla selftest: FAIL (jobs $j): $nst starts for 4 configs, not one each (run more than once: ${dup:-none})"; fail=1; }
+        [ "${nst:-0}" -eq 7 ] && [ -z "$dup" ] \
+            || { echo "check-tla selftest: FAIL (jobs $j): $nst starts for 7 configs, not one each (run more than once: ${dup:-none})"; fail=1; }
     done
 
     # An interrupted run (what a step timeout or a cancelled job does) fails and writes no marker, and
@@ -427,7 +452,9 @@ order/MC_B_Fast ok'
     echo "  step rejected and its log kept; private tmpdirs; four concurrent runs printed in config order;"
     echo "  each config run exactly once, even with a mkdir that does not fail on an existing directory;"
     echo "  a cfg's '\\* timeout:' allowance over a smaller TLC_TIMEOUT, and its validation;"
-    echo "  a completion marker only after every verdict, none from an interrupted run; COMPLETE-PASS,"
+    echo "  a model of two modules run on its named root; an action property violation classified, a
+  temporal one or an extra invariant refused for it;
+  a completion marker only after every verdict, none from an interrupted run; COMPLETE-PASS,"
     echo "  FAILED and INCOMPLETE verdicts)"
     exit 0
 fi
@@ -479,6 +506,7 @@ facts_of() {
         /^\\\*/ {
             if (expect == "" && $0 ~ /^\\\* expect: /) { expect = $0; sub(/^\\\* expect: */, "", expect) }
             if (trace == "" && $0 ~ /^\\\* trace: /) { trace = $0; sub(/^\\\* trace: */, "", trace) }
+            if (mod == "" && $0 ~ /^\\\* module: /) { mod = $0; sub(/^\\\* module: */, "", mod); sub(/[ \t]+$/, "", mod) }
             next
         }
         /^SPECIFICATION/ { spec = $2; next }
@@ -491,8 +519,9 @@ facts_of() {
             }
         }
         END {
-            ax = ""
+            ax = (mod == "" ? "" : "Module=" mod)
             for (i = 1; i <= na; i++) if (A[i] in V) ax = ax (ax == "" ? "" : ",") A[i] "=" V[A[i]]
+            if (mod != "" && spec != "") spec = mod "!" spec
             n = 0; for (c in chk) L[++n] = c
             for (i = 2; i <= n; i++) { t = L[i]; for (j = i - 1; j >= 1 && L[j] > t; j--) L[j + 1] = L[j]; L[j + 1] = t }
             cs = ""; for (i = 1; i <= n; i++) cs = cs (i > 1 ? " " : "") L[i]
@@ -516,7 +545,7 @@ for dir in "$MODELS"/*/; do
     fi
     set -- "$dir"*.tla
     [ -f "$1" ] || continue
-    if [ $# -ne 1 ]; then echo "check-tla: FAILED: $dir holds more than one spec"; bad=1; continue; fi
+    nmod=$#
     spec=$1
     echo "$model" >> "$work/sel"
     manifest=""
@@ -542,6 +571,17 @@ for dir in "$MODELS"/*/; do
             case "$ta $tv" in "1 "*[!0-9]*|"1 "|"1 0"*) ta=bad ;; esac
             [ "$ta" = 1 ] || { echo "check-tla: FAILED: $model/$name.cfg: want one '\\* timeout: <seconds>' line, a positive count"; bad=1; }
         fi
+        # The root module: the model's only one, or the one the config names.
+        root=$(sed -n 's/^\\\* module: *//p' "$cfg" | head -1 | sed 's/[[:space:]]*$//')
+        if [ -n "$root" ]; then
+            [ -f "$dir$root.tla" ] || { echo "check-tla: FAILED: $model/$name.cfg: its module $root has no $root.tla in $model"; bad=1; }
+        elif [ "$nmod" -ne 1 ]; then
+            echo "check-tla: FAILED: $model/$name.cfg: $model holds more than one module; name the root in a '\\* module: <Name>' line"
+            bad=1
+            root=$(basename "$spec" .tla)
+        else
+            root=$(basename "$spec" .tla)
+        fi
         t=subset
         if [ -n "$manifest" ]; then
             t=$(awk -v c="$name" '($1 == "subset" || $1 == "full") && $2 == c { print $1; exit }' "$manifest")
@@ -551,8 +591,8 @@ for dir in "$MODELS"/*/; do
         if [ "$tier" = full ] || [ "$t" = subset ]; then
             n=$((n + 1))
             mkdir "$work/run/$n"
-            cp "$spec" "$cfg" "$work/run/$n/"
-            printf '%s\n%s\n%s\n' "$model" "$name" "$(basename "$spec" .tla)" > "$work/run/$n/.task"
+            cp "$dir"*.tla "$cfg" "$work/run/$n/"
+            printf '%s\n%s\n%s\n' "$model" "$name" "$root" > "$work/run/$n/.task"
         fi
     done
 done
@@ -950,7 +990,7 @@ run_one() {
     # cfg, its log, its java.io.tmpdir and its TLC metadir. Nothing an attempt writes can meet another
     # attempt's files, whatever runs it, and TLC's time-named states directory is always new.
     att=$(mktemp -d "$run/attempt.XXXXXX") || att=""
-    if [ -z "$att" ] || ! cp "$run/$spec.tla" "$cfg" "$att/" || ! mkdir "$att/tmp"; then
+    if [ -z "$att" ] || ! cp "$run/"*.tla "$cfg" "$att/" || ! mkdir "$att/tmp"; then
         {
             echo FAIL
             echo "check-tla: FAIL $model/$name: could not prepare a run directory under $run"
@@ -995,6 +1035,14 @@ run_one() {
         [ $rc -eq 13 ] || why="exit $rc, want 13 (a liveness violation)"
         [ -n "$why" ] || grep -q '^Error: Temporal properties were violated' "$log" \
             || why="no temporal violation reported"
+        [ -n "$why" ] || { grep -Eq "^PROPERT(Y|IES) +$prop *$" "$cfg" && \
+                           ! grep -Eq '^INVARIANTS?\b' "$cfg"; } \
+            || why="the cfg must check exactly PROPERTY $prop and no invariant" ;;
+    "action "*)
+        prop=${expect#action }
+        [ $rc -eq 13 ] || why="exit $rc, want 13 (an action property violated)"
+        [ -n "$why" ] || grep -q '^Error: Action property .* is violated' "$log" \
+            || why="no action property violation reported"
         [ -n "$why" ] || { grep -Eq "^PROPERT(Y|IES) +$prop *$" "$cfg" && \
                            ! grep -Eq '^INVARIANTS?\b' "$cfg"; } \
             || why="the cfg must check exactly PROPERTY $prop and no invariant" ;;

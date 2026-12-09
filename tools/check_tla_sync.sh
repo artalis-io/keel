@@ -3,9 +3,11 @@
 # model (verification/tla/README.md). Dependency-free (POSIX sh, grep, sed, awk, cksum): no TLC, no
 # git history, no network.
 #
-# Each spec carries a Models: block of `\*   <path>: <symbol> ...` lines, ended by `\* End of models.`
+# Each spec (each module of a model directory) carries a Models: block of `\*   <path>: <symbol> ...`
+# lines, ended by `\* End of models.` A model may hold several modules (a common module and the
+# refinements that instance it): the model's modeled files are the union of their blocks.
 # Each model directory carries model-sync.txt, the reviewed base:
-#   spec <Spec>.tla <cksum>
+#   spec <Spec>.tla <cksum>             one line per module
 #   file <path> <cksum> <note>          note: initial | spec updated: <reason> | model unchanged: <reason>
 #
 #   S1  every symbol a Models: line cites still occurs (as a whole word) in its file;
@@ -49,6 +51,12 @@ models_of() {
         sed -n 's/^\\\*   \([^ :]*\): \(.*\)$/\1 \2/p'
 }
 
+# The Models: blocks of every module of a model directory, and its modeled files (one per line).
+models_dir() { for f in "$1"*.tla; do models_of "$f"; done; }
+paths_dir() { models_dir "$1" | awk '{print $1}' | sort -u; }
+# The spec lines of a model directory's modules, as recorded: "spec <file> <cksum>", in name order.
+specs_dir() { for f in "$1"*.tla; do echo "spec $(basename "$f") $(sum_of "$f")"; done; }
+
 check_root() {
     tmp=$(mktemp "${TMPDIR:-/tmp}/tla_sync.XXXXXX")
     bad=0
@@ -60,10 +68,12 @@ check_root() {
         spec=$1
         rel_dir=${dir#"$ROOT"/}
         rec="$dir/model-sync.txt"
-        mods=$(models_of "$spec")
-        if [ -z "$mods" ]; then
-            echo "TLA-SYNC VIOLATION: $spec has no Models: block"; bad=1; continue
-        fi
+        nob=0
+        for f in "$dir"*.tla; do
+            [ -n "$(models_of "$f")" ] || { echo "TLA-SYNC VIOLATION: $f has no Models: block"; nob=1; }
+        done
+        if [ $nob -eq 1 ]; then bad=1; continue; fi
+        mods=$(models_dir "$dir")
         # S1: the cited symbols.
         echo "$mods" | while read -r path syms; do
             if [ ! -f "$ROOT/$path" ]; then echo "TLA-SYNC VIOLATION (S1): $spec cites $path, which does not exist"; continue; fi
@@ -78,12 +88,17 @@ check_root() {
             echo "TLA-SYNC VIOLATION (S2): ${rel_dir}model-sync.txt is missing; run: $SELF --record $(basename "$dir")"
             bad=1; continue
         fi
-        want=$(awk '$1 == "spec" {print $3}' "$rec")
-        if [ "$want" != "$(sum_of "$spec")" ]; then
-            echo "TLA-SYNC VIOLATION (S2): $(basename "$spec") changed since its recorded base; re-record: $SELF --record $(basename "$dir")"
-            bad=1
-        fi
-        for path in $(echo "$mods" | awk '{print $1}'); do
+        for f in "$dir"*.tla; do
+            want=$(awk -v n="$(basename "$f")" '$1 == "spec" && $2 == n {print $3}' "$rec")
+            if [ "$want" != "$(sum_of "$f")" ]; then
+                echo "TLA-SYNC VIOLATION (S2): $(basename "$f") changed since its recorded base; re-record: $SELF --record $(basename "$dir")"
+                bad=1
+            fi
+        done
+        for n in $(awk '$1 == "spec" {print $2}' "$rec"); do
+            [ -f "$dir$n" ] || { echo "TLA-SYNC VIOLATION (S2): ${rel_dir}model-sync.txt lists the module $n, which does not exist; re-record"; bad=1; }
+        done
+        for path in $(paths_dir "$dir"); do
             line=$(awk -v p="$path" '$1 == "file" && $2 == p' "$rec")
             if [ -z "$line" ]; then
                 echo "TLA-SYNC VIOLATION (S2): $path is modeled but not in ${rel_dir}model-sync.txt; re-record"
@@ -103,7 +118,7 @@ check_root() {
             fi
         done
         for path in $(awk '$1 == "file" {print $2}' "$rec"); do
-            echo "$mods" | awk '{print $1}' | grep -qxF "$path" ||
+            paths_dir "$dir" | grep -qxF "$path" ||
                 { echo "TLA-SYNC VIOLATION (S2): ${rel_dir}model-sync.txt lists $path, which the Models: block does not"; bad=1; }
         done
     done
@@ -113,17 +128,17 @@ check_root() {
 }
 
 record() {
-    dir="$ROOT/verification/tla/$1"; shift
-    set -- "$dir"/*.tla "$@"
-    spec=$1; shift
-    [ -f "$spec" ] || { echo "check-tla-sync: no spec in $dir"; exit 1; }
-    rec="$dir/model-sync.txt"
+    dir="$ROOT/verification/tla/$1/"; shift
+    any=""
+    for f in "$dir"*.tla; do [ -f "$f" ] && any=1; done
+    [ -n "$any" ] || { echo "check-tla-sync: no spec in $dir"; exit 1; }
+    rec="${dir}model-sync.txt"
     old_spec=""
-    [ -f "$rec" ] && old_spec=$(awk '$1 == "spec" {print $3}' "$rec")
-    new_spec=$(sum_of "$spec")
-    out="spec $(basename "$spec") $new_spec"
+    [ -f "$rec" ] && old_spec=$(awk '$1 == "spec" {print $2 " " $3}' "$rec")
+    new_spec=$(specs_dir "$dir" | awk '{print $2 " " $3}')
+    out=$(specs_dir "$dir")
     refuse=""
-    for path in $(models_of "$spec" | awk '{print $1}'); do
+    for path in $(paths_dir "$dir"); do
         [ -f "$ROOT/$path" ] || { echo "check-tla-sync: $path does not exist"; exit 1; }
         sum=$(sum_of "$ROOT/$path")
         old=""
@@ -159,17 +174,21 @@ changed_since() {
     for dir in "$ROOT"/verification/tla/*/; do
         set -- "$dir"*.tla
         [ -f "$1" ] || continue
-        spec=$1
         model=$(basename "$dir")
         brec="$base/$model/model-sync.txt"
         if [ ! -f "$brec" ]; then echo "new $model"; continue; fi
-        [ "$(awk '$1 == "spec" {print $2 " " $3}' "$brec")" = "$(basename "$spec") $(sum_of "$spec")" ] ||
-            echo "changed $model verification/tla/$model/$(basename "$spec")"
-        { models_of "$spec" | awk '{print $1}'; awk '$1 == "file" {print $2}' "$brec"; } | sort -u |
+        for f in "$dir"*.tla; do
+            [ "$(awk -v n="$(basename "$f")" '$1 == "spec" && $2 == n {print $2 " " $3}' "$brec")" = "$(basename "$f") $(sum_of "$f")" ] ||
+                echo "changed $model verification/tla/$model/$(basename "$f")"
+        done
+        for n in $(awk '$1 == "spec" {print $2}' "$brec"); do
+            [ -f "$dir$n" ] || echo "changed $model verification/tla/$model/$n"
+        done
+        { paths_dir "$dir"; awk '$1 == "file" {print $2}' "$brec"; } | sort -u |
         while read -r path; do
             want=$(awk -v p="$path" '$1 == "file" && $2 == p {print $3}' "$brec")
             if [ -f "$ROOT/$path" ]; then got=$(sum_of "$ROOT/$path"); else got=absent; fi
-            models_of "$spec" | awk '{print $1}' | grep -qxF "$path" || got=unmodeled
+            paths_dir "$dir" | grep -qxF "$path" || got=unmodeled
             [ "$want" = "$got" ] || echo "changed $model $path"
         done
     done
@@ -237,6 +256,27 @@ selftest() {
     mkdir -p "$t/verification/tla/n" "$t/base/gone"; cp "$t/verification/tla/m/M.tla" "$t/verification/tla/n/N.tla"
     : > "$t/base/gone/model-sync.txt"
     since "a new model and a removed one" "changed m verification/tla/m/M.tla;changed m src/c.c;new n;removed gone;"
+    # A model with two modules: each needs a Models: block; the record has a spec line for each; a
+    # change to either module, or to a file only the second one models, is caught.
+    rm -rf "$t/verification/tla/n" "$t/base"
+    printf '%s\n' '---- MODULE N ----' '\* no block' '====' > "$t/verification/tla/m/N.tla"
+    expect "a second module with no Models: block" 1 run --check-only
+    printf '%s\n' '---- MODULE N ----' '\* Models:' '\*   src/d.c: kl_qux' '\* End of models.' '====' \
+        > "$t/verification/tla/m/N.tla"
+    printf 'int kl_qux;\n' > "$t/src/d.c"
+    expect "recording two modules"           0 run --record m 'src/c.c=modeled since' 'src/d.c=modeled by N'
+    expect "clean with two modules"          0 run --check-only
+    [ "$(grep -c '^spec ' "$t/verification/tla/m/model-sync.txt")" = 2 ] ||
+        { echo "check-tla-sync: SELF-TEST FAILED: two modules, not two spec lines"; fail=1; }
+    printf '\\* edited\n' >> "$t/verification/tla/m/N.tla"
+    expect "the second module changed"       1 run --check-only
+    expect "recording it, nothing else changed" 0 run --record m
+    printf 'int kl_qux;\nint more;\n' > "$t/src/d.c"
+    expect "a file only the second module models changed" 1 run --check-only
+    mkdir -p "$t/base/m"; cp "$t/verification/tla/m/model-sync.txt" "$t/base/m/"
+    since "a file only the second module models" "changed m src/d.c;"
+    rm "$t/verification/tla/m/N.tla"
+    expect "a recorded module removed"       1 run --check-only
     rm -rf "$t"
     [ $fail -eq 0 ] || exit 1
 }
