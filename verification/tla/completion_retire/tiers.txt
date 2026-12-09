@@ -1,0 +1,265 @@
+# verification/tla/completion_retire/tiers.txt: the two tiers of completion_retire (tools/check_tla.sh).
+#
+#   make check-tla             the full qualification (also make check-tla-full): every config here.
+#   make check-tla-subset      the local subset: the `subset` lines below; not a qualification.
+#
+# Line kinds (read by tools/check_tla.sh, before TLC runs):
+#   axes <Const>...                       the constants a holds claim is keyed by (with the module)
+#   subset|full <Config> <seconds> <kind>: <what it shows>
+#   full-only <claim> <reason>            a claim no subset config makes, kept in the full tier
+#
+# The full tier adds: the identity-reuse configs (one record address, a second token, the slot's next
+# tenant: *_Reuse*), the larger io_uring layouts (two ops with CQ drops, an accept with a datagram
+# receive, a connect with a watch, a receive with a send, the fork), the io_uring L3 runs with a
+# watch, and the core's two-op run.
+# Every claim they make is made in the subset by a smaller config under the same module (the reuse
+# witnesses and the identity controls are subset configs), so no full-only line is needed.
+#
+# No axes line: a claim is keyed by its module alone (the default axes, Model and Tls, are not
+# constants of this model, and every ok config is the code at one commit: Bug = "none").
+#
+# Runtimes: wall seconds per config (JVM start included, rounded, at least 1) in a CI-like run:
+# tools/check_tla.sh --tier full on an x86-64 Linux host pinned to 4 CPUs, TLC_JOBS=4,
+# TLC_HEAP_MB=2558, TLC 1.7.4, JDK 21; notes, not checked.
+
+subset MC_Buggy_AccNopClosesFd 2 control: a neutered accept's NOP result (0) is closed as a descriptor (#561)
+subset MC_Buggy_ChildNoGuard 2 control: the child's accept shutdown, drain and cancels lack iou_forked_copy
+subset MC_Buggy_ChildPostsShared 2 control: iou_sqe has no st->forked check (#561): a child's teardown callback posts into the shared ring
+subset MC_Buggy_ChildRetiresAsOwner 2 control: the child's close runs the owner's retirement on the shared ring
+subset MC_Buggy_CloseAbandons 2 control: past the bound the close returns with a stream receive still tracked, neither retired nor retained
+subset MC_Buggy_ConnAbortDispatched 2 control: an aborted connect's completion is dispatched to the watcher its client freed
+subset MC_Buggy_DispatchToReleasedSlot 2 control: the mutation of MC_Buggy_SweepReleasePosted, against S4: the receive's completion is dispatched to t ...
+subset MC_Buggy_DrainInClose 2 control: a drain runs (and dispatches) inside the close
+subset MC_Buggy_FreeBeforeRetire 2 control: the close frees an op whose CQE is queued, without reaping it
+subset MC_Buggy_FreePastBound 2 control: past the bound the close frees instead of retaining
+subset MC_Buggy_HookAfterCallbacks 2 control: the free runs a teardown callback before its teardown hook
+subset MC_Buggy_IocpGiveUpAny 2 control: the stall give-up does not require only probes: it returns with a receive pending and the pool frees ...
+subset MC_Buggy_IocpNoSendCancelled 2 control: before #563: a cancelled partial send is re-posted, reached by no cancel
+subset MC_Buggy_IocpNoSendCancelledRenewal 2 control: the same mutation against S7
+subset MC_Buggy_NeuterAll 2 control: the cancel's neuter (#565) loses its op filter: every queued SQE becomes a NOP
+subset MC_Buggy_NeuterLosesUserData 2 control: the cancel's NOP (#565) carries user_data 0: its completion is skipped and the op never retires
+subset MC_Buggy_NoCancelNeuter 1 control: the cancel before #565: a request queued before its cancel starts in the kernel after it
+subset MC_Buggy_NoCancelNeuterMiss 1 control: the cancel before #565: a cancel sharing its batch with its live target is answered by the same-batc ...
+subset MC_Buggy_NoCancelNeuterOwnerClose 1 control: the cancel before #565: a queued request after its owner's close, with the loop running on
+subset MC_Buggy_NoCancelNeuterSameBatch 2 control: the cancel before #565: a cancel in the same submission batch as its live target is answered -ENOENT ...
+subset MC_Buggy_NoCancelNeuterSqb 1 control: the cancel before #565: a cancel is queued behind a live SQE of its own op (NoCancelBehindLiveSqe)
+subset MC_Buggy_NoCancelNeuterStaleOwnerClose 1 control: the cancel before #565: a queued request after its owner's close, with the loop running on (QueuedSt ...
+subset MC_Buggy_NoLifeNull 1 control: the event transfer releases the token reference twice
+subset MC_Buggy_NoNeuter 1 control: the close does not neuter queued SQEs: one queued before its descriptor was closed runs
+subset MC_Buggy_NoTeardownFence 1 control: teardown flushes a full SQ (#561): a queued SQE runs before the close can neuter it
+subset MC_Buggy_PcSweepReleasePosted 1 control: the sweep's release with a receive pending: the drain's read lands in the next tenant's read_buf
+subset MC_Buggy_PreFixClose 1 control: the close before #561 (eb6fca7f^): io_uring_queue_exit, then every op and its storage freed, without ...
+subset MC_Buggy_PreFixCloseAccess 1 control: the same mutation as MC_Buggy_PreFixClose, against S4: the kernel then writes the freed storage
+subset MC_Buggy_PreFixCloseRefinement 1 control: the mutation of MC_Buggy_PreFixClose against the refinement: the close frees an op whose SQE is queu ...
+subset MC_Buggy_ReclaimOnAck 1 control: the op record is freed once CancelIoEx reports the I/O found, before its packet is dequeued (also br ...
+subset MC_Buggy_ReclaimOnAckRefinement 1 control: the mutation of MC_Buggy_ReclaimOnAck against the refinement
+subset MC_Buggy_ReclaimOnEnoent 1 control: S3 alone: an -ENOENT answer for a request whose CQE was dropped is taken as the op's end and its rec ...
+subset MC_Buggy_RecvRetainedAtBound 1 control: the mutation of MC_Buggy_RetainLetsCallerFree, against S5: a stream receive (caller storage) is reta ...
+subset MC_Buggy_ReleaseOnDrop 1 control: the close takes -EBADR as everything retired and frees a running request's storage
+subset MC_Buggy_RepostAfterAbort 1 control: the partial-send re-prep ignores op->aborted
+subset MC_Buggy_RetainLetsCallerFree 1 control: the close retains past the bound with a stream receive posted; the pool then frees its read_buf
+subset MC_Buggy_RetainReleasesLife 1 control: retention releases the KlCompLife reference: on_final frees the receive buffer the kernel can still ...
+subset MC_Buggy_RetireDispatches 1 control: the close's reap dispatches events
+subset MC_Buggy_RetireNoUnlink 1 control: the drain's abort pass emits and frees a cancelled op without unlinking it; the close frees it again
+subset MC_Buggy_RetireNoUnlinkRefinement 1 control: the mutation of MC_Buggy_RetireNoUnlink against the refinement
+subset MC_Buggy_RetireOnCancelCqe 1 control: the close retires an op on its cancel's CQE (the acknowledgement) instead of its own
+subset MC_Buggy_ShutdownNoNeuter 1 control: the accept shutdown flushes a queued accept on the closed listener number (#561)
+subset MC_Buggy_SweepReleasePosted 1 control: the sweep releases a connection with a receive posted: its read_buf goes to the next tenant
+subset MC_Buggy_TokenNoRefAtPost 1 control: a receive post takes no KlCompLife reference: the owner's release runs on_final under it, and the re ...
+subset MC_Buggy_TokenNoRefRefinement 1 control: the mutation of MC_Buggy_TokenNoRefAtPost against the refinement
+subset MC_Core_One 1 ok: the obligations alone, one op: the core's transitions imply every safety property
+full MC_Core_Two 20 ok: the obligations alone, two ops (one retainable, one holding a token reference): simultaneous steps ( ...
+subset MC_IOCP_Acc 2 ok: an accept and a token-pinned receive through the accept quiesce (quiescing drop set)
+subset MC_IOCP_AccSend 2 ok: an accept and a send through the accept quiesce
+subset MC_IOCP_Conn 2 ok: an outbound connect cancelled by its client, and a probe
+subset MC_IOCP_DgramProbe 2 ok: a token-pinned receive and a probe whose packet may go to another port
+subset MC_IOCP_Pipe 1 ok: a pipe read whose issue may fail at once: the post queues its own packet (a legitimate synchronous c ...
+subset MC_IOCP_RecvSend 2 ok: a receive and a send: post, cancel (#563's send mark), drain, close
+full MC_IOCP_ReuseSlot 1 ok: identity reuse: one record address, the slot's next tenant
+full MC_IOCP_ReuseToken 1 ok: identity reuse: a second token at the first one's address
+subset MC_IOCP_Stall 1 ok: the OS never ends an op: safety holds; the close waits on the receive
+full MC_IOU_AccDgram 46 ok: an accept and a token-pinned receive: the accept quiesce drops the receive's completion and releases ...
+subset MC_IOU_AccShutdown 2 ok: an accept through the server's accept shutdown and quiesce
+full MC_IOU_Conn 13 ok: an outbound connect and a poll watch
+subset MC_IOU_Dgram 2 ok: a token-pinned datagram receive with CQ drops: the owner may release its reference at any time
+full MC_IOU_Drops 47 ok: a receive and a send with CQ drops (-EBADR): safety holds whatever is dropped
+full MC_IOU_Fork 3 ok: a fork()ed child tears down the inherited loop, with CQ drops
+subset MC_IOU_NoSameBatchMiss 1 ok: the same-batch miss is unreachable: the cancel's neuter leaves no live SQE of its op in its batch (b ...
+subset MC_IOU_QueuedAfterOwnerClose 1 ok: a connect cancelled and its descriptor closed with the loop running on: the cancel's neuter keeps th ...
+subset MC_IOU_Recv 1 ok: a stream receive: post, cancel, drain, close
+full MC_IOU_RecvSend 25 ok: a receive and a send: every obligation, the cancel ones included
+full MC_IOU_ReuseSlot 2 ok: identity reuse: one record address, the slot's next tenant posts into it after the sweep's release
+full MC_IOU_ReuseToken 4 ok: identity reuse: one record address, a second KlCompLife token at the first one's address with its ow ...
+subset MC_IOU_Send 2 ok: a send that may be an uninterruptible splice: partial re-post, cancel, retention past the bound
+subset MC_IOU_Stall 1 ok: the kernel never makes progress (no SQE consumed, no request ends, no cancel answered): safety holds ...
+subset MC_Limit_EbadrRecvWait 1 control: L3 without its provider assumption (no CQ drop): a dropped stream-receive CQE (-EBADR) makes the clo ...
+subset MC_Limit_IOCP_NoPacket 1 control: L3 without K8: a non-probe op whose packet never arrives; the close never gives up on it (no forced ...
+subset MC_Limit_IOCP_NoPacketRun 1 control: L2 without K8: a cancelled receive whose packet never arrives is never retired
+subset MC_Limit_IOCP_ProbeRetained 1 control: F1, by design: after the 2 s stall with only probes left (still pending, or lost to another port) th ...
+subset MC_Limit_IOU_CancelIgnored 2 control: L3 without K3: a stream receive that ignores the close's found cancel never ends, and its caller sto ...
+subset MC_Limit_IOU_CancelIgnoredRun 1 control: L2 without K3: a receive that ignores its found cancel is never retired at run time
+subset MC_Limit_IOU_DropStopsDrains 3 control: L1 without its provider assumption (no CQ drop): once a drain reports -EBADR every later drain fails ...
+subset MC_Limit_IOU_RingUnenterable 1 control: L3 without K11: the ring never accepts another submission, the receive's cancel never reaches the ke ...
+subset MC_Limit_IOU_RingUnenterableRun 1 control: L2 without K11: a cancel never submitted is never answered
+subset MC_Limit_IocpForeignTraffic 2 control: L3 without K14: endless foreign packets keep restarting the stall budget of a close left with a lost ...
+subset MC_Limit_LaterBatchMiss 2 control: L2 without K17 (a cancel in a later batch than its target may miss too): the cancel is lost
+subset MC_Limit_PC_NoReady 1 control: L1 without its provider assumption: poll never reports the descriptor ready, the receive never compl ...
+subset MC_Live_IOCP 2 ok: L3: the close ends (K8: a non-probe op's packet arrives on this port)
+subset MC_Live_IOCP_AccSend 2 ok: L3 with an accept and a send
+subset MC_Live_IOCP_CancelPartial 1 ok: L2 (#563, main): a send cancelled while a partial-success packet is queued is not re-posted and reti ...
+subset MC_Live_IOCP_CancelRecv 1 ok: L2: a cancelled receive retires by its own packet
+subset MC_Live_IOCP_Completed 2 ok: L1: every queued packet is dequeued: the op retires, or a partial send goes back to the OS
+subset MC_Live_IOCP_Probe 2 ok: L3 under K14 with a probe that may be lost to another port: once foreign packets stop restarting the ...
+subset MC_Live_IOU 2 ok: L3: the close ends with a stream receive posted (K11 ring enterable, K3 a receive honours a found ca ...
+subset MC_Live_IOU_Acc 2 ok: L3 with an accept, through the server's accept shutdown and quiesce (K11; an accept is backend stora ...
+subset MC_Live_IOU_CancelRecv 2 ok: L2: a cancelled receive is retired by its own completion (K11, K17)
+subset MC_Live_IOU_CancelSend 2 ok: L2: a cancelled socket send is retired by its own completion, a partial tail and a cancel in the tai ...
+subset MC_Live_IOU_Completed 2 ok: L1: every delivered CQE is reaped: the op retires, or its next part (a partial send's tail) goes bac ...
+full MC_Live_IOU_ConnWatch 30 ok: L3 with a connect and a poll watch (both retained past the bound if need be)
+subset MC_Live_IOU_Dgram 3 ok: L3: the close ends with a token-pinned receive (retained past the bound if need be)
+subset MC_Live_IOU_DropOwned 3 ok: L3 with CQ drops: backend-owned storage only, so the close retains what it cannot retire
+subset MC_Live_IOU_Fork 6 ok: L3 with a fork()ed child that tears down its copy: the owner's close still returns (the child neithe ...
+full MC_Live_IOU_RecvWatch 24 ok: L3 with a stream receive and a poll watch (K11, K3 for the receive, no CQ drop)
+subset MC_Live_PC 2 ok: L1: a pending op is completed and retired once poll reports it ready
+subset MC_Live_PC_CancelRun 1 ok: L2: a cancelled op is retired by the drain's abort pass, with no provider progress at all
+subset MC_PC 2 ok: a receive, a token-pinned receive and a connect: post, cancel, drain, close
+subset MC_PC_Acc 1 ok: an accept and a token-pinned receive through the accept shutdown
+full MC_PC_ReuseSlot 1 ok: identity reuse: the slot's next tenant
+full MC_PC_ReuseToken 1 ok: identity reuse: a second token at the first one's address
+subset MC_PC_Stall 1 ok: poll never reports ready: only cancels and the close end ops
+subset MC_Witness_AccNop 1 witness: a neutered accept retires without closing a descriptor
+subset MC_Witness_AcceptFdClosed 1 witness: the close reaps an accept with a descriptor and closes it
+subset MC_Witness_AckWhileAccessible 1 witness: a cancel acknowledged while its request is still in the kernel
+subset MC_Witness_CallbackAfterHook 1 witness: a teardown callback after the hook
+subset MC_Witness_Cancel0First 1 witness: the cancel's own CQE (0) reaped before the op's
+subset MC_Witness_CancelRace 1 witness: a cancel racing the op's normal completion: retired by its own result
+subset MC_Witness_ChildFreeParentLive 1 witness: the parent reaps and dispatches after a child closed its copy
+subset MC_Witness_ChildPostRefused 1 witness: a child's teardown callback post is refused
+subset MC_Witness_Core_AckWhileAccessible 1 witness: an acknowledgement with the provider still holding the op
+subset MC_Witness_Core_KeptAfterAccess 1 witness: a retained op the provider can still reach
+subset MC_Witness_Core_ReclaimedAfterAck 1 witness: storage reclaimed after an acknowledgement, once the op's own completion was observed
+subset MC_Witness_Core_RetiredUnexposed 1 witness: a cancelled op retired without ever reaching the provider
+subset MC_Witness_DropEndsQuiesce 1 witness: a dropped accept CQE ends the accept quiesce through the -EBADR latch
+subset MC_Witness_EalreadyFirst 1 witness: an -EALREADY cancel CQE reaped before the op's
+subset MC_Witness_IocpAckWhileAccessible 1 witness: CancelIoEx returned while the I/O is still the kernel's
+subset MC_Witness_IocpQuiesceDrops 1 witness: the quiescing drain drops a receive's completion undispatched
+subset MC_Witness_LifePinned 1 witness: a retained receive keeps its token, and so its buffer, alive
+subset MC_Witness_NeuterNop 1 witness: a neutered SQE on a closed descriptor runs as a NOP and retires
+subset MC_Witness_PcConnectDropped 1 witness: a cancelled connect is dropped at once
+subset MC_Witness_PcRetiredUnexposed 1 witness: a cancelled op retired by the abort pass without any completion: it never reached the provider
+subset MC_Witness_PipeSelfQueuedRetired 1 witness: a pipe op whose issue failed at once is retired by its self-queued packet, its cancel finding nothin ...
+subset MC_Witness_ProbeLeaked 1 witness: a probe whose packet went to another port, retained by the close
+subset MC_Witness_QueuedAtTeardown 1 witness: an SQE still queued when its owner closes the descriptor after the hook
+subset MC_Witness_RecordAddressReused 1 witness: a reclaimed op's record address handed to the next op
+subset MC_Witness_RetainedPastBound 1 witness: a send still running when the close retains it
+subset MC_Witness_SameBatchMiss 1 witness: the same-batch miss (K16) as it was reached before #565: a partial send's tail and its cancel share ...
+subset MC_Witness_SlotReusedAfterRetire 1 witness: the slot's next tenant posts after the earlier tenant's receive retired
+subset MC_Witness_StallRetained 1 witness: with the kernel stalled, the close retains the queued send past the bound
+subset MC_Witness_SweepReleaseRetired 1 witness: the sweep's release without a cancel after the receive retired
+subset MC_Witness_TokenAddressReused 1 witness: a second KlCompLife token at the first one's address after its receive retired
+subset MC_Witness_WaitAfterDrop 1 witness: the close past its bound still waiting on a stream receive whose CQE was dropped
+
+# ---- coverage matrix (generated by tools/check_tla.sh --record; checked on every run) ----
+#   AckWithoutRetirement
+#     holds  subset: Core_One IOCP_Acc IOCP_AccSend IOCP_Conn IOCP_DgramProbe IOCP_Pipe IOCP_RecvSend IOCP_Stall IOU_AccShutdown IOU_Dgram IOU_QueuedAfterOwnerClose IOU_Recv IOU_Send IOU_Stall PC PC_Acc PC_Stall | full tier only: Core_Two IOCP_ReuseSlot IOCP_ReuseToken IOU_AccDgram IOU_Conn IOU_Drops IOU_Fork IOU_RecvSend IOU_ReuseSlot IOU_ReuseToken PC_ReuseSlot PC_ReuseToken
+#     fails  subset: Buggy_ReclaimOnAck Buggy_ReclaimOnEnoent | full tier only: -
+#   CancelNoRenewal
+#     holds  subset: Core_One IOCP_Acc IOCP_AccSend IOCP_Conn IOCP_DgramProbe IOCP_Pipe IOCP_RecvSend IOCP_Stall IOU_AccShutdown IOU_Dgram IOU_QueuedAfterOwnerClose IOU_Recv IOU_Send IOU_Stall PC PC_Acc PC_Stall | full tier only: Core_Two IOCP_ReuseSlot IOCP_ReuseToken IOU_AccDgram IOU_Conn IOU_Drops IOU_Fork IOU_RecvSend IOU_ReuseSlot IOU_ReuseToken PC_ReuseSlot PC_ReuseToken
+#     fails  subset: Buggy_IocpNoSendCancelledRenewal Buggy_NoCancelNeuter Buggy_RepostAfterAbort | full tier only: -
+#   CancelledRetires
+#     holds  subset: Live_IOCP_CancelPartial Live_IOCP_CancelRecv Live_IOU_CancelRecv Live_IOU_CancelSend Live_PC_CancelRun | full tier only: -
+#     fails  subset: Buggy_IocpNoSendCancelled Buggy_NeuterLosesUserData Buggy_NoCancelNeuterSameBatch Limit_IOCP_NoPacketRun Limit_IOU_CancelIgnoredRun Limit_IOU_RingUnenterableRun Limit_LaterBatchMiss | full tier only: -
+#   ChildNoInterference
+#     holds  subset: Core_One IOCP_Acc IOCP_AccSend IOCP_Conn IOCP_DgramProbe IOCP_Pipe IOCP_RecvSend IOCP_Stall IOU_AccShutdown IOU_Dgram IOU_QueuedAfterOwnerClose IOU_Recv IOU_Send IOU_Stall PC PC_Acc PC_Stall | full tier only: Core_Two IOCP_ReuseSlot IOCP_ReuseToken IOU_AccDgram IOU_Conn IOU_Drops IOU_Fork IOU_RecvSend IOU_ReuseSlot IOU_ReuseToken PC_ReuseSlot PC_ReuseToken
+#     fails  subset: Buggy_ChildNoGuard Buggy_ChildPostsShared Buggy_ChildRetiresAsOwner | full tier only: -
+#   CloseEnds
+#     holds  subset: Live_IOCP Live_IOCP_AccSend Live_IOU Live_IOU_Acc Live_IOU_Dgram Live_IOU_DropOwned Live_IOU_Fork | full tier only: Live_IOU_ConnWatch Live_IOU_RecvWatch
+#     fails  subset: Limit_EbadrRecvWait Limit_IOCP_NoPacket Limit_IOU_CancelIgnored Limit_IOU_RingUnenterable Limit_IocpForeignTraffic | full tier only: -
+#   CloseEndsK14
+#     holds  subset: Live_IOCP_Probe | full tier only: -
+#     fails  subset: - | full tier only: -
+#   ClosedOutcome
+#     holds  subset: Core_One IOCP_Acc IOCP_AccSend IOCP_Conn IOCP_DgramProbe IOCP_Pipe IOCP_RecvSend IOCP_Stall IOU_AccShutdown IOU_Dgram IOU_QueuedAfterOwnerClose IOU_Recv IOU_Send IOU_Stall PC PC_Acc PC_Stall | full tier only: Core_Two IOCP_ReuseSlot IOCP_ReuseToken IOU_AccDgram IOU_Conn IOU_Drops IOU_Fork IOU_RecvSend IOU_ReuseSlot IOU_ReuseToken PC_ReuseSlot PC_ReuseToken
+#     fails  subset: Buggy_CloseAbandons | full tier only: -
+#   ClosedReclaimsAll
+#     holds  subset: - | full tier only: -
+#     fails  subset: Limit_IOCP_ProbeRetained | full tier only: -
+#   CompletedRetires
+#     holds  subset: Live_IOCP_Completed Live_IOU_Completed Live_PC | full tier only: -
+#     fails  subset: Limit_IOU_DropStopsDrains Limit_PC_NoReady | full tier only: -
+#   CoreRefinement
+#     holds  subset: IOCP_Acc IOCP_AccSend IOCP_Conn IOCP_DgramProbe IOCP_Pipe IOCP_RecvSend IOCP_Stall IOU_AccShutdown IOU_Dgram IOU_QueuedAfterOwnerClose IOU_Recv IOU_Send IOU_Stall PC PC_Acc PC_Stall | full tier only: IOCP_ReuseSlot IOCP_ReuseToken IOU_AccDgram IOU_Conn IOU_Drops IOU_Fork IOU_RecvSend IOU_ReuseSlot IOU_ReuseToken PC_ReuseSlot PC_ReuseToken
+#     fails  subset: Buggy_PreFixCloseRefinement Buggy_ReclaimOnAckRefinement Buggy_RetireNoUnlinkRefinement Buggy_TokenNoRefRefinement | full tier only: -
+#   IdentityAcrossReuse
+#     holds  subset: Core_One IOCP_Acc IOCP_AccSend IOCP_Conn IOCP_DgramProbe IOCP_Pipe IOCP_RecvSend IOCP_Stall IOU_AccShutdown IOU_Dgram IOU_QueuedAfterOwnerClose IOU_Recv IOU_Send IOU_Stall PC PC_Acc PC_Stall | full tier only: Core_Two IOCP_ReuseSlot IOCP_ReuseToken IOU_AccDgram IOU_Conn IOU_Drops IOU_Fork IOU_RecvSend IOU_ReuseSlot IOU_ReuseToken PC_ReuseSlot PC_ReuseToken
+#     fails  subset: Buggy_TokenNoRefAtPost | full tier only: -
+#   LifeBalance
+#     holds  subset: IOCP_Acc IOCP_AccSend IOCP_Conn IOCP_DgramProbe IOCP_Pipe IOCP_RecvSend IOCP_Stall IOU_AccShutdown IOU_Dgram IOU_QueuedAfterOwnerClose IOU_Recv IOU_Send IOU_Stall PC PC_Acc PC_Stall | full tier only: IOCP_ReuseSlot IOCP_ReuseToken IOU_AccDgram IOU_Conn IOU_Drops IOU_Fork IOU_RecvSend IOU_ReuseSlot IOU_ReuseToken PC_ReuseSlot PC_ReuseToken
+#     fails  subset: Buggy_NoLifeNull | full tier only: -
+#   NeutOnlyCancelled
+#     holds  subset: IOU_AccShutdown IOU_Dgram IOU_QueuedAfterOwnerClose IOU_Recv IOU_Send IOU_Stall | full tier only: IOU_AccDgram IOU_Conn IOU_Drops IOU_Fork IOU_RecvSend IOU_ReuseSlot IOU_ReuseToken
+#     fails  subset: Buggy_NeuterAll | full tier only: -
+#   NoBogusFdClose
+#     holds  subset: IOU_AccShutdown IOU_Dgram IOU_QueuedAfterOwnerClose IOU_Recv IOU_Send IOU_Stall | full tier only: IOU_AccDgram IOU_Conn IOU_Drops IOU_Fork IOU_RecvSend IOU_ReuseSlot IOU_ReuseToken
+#     fails  subset: Buggy_AccNopClosesFd | full tier only: -
+#   NoCancelBehindLiveSqe
+#     holds  subset: IOU_AccShutdown IOU_Dgram IOU_NoSameBatchMiss IOU_QueuedAfterOwnerClose IOU_Recv IOU_Send IOU_Stall | full tier only: IOU_AccDgram IOU_Conn IOU_Drops IOU_Fork IOU_RecvSend IOU_ReuseSlot IOU_ReuseToken
+#     fails  subset: Buggy_NoCancelNeuterSqb | full tier only: -
+#   NoDispatchAfterClose
+#     holds  subset: Core_One IOCP_Acc IOCP_AccSend IOCP_Conn IOCP_DgramProbe IOCP_Pipe IOCP_RecvSend IOCP_Stall IOU_AccShutdown IOU_Dgram IOU_QueuedAfterOwnerClose IOU_Recv IOU_Send IOU_Stall PC PC_Acc PC_Stall | full tier only: Core_Two IOCP_ReuseSlot IOCP_ReuseToken IOU_AccDgram IOU_Conn IOU_Drops IOU_Fork IOU_RecvSend IOU_ReuseSlot IOU_ReuseToken PC_ReuseSlot PC_ReuseToken
+#     fails  subset: Buggy_DrainInClose Buggy_RetireDispatches | full tier only: -
+#   NoDispatchToDetached
+#     holds  subset: IOCP_Acc IOCP_AccSend IOCP_Conn IOCP_DgramProbe IOCP_Pipe IOCP_RecvSend IOCP_Stall IOU_AccShutdown IOU_Dgram IOU_QueuedAfterOwnerClose IOU_Recv IOU_Send IOU_Stall PC PC_Acc PC_Stall | full tier only: IOCP_ReuseSlot IOCP_ReuseToken IOU_AccDgram IOU_Conn IOU_Drops IOU_Fork IOU_RecvSend IOU_ReuseSlot IOU_ReuseToken PC_ReuseSlot PC_ReuseToken
+#     fails  subset: Buggy_ConnAbortDispatched | full tier only: -
+#   NoReclaimWhileAccessible
+#     holds  subset: Core_One IOCP_Acc IOCP_AccSend IOCP_Conn IOCP_DgramProbe IOCP_Pipe IOCP_RecvSend IOCP_Stall IOU_AccShutdown IOU_Dgram IOU_QueuedAfterOwnerClose IOU_Recv IOU_Send IOU_Stall PC PC_Acc PC_Stall | full tier only: Core_Two IOCP_ReuseSlot IOCP_ReuseToken IOU_AccDgram IOU_Conn IOU_Drops IOU_Fork IOU_RecvSend IOU_ReuseSlot IOU_ReuseToken PC_ReuseSlot PC_ReuseToken
+#     fails  subset: Buggy_FreePastBound Buggy_IocpGiveUpAny Buggy_PreFixClose Buggy_ReleaseOnDrop Buggy_RetainLetsCallerFree Buggy_RetainReleasesLife Buggy_SweepReleasePosted | full tier only: -
+#   NoSameBatchMiss
+#     holds  subset: IOU_AccShutdown IOU_Dgram IOU_NoSameBatchMiss IOU_QueuedAfterOwnerClose IOU_Recv IOU_Send IOU_Stall | full tier only: IOU_AccDgram IOU_Conn IOU_Drops IOU_Fork IOU_RecvSend IOU_ReuseSlot IOU_ReuseToken
+#     fails  subset: Buggy_NoCancelNeuterMiss | full tier only: -
+#   NoStaleDispatch
+#     holds  subset: Core_One IOCP_Acc IOCP_AccSend IOCP_Conn IOCP_DgramProbe IOCP_Pipe IOCP_RecvSend IOCP_Stall IOU_AccShutdown IOU_Dgram IOU_QueuedAfterOwnerClose IOU_Recv IOU_Send IOU_Stall PC PC_Acc PC_Stall | full tier only: Core_Two IOCP_ReuseSlot IOCP_ReuseToken IOU_AccDgram IOU_Conn IOU_Drops IOU_Fork IOU_RecvSend IOU_ReuseSlot IOU_ReuseToken PC_ReuseSlot PC_ReuseToken
+#     fails  subset: Buggy_DispatchToReleasedSlot | full tier only: -
+#   NoStaleExec
+#     holds  subset: IOU_AccShutdown IOU_Dgram IOU_QueuedAfterOwnerClose IOU_Recv IOU_Send IOU_Stall | full tier only: IOU_AccDgram IOU_Conn IOU_Drops IOU_Fork IOU_RecvSend IOU_ReuseSlot IOU_ReuseToken
+#     fails  subset: Buggy_NoNeuter | full tier only: -
+#   NoStaleFlush
+#     holds  subset: IOU_AccShutdown IOU_Dgram IOU_QueuedAfterOwnerClose IOU_Recv IOU_Send IOU_Stall | full tier only: IOU_AccDgram IOU_Conn IOU_Drops IOU_Fork IOU_RecvSend IOU_ReuseSlot IOU_ReuseToken
+#     fails  subset: Buggy_NoTeardownFence | full tier only: -
+#   NoStaleListenAccept
+#     holds  subset: IOU_AccShutdown IOU_Dgram IOU_QueuedAfterOwnerClose IOU_Recv IOU_Send IOU_Stall | full tier only: IOU_AccDgram IOU_Conn IOU_Drops IOU_Fork IOU_RecvSend IOU_ReuseSlot IOU_ReuseToken
+#     fails  subset: Buggy_ShutdownNoNeuter | full tier only: -
+#   NoStaleOwnerClose
+#     holds  subset: IOU_AccShutdown IOU_Dgram IOU_QueuedAfterOwnerClose IOU_Recv IOU_Send IOU_Stall | full tier only: IOU_AccDgram IOU_Conn IOU_Drops IOU_Fork IOU_RecvSend IOU_ReuseSlot IOU_ReuseToken
+#     fails  subset: Buggy_NoCancelNeuterStaleOwnerClose | full tier only: -
+#   NoUseAfterReclaim
+#     holds  subset: Core_One IOCP_Acc IOCP_AccSend IOCP_Conn IOCP_DgramProbe IOCP_Pipe IOCP_RecvSend IOCP_Stall IOU_AccShutdown IOU_Dgram IOU_QueuedAfterOwnerClose IOU_Recv IOU_Send IOU_Stall PC PC_Acc PC_Stall | full tier only: Core_Two IOCP_ReuseSlot IOCP_ReuseToken IOU_AccDgram IOU_Conn IOU_Drops IOU_Fork IOU_RecvSend IOU_ReuseSlot IOU_ReuseToken PC_ReuseSlot PC_ReuseToken
+#     fails  subset: Buggy_PcSweepReleasePosted Buggy_PreFixCloseAccess | full tier only: -
+#   OwnershipBeforeCallbacks
+#     holds  subset: IOCP_Acc IOCP_AccSend IOCP_Conn IOCP_DgramProbe IOCP_Pipe IOCP_RecvSend IOCP_Stall IOU_AccShutdown IOU_Dgram IOU_QueuedAfterOwnerClose IOU_Recv IOU_Send IOU_Stall PC PC_Acc PC_Stall | full tier only: IOCP_ReuseSlot IOCP_ReuseToken IOU_AccDgram IOU_Conn IOU_Drops IOU_Fork IOU_RecvSend IOU_ReuseSlot IOU_ReuseToken PC_ReuseSlot PC_ReuseToken
+#     fails  subset: Buggy_HookAfterCallbacks | full tier only: -
+#   PcCloseOneStep
+#     holds  subset: PC PC_Acc PC_Stall | full tier only: PC_ReuseSlot PC_ReuseToken
+#     fails  subset: - | full tier only: -
+#   QueuedStayInert
+#     holds  subset: Core_One IOCP_Acc IOCP_AccSend IOCP_Conn IOCP_DgramProbe IOCP_Pipe IOCP_RecvSend IOCP_Stall IOU_AccShutdown IOU_Dgram IOU_QueuedAfterOwnerClose IOU_Recv IOU_Send IOU_Stall PC PC_Acc PC_Stall | full tier only: Core_Two IOCP_ReuseSlot IOCP_ReuseToken IOU_AccDgram IOU_Conn IOU_Drops IOU_Fork IOU_RecvSend IOU_ReuseSlot IOU_ReuseToken PC_ReuseSlot PC_ReuseToken
+#     fails  subset: Buggy_NoCancelNeuterOwnerClose | full tier only: -
+#   ReclaimAfterRetire
+#     holds  subset: Core_One | full tier only: Core_Two
+#     fails  subset: - | full tier only: -
+#   RetentionNotRetirement
+#     holds  subset: Core_One IOCP_Acc IOCP_AccSend IOCP_Conn IOCP_DgramProbe IOCP_Pipe IOCP_RecvSend IOCP_Stall IOU_AccShutdown IOU_Dgram IOU_QueuedAfterOwnerClose IOU_Recv IOU_Send IOU_Stall PC PC_Acc PC_Stall | full tier only: Core_Two IOCP_ReuseSlot IOCP_ReuseToken IOU_AccDgram IOU_Conn IOU_Drops IOU_Fork IOU_RecvSend IOU_ReuseSlot IOU_ReuseToken PC_ReuseSlot PC_ReuseToken
+#     fails  subset: Buggy_RecvRetainedAtBound | full tier only: -
+#   RetireAtMostOnce
+#     holds  subset: Core_One IOCP_Acc IOCP_AccSend IOCP_Conn IOCP_DgramProbe IOCP_Pipe IOCP_RecvSend IOCP_Stall IOU_AccShutdown IOU_Dgram IOU_QueuedAfterOwnerClose IOU_Recv IOU_Send IOU_Stall PC PC_Acc PC_Stall | full tier only: Core_Two IOCP_ReuseSlot IOCP_ReuseToken IOU_AccDgram IOU_Conn IOU_Drops IOU_Fork IOU_RecvSend IOU_ReuseSlot IOU_ReuseToken PC_ReuseSlot PC_ReuseToken
+#     fails  subset: Buggy_RetireNoUnlink | full tier only: -
+#   RetireOnTermination
+#     holds  subset: Core_One IOCP_Acc IOCP_AccSend IOCP_Conn IOCP_DgramProbe IOCP_Pipe IOCP_RecvSend IOCP_Stall IOU_AccShutdown IOU_Dgram IOU_QueuedAfterOwnerClose IOU_Recv IOU_Send IOU_Stall PC PC_Acc PC_Stall | full tier only: Core_Two IOCP_ReuseSlot IOCP_ReuseToken IOU_AccDgram IOU_Conn IOU_Drops IOU_Fork IOU_RecvSend IOU_ReuseSlot IOU_ReuseToken PC_ReuseSlot PC_ReuseToken
+#     fails  subset: Buggy_FreeBeforeRetire Buggy_RetireOnCancelCqe | full tier only: -
+#   TypeOK
+#     holds  subset: Core_One IOCP_Acc IOCP_AccSend IOCP_Conn IOCP_DgramProbe IOCP_Pipe IOCP_RecvSend IOCP_Stall IOU_AccShutdown IOU_Dgram IOU_QueuedAfterOwnerClose IOU_Recv IOU_Send IOU_Stall PC PC_Acc PC_Stall | full tier only: Core_Two IOCP_ReuseSlot IOCP_ReuseToken IOU_AccDgram IOU_Conn IOU_Drops IOU_Fork IOU_RecvSend IOU_ReuseSlot IOU_ReuseToken PC_ReuseSlot PC_ReuseToken
+#     fails  subset: - | full tier only: -
+#   W_SameBatchMiss
+#     holds  subset: IOU_NoSameBatchMiss | full tier only: -
+#     fails  subset: - | full tier only: -
+# ---- end of coverage matrix ----
