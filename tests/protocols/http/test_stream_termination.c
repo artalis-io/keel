@@ -424,6 +424,18 @@ static void shrink_sndbuf(KlSocketHandle h) {
 #endif
 }
 
+/* The server's socket holds more input than it reads: the half-closing case's upload past the caps
+ * (see there) must fit, or the client's FIN waits behind it in the client's send buffer. With Linux's
+ * default receive buffer, on loopback, 32 KiB past the caps did not get through. */
+static void grow_rcvbuf(KlSocketHandle h) {
+    int rb = 1024 * 1024;
+#if defined(_WIN32)
+    (void)setsockopt((SOCKET)h, SOL_SOCKET, SO_RCVBUF, (const char *)&rb, sizeof rb);
+#else
+    (void)setsockopt((int)h, SOL_SOCKET, SO_RCVBUF, (const char *)&rb, sizeof rb);
+#endif
+}
+
 static void handle_stream(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
     (void)ctx;
     shrink_sndbuf(kl_http_request_conn(req)->stream.fd);
@@ -490,6 +502,7 @@ static KlHttpConn *g_answer_conn;
  * once it is handed over, while the client is still reading it. */
 static void handle_large_then_await(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
     (void)ctx;
+    grow_rcvbuf(kl_http_request_conn(req)->stream.fd);
     KlHttpResponseWriteFn w;
     void *wc;
     if (kl_http_response_begin_stream(res, 200, &w, &wc) < 0) return;
@@ -1552,6 +1565,13 @@ static void fast_upload_slow_read_case(int *utest_result, int flood_ms, size_t b
     if (!flood_ms) {
         EXPECT_TRUE(p.closed);                        /* a clean end of stream after it */
         EXPECT_EQ(p.wire_len, (size_t)p.first_len);
+        /* The half-closing client's FIN reached the lingering server, stopped at its cap, and the
+         * hang-up lifted the cap: it read on past both caps (2 x cap), to the end of stream. Asserted
+         * where the hang-up is reported promptly, behind unread bytes: a readiness loop with
+         * KL_EVENT_CAP_HANGUP. A completion loop, macOS poll and Windows select() may report nothing
+         * and close at the deadline instead, so there the lift may not run. */
+        if (half_close && (caps & KL_EVENT_CAP_HANGUP) && !(caps & KL_EVENT_CAP_COMPLETION))
+            EXPECT_GT(discarded, 2u * cap);
     } else {
         /* The drain cap while answering, the same cap lingering, a window each: never the body
          * limit, however large. */
@@ -1578,17 +1598,21 @@ UTEST(stream_termination, a_flooding_client_is_discarded_only_up_to_the_caps) {
 UTEST(stream_termination, no_body_limit_leaves_the_post_answer_discard_at_the_drain_cap) {
     fast_upload_slow_read_case(utest_result, 1500, 64u * 1024u * 1024u, 0, SIZE_MAX, 16u * 1024u);
 }
-/* The whole body, past both caps (64 KiB each by default; the size dates from when the linger's cap
- * followed the 1 MB body limit), with no body limit, then a half-close (FIN), reading slowly through
- * a small receive buffer, with a 16 MiB answer: the FIN reaches the lingering server behind the upload it
- * stopped reading, while much of the answer is still queued in the kernel. It must read on to the
- * end of stream, not close over the unread bytes (a reset that dropped the queued answer). With
- * epoll and poll that report even carries KL_EVENT_ERROR, this side having half-closed already. */
+/* The whole body, 256 KiB past both caps (64 KiB each by default), with no body limit, then a
+ * half-close (FIN), reading slowly through a small receive buffer, with a 16 MiB answer: the FIN
+ * reaches the lingering server behind the upload it stopped reading, while much of the answer is
+ * still queued in the kernel. It must read on to the end of stream, not close over the unread bytes
+ * (a reset that dropped the queued answer). With epoll and poll that report even carries
+ * KL_EVENT_ERROR, this side having half-closed already. What the server leaves unread must fit its
+ * receive buffer (raised to 1 MiB by the handler), or the FIN waits behind it in the client's send
+ * buffer and the hang-up is never reported. Where that report is prompt, the case checks that the
+ * hang-up lifted the cap: the server discarded more than 2 x cap. */
 UTEST(stream_termination, a_half_closing_slow_reader_past_the_caps_gets_the_whole_answer) {
     /* Three rounds: whether the FIN meets the answer still queued depends on timing, so one round
      * alone does not reliably catch a close there. */
     for (int i = 0; i < 3; i++) {
-        fast_upload_slow_read_case(utest_result, 0, 64u * 1024u + 1024u * 1024u + 256u * 1024u, 1,
+        fast_upload_slow_read_case(utest_result, 0,
+                                   2u * KL_HTTP_SERVER_DEFAULT_REJECT_DRAIN_BYTES + 256u * 1024u, 1,
                                    SIZE_MAX, 0);
         if (*utest_result) return;
     }

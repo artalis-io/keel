@@ -146,10 +146,12 @@ typedef struct KlHttpServerConfig {
                                  *   before the body reader is created (no factory call); a chunked
                                  *   body when its decoded size crosses it, before the reader
                                  *   receives a byte beyond it. HTTP/2: the reader can still be
-                                 *   created (its factory runs at the head when a content-length is
-                                 *   declared, one over the limit included, else lazily at the
-                                 *   first DATA), and the stream is refused when the received DATA
-                                 *   crosses it, before the reader receives a byte beyond it.
+                                 *   created (its factory runs at the head when a nonzero
+                                 *   content-length is declared, one over the limit included,
+                                 *   lazily at the first DATA when none is declared, and not at all
+                                 *   for a content-length of 0), and the stream is refused when the
+                                 *   received DATA crosses it, before the reader receives a byte
+                                 *   beyond it.
                                  *   A body reader may enforce a tighter limit of its own; a looser
                                  *   one has no effect past this. Default: 1 MB
                                  *   (KL_HTTP_SERVER_DEFAULT_MAX_BODY_SIZE), and 0 selects that
@@ -189,9 +191,12 @@ typedef struct KlHttpServerConfig {
      * that would drop the answer still queued in the kernel).
      *
      * A chunked body refused on a body-reader route (max_body_size, the reader's own limit) leaves
-     * the chunked decoder in its error state, so the drain after that 413 has no framing to tell
+     * the chunked decoder in its error state, so the drain after that answer has no framing to tell
      * where the body ends: it may discard past the terminal chunk (a following pipelined request
-     * included), bounded only by reject_drain_max_bytes and reject_drain_timeout_ms.
+     * included). After a 413 that bound is reject_drain_max_bytes and reject_drain_timeout_ms. After
+     * a committed answer (its head was out before the refusal) it is twice reject_drain_max_bytes
+     * (while answering, then lingering) plus a receive window each, and what is already buffered
+     * when the client's hang-up lifts the cap; the linger lasts up to read_timeout_ms.
      *
      * Over TLS every drain sends close_notify after the last record and before the half-close
      * (on readiness, once a full socket takes it), so the client sees a clean TLS end.

@@ -209,10 +209,14 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
     stands and the connection is not kept alive (the existing rejection paths). A body of exactly
     `max_body_size` bytes is accepted. A chunked body refused this way (or by the reader's own
     limit) leaves the decoder in its error state, so the drain after the answer has no framing to
-    end it: it can discard past the terminal chunk, bounded by `reject_drain_max_bytes` and
-    `reject_drain_timeout_ms` (a route without a reader keeps the framing, as before).
-  - HTTP/2 (unchanged) can still create the reader: its factory runs at the head when a
-    content-length is declared, one over the limit included, else lazily at the first DATA. The
+    end it: it can discard past the terminal chunk. After a 413 that is bounded by
+    `reject_drain_max_bytes` and `reject_drain_timeout_ms`; after a committed answer, by twice
+    `reject_drain_max_bytes` plus a receive window each (and what is buffered when the client's
+    hang-up lifts the cap), lingering up to `read_timeout_ms`. A route without a reader keeps the
+    framing, as before.
+  - HTTP/2 (unchanged) can still create the reader: its factory runs at the head when a nonzero
+    content-length is declared, one over the limit included, lazily at the first DATA when none is
+    declared, and not at all for a content-length of 0. The
     stream is refused (413, or a reset once its response began) when the received DATA crosses the
     limit, before the reader receives a byte beyond it.
   - A reader's own limit (the buffer reader's `max_size`, the multipart caps) still applies and can
@@ -220,17 +224,12 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
     still holds.
   - `max_body_size` 0 still selects the 1 MB default (`KL_HTTP_SERVER_DEFAULT_MAX_BODY_SIZE`);
     `SIZE_MAX` removes the request-body byte limit.
-  - `max_body_size` no longer bounds what the server discards after answering. The post-answer
-    linger (after a rejected request's committed answer, and at the end of a done HTTP/2 session)
-    discarded up to max(`reject_drain_max_bytes`, `max_body_size`), 1 MB by default; it now
-    discards up to `reject_drain_max_bytes` alone (64 KiB by default), whatever the body limit.
-    Its time bounds, the hang-up and close_notify behaviour are unchanged.
+  - `max_body_size` no longer bounds what the server discards after answering (see the next
+    entry).
   - Migration: an application that accepts larger uploads raises `max_body_size` to the largest
     body any route accepts, or sets it to `SIZE_MAX` and relies on each reader's own limit; this
     does not change how much is discarded after an answer, which the independent
-    `reject_drain_max_bytes` caps. An application that relied on the larger post-answer discard
-    (a client that keeps uploading after the answer and only then reads it) raises
-    `reject_drain_max_bytes`.
+    `reject_drain_max_bytes` caps.
 
     ```c
     static KlHttpMultipartConfig mp = { .max_total_size = 64 << 20 };   /* 64 MB uploads */
@@ -241,6 +240,20 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
     /* ... */
     kl_http_server_route(&s, "POST", "/upload", handle_upload, &mp, kl_http_body_reader_multipart);
     ```
+- **The discard after a committed answer is capped by `reject_drain_max_bytes` alone.** Two cases
+  linger after their answer and are affected: a streaming response already committed when its
+  request body was rejected (its head was out, so no 413 follows), and an HTTP/2 connection whose
+  session is finished. That linger discarded up to max(`reject_drain_max_bytes`, `max_body_size`),
+  1 MB by default; it now discards up to `reject_drain_max_bytes` (64 KiB by default) whatever
+  `max_body_size` is, `SIZE_MAX` included. Its time bounds, the hang-up that lifts the cap and
+  close_notify are unchanged. Ordinary pre-body answers (a pre-body middleware rejection, an early
+  answer not committed before the body failed) are unaffected.
+  - Effect: in the measured small-buffer case, the server's total discard for such a request fell
+    from about 1.06 MiB to about 128 KiB plus the socket buffers. A client that finishes uploading
+    before it reads the answer can stall for `read_timeout_ms` (30 seconds by default) and then see
+    a reset instead of the response.
+  - Migration: setting `reject_drain_max_bytes` to 1 MiB restores the former post-answer allowance.
+    It also increases how much the server may drain before answering, which the same field bounds.
 
 ### Added
 

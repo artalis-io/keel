@@ -365,8 +365,12 @@ immediately reintroduces the reset on exactly the connections this contract is a
 One such case is a chunked body refused on a route with a body reader, by `max_body_size` (the
 decoder refuses the chunk that would cross it) or by the reader's own limit: the decoder is in its
 error state, so the drain after that answer has no framing oracle. It can therefore discard past the
-terminal chunk (into a pipelined request that followed, which is never served), bounded by
-`reject_drain_max_bytes` and `reject_drain_timeout_ms` like any raw drain. A route without a reader
+terminal chunk (into a pipelined request that followed, which is never served). After a 413 that
+is bounded by `reject_drain_max_bytes` and `reject_drain_timeout_ms`, like any raw drain. After a
+committed answer (a streaming route whose head was out before the refusal) it is the two phases
+above: up to twice `reject_drain_max_bytes` (while answering, then lingering) plus a receive window
+each, and what is already buffered when the client's hang-up lifts the cap, with the linger lasting
+up to `read_timeout_ms`. A route without a reader
 checks `max_body_size` after the decode instead, so its decoder keeps framing the body and its
 drain still ends at the terminal chunk.
 
