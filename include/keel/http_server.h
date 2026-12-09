@@ -142,16 +142,22 @@ typedef struct KlHttpServerConfig {
     size_t max_body_size;       /**< server-wide request-body limit, on HTTP/1.1 and HTTP/2, for
                                  *   EVERY route: with a body reader (buffered, multipart,
                                  *   streaming, custom) or without one. A body over it is answered
-                                 *   413 (HTTP/1.1: a Content-Length over it before the body reader
-                                 *   is created; a chunked body when its decoded size crosses it,
-                                 *   before the reader receives a byte beyond it. HTTP/2: when the
-                                 *   received DATA crosses it, on that stream). A body reader may
-                                 *   enforce a tighter limit of its own; a looser one has no effect
-                                 *   past this. Default: 1 MB (KL_HTTP_SERVER_DEFAULT_MAX_BODY_SIZE),
-                                 *   and 0 selects that default: there is no "unlimited" value. An
-                                 *   application that accepts larger uploads raises it (SIZE_MAX for
-                                 *   no practical server limit, leaving the bound to the readers).
-                                 *   Also bounds the post-answer linger (below) */
+                                 *   413. HTTP/1.1: a declared Content-Length over it is refused
+                                 *   before the body reader is created (no factory call); a chunked
+                                 *   body when its decoded size crosses it, before the reader
+                                 *   receives a byte beyond it. HTTP/2: the reader can still be
+                                 *   created (its factory runs at the head when a content-length is
+                                 *   declared, one over the limit included, else lazily at the
+                                 *   first DATA), and the stream is refused when the received DATA
+                                 *   crosses it, before the reader receives a byte beyond it.
+                                 *   A body reader may enforce a tighter limit of its own; a looser
+                                 *   one has no effect past this. Default: 1 MB
+                                 *   (KL_HTTP_SERVER_DEFAULT_MAX_BODY_SIZE), and 0 selects that
+                                 *   default. An application that accepts larger uploads raises it;
+                                 *   SIZE_MAX removes the request-body byte limit, leaving the bound
+                                 *   to the readers. It is a body limit only: it never bounds what
+                                 *   the server discards after answering, which the independent
+                                 *   reject_drain_max_bytes caps (below) whatever this is */
     /* Post-rejection drain (see docs: early-response teardown). When the server answers a request
      * EARLY, while the client is still uploading, the request body is left unread. Closing a socket
      * with unread received data makes TCP send RST, and the peer then discards the response it had
@@ -175,11 +181,17 @@ typedef struct KlHttpServerConfig {
      * After a rejected request's STREAMED answer (its head was already out, so no rejection is
      * written), the body is discarded within these bounds while the answer is sent, and past them
      * only the reading stops. Once the answer is handed to the kernel the connection half-closes and
-     * lingers: it discards up to max(reject_drain_max_bytes, max_body_size) more bytes, then stops
-     * reading. On readiness loops with KL_EVENT_CAP_HANGUP the client's hang-up makes it read on to
+     * lingers: it discards up to reject_drain_max_bytes more bytes, then stops reading. That cap is
+     * independent of max_body_size: raising the body limit (to SIZE_MAX included) to accept large
+     * uploads does not raise how much is discarded after an answer. On readiness loops with KL_EVENT_CAP_HANGUP the client's hang-up makes it read on to
      * the client's end of stream (or the error of a reset); other loops (completion, macOS poll,
      * Windows select()) wait for the deadline. It closes after read_timeout_ms at the latest (a close over unread input is a reset
      * that would drop the answer still queued in the kernel).
+     *
+     * A chunked body refused on a body-reader route (max_body_size, the reader's own limit) leaves
+     * the chunked decoder in its error state, so the drain after that 413 has no framing to tell
+     * where the body ends: it may discard past the terminal chunk (a following pipelined request
+     * included), bounded only by reject_drain_max_bytes and reject_drain_timeout_ms.
      *
      * Over TLS every drain sends close_notify after the last record and before the half-close
      * (on readiness, once a full socket takes it), so the client sees a clean TLS end.

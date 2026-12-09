@@ -179,7 +179,7 @@ drain's bounds (`reject_drain_max_bytes`, `reject_drain_timeout_ms`), so a clien
 it reads is not left blocked behind it. Past those bounds the server stops reading, never sending:
 the answer still goes out whole. Once it is handed to the kernel the connection half-closes and,
 unless the client already finished sending, lingers: it discards up to
-max(`reject_drain_max_bytes`, `max_body_size`) more bytes, then reads no more until the client
+`reject_drain_max_bytes` more bytes (never more for a larger `max_body_size`), then reads no more until the client
 hangs up (a FIN makes it read on to the client's end of stream, then close cleanly) or
 `read_timeout_ms` passes. A close over unread input would be a reset, which drops
 the server's send queue and so whatever of the answer is still queued in the kernel (and a Windows

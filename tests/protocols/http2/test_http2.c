@@ -1987,7 +1987,9 @@ UTEST(h2, a_session_finished_by_a_read_lingers) {
 
 /* The linger is bounded both ways. Past its byte cap it reads no more (and is still not closed over
  * the unread rest); a client that never sends its FIN (it stopped reading, or went away) is closed
- * at the deadline, read_timeout_ms after the linger began, so the slot is not held for good. */
+ * at the deadline, read_timeout_ms after the linger began, so the slot is not held for good. The cap
+ * is reject_drain_max_bytes alone: a server with no body limit (max_body_size SIZE_MAX) does not
+ * discard more at the end of a done session. */
 UTEST(h2, a_lingering_connection_is_bounded_by_its_cap_and_deadline) {
     test_setup();
     MockH2Session mock;
@@ -2001,7 +2003,8 @@ UTEST(h2, a_lingering_connection_is_bounded_by_its_cap_and_deadline) {
     char rbuf[256];
     KlHttpConn conn;
     linger_conn_init(&conn, pfd[1], rbuf, sizeof rbuf);
-    conn.reject_drain_max_bytes = 16;                      /* the cap: max(this, max_body_size 0) */
+    conn.reject_drain_max_bytes = 16;                      /* the cap */
+    conn.max_body_size = SIZE_MAX;                         /* no body limit: not the cap */
     kl_http2_server_upgrade(&conn, &test_router, &test_h2_cfg, NULL, 0);
     conn.state = KL_HTTP_CONN_HTTP2;
     linger_session_done(&mock);

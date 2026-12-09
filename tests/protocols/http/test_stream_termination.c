@@ -1304,12 +1304,10 @@ static void upload_then_read_case(int *utest_result, size_t body, size_t budget,
     g_cfg_drain_bytes = budget;
     g_cfg_drain_ms = 10000;
     g_cfg_read_to = within ? 5000 : 1500;
-    /* The server's body limit binds this streaming route too. Within the budget the declared body
-     * must reach the handler, whose reader then refuses it: the limit is raised to the body (the
-     * linger's max(budget, limit) stays the 8 MiB budget). Past the budget the body is sent
-     * chunked under the default limit, so the linger bound stays max(budget, 1 MB) as before; the
-     * reader's 8-byte cap refuses it first either way. */
-    g_cfg_max_body = within ? body : 0;
+    /* The server's body limit binds this streaming route too: the declared body must reach the
+     * handler, whose reader's 8-byte cap then refuses it, so the limit is raised to the body. The
+     * linger after the answer is capped by the drain budget alone, whatever the limit. */
+    g_cfg_max_body = body;
     int port = server_start(8u * 1024u * 1024u, 0);
     g_cfg_drain_bytes = 0;
     g_cfg_drain_ms = 0;
@@ -1330,10 +1328,7 @@ static void upload_then_read_case(int *utest_result, size_t body, size_t budget,
     uint64_t t0 = kl_monotonic_ms(), t1 = t0;
     if (fd >= 0 && p.wire && p.body) {
         char rq[160];
-        if (within)
-            snprintf(rq, sizeof rq, "POST /await2 HTTP/1.1\r\nHost: x\r\nContent-Length: %zu\r\n\r\n", body);
-        else   /* one chunk of the whole body: the bytes that follow are its data */
-            snprintf(rq, sizeof rq, "POST /await2 HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n%zx\r\n", body);
+        snprintf(rq, sizeof rq, "POST /await2 HTTP/1.1\r\nHost: x\r\nContent-Length: %zu\r\n\r\n", body);
         (void)kl_test_sockwrite(fd, rq, strlen(rq));
         kl_test_sleep_ms(100);                       /* the answer is begun, buffered, awaiting the body */
         (void)kl_test_set_nonblock(fd);
@@ -1396,23 +1391,22 @@ UTEST(stream_termination, a_client_uploading_while_reading_gets_the_whole_answer
     signal(SIGPIPE, SIG_IGN);
 #endif
     memset(&g_p, 0, sizeof g_p);
+    const size_t body = 16u * 1024u * 1024u;
     g_cfg_read_to = 5000;
+    g_cfg_max_body = body;          /* the declared body reaches the handler (see the case above) */
     int port = server_start(8u * 1024u * 1024u, 0);
     g_cfg_read_to = 0;
+    g_cfg_max_body = 0;
     ASSERT_GT(port, 0);
     Pair p;
     memset(&p, 0, sizeof p);
     p.wire = malloc(WIRE_CAP);
     p.body = malloc(BODY_CAP);
-    const size_t body = 16u * 1024u * 1024u;
     size_t sent = 0;
     int fd = connect_rcvbuf(port, 8192);              /* the answer takes a while to arrive */
     if (fd >= 0 && p.wire && p.body) {
         char rq[160];
-        /* Chunked, one chunk of the whole body: a Content-Length over the server's body limit
-         * (default 1 MB, which binds this streaming route too) would be refused before the
-         * handler; chunked, the reader's 8-byte cap refuses the body after the answer began. */
-        snprintf(rq, sizeof rq, "POST /await2 HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n%zx\r\n", body);
+        snprintf(rq, sizeof rq, "POST /await2 HTTP/1.1\r\nHost: x\r\nContent-Length: %zu\r\n\r\n", body);
         (void)kl_test_sockwrite(fd, rq, strlen(rq));
         kl_test_sleep_ms(100);
         (void)kl_test_set_nonblock(fd);
@@ -1463,16 +1457,25 @@ UTEST(stream_termination, a_client_uploading_while_reading_gets_the_whole_answer
  * before the client has read it, and the drain after it must not close over the unread upload (the
  * reset would drop the queued answer). The whole answer arrives, then a clean end of stream. With
  * `flood_ms` the client keeps flooding for that long after the answer, and the server's discard must
- * stay within its caps: the discard while answering (reject_drain_max_bytes) plus the linger's
- * (max(reject_drain_max_bytes, max_body_size)), plus a receive window each. */
-static void fast_upload_slow_read_case(int *utest_result, int flood_ms, size_t body, int half_close) {
+ * stay within its caps: the discard while answering (reject_drain_max_bytes) plus the linger's (the
+ * same reject_drain_max_bytes), plus a receive window each. `max_body` is the server's body limit
+ * (it must admit the declared body, so the streaming route's handler runs and its reader's 8-byte cap
+ * refuses the body after the answer began); it never raises the caps. `drain` is
+ * reject_drain_max_bytes (0: the 64 KiB default). */
+static void fast_upload_slow_read_case(int *utest_result, int flood_ms, size_t body, int half_close,
+                                       size_t max_body, size_t drain) {
 #if !defined(_WIN32)
     signal(SIGPIPE, SIG_IGN);
 #endif
     memset(&g_p, 0, sizeof g_p);
     g_answer_conn = NULL;
+    g_cfg_max_body = max_body;
+    g_cfg_drain_bytes = drain;
     int port = server_start((half_close ? 32u : 8u) * 1024u * 1024u, 0);
+    g_cfg_max_body = 0;
+    g_cfg_drain_bytes = 0;
     ASSERT_GT(port, 0);
+    const uint64_t cap = drain ? (uint64_t)drain : (uint64_t)KL_HTTP_SERVER_DEFAULT_REJECT_DRAIN_BYTES;
     Pair p;
     memset(&p, 0, sizeof p);
     p.wire = malloc(WIRE_CAP);
@@ -1482,10 +1485,7 @@ static void fast_upload_slow_read_case(int *utest_result, int flood_ms, size_t b
     int fd = connect_rcvbuf(port, half_close ? 65536 : 0);
     if (fd >= 0 && p.wire && p.body) {
         char rq[160];
-        /* Chunked, one chunk of the whole body (see the case above): a Content-Length past the
-         * default limit would be refused before the handler, and raising the limit would raise the
-         * linger's bound max(reject_drain_max_bytes, max_body_size) these cases measure. */
-        snprintf(rq, sizeof rq, "POST %s HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n%zx\r\n",
+        snprintf(rq, sizeof rq, "POST %s HTTP/1.1\r\nHost: x\r\nContent-Length: %zu\r\n\r\n",
                  half_close ? "/await3" : "/await2", body);
         (void)kl_test_sockwrite(fd, rq, strlen(rq));
         kl_test_sleep_ms(100);
@@ -1553,8 +1553,9 @@ static void fast_upload_slow_read_case(int *utest_result, int flood_ms, size_t b
         EXPECT_TRUE(p.closed);                        /* a clean end of stream after it */
         EXPECT_EQ(p.wire_len, (size_t)p.first_len);
     } else {
-        /* Defaults: 64 KiB while answering, max(64 KiB, 1 MB) lingering, a window each. */
-        EXPECT_LE(discarded, (uint64_t)(64u * 1024u + 1024u * 1024u + 2u * (window + 65536u)));
+        /* The drain cap while answering, the same cap lingering, a window each: never the body
+         * limit, however large. */
+        EXPECT_LE(discarded, 2u * cap + 2u * ((uint64_t)window + 65536u));
         /* Past the cap it reads no more while the client is still sending (it has not hung up when
          * the count is read). The slot is held to read_timeout_ms, bounded (nothing asserts when it
          * goes). What a FIN releases afterwards is the half-closing case's business. */
@@ -1564,13 +1565,22 @@ static void fast_upload_slow_read_case(int *utest_result, int flood_ms, size_t b
     pair_free(&p);
 }
 UTEST(stream_termination, a_fast_uploader_reading_slowly_gets_the_whole_answer_and_a_clean_end) {
-    fast_upload_slow_read_case(utest_result, 0, 64u * 1024u * 1024u, 0);
+    fast_upload_slow_read_case(utest_result, 0, 64u * 1024u * 1024u, 0, 64u * 1024u * 1024u, 0);
 }
 UTEST(stream_termination, a_flooding_client_is_discarded_only_up_to_the_caps) {
-    fast_upload_slow_read_case(utest_result, 1500, 64u * 1024u * 1024u, 0);
+    fast_upload_slow_read_case(utest_result, 1500, 64u * 1024u * 1024u, 0, 64u * 1024u * 1024u, 0);
 }
-/* The whole body, a bit past both caps, then a half-close (FIN), reading slowly through a small
- * receive buffer, with a 16 MiB answer: the FIN reaches the lingering server behind the upload it
+/* The post-answer discard is the drain's, independent of the body limit: with no body limit at all
+ * (max_body_size SIZE_MAX, an application that accepts any upload) and a small drain cap, a client
+ * that keeps uploading after its early answer is discarded only up to that cap, then not read. (The
+ * linger's cap used to be max(reject_drain_max_bytes, max_body_size): here, everything until
+ * read_timeout_ms.) */
+UTEST(stream_termination, no_body_limit_leaves_the_post_answer_discard_at_the_drain_cap) {
+    fast_upload_slow_read_case(utest_result, 1500, 64u * 1024u * 1024u, 0, SIZE_MAX, 16u * 1024u);
+}
+/* The whole body, past both caps (64 KiB each by default; the size dates from when the linger's cap
+ * followed the 1 MB body limit), with no body limit, then a half-close (FIN), reading slowly through
+ * a small receive buffer, with a 16 MiB answer: the FIN reaches the lingering server behind the upload it
  * stopped reading, while much of the answer is still queued in the kernel. It must read on to the
  * end of stream, not close over the unread bytes (a reset that dropped the queued answer). With
  * epoll and poll that report even carries KL_EVENT_ERROR, this side having half-closed already. */
@@ -1578,7 +1588,8 @@ UTEST(stream_termination, a_half_closing_slow_reader_past_the_caps_gets_the_whol
     /* Three rounds: whether the FIN meets the answer still queued depends on timing, so one round
      * alone does not reliably catch a close there. */
     for (int i = 0; i < 3; i++) {
-        fast_upload_slow_read_case(utest_result, 0, 64u * 1024u + 1024u * 1024u + 256u * 1024u, 1);
+        fast_upload_slow_read_case(utest_result, 0, 64u * 1024u + 1024u * 1024u + 256u * 1024u, 1,
+                                   SIZE_MAX, 0);
         if (*utest_result) return;
     }
 }

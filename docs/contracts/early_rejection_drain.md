@@ -66,8 +66,10 @@ phases, each bounded:
 - **While the answer is sent**, the body is read and discarded within `reject_drain_max_bytes` and
   `reject_drain_timeout_ms`. Past either, the server **stops reading** (it never stops the answer).
 - **After the answer** is handed to the kernel, the connection half-closes and **lingers**: it
-  discards up to max(`reject_drain_max_bytes`, `max_body_size`) more bytes (plus one receive window
-  on a completion loop, whose receive is posted whole), then stops reading. On readiness loops with
+  discards up to `reject_drain_max_bytes` more bytes (plus one receive window on a completion loop,
+  whose receive is posted whole), then stops reading. The cap is the drain's own: `max_body_size`
+  (the request-body limit, `SIZE_MAX` for none) never raises it, so an application that accepts large
+  uploads does not discard more after answering. On readiness loops with
   `KL_EVENT_CAP_HANGUP` it watches for the client's hang-up without reading; a hang-up (the client finished its
   upload, and may still be reading the answer) makes it read on to the client's end of stream, or
   to the read error a reset gives, and then close (after a FIN or a reset the client can add only
@@ -87,8 +89,8 @@ socket buffers hold, so such a client is held to that deadline; a client that me
 neither reads, sends nor closes) is too. When the unread upload fits those buffers, the FIN gets
 through and lifts the cap, as below. The byte cap is lifted only
 after the client's FIN, when nothing new can arrive: the total read for such a request is at most
-`reject_drain_max_bytes` + max(`reject_drain_max_bytes`, `max_body_size`) + two receive windows, plus
-what was already buffered when a FIN is seen.
+twice `reject_drain_max_bytes` + two receive windows, plus what was already buffered when a FIN is
+seen, whatever `max_body_size` is.
 
 ### A finished HTTP/2 connection
 
@@ -190,8 +192,8 @@ drain reads raw bytes past its half-close and never decodes it.)
   drains above. Output already admitted is preserved within their bounds. Two sets of bounds, chosen
   by the caller (`KlHttpLingerKind`), applied by the same linger:
   - after output the client is owed (an answer, the end of responses on a done HTTP/2 session):
-    max(`reject_drain_max_bytes`, `max_body_size`) and `read_timeout_ms`, since the client may still
-    be reading that output;
+    `reject_drain_max_bytes` and `read_timeout_ms`, since the client may still be reading that
+    output (the byte cap is never `max_body_size`);
   - after a timeout's notice (the GOAWAY of an HTTP/2 connection that timed out idle, or anything
     else that ends through that idle branch): `reject_drain_max_bytes` and
     `reject_drain_timeout_ms`. The point is only that the notice arrives without a reset; a client
@@ -359,6 +361,14 @@ ended: such a drain could only ever finish on a cap, never on the terminal chunk
 That last row matters: a chunked rejection is frequently the decoder *itself* reporting the error,
 so it can already be dead when the drain starts. Treating decoder failure as permission to close
 immediately reintroduces the reset on exactly the connections this contract is about.
+
+One such case is a chunked body refused on a route with a body reader, by `max_body_size` (the
+decoder refuses the chunk that would cross it) or by the reader's own limit: the decoder is in its
+error state, so the drain after that answer has no framing oracle. It can therefore discard past the
+terminal chunk (into a pipelined request that followed, which is never served), bounded by
+`reject_drain_max_bytes` and `reject_drain_timeout_ms` like any raw drain. A route without a reader
+checks `max_body_size` after the decode instead, so its decoder keeps framing the body and its
+drain still ends at the terminal chunk.
 
 `request_body_received` is only an optimization: it lets a `Content-Length` drain stop early instead
 of sitting out its deadline waiting for bytes the client already finished sending. It is never the

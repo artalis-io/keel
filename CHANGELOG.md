@@ -201,22 +201,36 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   streaming, streaming-async, custom). HTTP/1.1 used to apply it only to routes without a reader
   (the discard path), so the default 1 MB cap now also applies to HTTP/1.1 uploads on routes with
   a body reader. HTTP/2 already applied it to every route; it is unchanged.
-  - HTTP/1.1: a `Content-Length` over the limit is answered 413 before the body reader is created
-    (no factory call, no `100 Continue`, no handler), after the pre-body middleware, as the discard
-    path did. A chunked body is counted as it is decoded and refused at the chunk that would cross
-    the limit, before the reader receives a byte beyond it: the reader gets `on_error` and the
+  - HTTP/1.1: a declared `Content-Length` over the limit is answered 413 before the body reader is
+    created (no factory call, no `100 Continue`, no handler), after the pre-body middleware, as the
+    discard path did. A chunked body is counted as it is decoded and refused at the chunk that
+    would cross the limit, before the reader receives a byte beyond it: the reader gets `on_error` and the
     request is answered 413, or, on a streaming route that already chose its answer, that answer
     stands and the connection is not kept alive (the existing rejection paths). A body of exactly
-    `max_body_size` bytes is accepted.
+    `max_body_size` bytes is accepted. A chunked body refused this way (or by the reader's own
+    limit) leaves the decoder in its error state, so the drain after the answer has no framing to
+    end it: it can discard past the terminal chunk, bounded by `reject_drain_max_bytes` and
+    `reject_drain_timeout_ms` (a route without a reader keeps the framing, as before).
+  - HTTP/2 (unchanged) can still create the reader: its factory runs at the head when a
+    content-length is declared, one over the limit included, else lazily at the first DATA. The
+    stream is refused (413, or a reset once its response began) when the received DATA crosses the
+    limit, before the reader receives a byte beyond it.
   - A reader's own limit (the buffer reader's `max_size`, the multipart caps) still applies and can
     only be tighter. A reader limit of 0 means "no reader limit", not "no limit": the server's
     still holds.
-  - `max_body_size` 0 still selects the 1 MB default (`KL_HTTP_SERVER_DEFAULT_MAX_BODY_SIZE`); there
-    is no "unlimited" value.
+  - `max_body_size` 0 still selects the 1 MB default (`KL_HTTP_SERVER_DEFAULT_MAX_BODY_SIZE`);
+    `SIZE_MAX` removes the request-body byte limit.
+  - `max_body_size` no longer bounds what the server discards after answering. The post-answer
+    linger (after a rejected request's committed answer, and at the end of a done HTTP/2 session)
+    discarded up to max(`reject_drain_max_bytes`, `max_body_size`), 1 MB by default; it now
+    discards up to `reject_drain_max_bytes` alone (64 KiB by default), whatever the body limit.
+    Its time bounds, the hang-up and close_notify behaviour are unchanged.
   - Migration: an application that accepts larger uploads raises `max_body_size` to the largest
-    body any route accepts, or sets it to `SIZE_MAX` for no practical server limit and relies on
-    each reader's own limit. A larger value also raises the post-answer linger's discard bound
-    (max(`reject_drain_max_bytes`, `max_body_size`)), which `read_timeout_ms` still ends.
+    body any route accepts, or sets it to `SIZE_MAX` and relies on each reader's own limit; this
+    does not change how much is discarded after an answer, which the independent
+    `reject_drain_max_bytes` caps. An application that relied on the larger post-answer discard
+    (a client that keeps uploading after the answer and only then reads it) raises
+    `reject_drain_max_bytes`.
 
     ```c
     static KlHttpMultipartConfig mp = { .max_total_size = 64 << 20 };   /* 64 MB uploads */

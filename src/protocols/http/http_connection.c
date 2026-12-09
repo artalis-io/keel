@@ -2092,8 +2092,11 @@ KlHttpConnState kl_http_conn_begin_drain(KlHttpConn *c) {
      * close over unread input is a reset, which drops the server's send queue (and which a Windows
      * client answers by discarding what it has received but not read). So when the client may still
      * be sending, the connection half-closes and lingers: it reads and discards up to a cap
-     * (max(reject_drain_max_bytes, max_body_size)), then stops reading, and closes once the client
-     * hangs up or read_timeout_ms passes. The client gets the whole answer and the FIN after it. It closes at once when the client already finished sending (EOF) or the
+     * (reject_drain_max_bytes), then stops reading, and closes once the client hangs up or
+     * read_timeout_ms passes. The client gets the whole answer and the FIN after it. The cap is the
+     * drain's own and never max_body_size: that limit says how large a body the application accepts,
+     * not how much it discards after answering, so accepting large uploads (SIZE_MAX included) does
+     * not raise it. It closes at once when the client already finished sending (EOF) or the
      * body's framing completed with nothing over-sent: nothing is left unread, so no reset. */
     if (c->reject_discard) {
         c->reject_discard = 0;
@@ -2104,8 +2107,7 @@ KlHttpConnState kl_http_conn_begin_drain(KlHttpConn *c) {
             c->state = KL_HTTP_CONN_CLOSED;
             return c->state;
         }
-        return conn_enter_linger(c, c->max_body_size > cap ? c->max_body_size : cap,
-                                 c->answer_linger_ms ? c->answer_linger_ms : ms,
+        return conn_enter_linger(c, cap, c->answer_linger_ms ? c->answer_linger_ms : ms,
                                  "enter-after-answer");
     }
 
@@ -2196,13 +2198,14 @@ KlHttpConnState kl_http_conn_begin_linger(KlHttpConn *c, KlHttpLingerKind kind) 
     c->drain_framing_usable = 0;
     c->request_body_complete = 0;
     c->reject_discard = 0;
-    /* After output the client is owed, the answer's bounds: it may still be reading that output.
-     * After a timeout's notice (a GOAWAY), the drain's own short bounds: there is no answer to wait
-     * for, and a client that timed out is not given another read_timeout_ms. */
+    /* After output the client is owed, the answer's time bound: it may still be reading that
+     * output. After a timeout's notice (a GOAWAY), the drain's own short one: there is no answer to
+     * wait for, and a client that timed out is not given another read_timeout_ms. The byte cap is
+     * reject_drain_max_bytes either way (never max_body_size, as after a rejected request's answer). */
     if (kind == KL_HTTP_LINGER_NOTICE)
         return conn_enter_linger(c, cap, ms, "enter-linger-notice");
-    return conn_enter_linger(c, c->max_body_size > cap ? c->max_body_size : cap,
-                             c->answer_linger_ms ? c->answer_linger_ms : ms, "enter-linger");
+    return conn_enter_linger(c, cap, c->answer_linger_ms ? c->answer_linger_ms : ms,
+                             "enter-linger");
 }
 
 /* Account bytes already received into read_buf[0..nread] and decide whether to keep draining. The

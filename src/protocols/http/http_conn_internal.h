@@ -513,7 +513,7 @@ KlHttpConnState kl_http_conn_begin_drain(KlHttpConn *c);
  * (kl_http_comp_linger). */
 typedef enum {
     /* The protocol's last output is something the client is owed (the end of responses): the
-     * answer's bounds, max(reject_drain_max_bytes, max_body_size) and read_timeout_ms. */
+     * answer's bounds, reject_drain_max_bytes and read_timeout_ms. */
     KL_HTTP_LINGER_AFTER_OUTPUT = 0,
     /* A timeout's notice (an idle connection's GOAWAY): the drain's short bounds,
      * reject_drain_max_bytes and reject_drain_timeout_ms. */

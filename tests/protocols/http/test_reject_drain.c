@@ -528,7 +528,8 @@ UTEST(reject_drain, chunked_terminal_chunk_ends_drain_before_deadline) {
  * for the path coverage on BOTH axes; do not read a pass here as proof the defect is absent. */
 UTEST(reject_drain, early_handler_response_survives_on_both_axes) {
     /* The declared 200000 bytes must reach the streaming route (the server limit applies to it):
-     * 256 KiB, under the 1 MiB drain budget, so the linger bound max(budget, limit) is unchanged. */
+     * 256 KiB. The linger after the answer is capped by the 1 MiB drain budget alone, whatever the
+     * limit. */
     rd_max_body = 256 * 1024;
     int started = rd_start(1024 * 1024, 500);
     rd_max_body = 0;
