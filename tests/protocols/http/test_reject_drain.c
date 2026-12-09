@@ -29,7 +29,11 @@ static int          rd_port;
 static int          rd_live;
 /* The server's body limit for the next rd_start (0: the suite's 4096). It bounds every route,
  * readers included, so a case that must reach a route's reader or handler with a larger declared
- * body raises it. */
+ * body raises it. So does a case whose rejection must come from the /echo reader's 64 KiB cap: under
+ * the 4096 limit the server refuses first (a Content-Length at the headers, a chunked body at 4096
+ * bytes), with nearly the whole upload unread. When that remainder exceeds the drain budget, the
+ * drain ends on the cap and the close over the rest is a reset, which on Windows discards the 413 the
+ * client has not read yet (byte_cap_ends_the_drain_without_promising_delivery's boundary). */
 static size_t       rd_max_body;
 
 static void rd_echo(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
@@ -181,7 +185,14 @@ static long rd_read_all(int fd, char *buf, size_t cap) {
 /* 413 while the client keeps uploading: the canonical case. The client sends well past the route's
  * cap and does not stop, so the server rejects with a large amount still in flight. */
 UTEST(reject_drain, oversized_body_while_client_keeps_sending) {
-    ASSERT_EQ(0, rd_start(0, 0));   /* defaults: 64 KiB / 500 ms */
+    /* The 64 KiB reader refuses, not the server limit (see rd_max_body): 512 KiB admits the declared
+     * 400000, so ~32 KiB of the 96 KiB sent is outstanding, within the default 64 KiB budget. Under
+     * 4096 it was refused at the headers, ~88 KiB outstanding (edge, winselect: the drain read 65536
+     * of them and closed with ~24 KiB unread). */
+    rd_max_body = 512 * 1024;
+    int started = rd_start(0, 0);   /* defaults: 64 KiB / 500 ms */
+    rd_max_body = 0;
+    ASSERT_EQ(0, started);
     int fd = rd_connect();
     ASSERT_TRUE(fd >= 0);
 
@@ -203,7 +214,12 @@ UTEST(reject_drain, oversized_body_while_client_keeps_sending) {
 /* Content-Length larger than the bytes actually supplied: the client under-delivers and then just
  * waits. The drain must not sit for the missing bytes; the deadline ends it and the response stands. */
 UTEST(reject_drain, content_length_larger_than_supplied) {
-    ASSERT_EQ(0, rd_start(0, 0));
+    /* The 64 KiB reader refuses, so the ~16 KiB outstanding fits the default budget and only the
+     * deadline can end the drain (see rd_max_body; 512 KiB admits the declared 300000). */
+    rd_max_body = 512 * 1024;
+    int started = rd_start(0, 0);
+    rd_max_body = 0;
+    ASSERT_EQ(0, started);
     int fd = rd_connect();
     ASSERT_TRUE(fd >= 0);
 
@@ -256,9 +272,18 @@ UTEST(reject_drain, a_stalled_drain_does_not_hold_the_loop) {
     ASSERT_TRUE(strstr(buf, "200") != NULL);               /* was (io_uring, IOCP): no answer */
 }
 
-/* Chunked body rejected mid-stream: framing is unknown, so only the byte cap bounds the drain. */
+/* Chunked body rejected mid-stream: framing is unknown, so only the byte cap bounds the drain.
+ *
+ * The 64 KiB reader must be what refuses it (see rd_max_body), so the server limit is raised above
+ * the whole ~80 KiB upload: 128 KiB. Then ~16 KiB is outstanding, within the default 64 KiB budget,
+ * and the 413 must arrive. Under 4096 the decoder refused at 4096 bytes instead, leaving ~76 KiB
+ * outstanding: the drain read its 65536 and closed with 4-8 KiB unread, and on Windows the reset lost
+ * the 413 (winselect 6 runs in 10). */
 UTEST(reject_drain, chunked_rejected_mid_stream) {
-    ASSERT_EQ(0, rd_start(0, 0));
+    rd_max_body = 128 * 1024;
+    int started = rd_start(0, 0);   /* defaults: 64 KiB / 500 ms */
+    rd_max_body = 0;
+    ASSERT_EQ(0, started);
     int fd = rd_connect();
     ASSERT_TRUE(fd >= 0);
 
@@ -440,7 +465,14 @@ UTEST(reject_drain, successful_keepalive_is_unaffected) {
  * plus 73728) and the complete flag set; after it, the drain `enter`s. As with
  * over_send_past_declared_length_is_drained, do not read a pass here as proof the defect is absent. */
 UTEST(reject_drain, early_reject_after_a_complete_keepalive_request) {
-    ASSERT_EQ(0, rd_start(0, 0));
+    /* Request 2 must be refused by the 64 KiB reader, after its body was accounted, so ~32 KiB is
+     * outstanding, within the default budget (see rd_max_body; 512 KiB admits the declared 400000).
+     * Under 4096 it was refused at its headers with 96 KiB outstanding: the drain read 65536 and
+     * closed over the other 32 KiB (IOCP lost the 413 to that reset). */
+    rd_max_body = 512 * 1024;
+    int started = rd_start(0, 0);
+    rd_max_body = 0;
+    ASSERT_EQ(0, started);
     int fd = rd_connect();
     ASSERT_TRUE(fd >= 0);
 
@@ -461,7 +493,7 @@ UTEST(reject_drain, early_reject_after_a_complete_keepalive_request) {
     ASSERT_TRUE(kl_test_sockwrite(fd, r2, strlen(r2)) > 0);
     char chunk[8192];
     memset(chunk, 'A', sizeof(chunk));
-    for (int i = 0; i < 12; i++)   /* 96 KiB, past the 64 KiB route cap */
+    for (int i = 0; i < 12; i++)   /* 96 KiB: past the 64 KiB route cap, outstanding within budget */
         if (kl_test_sockwrite(fd, chunk, sizeof(chunk)) < 0) break;
     char buf2[4096];
     (void)rd_read_all(fd, buf2, sizeof(buf2));
