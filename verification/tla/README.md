@@ -2,9 +2,10 @@
 
 Model-checked state machines of KEEL, kept in step with the code they model. One directory per model:
 the spec (`<Spec>.tla`), its TLC configs (`*.cfg`) and its reviewed base (`model-sync.txt`). A model
-may hold several modules (an abstract module and the refinements that instance it): each config then
-names its root module in a `\* module: <Name>` line, every module of the directory is copied next to
-the run, each module carries its own `Models:` block, and `model-sync.txt` records every module.
+may hold several modules (an abstract module and the refinements that instance it, as
+`completion_retire` does): each config then names its root module in a `\* module: <Name>` line, every
+module of the directory is copied next to the run, each module carries its own `Models:` block, and
+`model-sync.txt` records every module.
 
 | Target | What it does | Needs |
 | --- | --- | --- |
@@ -288,12 +289,14 @@ distinct states each, and the whole set runs in about 10 s.
 
 Weak fairness for linger entry, for time (`Tick`: the deadline eventually passes), and for the loop
 (the sweep, the dispatch of a captured event). Also for a cancelled op's completion: the backend's
-cancel contract is that a cancelled op completes. There is **no** fairness for the client. It may
-never read, never send and never close, which is exactly the case the deadline exists for, and there
-is none for server teardown either. Time is one boolean, "the deadline has passed". It stands for the
-linger deadline (`drain_deadline_ms`) and for the idle timeout of a connection closing after its
-output. A restart (`kl_http_conn_drain_restart`, or `last_active_ms = now`) sets it back. Restarts are
-bounded by `Q`, because each needs a send that moved, so `Termination` holds with an unfair client.
+cancel contract is that a cancelled op completes (`completion_retire`'s conditional liveness
+`CancelledRetires`: pollcomp; IOCP since #563; io_uring since #565). There is **no** fairness for
+the client. It may never read, never send and never close, which is exactly the case the deadline
+exists for, and there is none for server teardown either. Time is one boolean, "the deadline has
+passed". It stands for the linger deadline (`drain_deadline_ms`) and for the idle timeout of a
+connection closing after its output. A restart (`kl_http_conn_drain_restart`, or
+`last_active_ms = now`) sets it back. Restarts are bounded by `Q`, because each needs a send that
+moved, so `Termination` holds with an unfair client.
 
 ### Not modelled
 
@@ -353,3 +356,17 @@ Two limits of the model, stated so a reader does not over-read a passing run:
 - No config combines kept bytes with a pause: the `await` outcome (kept bytes) and the `pause`
   outcome (an engine-held part, paused) produce separate bodies, so a handler that pauses an awaited
   body before its kept bytes are fed is not explored.
+
+## completion_retire: retiring posted completion operations
+
+`completion_retire` states once, in `CompletionCore.tla`, what a completion backend owes every op it
+posts (five lifecycle facts kept apart: cancellation requested, cancellation acknowledged, original
+completion, logical retirement, physical reclamation; physical record and token addresses apart from
+logical op identity and slot tenancy; the safety obligations S1 to S8), and checks each backend
+against it as a refinement with its own transitions: `CR_IoUring.tla` (with the cancel's neuter of
+#565; the cancel before it is a labelled historical control), `CR_Iocp.tla` and `CR_Pollcomp.tla`,
+over the shared `CR_Common.tla`. Liveness (completed ops retire, cancelled ops retire, the close
+ends) is conditional, each with its provider-progress and fairness assumptions and `MC_Limit_*`
+configs that show what happens without them (io_uring's three wait-forever cases, IOCP's lost packet
+and its probe retention). Its obligations, mapping, configs, correspondence and assume-guarantee
+entries are in [completion_retire/README.md](completion_retire/README.md).

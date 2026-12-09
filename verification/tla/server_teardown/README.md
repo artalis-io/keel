@@ -218,15 +218,49 @@ config is `MC_C`, at 205,828 distinct states.
 
 - `kl_http_server_free` called from inside a callback. That is a contract violation:
   `kl_event_ctx_free` fails closed while `dispatch_depth != 0`, and the pool free goes on anyway.
-- The io_uring ring close. On a completion loop the model takes "the ctx free reclaims every posted
-  op" as given. IOCP establishes it by quiescing its port (`iocp_quiesce_port_for_close`), and
-  pollcomp's ops live in user space. For io_uring it is **not established**: `kl_event_close` calls
-  `io_uring_queue_exit` without cancelling or reaping its ops, so it rests on the kernel retiring
-  every op at ring close. That holds for ops waiting on poll (the ring is marked dying before
-  close returns), but not for an op already running on an io-wq worker (cancelled later,
-  asynchronously), nor when another reference to the ring file exists (a fork without exec, a dup):
-  then nothing is cancelled, and a probe saw the kernel send from a freed send buffer. Tracked as
-  an open finding.
+- The completion loop's ring close. On a completion loop this model takes "the ctx free reclaims
+  every posted op" as given (`FCtx`). IOCP establishes it by quiescing its port
+  (`iocp_quiesce_port_for_close`), and pollcomp's ops live in user space. For io_uring, the
+  composition with `completion_retire` is:
+
+  **io_uring retirement.** `kl_event_ctx_free` returns only when one of these holds for each op the
+  loop posted:
+  1. it is retired: its own terminal CQE was reaped (never a cancel's CQE), and only then were its
+     backend-owned storage and its `KlCompLife` reference released; or
+  2. its retirement was not established within 1 s, the op is not a stream receive, and the backend
+     retained (never freed) its record, send copy, msghdr, registered buffer block, watch and ring,
+     and kept its `KlCompLife` reference, so a datagram receive buffer stays allocated too.
+
+  A posted stream receive targets the caller's `read_buf`, which the backend cannot retain, so the
+  close does not return while one is unretired. Consequently `kl_http_conn_pool_free` never frees a
+  `read_buf` a request can still reach (`NoBufferUnderPostedOp` here). The cost is liveness: if the
+  kernel drops a stream receive's terminal CQE (-EBADR), the close waits forever. Retaining backend
+  records alone would not be enough for a caller-owned buffer.
+
+  Teardown begins first: `kl_http_server_free` calls `kl_event_ctx_teardown_begin` before
+  `kl_async_cancel_all`, and `kl_event_ctx_free` calls it again. In the owner it only stops the
+  teardown from flushing a full submission queue to make room, an SQE still queued at the close is
+  rewritten as a NOP, and the accept shutdown neuters its queued accepts before it flushes. A
+  cancel neuters its op's queued SQE the same way (#565), so an owner that closes a cancelled op's
+  descriptor with the loop running on leaves nothing to run on it. In a fork()ed child it latches
+  the child as a non-owner: every later submission is refused (an `on_cancel` that writes
+  included), the child's teardown
+  neither cancels nor reaps on the shared ring, and its close drops only its own mapping and copies,
+  leaving the parent's requests, buffers and completions untouched.
+
+  Three kinds of evidence back this entry, and none substitutes for the others:
+  - implementation review establishes that the C code enforces the mechanism (PR #561's reviews);
+  - native tests and mutations establish observed behaviour on a real kernel and that regressions
+    are detected (`tests/test_iouring_retire.c` on the io_uring lane, and #561's mutation runs);
+  - TLA+ establishes modeled safety, and liveness conditional on its fairness, within its bounds and
+    under its assumptions K1 to K18: the `completion_retire` model checks `NoReclaimWhileAccessible`,
+    `RetireOnTermination`, `AckWithoutRetirement`, `RetentionNotRetirement`,
+    `OwnershipBeforeCallbacks`, `ChildNoInterference` and `ClosedOutcome` (as a refinement of its
+    `CompletionCore` obligations), and `QueuedStayInert` (failing only for the cancel before
+    #565, a control). `ChildNoInterference` holds largely by construction there (the child's
+    guarded paths are disabled steps), so it rests mainly on review of the guards and on the fork
+    tests ([completion_retire/README.md](../completion_retire/README.md)). It does not show that
+    the C code implements the mechanism.
 - The TLS shutdown `kl_http_conn_pool_free` sends after `kl_event_ctx_free`. `FPool` is one step and
   does not model that I/O. It does not depend on the freed context (established by source review
   and a probe): the shutdown touches only the adapter's memory and, on readiness, a plain socket
