@@ -468,10 +468,13 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 - **A response used after `kl_http_response_free` refuses every write.** A response whose header
   buffer was released (`kl_http_response_free`, which is what a server connection's response meets
-  once its connection is released, so a response pointer kept past its request) now refuses every
-  setter and send: `kl_http_response_header`, `_json`, `_error`, `_status`, `_body_copy`,
-  `_body_borrow`, `_file`, `_body_compress`, `_send`, `_enable_drain` and `_begin_stream` (and so
-  SSE) return -1 or change nothing, and touch neither the allocator nor the wire. A header append
+  once its connection is released, so a response pointer kept past its request) now refuses the
+  head and body setters and the sends: `kl_http_response_header`, `_json`, `_error`, `_status`,
+  `_body_copy`, `_body_borrow`, `_file`, `_body_compress`, `_send`, `_enable_drain` and
+  `_begin_stream` (and so SSE) return -1 or change nothing, and touch neither the allocator nor the
+  wire. (`kl_http_response_stream_on_writable` still records its callback, which no released
+  response ever fires and the next init or reset clears.) A refused `kl_http_response_file` leaves
+  the descriptor with the caller. A header append
   there used to grow a zero capacity into a zero-size `realloc`, outside the allocator contract: on
   glibc it freed the header buffer and left it dangling (a double free later, and a crash at the
   first header write of the connection slot's next request), and on macOS it never returned. Such

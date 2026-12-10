@@ -173,7 +173,12 @@ int kl_http_response_body_copy(KlHttpResponse *res, const char *data, size_t len
  * build) is refused when the response is sent: nothing is written and the send fails (the server
  * closes the connection), rather than a truncated Content-Length and body.
  *
- * @param fd   Open file descriptor (ownership transferred to response; closed by kl_http_response_free).
+ * A call the response refuses (a begun stream, or a response kl_http_response_free() released)
+ * changes nothing and does not take the descriptor: it stays the caller's to close. The caller can
+ * tell by res->file_fd, which is then not @p fd.
+ *
+ * @param fd   Open file descriptor (on success, ownership transferred to response; closed by
+ *             kl_http_response_free).
  * @param size File size in bytes.
  */
 void kl_http_response_file(KlHttpResponse *res, int fd, uint64_t size);

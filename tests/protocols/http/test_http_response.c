@@ -2189,9 +2189,12 @@ UTEST(response_released, every_write_on_a_freed_response_is_refused) {
     REL_UNBOUND();
 }
 
-/* The slot's next tenant: the misuse is refused, the reset that begins the next request leaves a
- * response that works, and that response is exactly what it would have been. */
-UTEST(response_released, the_next_tenant_after_a_refused_write_gets_a_whole_response) {
+/* A released response reset and used again: the misuse is refused, and kl_http_response_reset then
+ * leaves a response that works, exactly what it would have been. The server's next connection on
+ * the slot goes through kl_http_response_init instead (conn_init_response: the released response
+ * has no header buffer); it went through reset only when the misuse had left a dangling buffer
+ * behind, which a refused write no longer does. */
+UTEST(response_released, a_reset_after_a_refused_write_gives_a_whole_response) {
     REL_BOUND();
     RelAlloc r;
     KlAllocator a = rel_alloc(&r);
@@ -2243,7 +2246,7 @@ UTEST(response_released, a_second_free_is_harmless) {
 
 /* The same sequences with the default allocator, as a server's response uses it: no crash, no
  * hang, no corruption seen by the sanitizers. */
-UTEST(response_released, the_default_allocator_survives_the_misuse_and_the_next_tenant) {
+UTEST(response_released, the_default_allocator_survives_the_misuse_and_a_reuse) {
     REL_BOUND();
     KlAllocator a = kl_allocator_default();
     KlHttpResponse res;
@@ -2252,7 +2255,7 @@ UTEST(response_released, the_default_allocator_survives_the_misuse_and_the_next_
     EXPECT_EQ(kl_http_response_header(&res, "X-Late", "1"), -1);
     EXPECT_EQ(kl_http_response_json(&res, 200, "{}", 2), -1);
     kl_http_response_free(&res);                       /* what a pool teardown would do here */
-    kl_http_response_reset(&res);                      /* or the slot's next request */
+    kl_http_response_reset(&res);                      /* then a reset, as a caller's reuse does */
     ASSERT_EQ(kl_http_response_json(&res, 200, "{}", 2), 0);
     ASSERT_EQ(kl_http_response_header(&res, "X-Next", "2"), 0);
     EXPECT_EQ(res.status, 200);

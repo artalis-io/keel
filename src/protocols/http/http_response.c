@@ -184,6 +184,9 @@ int kl_http_response_released(const KlHttpResponse *res) {
 }
 
 static int hdr_append(KlHttpResponse *res, const char *data, size_t len) {
+    /* Defence in depth: the effective guard is in the setters (kl_http_response_header, this
+     * function's only caller, refuses a released response first). Kept here because this is where
+     * a zero capacity would be doubled into kl_realloc(p, 0). */
     if (kl_http_response_released(res)) return -1;
     if (len > SIZE_MAX - res->hdr_len) return -1;
     while (res->hdr_len + len > res->hdr_cap) {
