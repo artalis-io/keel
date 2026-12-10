@@ -11,7 +11,9 @@
  * The hosted half stays byte-identical in http_server.c: kl_http_server_log/kl_http_server_log_errno (stdio),
  * TCP/AF_UNIX bind + listen, systemd socket activation, signal handling, the
  * stop-wakeup self-pipe, and the readiness kl_http_server_run wait/accept/dispatch loop
- * (which delegates its completion branch to kl_http_server_run_completion_loop here).
+ * (which delegates its completion branch to kl_http_server_completion_tick here; a freestanding
+ * server enters the same tick through kl_http_server_run_completion_loop, which adds the first-tick
+ * registration claim).
  */
 
 #include <keel/clock.h>

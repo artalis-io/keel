@@ -45,9 +45,10 @@ What this means for an application:
 
 - **Iteration.** One pass of the server loop: the pre-wait block, the wait, the dispatch of the
   captured batch, then the timeout sweep, async deadlines, timers, the drain progress and the
-  `running` check (`server_run` in `http_server.c`, `kl_http_server_run_completion_loop` in
-  `http_server_core.c`, which is also the freestanding EFI loop body). The server numbers its
-  iterations (`carry_iter`, advanced as each pre-wait block starts).
+  `running` check (`server_run` in `http_server.c`, `kl_http_server_completion_tick` in
+  `http_server_core.c`, which is also the freestanding EFI loop body: a freestanding server enters
+  it through `kl_http_server_run_completion_loop`, which adds the first-tick registration claim).
+  The server numbers its iterations (`carry_iter`, advanced as each pre-wait block starts).
 - **Held input.** Bytes of a connection that no socket readiness and no posted receive will report
   again: what the TLS engine holds, decrypted or still encrypted, and body bytes read with a request
   head and kept across a suspension (`body_kept`). On a plaintext connection the kernel holds unread
@@ -178,7 +179,9 @@ family does not use `pending()`; its drive reads until the engine asks for the n
 
 ### 4.3 The pre-wait block, in order
 
-Readiness (`server_run`) and completion (`kl_http_server_run_completion_loop`) run, before the wait:
+Readiness (`server_run`) and completion (`kl_http_server_completion_tick`; the freestanding entry
+`kl_http_server_run_completion_loop` adds the first-tick registration claim, then runs it) run,
+before the wait:
 
 1. `kl_http_server_carry(s, drive)`: the iteration number advances, then the carry pass (4.4),
    skipped when no connection is marked.
@@ -522,7 +525,7 @@ upgrades with a TLS remainder.
 | The resume rule | `kl_http_conn_carry_resumed`, called by `kl_async_complete` (right after the token is accepted) and `kl_http_request_resume_body` (when it lifts a pause from outside the connection's own callbacks; a call that finds the body not paused is a no-op and records nothing): records the iteration and, during the pass, sets `carry_fired`; `kl_http_conn_resumed_this_iteration` reads it |
 | Drivable | `kl_http_conn_carry_drivable`: READING, WEBSOCKET, HTTP2, a READING_BODY that is not paused and not over (or over with kept bytes or an owed `on_complete`); never a completion connection being released (`comp_closing`) |
 | The pass and the due check | `kl_http_server_carry(s, drive)` (advances `carry_iter` first), `kl_http_server_carry_due(s)` (`http_server_core.c`, freestanding-safe); the drive is the family's: `server_carry_drive` (`http_server.c`), `kl_http_comp_carry_drive` (`completion_http_server.c`, an abort stub in `completion_http_absent.c`) |
-| Pre-wait order | readiness `server_run`: `kl_http_server_carry`, `kl_http_server_settle_h2`, `kl_async_sync_stream_interest`, then `h2_due` and `carry_due`; completion `kl_http_server_run_completion_loop`: the pass, the settle, the stream edges, then `edge_due`, `h2_due`, `carry_due` |
+| Pre-wait order | readiness `server_run`: `kl_http_server_carry`, `kl_http_server_settle_h2`, `kl_async_sync_stream_interest`, then `h2_due` and `carry_due`; completion `kl_http_server_completion_tick` (entered by a freestanding server through `kl_http_server_run_completion_loop`): the pass, the settle, the stream edges, then `edge_due`, `h2_due`, `carry_due` |
 | Readiness exit rule | `server_conn_transition` (`http_server.c`), the transition switch shared by the batch and the carry drive; it calls `kl_http_conn_carry_mark_held` first |
 | Same-iteration input (4.9) | readiness: the batch's READ arm in `server_run` (mark, `carry_read`), honoured by `server_carry_drive`; completion: `kl_comp_post_recv` |
 | Readiness resume | `kl_async_complete`: sends the answer the resume selected (`kl_http_conn_on_writable`), then `kl_http_conn_carry_mark_held`; it does not feed kept bytes, read the engine or drive again. The idle clock is refreshed there |
