@@ -411,16 +411,22 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ### Fixed
 
-- **OpenSSL adapter: a `KlPeerCert.der` stays valid until the session's reset, as documented.**
-  `peer_cert()` in `integrations/tls/openssl` (and the LibreSSL and BoringSSL builds of the same
-  source) serialized the certificate into the session's buffer on every call, growing it with
-  `realloc` when the certificate was larger. Within one session the peer's certificate can change
-  only through a TLS 1.2 renegotiation; a call after one that presented a larger certificate moved
-  the buffer and freed the DER an earlier call had returned (a smaller one rewrote it in place). The
-  DER is now filled once per handshake and never moved or rewritten until `reset()` or `destroy()`:
-  a repeat call returns the same buffer, and a call after the peer's certificate changed is refused
-  (-1) instead of describing a certificate that DER is not. Without a renegotiation nothing changes.
-  The mbedTLS adapter (which leaves renegotiation off) is not affected.
+- **OpenSSL-family adapter: a returned `KlPeerCert.der` keeps its address and bytes until the
+  session's `reset()` or `destroy()`.** Upgrade: applications using the OpenSSL, LibreSSL or
+  BoringSSL adapter must rebuild that adapter (`libkeel_openssl.a` or equivalent) from the fixed
+  source; replacing `libkeel.a` alone leaves the old adapter compiled in. Contract
+  (`include/keel/tls.h`, `KlPeerCert` and `peer_cert`): on success, `der` points to backend-owned
+  bytes whose address and contents remain valid and unchanged until the next `reset()` or
+  `destroy()` on the session, including across later `peer_cert()` calls; if the peer certificate
+  has changed since an earlier successful call in the session, `peer_cert()` returns -1, and so does
+  `kl_http_request_peer_cert` (whose `der` stays valid until the request completes). Behaviour:
+  `peer_cert()` in `integrations/tls/openssl` (shared by the OpenSSL, LibreSSL and BoringSSL builds)
+  serialized the certificate into the session's buffer on every call, so a call after a TLS 1.2
+  renegotiation that changed the peer certificate could move or rewrite a DER an earlier call had
+  returned. The DER is now filled once per handshake: a repeat call returns the same buffer, and a
+  call after the peer certificate changed returns -1. This -1 is the one behaviour change; without a
+  renegotiation that changes the certificate, results are as before. Renegotiation defaults are
+  unchanged. The mbedTLS adapter (which leaves renegotiation off) is not affected.
 
 - **lwIP socket integration: a failed watcher-table grow keeps its sizes consistent.** When the
   poll table (`integrations/platform/lwip/event_lwip.c`) grew one array and could not grow the
