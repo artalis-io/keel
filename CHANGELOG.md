@@ -411,6 +411,17 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ### Fixed
 
+- **OpenSSL adapter: a `KlPeerCert.der` stays valid until the session's reset, as documented.**
+  `peer_cert()` in `integrations/tls/openssl` (and the LibreSSL and BoringSSL builds of the same
+  source) serialized the certificate into the session's buffer on every call, growing it with
+  `realloc` when the certificate was larger. Within one session the peer's certificate can change
+  only through a TLS 1.2 renegotiation; a call after one that presented a larger certificate moved
+  the buffer and freed the DER an earlier call had returned (a smaller one rewrote it in place). The
+  DER is now filled once per handshake and never moved or rewritten until `reset()` or `destroy()`:
+  a repeat call returns the same buffer, and a call after the peer's certificate changed is refused
+  (-1) instead of describing a certificate that DER is not. Without a renegotiation nothing changes.
+  The mbedTLS adapter (which leaves renegotiation off) is not affected.
+
 - **lwIP socket integration: a failed watcher-table grow keeps its sizes consistent.** When the
   poll table (`integrations/platform/lwip/event_lwip.c`) grew one array and could not grow the
   other, a failed attempt to shrink the first back left it larger than the table's recorded

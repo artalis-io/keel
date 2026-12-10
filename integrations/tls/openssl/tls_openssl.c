@@ -35,6 +35,7 @@
 #include <openssl/bio.h>
 #include <openssl/crypto.h>
 #include <openssl/err.h>
+#include <openssl/evp.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 #include <openssl/pem.h>
@@ -94,8 +95,11 @@ typedef struct {
     unsigned char      *in_buf;   size_t in_cap, in_len, in_pos;
     unsigned char      *out_buf;  size_t out_cap, out_len;
     /* Session-owned peer-cert DER (peer_cert()); valid until this session's next
-     * reset()/destroy() per the KlPeerCert contract. Not shared across sessions. */
+     * reset()/destroy() per the KlPeerCert contract. Not shared across sessions.
+     * Filled once per handshake (der_len > 0), then never moved or rewritten until
+     * reset(); der_sha256 is its digest, which a repeat call checks the peer against. */
     unsigned char      *der_buf;  size_t der_cap, der_len;
+    unsigned char       der_sha256[SHA256_DIGEST_LENGTH];
     /* Session-owned NUL-terminated negotiated ALPN name (alpn_protocol()); an
      * ALPN protocol name is <= 255 bytes by the wire format. */
     char                alpn[256];
@@ -703,6 +707,18 @@ static int64_t asn1_time_to_unix(const ASN1_TIME *at)
 #endif
 }
 
+/* Lowercase hex of a SHA-256 digest into KlPeerCert.fingerprint_sha256 (65 bytes, NUL-terminated). */
+static void peer_cert_fingerprint_hex(const unsigned char hash[SHA256_DIGEST_LENGTH],
+                                      char hex_out[SHA256_DIGEST_LENGTH * 2 + 1])
+{
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < SHA256_DIGEST_LENGTH; i++) {
+        hex_out[i * 2]     = hex[hash[i] >> 4];
+        hex_out[i * 2 + 1] = hex[hash[i] & 0x0F];
+    }
+    hex_out[SHA256_DIGEST_LENGTH * 2] = '\0';
+}
+
 static int tls_peer_cert(KlTls *self, KlPeerCert *out)
 {
     KlOpensslTls *t = (KlOpensslTls *)self;
@@ -721,6 +737,22 @@ static int tls_peer_cert(KlTls *self, KlPeerCert *out)
     if (!crt)
         return -1;   /* no client certificate presented */
 
+    /* A DER this session already handed out stays where it is, with the same bytes, until the
+     * next reset()/destroy() (the KlPeerCert contract), so a repeat call reuses it and never
+     * resizes or rewrites the buffer. The peer's certificate can differ from that DER only after
+     * a TLS 1.2 renegotiation; such a call is refused (-1), rather than describe a certificate the
+     * returned DER is not. */
+    if (t->der_len > 0) {
+        unsigned char md[EVP_MAX_MD_SIZE];
+        unsigned int md_len = 0;
+        if (X509_digest(crt, EVP_sha256(), md, &md_len) != 1 ||
+            md_len != SHA256_DIGEST_LENGTH ||
+            memcmp(md, t->der_sha256, SHA256_DIGEST_LENGTH) != 0) {
+            X509_free(crt);
+            return -1;
+        }
+    }
+
     memset(out, 0, sizeof(*out));
     /* verified == 1 must mean the chain was actually checked AND passed. With
      * SSL_VERIFY_NONE (e.g. an insecure client ctx) SSL_get_verify_result() still
@@ -735,8 +767,16 @@ static int tls_peer_cert(KlTls *self, KlPeerCert *out)
     /* DER + SHA-256 fingerprint. Stash the DER in THIS session's own buffer (not a
      * shared thread-local) so `der` stays valid until this session's next
      * reset()/destroy() per the KlPeerCert contract; a second session on the same
-     * thread never clobbers it. */
-    int der_len = i2d_X509(crt, NULL);
+     * thread never clobbers it. Filled once per handshake: a repeat call (checked
+     * above to be the same certificate) publishes the stored DER as it is. */
+    int der_len = 0;
+    if (t->der_len > 0) {
+        peer_cert_fingerprint_hex(t->der_sha256, out->fingerprint_sha256);
+        out->der = t->der_buf;
+        out->der_len = t->der_len;
+    } else {
+        der_len = i2d_X509(crt, NULL);
+    }
     if (der_len > 0) {
         if ((size_t)der_len > t->der_cap) {
             unsigned char *nb = kl_realloc(t->alloc, t->der_buf, t->der_cap,
@@ -754,14 +794,8 @@ static int tls_peer_cert(KlTls *self, KlPeerCert *out)
             int wrote = i2d_X509(crt, &p);
             if (wrote > 0) {
                 t->der_len = (size_t)wrote;
-                unsigned char hash[SHA256_DIGEST_LENGTH];
-                SHA256(t->der_buf, (size_t)wrote, hash);
-                static const char hex[] = "0123456789abcdef";
-                for (int i = 0; i < SHA256_DIGEST_LENGTH; i++) {
-                    out->fingerprint_sha256[i * 2]     = hex[hash[i] >> 4];
-                    out->fingerprint_sha256[i * 2 + 1] = hex[hash[i] & 0x0F];
-                }
-                out->fingerprint_sha256[SHA256_DIGEST_LENGTH * 2] = '\0';
+                SHA256(t->der_buf, (size_t)wrote, t->der_sha256);
+                peer_cert_fingerprint_hex(t->der_sha256, out->fingerprint_sha256);
                 out->der = t->der_buf;
                 out->der_len = (size_t)wrote;
             }
