@@ -76,7 +76,17 @@ liblwip.a: $(LWIP_SRCS)
 	@$(CC) -w -std=c11 -O2 -D_GNU_SOURCE -I. $(LWIP_INC) -c $(LWIP_SRCS)
 	@$(AR) rcs $@ $(notdir $(LWIP_SRCS:.c=.o))
 
-loopback: socket_lwip.o event_lwip.o resolve_sync_lwip.o platform_wakeup_lwip.o liblwip.a
+# Allocation-failure coverage for the readiness provider's registration arrays: a
+# size-tracking allocator fails chosen reallocs of a growing kl_event_add. Starts no
+# lwIP stack (the provider's add/mod/del/close make no lwip_* call). Run by `loopback`.
+event-grow: socket_lwip.o event_lwip.o resolve_sync_lwip.o platform_wakeup_lwip.o liblwip.a
+	@test -f "$(KEEL_LIB)" || { echo "build the stock lib first: make -C $(KEEL_ROOT)"; exit 1; }
+	$(CC) $(CFLAGS) -o tests/event_lwip_grow_test tests/event_lwip_grow_test.c \
+	  socket_lwip.o event_lwip.o resolve_sync_lwip.o platform_wakeup_lwip.o \
+	  liblwip.a "$(KEEL_LIB)" -lpthread
+	./tests/event_lwip_grow_test
+
+loopback: event-grow socket_lwip.o event_lwip.o resolve_sync_lwip.o platform_wakeup_lwip.o liblwip.a
 	@test -f "$(KEEL_LIB)" || { echo "build the stock lib first: make -C $(KEEL_ROOT)"; exit 1; }
 	$(CC) $(CFLAGS) -I$(KEEL_ROOT)/src -o tests/lwip_loopback_test tests/lwip_loopback_test.c \
 	  socket_lwip.o event_lwip.o resolve_sync_lwip.o platform_wakeup_lwip.o \
@@ -426,13 +436,14 @@ loopback-raw-tls-asan: $(RAW_BUILD)/lwipopts.h $(RAW_ARCH) liblwip_raw.a
 
 clean:
 	rm -f *.o *.a tests/*.o
-	rm -f tests/lwip_loopback_test tests/raw_tick_test tests/raw_recv_test tests/raw_send_test \
+	rm -f tests/lwip_loopback_test tests/event_lwip_grow_test \
+	      tests/raw_tick_test tests/raw_recv_test tests/raw_send_test \
 	      tests/raw_caps_test tests/raw_client_test tests/raw_he_test tests/raw_udp_test \
 	      tests/raw_dns_test tests/raw_datagram_test tests/raw_drain_test tests/raw_tls_test \
 	      tests/raw_teardown_test tests/raw_pool_test
 	rm -rf tests/*.dSYM $(RAW_BUILD)
 
-.PHONY: check loopback loopback-tls loopback-raw loopback-raw-asan loopback-raw-tls loopback-raw-tls-asan clean
+.PHONY: check event-grow loopback loopback-tls loopback-raw loopback-raw-asan loopback-raw-tls loopback-raw-tls-asan clean
 
 # The adapter objects follow the archive's value: a rebuild of libkeel.a with another value rewrites
 # keel_alloc.mk, which rebuilds them.

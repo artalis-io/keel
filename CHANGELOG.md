@@ -411,6 +411,13 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ### Fixed
 
+- **lwIP socket integration: a failed watcher-table grow keeps its sizes consistent.** When the
+  poll table (`integrations/platform/lwip/event_lwip.c`) grew one array and could not grow the
+  other, a failed attempt to shrink the first back left it larger than the table's recorded
+  capacity, so a later resize or free passed the allocator the wrong size. Each array now records
+  its own size and keeps a successful grow; a failed grow undoes nothing and the next one grows only
+  the array still short. Registration that cannot grow still returns -1 and the loop stays usable.
+
 - **A handler's own `Connection: close` now closes the connection.** A response whose
   application-set `Connection` header lists the `close` option (case-insensitive, anywhere in a
   comma-separated list, in any `Connection` field) is the connection's last on HTTP/1.x: buffered,

@@ -24,7 +24,9 @@ typedef struct {
     struct pollfd *fds;
     void **udata;
     int count;
-    int capacity;
+    int capacity;      /* usable slots: min(fds_cap, udata_cap) */
+    int fds_cap;       /* allocated extent of fds, in elements (its free/resize size) */
+    int udata_cap;     /* allocated extent of udata, in elements (its free/resize size) */
     int *fd_to_idx;
     int fd_to_idx_cap;
 } KlLwipPollState;
@@ -54,24 +56,30 @@ static int ensure_fd_cap(KlLwipPollState *st, int fd) {
     return 0;
 }
 
+/* Grow fds and udata to twice the usable capacity. Each array records its own
+ * allocated extent, committed as soon as its realloc succeeds, so a failure never
+ * leaves partial state to undo: the arrays may differ in extent (a later free and
+ * resize pass each its own size), the usable capacity stays the smaller of the two,
+ * and a retry grows only the array that is still short. */
 static int grow_arrays(KlLwipPollState *st) {
-    int new_cap = st->capacity;
-    if (new_cap > INT_MAX / 2) return -1;
-    new_cap *= 2;
-    size_t old_fds = (size_t)st->capacity * sizeof(struct pollfd);
-    size_t new_fds = (size_t)new_cap * sizeof(struct pollfd);
-    struct pollfd *nf = kl_realloc(st->alloc, st->fds, old_fds, new_fds);
-    if (!nf) return -1;
-    size_t old_ud = (size_t)st->capacity * sizeof(void *);
-    size_t new_ud = (size_t)new_cap * sizeof(void *);
-    void **nu = kl_realloc(st->alloc, st->udata, old_ud, new_ud);
-    if (!nu) {
-        struct pollfd *rev = kl_realloc(st->alloc, nf, new_fds, old_fds);
-        st->fds = rev ? rev : nf;
-        return -1;
+    if (st->capacity > INT_MAX / 2) return -1;
+    int new_cap = st->capacity * 2;
+    if (st->fds_cap < new_cap) {
+        struct pollfd *nf = kl_realloc(st->alloc, st->fds,
+                                       (size_t)st->fds_cap * sizeof(struct pollfd),
+                                       (size_t)new_cap * sizeof(struct pollfd));
+        if (!nf) return -1;
+        st->fds = nf;
+        st->fds_cap = new_cap;
     }
-    st->fds = nf;
-    st->udata = nu;
+    if (st->udata_cap < new_cap) {
+        void **nu = kl_realloc(st->alloc, st->udata,
+                               (size_t)st->udata_cap * sizeof(void *),
+                               (size_t)new_cap * sizeof(void *));
+        if (!nu) return -1;
+        st->udata = nu;
+        st->udata_cap = new_cap;
+    }
     st->capacity = new_cap;
     return 0;
 }
@@ -99,6 +107,8 @@ static int lwev_init(KlEventLoop *loop) {
     }
     for (int i = 0; i < INITIAL_CAP; i++) st->fd_to_idx[i] = -1;
     st->capacity = INITIAL_CAP;
+    st->fds_cap = INITIAL_CAP;
+    st->udata_cap = INITIAL_CAP;
     st->fd_to_idx_cap = INITIAL_CAP;
     loop->_backend = st;
     return 0;
@@ -174,8 +184,8 @@ static void lwev_close(KlEventLoop *loop) {
     if (!st) return;
     KlAllocator *alloc = st->alloc;
     kl_free(alloc, st->fd_to_idx, (size_t)st->fd_to_idx_cap * sizeof(int));
-    kl_free(alloc, st->udata, (size_t)st->capacity * sizeof(void *));
-    kl_free(alloc, st->fds, (size_t)st->capacity * sizeof(struct pollfd));
+    kl_free(alloc, st->udata, (size_t)st->udata_cap * sizeof(void *));
+    kl_free(alloc, st->fds, (size_t)st->fds_cap * sizeof(struct pollfd));
     kl_free(alloc, st, sizeof(*st));
     loop->_backend = NULL;
 }
