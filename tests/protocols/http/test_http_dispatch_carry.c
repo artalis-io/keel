@@ -831,9 +831,9 @@ UTEST(dispatch_carry, a_resume_from_a_writable_edge_is_processed_next_iteration_
 
 /* ═══ storage: a marked connection that times out, then its slot's next connection ═══════════════
  * One slot. The first request is resumed into its body and pauses it, keeping the bytes read with
- * its head: marked, not drivable. Its body deadline answers it 408 and the connection ends; the
- * next connection takes the same slot and is served its one request, once, and the server ends with
- * no mark. */
+ * its head: marked, not drivable. Its body deadline answers it 408 and the connection ends, and the
+ * released slot holds no mark; the next connection takes the same slot and is served its one
+ * request, once, and once it too is released the server ends with no mark. */
 static int g_r_count;
 static int g_r_stale;   /* the slot's next connection found state of the previous one */
 static void r_handle(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
@@ -842,6 +842,40 @@ static void r_handle(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
     if (c->carry_due || c->carry_resume_iter != 0 || c->carry_read || c->body_kept || c->carry_fired)
         g_r_stale++;
     handle_echo_path(req, res, ud);
+}
+
+/* The marks are counted only while no connection is live: a live connection may hold a mark of its
+ * own. On a completion loop a kept-alive TLS connection is marked when its response's send
+ * completes (the engine may hold a pipelined request), and a stop that lands before the next carry
+ * pass ends the run with that mark set. The server's state may be read only on its loop while it
+ * runs (kl_http_server_stats), so a 10 ms timer reads it there and publishes the marks it holds
+ * while no connection is active (-1 while one is), with a sequence number. */
+static int g_p_on, g_p_seq, g_p_free_marks;
+static void probe(void *ud) {
+    (void)ud;
+    kl_atomic_store_int(&g_p_free_marks, srv.pool.active_count == 0 ? srv.carry_due_count : -1);
+    kl_atomic_store_int(&g_p_seq, kl_atomic_load_int(&g_p_seq) + 1);
+    if (kl_atomic_load_int(&g_p_on)) (void)kl_timer_add(kl_http_server_event_ctx(&srv), 10, probe, NULL);
+}
+
+/* Before srv_run. */
+static void probe_start(void) {
+    kl_atomic_store_int(&g_p_on, 1);
+    kl_atomic_store_int(&g_p_free_marks, -1);
+    (void)kl_timer_add(kl_http_server_event_ctx(&srv), 10, probe, NULL);
+}
+
+/* The marks the server holds once no connection is active, as a probe taken after this call saw
+ * them; -1 if no probe within 3 s saw the connections released. */
+static int marks_once_released(void) {
+    const int seq = kl_atomic_load_int(&g_p_seq);
+    for (int i = 0; i < 300; i++) {
+        kl_test_sleep_ms(10);
+        if (kl_atomic_load_int(&g_p_seq) == seq) continue;
+        const int m = kl_atomic_load_int(&g_p_free_marks);
+        if (m >= 0) return m;
+    }
+    return -1;
 }
 
 UTEST(dispatch_carry, a_timed_out_marked_connection_leaves_its_slot_clean_for_the_next) {
@@ -854,6 +888,7 @@ UTEST(dispatch_carry, a_timed_out_marked_connection_leaves_its_slot_clean_for_th
         ASSERT_EQ(0, srv_init(tls, 1, 8000, 300, 0));
         kl_http_server_route_streaming_async(&srv, "POST", "/k", k_handle, NULL, k_factory);
         kl_http_server_route(&srv, "GET", "/r/:i", r_handle, NULL, NULL);
+        probe_start();
         int port = srv_run(0);
         ASSERT_TRUE(port > 0);
         KlSocketHandle c1 = cli_connect(port);
@@ -863,17 +898,21 @@ UTEST(dispatch_carry, a_timed_out_marked_connection_leaves_its_slot_clean_for_th
         int cl = 0;
         cli_read(c1, r1, sizeof r1, 1, 3000, &cl);      /* resumed at 400 ms, 408 at its deadline */
         kl_test_closesock(c1);
-        kl_test_sleep_ms(100);
+        const int marks1 = marks_once_released();      /* the first's slot, released */
         KlSocketHandle c2 = cli_connect(port);          /* the same slot */
         cli_write(c2, "GET /r/x HTTP/1.1\r\nHost: x\r\n\r\n", 30);
         cli_read(c2, r2, sizeof r2, 1, 3000, &cl);
-        kl_test_closesock(c2);
+        kl_test_closesock(c2);                          /* kept alive until its client closes */
+        const int marks2 = marks_once_released();
+        kl_atomic_store_int(&g_p_on, 0);
         srv_join();
         const int marks = srv.carry_due_count;
         kl_http_server_free(&srv);
         EXPECT_TRUE(strstr(r1, "408") != NULL);
         EXPECT_TRUE(strstr(r2, "[/r/x]") != NULL);
         EXPECT_EQ(g_r_count, 1);
+        EXPECT_EQ(marks1, 0);
+        EXPECT_EQ(marks2, 0);
         EXPECT_EQ(marks, 0);
         /* Each terminal callback once (a deadline, a timeout or an early answer owes the reader only
          * its destroy: http_body_reader.h), and nothing of the previous connection on the slot. */
@@ -1701,6 +1740,7 @@ UTEST(dispatch_carry, a_marked_connection_reset_by_its_client_leaves_its_slot_cl
         ASSERT_EQ(0, srv_init(tls, 1, 1000, 0, 0));
         kl_http_server_route_streaming_async(&srv, "POST", "/k", k_handle, NULL, k_factory);
         kl_http_server_route(&srv, "GET", "/r/:i", r_handle, NULL, NULL);
+        probe_start();
         int port = srv_run(0);
         ASSERT_TRUE(port > 0);
         KlSocketHandle c1 = cli_connect(port);
@@ -1717,10 +1757,13 @@ UTEST(dispatch_carry, a_marked_connection_reset_by_its_client_leaves_its_slot_cl
         KlSocketHandle c2 = cli_connect(port);          /* the same slot */
         cli_write(c2, "GET /r/x HTTP/1.1\r\nHost: x\r\n\r\n", 30);
         cli_read(c2, r2, sizeof r2, 1, 3000, &cl);
-        kl_test_closesock(c2);
+        kl_test_closesock(c2);                          /* kept alive until its client closes */
+        const int marks2 = marks_once_released();
+        kl_atomic_store_int(&g_p_on, 0);
         srv_join();
         const int marks = srv.carry_due_count;
         kl_http_server_free(&srv);
+        EXPECT_EQ(marks2, 0);
         EXPECT_EQ(marked, 1);
         EXPECT_TRUE(strstr(r2, "[/r/x]") != NULL);
         EXPECT_EQ(g_r_count, 1);
@@ -1816,6 +1859,7 @@ UTEST(dispatch_carry, a_marked_connection_answered_and_drained_leaves_its_slot_c
         ASSERT_EQ(0, srv_init(tls, 1, 8000, 0, 500));
         kl_http_server_route_streaming_async(&srv, "POST", "/k", k_handle, NULL, dr_factory);
         kl_http_server_route(&srv, "GET", "/r/:i", r_handle, NULL, NULL);
+        probe_start();
         int port = srv_run(0);
         ASSERT_TRUE(port > 0);
         KlSocketHandle c1 = cli_connect(port);
@@ -1829,10 +1873,13 @@ UTEST(dispatch_carry, a_marked_connection_answered_and_drained_leaves_its_slot_c
         KlSocketHandle c2 = cli_connect(port);          /* the same slot */
         cli_write(c2, "GET /r/x HTTP/1.1\r\nHost: x\r\n\r\n", 30);
         cli_read(c2, r2, sizeof r2, 1, 3000, &cl);
-        kl_test_closesock(c2);
+        kl_test_closesock(c2);                          /* kept alive until its client closes */
+        const int marks2 = marks_once_released();
+        kl_atomic_store_int(&g_p_on, 0);
         srv_join();
         const int marks = srv.carry_due_count;
         kl_http_server_free(&srv);
+        EXPECT_EQ(marks2, 0);
         EXPECT_TRUE(strstr(r1, "[AAAAA]") != NULL);
         EXPECT_TRUE(strstr(r2, "[/r/x]") != NULL);
         EXPECT_EQ(g_r_count, 1);
