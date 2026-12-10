@@ -305,7 +305,7 @@ Prohibited transitions, and what prohibits each:
 | reads the next head in the same frame over an unfinished answer | `completion_http_server.c:996` (TLS: only in READING) |
 | delivers an I/O completion in the free | `kl_http_comp_quiesce_accepts` drops all but accepts (`:1716-1728`) |
 | reuses the slot with something posted | `http_server_core.c:692-696` |
-| writes to the wire between requests through a response pointer kept past its request (a direct `kl_http_response_send`, `_enable_drain` or `_end_stream` on the reset response) | `conn_keepalive_reset` unbinds the response (`http_connection.c:1678-1679`, this tree) until `conn_init_response` binds it again; `res_has_wire` refuses it (`http_response.c:417`); on a completion loop the direct send was already refused (`kl_http_comp_owns_output`, `http_response.c:661`) |
+| writes to the wire between requests through a response pointer kept past its request (a direct `kl_http_response_send` on the reset response) | `conn_keepalive_reset` unbinds the response until `conn_init_response` binds it again, and `kl_http_response_send_driven` refuses it (`res_has_wire`); on a completion loop `kl_http_response_send` already refused it (`kl_http_comp_owns_output`). `kl_http_response_end_stream` refuses a reset response anyway (its body is not a stream) |
 | sends two response ends | one direct send, posted only on an idle queue (`:750-751`, then `:391-396`), or the end mark (`:1486`) |
 
 ## Completeness: every writer of the modelled state

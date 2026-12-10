@@ -1671,9 +1671,9 @@ static KlHttpConnState conn_keepalive_reset(KlHttpConn *c) {
      * other stream call already answers CLOSED on a reset response. */
     c->res.stream_ended = 1;
     /* Unbound from the wire until then too: kl_http_response_reset keeps the transport, so a kept
-     * pointer's kl_http_response_send (and enable_drain, end_stream) between requests would put a
-     * whole response on the idle connection, which the client reads as the answer to its next
-     * request. Nothing between requests sends through the response: the next request's
+     * pointer's kl_http_response_send between requests would put a whole response on the idle
+     * connection, which the client reads as the answer to its next request. (end_stream already
+     * refuses a reset response, whose body is not a stream, and enable_drain writes nothing.) Nothing between requests sends through the response: the next request's
      * conn_init_response binds it again, and rejections and the sweep's 408 write to the stream. */
     c->res.conn_fd = KL_INVALID_SOCKET;
     c->res.tls = NULL;

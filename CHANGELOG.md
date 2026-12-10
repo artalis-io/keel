@@ -483,8 +483,8 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 - **A response sent between two requests of a kept-alive connection no longer reaches the
   client.** Between requests a server connection's response stayed bound to the connection, so a
-  `kl_http_response_send` (or `_enable_drain`, `_end_stream`) through a response pointer kept past
-  its request put a whole response on the idle connection, which the client then read as the
+  `kl_http_response_send` through a response pointer kept past its request put a whole response on
+  the idle connection, which the client then read as the
   answer to its next request. On readiness loops the response is now unbound from the connection
   when it is reset for the next request, and bound again when that request arrives: such a call
   returns -1 and writes nothing. Completion loops already refused it.
