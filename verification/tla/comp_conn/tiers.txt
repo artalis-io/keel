@@ -1,0 +1,98 @@
+# verification/tla/comp_conn/tiers.txt: the two tiers of comp_conn (tools/check_tla.sh).
+#
+#   make check-tla             the full qualification (also make check-tla-full): every config here.
+#   make check-tla-subset      the local subset: the `subset` lines below; not a qualification.
+#
+# Line kinds (read by tools/check_tla.sh, before TLC runs):
+#   axes <Const>...                       the constants a holds claim is keyed by
+#   subset|full <Config> <seconds> <kind>: <what it shows>
+#   full-only <claim> <reason>            a claim no subset config makes, kept in the full tier
+#
+# The full tier adds the deeper bounds: three connections with three sends each (safety, both Tls
+# settings) and three sends per connection for both liveness properties with TLS. Every claim they
+# make is made in the subset by the same property at MaxReq = MaxTenants = 2 under the same Tls
+# setting, so no full-only line is needed.
+#
+# MC_Hyp_UndrivenWs and MC_Hyp_NoCarryGuard are ok configs of variants (Bugs = {"UndrivenAccept"},
+# WebSocket only; Bugs = {"NoCarryGuard"}): their holds claims are also made, under the same Tls
+# setting, by MC_Main_Safety*, MC_Live_Ends and MC_Live_DrainEndsIdle_Tls on the code itself.
+#
+# Runtimes: wall seconds per config (JVM start included, rounded, at least 1) in a CI-like run:
+# tools/check_tla.sh --tier full on an x86-64 Linux host pinned to 4 CPUs, TLC_JOBS=4,
+# TLC_HEAP_MB=2558, TLC 1.7.4, JDK 21; notes, not checked.
+
+axes Tls
+
+subset MC_Buggy_ClosingNeverReleases 4 control: the last completion of a closing connection does not release it: the slot is never returned
+subset MC_Buggy_CountDeferred 1 control: kl_comp_post_recv counts a deferred receive (comp_ops++ before the carry check): comp_ops no longer matches the posted ops
+subset MC_Buggy_DeferNoMark 1 control: kl_comp_post_recv defers without kl_http_conn_carry_mark: a connection waits for input with nothing posted and nothing marked
+subset MC_Buggy_DeferNoMarkDrain 3 control: the same mutation against F4's liveness: in a drain the keep-alive close cancels nothing on every sweep, and nothing ends the connection
+subset MC_Buggy_NoCarryGuard 1 control: site 2 without its !carry_due condition: it cancels a connection whose receive is deferred, with no op outstanding
+subset MC_Buggy_PostIgnoresClosing 2 control: the send posts ignore comp_closing: a producer's write posts on a connection being released
+subset MC_Buggy_ReleaseIgnoresOps 1 control: kl_http_server_conn_release without its comp_ops check: the slot goes back with an op posted, whose completion then lands on the free slot
+subset MC_Buggy_Site2FreesSlot 1 control: the drain's keep-alive close returns the slot right after its cancel (the cancel taken as the op's end): the slot goes back with the receive posted
+subset MC_Buggy_TlsKeepAliveNoMark 1 control: a kept-alive TLS connection posts its receive instead of being marked: the drain's quiet close ends it over a request its engine holds
+subset MC_Buggy_UndrivenAccept 1 control: comp_setup_accepted without comp_driven = 1: a completion loop holds a connection it does not drive (site 1 becomes reachable)
+subset MC_Buggy_UndrivenWsNoRecv 1 control: F4 site 1 case b's control: with site 1 reachable (the hypothetical variant) and a WebSocket left with no op, the close timeout cancels nothing
+subset MC_Buggy_WsNoThenRecv 1 control: the upgrade does not ask for the receive after its 101 (comp_tlsq_then_recv): a WebSocket connection is left with no op
+subset MC_Hyp_NoCarryGuard 4 ok: variant, not production: site 2 without its !carry_due condition, with TLS: the connection still ends in a drain and no held request is cancelled over (F4 site 2 case b benign even without the guard)
+subset MC_Hyp_UndrivenWs 2 ok: variant, not production: WebSocket connections accepted without comp_driven, so site 1 runs; its cancel always finds an op (F4 site 1 case b cannot arise) and every connection still ends
+subset MC_Limit_CancelNeverRetires 3 control: without completion_retire L2 (a cancelled op never completes: io_uring K3/K11/K17 or IOCP K8 failing), the drain's keep-alive close waits for good
+subset MC_Limit_LoopStops 3 control: without the loop running, nothing is reaped or swept
+subset MC_Limit_NeverResumed 3 control: an application that never ends its suspension (no deadline, never completed or cancelled) holds the slot, by the documented contract
+subset MC_Limit_NoTick 3 control: without time passing, a client that stays silent holds its slot: only a deadline ends it
+full MC_Live_DrainDeep_Tls 6 ok: DrainEndsIdle with TLS, three sends per connection
+subset MC_Live_DrainEndsIdle 3 ok: F4: in a drain an idle kept-alive connection leaves READING with no deadline ever passing (no fairness for time)
+subset MC_Live_DrainEndsIdle_Tls 3 ok: DrainEndsIdle with TLS
+subset MC_Live_Ends 4 ok: every connection is released: the loop runs, a cancelled op completes (completion_retire L2), time passes, the application ends its suspensions; no fairness for the client
+full MC_Live_EndsDeep_Tls 8 ok: Ends with TLS, three sends per connection
+subset MC_Live_Ends_Tls 4 ok: Ends with TLS
+full MC_Main_Deep 3 ok: every safety property, plaintext, three connections with three sends each
+full MC_Main_Deep_Tls 3 ok: every safety property with TLS, three connections with three sends each
+subset MC_Main_Safety 2 ok: every safety property, plaintext, two connections in turn, every dispatch and resume outcome
+subset MC_Main_Safety_Tls 2 ok: every safety property with TLS: a pipelined request the engine holds, a kept-alive connection marked for the carry pass
+subset MC_Witness_ClosingWaits 1 witness: a release that finds an op posted marks the connection closing and waits for the op's completion
+subset MC_Witness_HeldCarried 1 witness: TLS: a pipelined request the engine holds after a kept-alive answer waits, marked, for the carry pass
+subset MC_Witness_Site1OpUndriven 1 witness: F4 site 1 case a, in the hypothetical variant only: the WebSocket close timeout cancels a connection with its receive posted
+subset MC_Witness_Site2Deferred 1 witness: F4 site 2 case b: a keep-alive receive deferred by the carry (a resume and the answer's send completion in one batch) reaches the sweep in a drain, marked and with no op; the site skips it
+subset MC_Witness_Site2Op 1 witness: F4 site 2 case a: the drain's keep-alive close cancels a connection whose receive is posted
+subset MC_Witness_SlotReused 1 witness: the slot's next connection is served and kept alive after the first one was released
+
+# ---- coverage matrix (generated by tools/check_tla.sh --record; checked on every run) ----
+#   CancelOnlyHasOp
+#     holds  subset: Hyp_UndrivenWs Main_Safety Main_Safety_Tls | full tier only: Main_Deep Main_Deep_Tls
+#     fails  subset: Buggy_NoCarryGuard Buggy_UndrivenWsNoRecv | full tier only: -
+#   DrainEndsIdle
+#     holds  subset: Hyp_NoCarryGuard Live_DrainEndsIdle Live_DrainEndsIdle_Tls | full tier only: Live_DrainDeep_Tls
+#     fails  subset: Buggy_DeferNoMarkDrain Limit_CancelNeverRetires | full tier only: -
+#   DrivenOnCompletion
+#     holds  subset: Main_Safety Main_Safety_Tls | full tier only: Main_Deep Main_Deep_Tls
+#     fails  subset: Buggy_UndrivenAccept | full tier only: -
+#   Ends
+#     holds  subset: Hyp_UndrivenWs Live_Ends Live_Ends_Tls | full tier only: Live_EndsDeep_Tls
+#     fails  subset: Buggy_ClosingNeverReleases Limit_LoopStops Limit_NeverResumed Limit_NoTick | full tier only: -
+#   NoOrphanRead
+#     holds  subset: Hyp_NoCarryGuard Main_Safety Main_Safety_Tls | full tier only: Main_Deep Main_Deep_Tls
+#     fails  subset: Buggy_DeferNoMark | full tier only: -
+#   NoPostWhileClosing
+#     holds  subset: Hyp_UndrivenWs Main_Safety Main_Safety_Tls | full tier only: Main_Deep Main_Deep_Tls
+#     fails  subset: Buggy_PostIgnoresClosing | full tier only: -
+#   NoReleaseWithOp
+#     holds  subset: Hyp_NoCarryGuard Hyp_UndrivenWs Main_Safety Main_Safety_Tls | full tier only: Main_Deep Main_Deep_Tls
+#     fails  subset: Buggy_Site2FreesSlot | full tier only: -
+#   NoStaleDispatch
+#     holds  subset: Hyp_UndrivenWs Main_Safety Main_Safety_Tls | full tier only: Main_Deep Main_Deep_Tls
+#     fails  subset: Buggy_ReleaseIgnoresOps | full tier only: -
+#   OpsAccounted
+#     holds  subset: Hyp_UndrivenWs Main_Safety Main_Safety_Tls | full tier only: Main_Deep Main_Deep_Tls
+#     fails  subset: Buggy_CountDeferred | full tier only: -
+#   QuietCloseHoldsNothing
+#     holds  subset: Hyp_NoCarryGuard Main_Safety Main_Safety_Tls | full tier only: Main_Deep Main_Deep_Tls
+#     fails  subset: Buggy_TlsKeepAliveNoMark | full tier only: -
+#   TypeOK
+#     holds  subset: Hyp_UndrivenWs Main_Safety Main_Safety_Tls | full tier only: Main_Deep Main_Deep_Tls
+#     fails  subset: - | full tier only: -
+#   WsHasOp
+#     holds  subset: Hyp_UndrivenWs Main_Safety Main_Safety_Tls | full tier only: Main_Deep Main_Deep_Tls
+#     fails  subset: Buggy_WsNoThenRecv | full tier only: -
+# ---- end of coverage matrix ----

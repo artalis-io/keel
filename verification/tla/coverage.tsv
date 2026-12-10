@@ -24,6 +24,40 @@ async_op	MC_Witness_W_Resuspend	subset	invariant W_Resuspend	Spec	-	W_Resuspend	
 async_op	MC_Witness_W_SlotReused	subset	invariant W_SlotReused	Spec	-	W_SlotReused	-	Suspend Accept
 async_op	MC_Witness_W_StaleAfterReuse	subset	invariant W_StaleAfterReuse	Spec	-	W_StaleAfterReuse	-	Suspend (DoneFn|ExtraTerminal)
 async_op	MC_Witness_W_SweepCancel	subset	invariant W_SweepCancel	Spec	-	W_SweepCancel	-	Suspend Deadline
+comp_conn	MC_Buggy_ClosingNeverReleases	subset	temporal Ends	FairSpec	Tls=FALSE	Ends	-	ReapRecv SweepRest
+comp_conn	MC_Buggy_CountDeferred	subset	invariant OpsAccounted	Spec	Tls=FALSE	OpsAccounted	-	Resume
+comp_conn	MC_Buggy_DeferNoMark	subset	invariant NoOrphanRead	Spec	Tls=FALSE	NoOrphanRead	-	Resume
+comp_conn	MC_Buggy_DeferNoMarkDrain	subset	temporal DrainEndsIdle	DrainSpec	Tls=FALSE	DrainEndsIdle	-	Resume SweepSite2
+comp_conn	MC_Buggy_NoCarryGuard	subset	invariant CancelOnlyHasOp	Spec	Tls=FALSE	CancelOnlyHasOp	-	Resume Stop SweepSite2
+comp_conn	MC_Buggy_PostIgnoresClosing	subset	invariant NoPostWhileClosing	Spec	Tls=FALSE	NoPostWhileClosing	-	AppWrite
+comp_conn	MC_Buggy_ReleaseIgnoresOps	subset	invariant NoStaleDispatch	Spec	Tls=FALSE	NoStaleDispatch	-	Tick SweepRest
+comp_conn	MC_Buggy_Site2FreesSlot	subset	invariant NoReleaseWithOp	Spec	Tls=FALSE	NoReleaseWithOp	-	Stop SweepSite2
+comp_conn	MC_Buggy_TlsKeepAliveNoMark	subset	invariant QuietCloseHoldsNothing	Spec	Tls=TRUE	QuietCloseHoldsNothing	-	Stop SweepSite2
+comp_conn	MC_Buggy_UndrivenAccept	subset	invariant DrivenOnCompletion	Spec	Tls=FALSE	DrivenOnCompletion	-	Accept
+comp_conn	MC_Buggy_UndrivenWsNoRecv	subset	invariant CancelOnlyHasOp	Spec	Tls=FALSE	CancelOnlyHasOp	-	SweepSite1
+comp_conn	MC_Buggy_WsNoThenRecv	subset	invariant WsHasOp	Spec	Tls=FALSE	WsHasOp	-	ReapSend
+comp_conn	MC_Hyp_NoCarryGuard	subset	ok	DrainSpec	Tls=TRUE	DrainEndsIdle NoOrphanRead NoReleaseWithOp QuietCloseHoldsNothing	-	-
+comp_conn	MC_Hyp_UndrivenWs	subset	ok	FairSpec	Tls=FALSE	CancelOnlyHasOp Ends NoPostWhileClosing NoReleaseWithOp NoStaleDispatch OpsAccounted TypeOK WsHasOp	-	-
+comp_conn	MC_Limit_CancelNeverRetires	subset	temporal DrainEndsIdle	NoCancelSpec	Tls=FALSE	DrainEndsIdle	-	SweepSite2
+comp_conn	MC_Limit_LoopStops	subset	temporal Ends	NoLoopSpec	Tls=FALSE	Ends	-	Accept
+comp_conn	MC_Limit_NeverResumed	subset	temporal Ends	NoResumeSpec	Tls=FALSE	Ends	-	ReapRecv
+comp_conn	MC_Limit_NoTick	subset	temporal Ends	NoTickSpec	Tls=FALSE	Ends	-	SweepRest
+comp_conn	MC_Live_DrainDeep_Tls	full	ok	DrainSpec	Tls=TRUE	DrainEndsIdle	-	-
+comp_conn	MC_Live_DrainEndsIdle	subset	ok	DrainSpec	Tls=FALSE	DrainEndsIdle	-	-
+comp_conn	MC_Live_DrainEndsIdle_Tls	subset	ok	DrainSpec	Tls=TRUE	DrainEndsIdle	-	-
+comp_conn	MC_Live_Ends	subset	ok	FairSpec	Tls=FALSE	Ends	-	-
+comp_conn	MC_Live_EndsDeep_Tls	full	ok	FairSpec	Tls=TRUE	Ends	-	-
+comp_conn	MC_Live_Ends_Tls	subset	ok	FairSpec	Tls=TRUE	Ends	-	-
+comp_conn	MC_Main_Deep	full	ok	Spec	Tls=FALSE	CancelOnlyHasOp DrivenOnCompletion NoOrphanRead NoPostWhileClosing NoReleaseWithOp NoStaleDispatch OpsAccounted QuietCloseHoldsNothing TypeOK WsHasOp	-	-
+comp_conn	MC_Main_Deep_Tls	full	ok	Spec	Tls=TRUE	CancelOnlyHasOp DrivenOnCompletion NoOrphanRead NoPostWhileClosing NoReleaseWithOp NoStaleDispatch OpsAccounted QuietCloseHoldsNothing TypeOK WsHasOp	-	-
+comp_conn	MC_Main_Safety	subset	ok	Spec	Tls=FALSE	CancelOnlyHasOp DrivenOnCompletion NoOrphanRead NoPostWhileClosing NoReleaseWithOp NoStaleDispatch OpsAccounted QuietCloseHoldsNothing TypeOK WsHasOp	-	-
+comp_conn	MC_Main_Safety_Tls	subset	ok	Spec	Tls=TRUE	CancelOnlyHasOp DrivenOnCompletion NoOrphanRead NoPostWhileClosing NoReleaseWithOp NoStaleDispatch OpsAccounted QuietCloseHoldsNothing TypeOK WsHasOp	-	-
+comp_conn	MC_Witness_ClosingWaits	subset	invariant W_ClosingWaits	Spec	Tls=FALSE	W_ClosingWaits	-	SweepRest
+comp_conn	MC_Witness_HeldCarried	subset	invariant W_HeldCarried	Spec	Tls=TRUE	W_HeldCarried	-	ReapSend
+comp_conn	MC_Witness_Site1OpUndriven	subset	invariant W_Site1Op	Spec	Tls=FALSE	W_Site1Op	-	Tick SweepSite1
+comp_conn	MC_Witness_Site2Deferred	subset	invariant W_Site2Deferred	Spec	Tls=FALSE	W_Site2Deferred	-	Resume ReapSend Stop SweepRest
+comp_conn	MC_Witness_Site2Op	subset	invariant W_Site2Op	Spec	Tls=FALSE	W_Site2Op	-	Stop SweepSite2
+comp_conn	MC_Witness_SlotReused	subset	invariant W_SlotReused	Spec	Tls=FALSE	W_SlotReused	-	Accept
 completion_retire	MC_Buggy_AccNopClosesFd	subset	invariant NoBogusFdClose	CR_IoUring!Spec	Module=CR_IoUring	NoBogusFdClose	-	Prep Submit CloseReap
 completion_retire	MC_Buggy_ChildNoGuard	subset	invariant ChildNoInterference	CR_IoUring!Spec	Module=CR_IoUring	ChildNoInterference	-	ForkChild (ChildShutdownAccepts|ChildCancel|ChildDrain)
 completion_retire	MC_Buggy_ChildPostsShared	subset	invariant ChildNoInterference	CR_IoUring!Spec	Module=CR_IoUring	ChildNoInterference	-	ForkChild ChildHook ChildCallbackPost

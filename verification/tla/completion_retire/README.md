@@ -405,6 +405,12 @@ connection be left with `comp_ops == 0`, no receive posted, and only a cancel-on
 `carry_due` check)? A successful submission and a successful deferral with no posted op are different
 facts, which `comp_conn` should model as such.
 
+**Answered by [comp_conn](../comp_conn/README.md#f4-the-cancel-only-sites):** refuted as a defect. A
+deferral is marked for the carry pass and :1032 requires `!carry_due`, so that site never runs on a
+deferred receive (`CancelOnlyHasOp`, `NoOrphanRead`); with a receive posted it relies on this model's
+L2 (`DrainEndsIdle`, `MC_Limit_CancelNeverRetires`); :964 is unreachable on a completion loop, whose
+every connection is driven (`DrivenOnCompletion`).
+
 ## Tiers and timing
 
 See [`tiers.txt`](tiers.txt): 122 configs in the subset, 14 more in the full tier (the

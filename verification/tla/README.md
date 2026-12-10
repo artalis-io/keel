@@ -370,3 +370,16 @@ ends) is conditional, each with its provider-progress and fairness assumptions a
 configs that show what happens without them (io_uring's three wait-forever cases, IOCP's lost packet
 and its probe retention). Its obligations, mapping, configs, correspondence and assume-guarantee
 entries are in [completion_retire/README.md](completion_retire/README.md).
+
+## comp_conn: the completion driver's connection lifecycle
+
+`comp_conn/CompConn.tla` models one pooled connection slot of the completion-axis HTTP server, from
+its acquire to its release, for several connections in turn: the posts of its receive and its send,
+their completions, the dispatch carry's deferred receive, suspension and resume, keep-alive reuse,
+the close, drain and linger paths, the cancels and the slot's return to its pool. It abstracts the
+backends to what `completion_retire` proves of them and consumes those guarantees as assumptions,
+each tied to the property and configs that discharge it. It checks `comp_conn`'s side of that
+interface (`comp_ops` exact, no release under an op, nothing posted for a closing connection), the
+guarantees `slot_pool` may use, and completion_retire's open question F4 (the two cancel-only sweep
+sites): refuted as a defect, with each site and case, its witness and its control, in
+[comp_conn/README.md](comp_conn/README.md).
