@@ -172,7 +172,19 @@ static int format_chunk_hdr(char *buf, size_t n) {
 
 /* ── Header buffer management ────────────────────────────────────── */
 
+/* 1 when the response has no header buffer: kl_http_response_free() released it (or init failed)
+ * and neither init nor reset has allocated it again. Every setter below (status, header, body,
+ * file, json, error, and body_compress) refuses it before it changes anything; growing a zero
+ * capacity would double 0 into a kl_realloc(p, 0), which the allocator contract forbids (and which
+ * frees p on some C libraries). The send paths need no buffer test: kl_http_response_free leaves no
+ * write target (res_has_wire) and a sealed stream (stream_ended), so send, enable_drain,
+ * begin_stream and end_stream already refuse a released response. */
+int kl_http_response_released(const KlHttpResponse *res) {
+    return !res->hdr_buf || res->hdr_cap == 0;
+}
+
 static int hdr_append(KlHttpResponse *res, const char *data, size_t len) {
+    if (kl_http_response_released(res)) return -1;
     if (len > SIZE_MAX - res->hdr_len) return -1;
     while (res->hdr_len + len > res->hdr_cap) {
         size_t new_cap;
@@ -239,6 +251,13 @@ void kl_http_response_reset(KlHttpResponse *res) {
     res->file_fd = -1;
     res->hdr_buf = buf;
     res->hdr_cap = cap;
+    /* A response kl_http_response_free() released has no header buffer: allocate it again, as init
+     * does, so a reset response is usable whatever came before. If that fails (or there is no valid
+     * allocator), the response stays released and every write on it is refused. */
+    if (kl_http_response_released(res) && kl_allocator_ops_valid(alloc)) {
+        res->hdr_buf = kl_malloc(alloc, KL_HDR_INIT_CAP);
+        res->hdr_cap = res->hdr_buf ? KL_HDR_INIT_CAP : 0;
+    }
 }
 
 void kl_http_response_free(KlHttpResponse *res) {
@@ -276,6 +295,7 @@ void kl_http_response_free(KlHttpResponse *res) {
 /* ── Public API ──────────────────────────────────────────────────── */
 
 void kl_http_response_status(KlHttpResponse *res, int code) {
+    if (kl_http_response_released(res)) return;
     res->status = code;
 }
 
@@ -287,7 +307,7 @@ static int contains_crlf(const char *s, size_t len) {
 }
 
 int kl_http_response_header(KlHttpResponse *res, const char *name, const char *value) {
-    if (!name || !value) return -1;
+    if (!name || !value || kl_http_response_released(res)) return -1;
     size_t name_len = strlen(name);
     size_t value_len = strlen(value);
     if (contains_crlf(name, name_len) || contains_crlf(value, value_len))
@@ -312,7 +332,7 @@ int kl_http_response_stream_begun(const KlHttpResponse *res) {
 
 void kl_http_response_body_borrow(KlHttpResponse *res, const char *data, size_t len) {
     if (len > 0 && !data) return;
-    if (kl_http_response_stream_begun(res)) return;
+    if (kl_http_response_released(res) || kl_http_response_stream_begun(res)) return;
     res->body_mode = KL_HTTP_BODY_BUFFER;
     res->body = data;
     res->body_len = len;
@@ -320,7 +340,7 @@ void kl_http_response_body_borrow(KlHttpResponse *res, const char *data, size_t 
 
 int kl_http_response_body_copy(KlHttpResponse *res, const char *data, size_t len) {
     if (len > 0 && !data) return -1;
-    if (kl_http_response_stream_begun(res)) return -1;
+    if (kl_http_response_released(res) || kl_http_response_stream_begun(res)) return -1;
 
     /* Free previous owned body if any */
     if (res->body_owned) {
@@ -348,7 +368,7 @@ int kl_http_response_body_copy(KlHttpResponse *res, const char *data, size_t len
 }
 
 void kl_http_response_file(KlHttpResponse *res, int fd, uint64_t size) {
-    if (kl_http_response_stream_begun(res)) return;
+    if (kl_http_response_released(res) || kl_http_response_stream_begun(res)) return;
     res->body_mode = KL_HTTP_BODY_FILE;
     res->file_fd = fd;
     res->file_size = size;
@@ -356,7 +376,8 @@ void kl_http_response_file(KlHttpResponse *res, int fd, uint64_t size) {
 }
 
 int kl_http_response_json(KlHttpResponse *res, int code, const char *json, size_t len) {
-    if (kl_http_response_stream_begun(res)) return -1;    /* refused before anything changes */
+    if (kl_http_response_released(res) || kl_http_response_stream_begun(res))
+        return -1;                                        /* refused before anything changes */
     kl_http_response_status(res, code);
     if (kl_http_response_header(res, "Content-Type", "application/json") < 0)
         return -1;
@@ -365,7 +386,8 @@ int kl_http_response_json(KlHttpResponse *res, int code, const char *json, size_
 }
 
 int kl_http_response_error(KlHttpResponse *res, int code, const char *message) {
-    if (kl_http_response_stream_begun(res)) return -1;    /* refused before anything changes */
+    if (kl_http_response_released(res) || kl_http_response_stream_begun(res))
+        return -1;                                        /* refused before anything changes */
     kl_http_response_status(res, code);
     if (kl_http_response_header(res, "Content-Type", "text/plain") < 0)
         return -1;

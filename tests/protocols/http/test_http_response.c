@@ -2099,4 +2099,166 @@ UTEST(response_app_close, no_connection_field_keeps_alive) {
     ac_expect(utest_result, NULL, 0, 0);
 }
 
+/* ── A response used after kl_http_response_free ─────────────────────────────────────────────────
+ * What a pointer kept past its request meets once its connection was released: the slot's response
+ * is freed (no header buffer, capacity 0). Every write on it must be refused without touching the
+ * allocator; a header append used to double the zero capacity into kl_realloc(p, 0), outside the
+ * allocator contract (on glibc it freed the buffer and left it dangling, on macOS it never ended).
+ * The checking allocator below records any zero-size request instead of forwarding it, and counts
+ * live bytes, so the tests see the misuse on every platform without depending on what the C
+ * library does with it. */
+typedef struct {
+    KlAllocator base;
+    size_t live;          /* bytes allocated and not yet freed */
+    int zero_requests;    /* kl_malloc / kl_realloc asked for 0 bytes (outside the contract) */
+} RelAlloc;
+
+static void *rel_malloc(void *ctx, size_t size) {
+    RelAlloc *r = ctx;
+    if (size == 0) { r->zero_requests++; return NULL; }
+    void *p = kl_malloc(&r->base, size);
+    if (p) r->live += size;
+    return p;
+}
+static void *rel_realloc(void *ctx, void *ptr, size_t old_size, size_t new_size) {
+    RelAlloc *r = ctx;
+    if (new_size == 0) { r->zero_requests++; return NULL; }
+    void *p = kl_realloc(&r->base, ptr, old_size, new_size);
+    if (p) r->live = r->live - old_size + new_size;
+    return p;
+}
+static void rel_free(void *ctx, void *ptr, size_t size) {
+    RelAlloc *r = ctx;
+    if (!ptr) return;
+    r->live -= size;
+    kl_free(&r->base, ptr, size);
+}
+static KlAllocator rel_alloc(RelAlloc *r) {
+    memset(r, 0, sizeof(*r));
+    r->base = kl_allocator_default();
+    KlAllocator a = { .malloc = rel_malloc, .realloc = rel_realloc, .free = rel_free, .ctx = r };
+    return a;
+}
+
+#if !defined(_WIN32)
+#include <unistd.h>
+#define REL_BOUND() alarm(20)      /* a growth loop that never ends fails the run, not hangs it */
+#define REL_UNBOUND() alarm(0)
+#else
+#define REL_BOUND() ((void)0)
+#define REL_UNBOUND() ((void)0)
+#endif
+
+UTEST(response_released, every_write_on_a_freed_response_is_refused) {
+    REL_BOUND();
+    RelAlloc r;
+    KlAllocator a = rel_alloc(&r);
+    KlHttpResponse res;
+    ASSERT_EQ(kl_http_response_init(&res, &a), 0);
+    kl_http_response_free(&res);
+    ASSERT_TRUE(res.hdr_buf == NULL);
+
+    EXPECT_EQ(kl_http_response_header(&res, "X-Late", "1"), -1);
+    EXPECT_EQ(kl_http_response_json(&res, 201, "{}", 2), -1);
+    EXPECT_EQ(kl_http_response_error(&res, 500, "late"), -1);
+    EXPECT_EQ(kl_http_response_body_copy(&res, "late", 4), -1);
+    kl_http_response_body_borrow(&res, "late", 4);
+    kl_http_response_file(&res, 12345, 10);          /* refused: the descriptor stays the caller's */
+    kl_http_response_status(&res, 404);
+    EXPECT_EQ(kl_http_response_send(&res), -1);
+    EXPECT_EQ(kl_http_response_enable_drain(&res, &a, 0), -1);
+    KlHttpResponseWriteFn w = NULL;
+    void *wc = NULL;
+    EXPECT_EQ(kl_http_response_begin_stream(&res, 200, &w, &wc), -1);
+    KlHttpSse sse;
+    EXPECT_EQ(kl_http_sse_begin(&res, &sse), -1);
+
+    /* Nothing changed, nothing was allocated, nothing asked of the allocator outside its contract. */
+    EXPECT_TRUE(res.hdr_buf == NULL);
+    EXPECT_EQ(res.hdr_cap, (size_t)0);
+    EXPECT_EQ(res.hdr_len, (size_t)0);
+    EXPECT_EQ(res.status, 200);
+    EXPECT_EQ((int)res.body_mode, (int)KL_HTTP_BODY_NONE);
+    EXPECT_TRUE(res.body == NULL);
+    EXPECT_TRUE(res.body_owned == NULL);
+    EXPECT_EQ(res.file_fd, -1);
+    EXPECT_EQ(r.zero_requests, 0);
+    EXPECT_EQ(r.live, (size_t)0);
+    kl_http_response_free(&res);
+    EXPECT_EQ(r.live, (size_t)0);
+    REL_UNBOUND();
+}
+
+/* The slot's next tenant: the misuse is refused, the reset that begins the next request leaves a
+ * response that works, and that response is exactly what it would have been. */
+UTEST(response_released, the_next_tenant_after_a_refused_write_gets_a_whole_response) {
+    REL_BOUND();
+    RelAlloc r;
+    KlAllocator a = rel_alloc(&r);
+    KlHttpResponse res;
+    ASSERT_EQ(kl_http_response_init(&res, &a), 0);
+    kl_http_response_free(&res);
+    EXPECT_EQ(kl_http_response_header(&res, "X-Late", "1"), -1);   /* the kept pointer's write */
+
+    kl_http_response_reset(&res);                                   /* the next request begins */
+    ASSERT_TRUE(res.hdr_buf != NULL);
+    ASSERT_TRUE(res.hdr_cap > 0);
+    int sv[2];
+    ASSERT_EQ(kl_test_socketpair(sv), 0);
+    res.conn_fd = sv[1];
+    ASSERT_EQ(kl_http_response_json(&res, 200, "{\"ok\":true}", 11), 0);
+    ASSERT_EQ(kl_http_response_send(&res), 0);
+    kl_test_closesock(sv[1]);
+    char buf[1024];
+    kl_ssize_t n = kl_test_sockread(sv[0], buf, sizeof(buf) - 1);
+    kl_test_closesock(sv[0]);
+    ASSERT_TRUE(n > 0);
+    buf[n] = '\0';
+    EXPECT_STREQ(buf, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                      "Content-Length: 11\r\n\r\n{\"ok\":true}");
+    EXPECT_TRUE(strstr(buf, "X-Late") == NULL);
+
+    res.conn_fd = KL_INVALID_SOCKET;
+    kl_http_response_free(&res);
+    EXPECT_EQ(r.zero_requests, 0);
+    EXPECT_EQ(r.live, (size_t)0);
+    REL_UNBOUND();
+}
+
+UTEST(response_released, a_second_free_is_harmless) {
+    RelAlloc r;
+    KlAllocator a = rel_alloc(&r);
+    KlHttpResponse res;
+    ASSERT_EQ(kl_http_response_init(&res, &a), 0);
+    ASSERT_EQ(kl_http_response_header(&res, "X-A", "1"), 0);
+    ASSERT_EQ(kl_http_response_body_copy(&res, "abc", 3), 0);
+    kl_http_response_free(&res);
+    EXPECT_EQ(r.live, (size_t)0);
+    kl_http_response_free(&res);
+    kl_http_response_free(&res);
+    EXPECT_EQ(r.live, (size_t)0);
+    EXPECT_TRUE(res.hdr_buf == NULL);
+    EXPECT_EQ(r.zero_requests, 0);
+}
+
+/* The same sequences with the default allocator, as a server's response uses it: no crash, no
+ * hang, no corruption seen by the sanitizers. */
+UTEST(response_released, the_default_allocator_survives_the_misuse_and_the_next_tenant) {
+    REL_BOUND();
+    KlAllocator a = kl_allocator_default();
+    KlHttpResponse res;
+    ASSERT_EQ(kl_http_response_init(&res, &a), 0);
+    kl_http_response_free(&res);
+    EXPECT_EQ(kl_http_response_header(&res, "X-Late", "1"), -1);
+    EXPECT_EQ(kl_http_response_json(&res, 200, "{}", 2), -1);
+    kl_http_response_free(&res);                       /* what a pool teardown would do here */
+    kl_http_response_reset(&res);                      /* or the slot's next request */
+    ASSERT_EQ(kl_http_response_json(&res, 200, "{}", 2), 0);
+    ASSERT_EQ(kl_http_response_header(&res, "X-Next", "2"), 0);
+    EXPECT_EQ(res.status, 200);
+    kl_http_response_free(&res);
+    kl_http_response_free(&res);
+    REL_UNBOUND();
+}
+
 UTEST_MAIN();

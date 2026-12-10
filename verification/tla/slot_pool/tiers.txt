@@ -63,7 +63,7 @@ subset MC_Witness_KeepAliveABA 1 witness: the ABA within one connection: a point
 subset MC_Witness_PausedAtCap 1 witness: every slot held, no credit: the listener paused
 subset MC_Witness_ResABA 1 witness: a response write through a kept pointer (no check at all) lands on a later request's response
 subset MC_Witness_ResIdleDelivered 1 witness: readiness: a response sent through a pointer kept past its request is written onto the idle kept-alive connection (kl_http_response_reset keeps conn_fd)
-subset MC_Witness_ResOnFreed 1 witness: a response write through a pointer kept past its request reaches the slot's response after the release freed it (the production finding in README.md: a double free on glibc, a hang on macOS)
+subset MC_Witness_ResOnFreed 1 witness: a response write through a pointer kept past its request reaches the slot's response after the release freed it (the production finding in README.md: once a double free on glibc and a hang on macOS; now refused by kl_http_response_released)
 subset MC_Witness_RetryPause 1 witness: completion: an accept post failed for the moment and the listener paused with a credit free (the sweep's notify resumes it)
 subset MC_Witness_SlotReused 1 witness: a released slot is taken again by a later tenant
 subset MC_Witness_StaleEventSkipped 1 witness: three slots: in one batch a connection's handler releases another connection (a failed write), the listen event takes that slot for a new client, and the released connection's captured event is skipped by its generation

@@ -30,7 +30,7 @@ int kl_http_response_body_compress(KlHttpResponse *res, KlCompressConfig *cfg,
     if (!res || !cfg || !cfg->factory) return -1;
     if (len > 0 && !data) return -1;
     /* Refused before the codec is made or anything changes: a begun stream is the body. */
-    if (kl_http_response_stream_begun(res)) return -1;
+    if (kl_http_response_released(res) || kl_http_response_stream_begun(res)) return -1;
 
     KlAllocator *alloc = res->alloc;
 

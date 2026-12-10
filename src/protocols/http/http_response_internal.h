@@ -52,6 +52,12 @@ extern uint64_t kl_http_response_file_max;
  * setter, compressed or not, refuses it. */
 int kl_http_response_stream_begun(const KlHttpResponse *res);
 
+/* 1 when the response has no header buffer: kl_http_response_free() released it and neither
+ * kl_http_response_init() nor kl_http_response_reset() has allocated it again. Every setter and body
+ * helper refuses such a response before it changes anything (the send paths refuse it because it
+ * has no write target and a sealed stream). */
+int kl_http_response_released(const KlHttpResponse *res);
+
 /* 1 while kl_http_response_begin_stream() would accept the response: no head sent, no stream begun
  * or ended. Wrappers that add headers first (SSE, compression) check it before touching the
  * response, so a refused begin changes nothing. */

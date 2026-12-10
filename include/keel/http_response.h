@@ -100,7 +100,12 @@ typedef struct KlHttpResponse {
  */
 int  kl_http_response_init(KlHttpResponse *res, KlAllocator *alloc);
 
-/** @brief Fast reinit for keep-alive: reuses header buffer, no alloc. */
+/**
+ * @brief Fast reinit for keep-alive: reuses header buffer, no alloc.
+ *
+ * On a response kl_http_response_free() released, it allocates the header buffer again (as
+ * kl_http_response_init() does); if that fails, the response stays released and refuses writes.
+ */
 void kl_http_response_reset(KlHttpResponse *res);
 
 /**
@@ -176,14 +181,16 @@ void kl_http_response_file(KlHttpResponse *res, int fd, uint64_t size);
 /**
  * @brief Free response resources (header buffer, close file fd).
  *
- * The response is left with no stream and no write target (only its allocator kept): every stream
- * call on it answers KL_HTTP_STREAM_CLOSED (or -1) and writes nothing, and a begin_stream is refused
- * before it changes anything, until kl_http_response_init() initializes it again. A second free is
- * harmless. This is a lifecycle state, not stale-pointer protection: once the storage is initialized
- * for another response, a pointer kept from before acts on that response. A server connection's
- * response is freed when the connection is released, and initialized again for the slot's next
- * connection: a producer must not use the pointer after its op's on_cancel, or once the op
- * completed and the response ended
+ * The response is left with no header buffer, no stream and no write target (only its allocator
+ * kept): every stream call on it answers KL_HTTP_STREAM_CLOSED (or -1) and writes nothing, and every
+ * setter and send (header, status, body, file, json, error, send, begin_stream, enable_drain) is
+ * refused before it changes anything or touches the allocator, until kl_http_response_init() or
+ * kl_http_response_reset() makes it usable again (a refused kl_http_response_file() leaves the
+ * descriptor with the caller). A second free is harmless. This is a lifecycle state, not
+ * stale-pointer protection: once the storage is initialized for another response, a pointer kept
+ * from before acts on that response. A server connection's response is freed when the connection
+ * is released, and initialized again for the slot's next connection: a producer must not use the
+ * pointer after its op's on_cancel, or once the op completed and the response ended
  * (docs/contracts/streaming.md, "Lifetime").
  */
 void kl_http_response_free(KlHttpResponse *res);

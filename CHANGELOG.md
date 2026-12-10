@@ -466,6 +466,18 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   renegotiation that changes the certificate, results are as before. Renegotiation defaults are
   unchanged. The mbedTLS adapter (which leaves renegotiation off) is not affected.
 
+- **A response used after `kl_http_response_free` refuses every write.** A response whose header
+  buffer was released (`kl_http_response_free`, which is what a server connection's response meets
+  once its connection is released, so a response pointer kept past its request) now refuses every
+  setter and send: `kl_http_response_header`, `_json`, `_error`, `_status`, `_body_copy`,
+  `_body_borrow`, `_file`, `_body_compress`, `_send`, `_enable_drain` and `_begin_stream` (and so
+  SSE) return -1 or change nothing, and touch neither the allocator nor the wire. A header append
+  there used to grow a zero capacity into a zero-size `realloc`, outside the allocator contract: on
+  glibc it freed the header buffer and left it dangling (a double free later, and a crash at the
+  first header write of the connection slot's next request), and on macOS it never returned. Such
+  a misuse now fails cleanly. `kl_http_response_reset` on a released response allocates its header
+  buffer again, so the response is usable afterwards; `kl_http_response_free` stays idempotent.
+
 - **lwIP socket integration: a failed watcher-table grow keeps its sizes consistent.** When the
   poll table (`integrations/platform/lwip/event_lwip.c`) grew one array and could not grow the
   other, a failed attempt to shrink the first back left it larger than the table's recorded
