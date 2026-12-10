@@ -44,9 +44,12 @@ struct KlSocketProvider;
  * trusting the identity fields.
  *
  * String fields are always NUL-terminated (empty string when the field is
- * absent from the certificate). `der` points into backend-owned memory that
- * remains valid only until the next reset()/destroy() on the session; copy it
- * if you need it beyond the current request.
+ * absent from the certificate). On success, `der` points to backend-owned
+ * bytes. Its address and contents remain valid and unchanged until the next
+ * reset() or destroy() on this session, including across later peer_cert()
+ * calls. Copy the bytes if you need them beyond that point. If the peer
+ * certificate has changed since an earlier successful call in this session,
+ * peer_cert() returns -1.
  */
 typedef struct {
     int      verified;               /**< 1 = passed CA verification, 0 = present but not verified */
@@ -136,9 +139,18 @@ struct KlTls {
      * Server-side mTLS: fills `*out` with the client certificate presented
      * during the handshake. Optional: set to NULL if the backend does not
      * support client-certificate extraction.
+     *
+     * On success, `out->der` points to backend-owned bytes. Its address and
+     * contents remain valid and unchanged until the next reset() or destroy()
+     * on this session, including across later peer_cert() calls. Copy the
+     * bytes if you need them beyond that point. If the peer certificate has
+     * changed since an earlier successful call in this session, peer_cert()
+     * returns -1.
      * @param self TLS session (handshake must be complete).
      * @param out  Caller-provided struct to populate.
-     * @return 0 if a certificate was present and `*out` filled, -1 if none.
+     * @return 0 if a certificate was present and `*out` filled, -1 if none,
+     *         or if the peer certificate has changed since an earlier
+     *         successful call in this session.
      */
     int (*peer_cert)(KlTls *self, KlPeerCert *out);
 

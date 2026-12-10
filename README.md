@@ -188,7 +188,9 @@ if (kl_http_request_peer_cert(req, &pc) == 0 && pc.verified) {
 ```
 
 `kl_http_request_peer_cert` returns `-1` for a plaintext connection, when the client
-presented no certificate, or on a TLS backend without client-cert support.
+presented no certificate, on a TLS backend without client-cert support, or if the
+peer certificate has changed since an earlier successful call in this session.
+`pc.der` keeps its address and bytes until the request completes; copy it to keep it longer.
 `pc.verified` reports whether the certificate passed CA-chain validation; a
 certificate can be *present* but *unverified* under optional client auth, so
 always check it before trusting the identity. Extraction is provided by the
