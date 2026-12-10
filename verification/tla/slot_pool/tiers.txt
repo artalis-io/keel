@@ -1,0 +1,122 @@
+# verification/tla/slot_pool/tiers.txt: the two tiers of slot_pool (tools/check_tla.sh).
+#
+#   make check-tla             the full qualification (also make check-tla-full): every config here.
+#   make check-tla-subset      the local subset: the `subset` lines below; not a qualification.
+#
+# Line kinds (read by tools/check_tla.sh, before TLC runs):
+#   axes <Const>...                       the constants a holds claim is keyed by
+#   subset|full <Config> <seconds> <kind>: <what it shows>
+#   full-only <claim> <reason>            a claim no subset config makes, kept in the full tier
+#
+# The full tier adds the accept window of two (MC_C2_Safety, MC_Live_C2) and completion with the
+# caller obligation dropped (MC_C_NoObligation, the largest state space). Every claim they make is made
+# in the subset under the same Model: by MC_C_Safety and MC_Live_C (window 1), so no full-only line is
+# needed. The readiness counterpart of MC_C_NoObligation, MC_R_NoObligation, stays in the subset.
+#
+# Runtimes: wall seconds per config (JVM start included, rounded, at least 1) in a CI-like run:
+# tools/check_tla.sh --tier full on an x86-64 Linux host pinned to 4 CPUs, TLC_JOBS=4,
+# TLC_HEAP_MB=2558, TLC 1.7.4, JDK 21; notes, not checked.
+
+axes Model
+
+subset MC_A_Safety 5 ok: the autonomous completion accept (EFI, lwIP raw): no listener, a full pool drops the connection; every safety property that applies
+subset MC_Buggy_KeepAliveKeepsCtx 1 control: conn_keepalive_reset without its req clear (http_connection.c:1674): between two requests a _server_ctx-guarded call through a kept pointer is accepted
+subset MC_Buggy_NoCtxClear 1 control: kl_http_conn_release leaves req._server_ctx set (no http_connection.c:366): a free slot still names a request
+subset MC_Buggy_NoCtxClearUse 1 control: the same mutation with a pointer kept past its request: a _server_ctx-guarded call (kl_http_request_pause_body) acts on a free slot
+subset MC_Buggy_NoEventGen 1 control: the readiness dispatch without its event_gen check (http_server.c:891): with three slots, an event captured before its slot was released and taken again in the same batch is dispatched to the slot's next tenant
+subset MC_Buggy_NoFrameCheck 1 control: request_handling_conn without kl_http_conn_in_driving_frame (http_server_core.c:1410): a request writer acts through a pointer used from a timer
+subset MC_Buggy_ReleaseIgnoresOps 1 control: kl_http_server_conn_release without its comp_ops check (http_server_core.c:846): the slot returns to the pool with its tenant's receive posted, and that completion is dispatched to the released slot
+subset MC_Buggy_ReleaseNoNotify 1 control: the lease's release returns the credit without kl_listener_notify_slot_free (http_server.c:239): the listener stays paused with a credit free
+subset MC_Buggy_ReleaseNoNotifyAcq 4 control: the same mutation: a released slot is never offered to a client
+subset MC_Buggy_ReleaseNoNotifyLive 3 control: the same mutation against liveness: on readiness nothing else resumes the listener
+subset MC_Buggy_ReserveIgnoresCredit 1 control: kl_http_conn_pool_reserve ignores free_credits (http_connection.c:118): an accept is armed with the pool full, and its connection finds no free slot
+subset MC_Buggy_RetryKeepsCredit 1 control: l_pump keeps the credit of a post that failed with ARM_RETRY (no l_release_credit, listener.c:155): a credit leaks and the pool's cap shrinks
+subset MC_Buggy_SweepDoubleTenant 1 control: the same mutation: the slot pushed twice is then handed to a second tenant while the first holds it
+subset MC_Buggy_SweepNoClosedSkip 1 control: the sweep without its CLOSED skip (http_server_core.c:925): a released slot is released again and pushed on the free list twice
+subset MC_Buggy_TokenCompGen 1 control: the token's generation taken from the slot (comp_gen) instead of async_gen_last: a copy of the token of a resumed suspension resolves the suspension its on_resume started
+subset MC_Buggy_TokenNoGen 1 control: async_lookup without the generation (async.c:324 checks async_op only): a token of a suspension cancelled by a hang-up resolves the next tenant's suspension on the same slot (one holder, so the stale token is a previous tenant's)
+full MC_C2_Safety 12 ok: completion with an accept window of two (IOCP's AcceptEx backlog): every safety property
+full MC_C_NoObligation 51 ok: completion, the caller obligation dropped: every property that does not rest on it still holds
+subset MC_C_Safety 11 ok: completion with the counted listener (window 1): every safety property with the caller obligation kept
+subset MC_Hyp_C_ReleaseNoNotify 13 ok: variant, not production: completion with a release hook that does not notify the listener: the sweep's per-tick notify still resumes it, so both liveness properties hold (on readiness they fail: MC_Buggy_ReleaseNoNotifyLive)
+subset MC_Limit_CancelNeverRetires 9 control: without completion_retire L2 (RetireFair): a closing slot's cancelled op never completes, the slot never returns, the listener stays paused
+subset MC_Limit_LoopStops 8 control: without the loop running (LoopFair): a batch is never dispatched, the sweep never runs, nothing frees a slot
+subset MC_Limit_RawPointerKept 1 control: the _server_ctx limitation: with the caller obligation dropped, a pointer kept past its request reaches a later request of the slot (its own connection's or the next tenant's)
+subset MC_Limit_RawPointerKept_C 1 control: the same on completion
+subset MC_Limit_RetryNeverSucceeds 51 control: without RetryFair: an accept post that keeps failing leaves the listener paused, and a free slot is never offered
+subset MC_Limit_SlotsHeld 36 control: readiness without A-R-END (EndFair on R: the sweep's deadlines, a suspension's end): connections that never end hold every slot, and the paused listener never resumes
+subset MC_Limit_SlotsHeld_C 23 control: completion without G-SP4 (EndFair on C): connections that never end hold every slot, and the paused listener never resumes
+subset MC_Live_C 85 ok: completion (window 1): the same, EndFair being G-SP4 here, also under RetireFair (completion_retire L2) and RetryFair (a transient accept-post failure clears at some sweep)
+full MC_Live_C2 167 ok: completion with an accept window of two: the same
+subset MC_Live_R 136 ok: readiness: a released slot becomes acquirable and a paused listener resumes, under LoopFair and EndFair (on readiness A-R-END: the sweep's read, header and body deadlines and a suspension's end; not G-SP4); no fairness for clients
+subset MC_R_NoObligation 15 ok: readiness, the caller obligation dropped (a kept pointer outlives its request): every property that does not rest on it still holds
+subset MC_R_Safety 4 ok: readiness: every safety property with the caller obligation kept: two slots, three clients in turn, two holders
+subset MC_R_Slots3 8 ok: readiness with three slots, so a slot released in a batch can be taken again in the same batch: every safety property
+subset MC_Witness_AutoDrop 1 witness: autonomous accept: a connection accepted with the pool full is dropped
+subset MC_Witness_ClosingDeferred 1 witness: completion: a release that finds an op posted defers the slot's return (comp_closing)
+subset MC_Witness_CtxABA 1 witness: the ABA: a _server_ctx-guarded call through a kept pointer, outside every frame, is accepted for a later request of the slot
+subset MC_Witness_CtxRefused 1 witness: a _server_ctx-guarded call through a pointer kept past its request is refused while no request holds the slot
+subset MC_Witness_CtxRefusedIdle 1 witness: a _server_ctx-guarded call through a pointer kept past its request is refused while its connection waits between two requests
+subset MC_Witness_FrameABA 1 witness: the ABA past the frame authority: a kept pointer used inside the frame of the slot's later request passes the writers' check
+subset MC_Witness_FrameRefused 1 witness: a request writer called from outside every frame is refused
+subset MC_Witness_KeepAliveABA 1 witness: the ABA within one connection: a pointer kept past request 1 reaches request 2 of the same keep-alive connection
+subset MC_Witness_PausedAtCap 1 witness: every slot held, no credit: the listener paused
+subset MC_Witness_ResABA 1 witness: a response write through a kept pointer (no check at all) lands on a later request's response
+subset MC_Witness_ResIdleDelivered 1 witness: readiness: a response sent through a pointer kept past its request is written onto the idle kept-alive connection (kl_http_response_reset keeps conn_fd)
+subset MC_Witness_ResOnFreed 1 witness: a response write through a pointer kept past its request reaches the slot's response after the release freed it (the production finding in README.md: a double free on glibc, a hang on macOS)
+subset MC_Witness_RetryPause 1 witness: completion: an accept post failed for the moment and the listener paused with a credit free (the sweep's notify resumes it)
+subset MC_Witness_SlotReused 1 witness: a released slot is taken again by a later tenant
+subset MC_Witness_StaleEventSkipped 1 witness: three slots: in one batch a connection's handler releases another connection (a failed write), the listen event takes that slot for a new client, and the released connection's captured event is skipped by its generation
+subset MC_Witness_TenantABA 1 witness: the ABA across tenants: a pointer kept past its connection reaches the next client of its slot
+subset MC_Witness_TokenRefusedAfterReuse 1 witness: a token of a cancelled suspension is refused while the slot's next tenant is suspended
+
+# ---- coverage matrix (generated by tools/check_tla.sh --record; checked on every run) ----
+#   AcquireFindsSlot
+#     holds  subset: C_Safety R_NoObligation R_Safety R_Slots3 | full tier only: C2_Safety C_NoObligation
+#     fails  subset: Buggy_ReserveIgnoresCredit | full tier only: -
+#   CreditBalance
+#     holds  subset: C_Safety R_NoObligation R_Safety R_Slots3 | full tier only: C2_Safety C_NoObligation
+#     fails  subset: Buggy_RetryKeepsCredit | full tier only: -
+#   CtxRefusesIdle
+#     holds  subset: A_Safety C_Safety R_NoObligation R_Safety R_Slots3 | full tier only: C2_Safety C_NoObligation
+#     fails  subset: Buggy_KeepAliveKeepsCtx | full tier only: -
+#   CtxRefusesReleased
+#     holds  subset: A_Safety C_Safety R_NoObligation R_Safety R_Slots3 | full tier only: C2_Safety C_NoObligation
+#     fails  subset: Buggy_NoCtxClearUse | full tier only: -
+#   FreeListSound
+#     holds  subset: A_Safety C_Safety R_NoObligation R_Safety R_Slots3 | full tier only: C2_Safety C_NoObligation
+#     fails  subset: Buggy_SweepNoClosedSkip | full tier only: -
+#   FreeSlotClean
+#     holds  subset: A_Safety C_Safety R_NoObligation R_Safety R_Slots3 | full tier only: C2_Safety C_NoObligation
+#     fails  subset: Buggy_NoCtxClear | full tier only: -
+#   NoCrossTenantRawWrite
+#     holds  subset: A_Safety C_Safety R_Safety R_Slots3 | full tier only: C2_Safety
+#     fails  subset: Limit_RawPointerKept Limit_RawPointerKept_C | full tier only: -
+#   NoStaleCompletion
+#     holds  subset: A_Safety C_Safety | full tier only: C2_Safety C_NoObligation
+#     fails  subset: Buggy_ReleaseIgnoresOps | full tier only: -
+#   NoStaleEventDispatch
+#     holds  subset: R_NoObligation R_Safety R_Slots3 | full tier only: -
+#     fails  subset: Buggy_NoEventGen | full tier only: -
+#   NoTwoTenants
+#     holds  subset: A_Safety C_Safety R_NoObligation R_Safety R_Slots3 | full tier only: C2_Safety C_NoObligation
+#     fails  subset: Buggy_SweepDoubleTenant | full tier only: -
+#   OutsideFrameRefused
+#     holds  subset: A_Safety C_Safety R_NoObligation R_Safety R_Slots3 | full tier only: C2_Safety C_NoObligation
+#     fails  subset: Buggy_NoFrameCheck | full tier only: -
+#   PauseJustified
+#     holds  subset: C_Safety R_NoObligation R_Safety R_Slots3 | full tier only: C2_Safety C_NoObligation
+#     fails  subset: Buggy_ReleaseNoNotify | full tier only: -
+#   PausedResumes
+#     holds  subset: Hyp_C_ReleaseNoNotify Live_C Live_R | full tier only: Live_C2
+#     fails  subset: Buggy_ReleaseNoNotifyLive Limit_CancelNeverRetires Limit_LoopStops Limit_SlotsHeld Limit_SlotsHeld_C | full tier only: -
+#   ReleasedAcquirable
+#     holds  subset: Hyp_C_ReleaseNoNotify Live_C Live_R | full tier only: Live_C2
+#     fails  subset: Buggy_ReleaseNoNotifyAcq Limit_RetryNeverSucceeds | full tier only: -
+#   StaleTokenNeverResolves
+#     holds  subset: A_Safety C_Safety R_NoObligation R_Safety R_Slots3 | full tier only: C2_Safety C_NoObligation
+#     fails  subset: Buggy_TokenCompGen Buggy_TokenNoGen | full tier only: -
+#   TypeOK
+#     holds  subset: A_Safety C_Safety R_NoObligation R_Safety R_Slots3 | full tier only: C2_Safety C_NoObligation
+#     fails  subset: - | full tier only: -
+# ---- end of coverage matrix ----

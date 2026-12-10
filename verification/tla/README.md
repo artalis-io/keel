@@ -225,6 +225,7 @@ explains its tombstones, so a gap with no config is listed here.
 | Gap | Model-verified | Native-tested | Mutation-checked | Caller obligation |
 | --- | --- | --- | --- | --- |
 | Execution-transfer frame authority: `kl_http_server_exec_transfer_in` / `_out` carry the calling thread's innermost frame (a thread-local) to a hand-off thread and back | nothing: every model has one execution context and no hand-off thread; `async_op` and `http1_reuse` assume the hand-off | the install, the restore (an empty context, repeated rounds, two servers), the refusal of an unannotated thread, and, for every ordering of two nested hand-offs (an inner or outer one from a server in no frame, and both from the thread's own server, included), the right frame, none, or the thread's own earlier frame, never a stale one: `test_http_async` (`async_exec.*`) | when the mechanism changed: no restore on `_out`, no check before it, no install on `_in`, a NULL install for a server in no frame, no restore on a frame's exit (no in-tree harness) | balanced calls (one `_out` per `_in`, same thread, its value, reverse order); a synchronized hand-off with the loop thread blocked. An `_out` never made, or made on another thread, is not detected |
+| A buffered response write after its slot's release: `kl_http_conn_release` frees the slot's response (`hdr_cap` 0) until the next request sets it up again; a header write in that window reaches `hdr_append` with a capacity of 0. On glibc the write fails but leaves `hdr_buf` naming freed memory, so the slot is poisoned: the next tenant's first header write, or the next free, frees it again; on macOS the write does not return. Tracked as a hardening item (a production change, not part of any model) | the situation only: `slot_pool`'s `MC_Witness_ResOnFreed` reaches the write; the memory effect is not modelled | none in the tree; standalone reproductions (a header write on a freed response, then a free, or then the next request's ordinary header write) abort with a double free under glibc and ASan, and do not return on macOS | none | the pointer is not kept past its request (include/keel/async.h, "Three authorities"); a kept one turns a lost write into heap corruption or a hang |
 
 ## h2_linger: the HTTP/2 (and HTTP/1.1) lingering half-close
 
@@ -383,3 +384,18 @@ interface (`comp_ops` exact, no release under an op, nothing posted for a closin
 guarantees `slot_pool` may use, and completion_retire's open question F4 (the two cancel-only sweep
 sites): refuted as a defect, with each site and case, its witness and its control, in
 [comp_conn/README.md](comp_conn/README.md).
+
+## slot_pool: the HTTP server's connection slot pool
+
+`slot_pool/SlotPool.tla` models the pool of `KlHttpConn` slots on the three accept drivers (readiness
+`KlListener`, the counted completion listener with a window of 1 or 2, and the autonomous completion
+accept): the free list, the admission credits and the cap, the listener's pause at capacity and its
+resume, slot identity across reuse (`comp_gen` against a readiness batch's captured events, the
+`KlAsyncToken` generation against stale tokens), and what work outside the frames reaches through a
+token, through `_server_ctx`, through the frame authority or through no check. It consumes
+`comp_conn`'s G-SP1 to G-SP5 and `completion_retire`'s S4 and S6 as assumptions. It states the
+`_server_ctx` limitation as a Limit: `_server_ctx` refuses a kept request pointer only while the slot
+holds no request, and accepts it again for the slot's next request (an ABA), so a kept pointer reaching
+a later request is excluded only by the caller obligation, while token paths stay safe without it.
+Properties, configs, the API table and the assume-guarantee entries are in
+[slot_pool/README.md](slot_pool/README.md).
