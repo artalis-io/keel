@@ -34,6 +34,7 @@
 #include "../../../../src/datagram_open.h" /* kl_datagram_teardown: synchronous owner-destruction */
 #include <keel/allocator.h>          /* KlAllocator (KlCompLife tests) */
 #include "allocator_uefi.h"          /* kl_uefi_allocator */
+#include "../../../../tests/allocator_contract.h" /* the shared KlAllocator contract checker */
 #include <keel/event_ctx.h>          /* KlEventCtx (end-to-end KlDatagram test) */
 #include "../../../../src/completion_life.h" /* KlCompLife create/retain/release/mark_dead */
 #include "../../../../src/socket.h"        /* KlSocketProvider, KlSocketOps, kl_handle_valid */
@@ -3288,10 +3289,40 @@ static void t_uefi_allocator_alignment(void) {
     }
 }
 
+/* kl_uefi_allocator against the shared KlAllocator contract checker (tests/allocator_contract.h):
+ * every byte of min(old_size, new_size) kept on growth and shrink, realloc(NULL, 0, n) as a new
+ * block, a block resized and released through a by-value copy of the descriptor, and an injected
+ * AllocatePool failure leaving the original whole and still releasable with old_size. Two
+ * descriptors from separate kl_uefi_allocator calls (same ops, same boot services) are the same
+ * allocator too. */
+static void uefi_inject_pool_failure(void *arg, int armed) { (void)arg; g_pool_fail_next = armed ? 1 : 0; }
+static void t_uefi_allocator_contract(void) {
+    T_CASE("uefi allocator: the KlAllocator realloc contract (shared checker)");
+    KlAllocator a = kl_uefi_allocator(&g_bs);
+    KlAllocContractRun run;
+    memset(&run, 0, sizeof run);
+    run.a = &a;
+    run.inject_failure = uefi_inject_pool_failure;
+    int fails = kl_alloc_contract_check(&run);
+    if (fails) printf("  first failure: %s\n", run.first);
+    CHECK(fails == 0 && run.checks > 1000, "every contract check holds over 8-mod-16 pool memory");
+    KlAllocator b = kl_uefi_allocator(&g_bs);
+    unsigned char *p = kl_malloc(&a, 100);
+    if (p) memset(p, 0x6b, 100);
+    unsigned char *q = p ? kl_realloc(&b, p, 100, 300) : NULL;
+    if (p && !q) kl_free(&a, p, 100);
+    int kept = q != NULL;
+    for (int i = 0; q && i < 100; i++) if (q[i] != 0x6b) kept = 0;
+    CHECK(kept, "a block from one kl_uefi_allocator descriptor resizes through another, contents kept");
+    if (q) kl_free(&a, q, 300);
+    CHECK(g_pool_fail_next == 0, "no injected pool failure left armed");
+}
+
 int main(void) {
     printf("=== mock-EFI failure-path harness (F7b) ===\n");
     mock_init();
     t_uefi_allocator_alignment();
+    t_uefi_allocator_contract();
 
     /* EFI_UDP4 datagram provider: before the pool-leaking quarantine cases below. */
     t_udp_recv_normal();

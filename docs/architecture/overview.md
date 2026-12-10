@@ -360,6 +360,13 @@ Standard `free(ptr)` requires the allocator to store size metadata (typically 8-
 
 The default allocator wraps stdlib `malloc`/`realloc`/`free`, ignoring the size parameters.
 
+What every allocator, custom ones included, must guarantee is stated under "Obligations of every
+allocator" in [allocator.h](../../include/keel/allocator.h): alignment to `KL_ALLOC_ALIGNMENT`; for
+`realloc`, the first `min(old_size, new_size)` bytes preserved, the result released with `new_size`
+and the original allocation ended (even when the pointer is unchanged), or on failure `NULL` with the
+original untouched; a `NULL` pointer with `old_size` 0 is a new allocation, and a zero `new_size` is
+outside the contract.
+
 ## Router Design
 
 The router uses a flat array of `KlHttpRoute` structs, scanned linearly on each request:

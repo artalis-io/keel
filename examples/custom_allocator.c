@@ -33,6 +33,9 @@ static void *tracking_malloc(void *ctx, size_t size) {
     return ptr;
 }
 
+/* Follows the realloc contract in <keel/allocator.h> ("Obligations of every allocator"): a NULL ptr
+ * is a new allocation, the first min(old_size, new_size) bytes are kept, and on failure NULL comes
+ * back with the original block untouched (stdlib realloc does all three). */
 static void *tracking_realloc(void *ctx, void *ptr, size_t old_size,
                                size_t new_size) {
     TrackingCtx *t = ctx;

@@ -952,6 +952,27 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   and best effort on readiness. The teardown order and what these callbacks may do are documented
   on `kl_http_server_free`.
 
+### Documentation
+
+- **The allocator `realloc` contract is stated in full** in "Obligations of every allocator"
+  (`<keel/allocator.h>`) and on `kl_realloc`. It binds every allocator, custom ones included. For a
+  live block of `old_size` bytes and a `new_size` greater than zero:
+  - on success: at least `new_size` usable bytes, aligned to `KL_ALLOC_ALIGNMENT`; the first
+    `min(old_size, new_size)` bytes preserved, bytes past `old_size` indeterminate; the original
+    allocation has ended even when the returned pointer equals the old one; the result belongs to the
+    same allocator (the same ops and ctx, so a by-value copy of the `KlAllocator` counts) and is
+    released with `new_size`;
+  - on failure: `NULL`, with the original unchanged (contents, size, alignment), still owned by the
+    caller and released as before with `old_size`.
+
+  A `NULL` pointer with `old_size` 0 requests a new block, with the success and failure of
+  `malloc(ctx, new_size)`. A zero `new_size` stays outside the contract. No ABI change and no new
+  run-time check: the production allocators (the default one and the UEFI pool allocator) and every
+  `kl_realloc` call site already conformed.
+  `test_allocator` now carries a reusable contract checker (`tests/allocator_contract.h`) and runs
+  the default allocator through it, directly and under failure-injecting and size-tracking wrappers;
+  the UEFI pool allocator runs through the same checker in its mock-EFI harness.
+
 ## [3.6.2]
 
 Patch release. No public type, signature or layout change: ABI-compatible with 3.6.0 and

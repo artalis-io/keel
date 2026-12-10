@@ -776,7 +776,7 @@ KlHttpServerConfig cfg = {
 };
 ```
 
-The allocator interface passes `size` to `free` and `old_size` to `realloc`; enabling arena and pool allocators that don't store per-allocation metadata.
+The allocator interface passes `size` to `free` and `old_size` to `realloc`; enabling arena and pool allocators that don't store per-allocation metadata. What a custom allocator must guarantee (alignment, and what `realloc` keeps, returns and releases on success and on failure) is listed under "Obligations of every allocator" in [`include/keel/allocator.h`](include/keel/allocator.h).
 
 ## Pluggable Parser
 

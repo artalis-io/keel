@@ -16,10 +16,25 @@
  * Obligations of every allocator (the default one and every custom one). Keel does not check them
  * at run time:
  *   - A successful malloc(ctx, size) returns a pointer aligned to KL_ALLOC_ALIGNMENT.
- *   - A successful realloc(ctx, ptr, old_size, new_size) returns a pointer aligned to
- *     KL_ALLOC_ALIGNMENT, whether the block moved or not, grew or shrank.
- *   - A failed realloc returns NULL and leaves the original block allocated and unchanged, at its
- *     old size and alignment, still owned by the caller.
+ *   - realloc(ctx, ptr, old_size, new_size), for a live block ptr this allocator returned (from
+ *     malloc or realloc) at old_size bytes, and a new_size greater than zero:
+ *       Success: it returns a pointer to a block of at least new_size usable bytes, aligned to
+ *       KL_ALLOC_ALIGNMENT, whether the block moved or not, grew or shrank. The first
+ *       min(old_size, new_size) bytes hold what the original held there; bytes past old_size are
+ *       indeterminate. The block belongs to the same allocator and is owned by the caller, who
+ *       releases it through that allocator with size new_size. The original allocation has ended,
+ *       even when the returned pointer equals ptr: the caller must not access, resize or free it,
+ *       and no pointer into it kept from before the call stays valid.
+ *       Failure: it returns NULL and leaves the original block allocated and unchanged (its
+ *       contents, its size and its alignment), still owned by the caller, who releases it as
+ *       before, with old_size.
+ *   - realloc(ctx, NULL, 0, new_size), with a new_size greater than zero, requests a new block:
+ *     its success and failure are those of malloc(ctx, new_size).
+ *   - A new_size of 0 is not part of the contract: its outcome is unspecified, and no allocator is
+ *     required to handle it (see kl_realloc).
+ *   The same allocator means the same ops and the same ctx. A KlAllocator is copied by value, so a
+ *   copy with the same ops and ctx is the same allocator: a block from one may be resized or
+ *   released through the other.
  *   An allocator that keeps a bookkeeping header in front of each block must make the header a
  *   multiple of KL_ALLOC_ALIGNMENT and get the underlying block at that alignment or better.
  *   The ops check Keel applies where it accepts an allocator verifies that malloc, realloc and free
@@ -115,14 +130,22 @@ void *kl_malloc(KlAllocator *a, size_t size);
 
 /**
  * @brief Reallocate memory through the given allocator.
- * @param a        Allocator to use.
- * @param ptr      Existing allocation (may be NULL).
- * @param old_size Previous allocation size.
+ *
+ * The allocator's realloc, under the contract in "Obligations of every allocator" above. On success
+ * the original allocation has ended, even when the result equals @p ptr: the result holds the first
+ * min(old_size, new_size) bytes of the original and is released with new_size. On failure the
+ * original is unchanged and is released as before, with @p old_size.
+ * @param a        Allocator to use: the one the block came from, or a copy with the same ops and
+ *                 ctx.
+ * @param ptr      A block from this allocator, of old_size bytes, or NULL to request a new block
+ *                 (with old_size 0), whose success and failure are those of kl_malloc(a, new_size).
+ * @param old_size The block's current size: the size it was allocated or last resized to; 0 when
+ *                 @p ptr is NULL.
  * @param new_size Desired new size. Precondition: new_size > 0. Keel never resizes to zero, and a
  *                 zero size is not part of the allocator contract: no allocator is required to
  *                 handle it and its outcome is unspecified.
- * @return Pointer to reallocated memory aligned to KL_ALLOC_ALIGNMENT, or NULL on failure. On
- *         failure the original allocation is left intact and still owned by the caller.
+ * @return Pointer to a block of at least new_size bytes aligned to KL_ALLOC_ALIGNMENT, or NULL on
+ *         failure. On failure the original allocation is left intact and still owned by the caller.
  */
 void *kl_realloc(KlAllocator *a, void *ptr, size_t old_size, size_t new_size);
 
