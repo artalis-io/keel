@@ -5,6 +5,32 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ## [Unreleased]
 
+## [3.6.4]
+
+Patch release. Upgrade: applications that use the OpenSSL, LibreSSL or BoringSSL adapter
+(`integrations/tls/openssl`) must rebuild that adapter (`libkeel_openssl.a` or equivalent) from the
+fixed source; replacing `libkeel.a` alone is not enough, because the adapter is built separately and
+the old one stays compiled into the application. No public type, signature or layout change:
+ABI-compatible with 3.6.0-3.6.3. One behaviour change: `peer_cert()` (and
+`kl_http_request_peer_cert`) returns -1 when the peer certificate has changed since an earlier
+successful call in the same TLS session.
+
+### Fixed (security)
+
+- **OpenSSL-family adapter: a returned `KlPeerCert.der` keeps its address and bytes until the
+  session's `reset()` or `destroy()`** (GHSA-p54g-x73v-75h3). `peer_cert()` in `integrations/tls/openssl`
+  (shared by the OpenSSL, LibreSSL and BoringSSL builds) serialized the certificate into the session's
+  buffer on every call, so a call after a TLS 1.2 renegotiation that changed the peer certificate
+  could move or rewrite a DER an earlier call had returned. The DER is now filled once per handshake:
+  a repeat call returns the same buffer, and a call after the peer certificate changed returns -1.
+  `include/keel/tls.h` now states the contract: on success, `der` points to backend-owned bytes whose
+  address and contents remain valid and unchanged until the next `reset()` or `destroy()` on the
+  session, including across later `peer_cert()` calls; if the peer certificate has changed since an
+  earlier successful call in the session, `peer_cert()` returns -1 (`kl_http_request_peer_cert`
+  keeps its request-completion lifetime). Without a renegotiation that changes the certificate,
+  results are as before; renegotiation defaults are unchanged. The mbedTLS adapter (which leaves
+  renegotiation off) and the core library are not affected.
+
 ## [3.6.3]
 
 Patch release. No public type, signature or layout change: ABI-compatible with 3.6.0, 3.6.1 and
