@@ -687,8 +687,12 @@ static void *t_malloc(void *c, size_t n) {
     if (p && g_talloc.n < TALLOC_MAX) g_talloc.p[g_talloc.n++] = p;
     return p;
 }
+static int g_talloc_fail_realloc;   /* nonzero: the next realloc fails as the host's would */
 static void *t_realloc(void *c, void *p, size_t o, size_t n) {
-    (void)c; (void)o; void *q = realloc(p, n ? n : 1);
+    (void)c; (void)o;
+    void *q = g_talloc_fail_realloc ? NULL : realloc(p, n ? n : 1);
+    g_talloc_fail_realloc = 0;
+    if (!q) return NULL;                /* failed: p stays allocated, and tracked */
     for (int i = 0; i < g_talloc.n; i++) if (g_talloc.p[i] == p) { g_talloc.p[i] = q; return q; }
     if (q && g_talloc.n < TALLOC_MAX) g_talloc.p[g_talloc.n++] = q;
     return q;
@@ -701,6 +705,24 @@ static void t_free(void *c, void *p, size_t n) {
 static KlAllocator g_ta = { .malloc = t_malloc, .realloc = t_realloc, .free = t_free, .ctx = NULL };
 static void talloc_reset(void) { g_talloc.n = 0; }
 static void talloc_free_all(void) { for (int i = 0; i < g_talloc.n; i++) free(g_talloc.p[i]); g_talloc.n = 0; }
+
+/* The tracking double itself: a failed realloc leaves the old block live and tracked (so
+ * talloc_free_all still reclaims it); a successful one replaces it; a free removes it. */
+static void t_talloc_failed_realloc_keeps_block(void) {
+    T_CASE("test allocator: a failed realloc keeps the old block tracked");
+    talloc_reset();
+    void *p = kl_malloc(&g_ta, 16);
+    CHECK(p != NULL && g_talloc.n == 1 && g_talloc.p[0] == p, "malloc tracked");
+    g_talloc_fail_realloc = 1;
+    void *f = kl_realloc(&g_ta, p, 16, 32);
+    CHECK(f == NULL, "injected realloc failure returns NULL");
+    CHECK(g_talloc.n == 1 && g_talloc.p[0] == p, "old block still tracked (was overwritten with NULL)");
+    void *q = kl_realloc(&g_ta, p, 16, 32);
+    CHECK(q != NULL && g_talloc.n == 1 && g_talloc.p[0] == q, "successful realloc tracks the new block");
+    kl_free(&g_ta, q, 32);
+    CHECK(g_talloc.n == 0, "free untracks it");
+    talloc_free_all();
+}
 
 static int g_on_final_ran;
 static void mock_on_final(void *ctx) { (void)ctx; g_on_final_ran++; }
@@ -3323,6 +3345,7 @@ int main(void) {
     mock_init();
     t_uefi_allocator_alignment();
     t_uefi_allocator_contract();
+    t_talloc_failed_realloc_keeps_block();
 
     /* EFI_UDP4 datagram provider: before the pool-leaking quarantine cases below. */
     t_udp_recv_normal();

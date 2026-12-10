@@ -21,6 +21,7 @@
 #include <netinet/tcp.h>       /* TCP_NODELAY */
 #endif
 #include "platform_thread.h"   /* Keel PAL threads: portable to MSVC */
+#include <stdint.h>             /* SIZE_MAX */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -49,12 +50,13 @@ typedef struct { KlHttpServer srv; KlPlatThread t; int port; } Srv;
 /* Each test's Srv is static: a failed ASSERT returns from the test without srv_stop, and a server
  * thread still running on a stack frame the next test reuses crashes the process, turning a clean
  * failure report into a segfault. */
-static int srv_start(Srv *s, size_t max_header_size) {
+static int srv_start_alloc(Srv *s, size_t max_header_size, KlAllocator *alloc) {
     KlHttpServerConfig cfg;
     memset(&cfg, 0, sizeof cfg);
     cfg.port = 0;
     cfg.bind_addr = "127.0.0.1";
     cfg.max_header_size = max_header_size;
+    cfg.alloc = alloc;
     if (kl_http_server_init(&s->srv, &cfg) != 0) return -1;
     kl_http_server_route(&s->srv, "GET", "/echo", handle_echo, NULL, NULL);
     if (kl_plat_thread_create(&s->t, server_thread_fn, &s->srv) != 0) return -1;
@@ -62,6 +64,8 @@ static int srv_start(Srv *s, size_t max_header_size) {
     s->port = kl_http_server_bound_port(&s->srv);
     return s->port > 0 ? 0 : -1;
 }
+
+static int srv_start(Srv *s, size_t max_header_size) { return srv_start_alloc(s, max_header_size, NULL); }
 
 static void srv_stop(Srv *s) {
     kl_http_server_stop(&s->srv);
@@ -226,6 +230,107 @@ UTEST(http_split_request, header_block_larger_than_the_read_buffer) {
         kl_test_closesock(fd);
     }
     srv_stop(&s);
+}
+
+/* A moving allocator for the server: every realloc moves to a new block and releases the old one,
+ * which is kept (not returned to the C library) and filled with 0xDD until the server is freed. A
+ * parse that kept a pointer into the read buffer across its growth then reads poison instead of the
+ * stale bytes a real realloc often leaves behind, so the growth path is exercised whether or not the
+ * C library would have grown the buffer in place. The server calls it from one thread at a time
+ * (init and free on this thread, everything else on the server thread). */
+#define MV_HDR 64   /* keeps the payload at the inner allocator's alignment */
+typedef struct MvBlk { struct MvBlk *next; size_t size; int freed; } MvBlk;
+typedef struct { KlAllocator inner; MvBlk *blocks; long moves; long size_errors; } MvAlloc;
+
+static void *mv_malloc(void *ctx, size_t n) {
+    MvAlloc *m = ctx;
+    if (n > SIZE_MAX - MV_HDR) return NULL;
+    char *raw = kl_malloc(&m->inner, MV_HDR + n);
+    if (!raw) return NULL;
+    MvBlk *b = (MvBlk *)(void *)raw;
+    b->size = n; b->freed = 0; b->next = m->blocks; m->blocks = b;
+    return raw + MV_HDR;
+}
+static void mv_free(void *ctx, void *p, size_t n) {
+    MvAlloc *m = ctx;
+    MvBlk *b = (MvBlk *)(void *)((char *)p - MV_HDR);
+    if (b->size != n || b->freed) m->size_errors++;
+    memset(p, 0xDD, b->size);
+    b->freed = 1;
+}
+static void *mv_realloc(void *ctx, void *p, size_t o, size_t n) {
+    MvAlloc *m = ctx;
+    void *q = mv_malloc(ctx, n);
+    if (!q) return NULL;
+    if (p) {
+        MvBlk *b = (MvBlk *)(void *)((char *)p - MV_HDR);
+        if (b->size != o) m->size_errors++;
+        memcpy(q, p, b->size < n ? b->size : n);
+        mv_free(ctx, p, b->size);
+        m->moves++;
+    }
+    return q;
+}
+/* Released blocks whose poison was overwritten; *live = blocks never released. */
+static int mv_damaged(const MvAlloc *m, int *live) {
+    int d = 0; *live = 0;
+    for (const MvBlk *b = m->blocks; b; b = b->next) {
+        if (!b->freed) { (*live)++; continue; }
+        const unsigned char *u = (const unsigned char *)b + MV_HDR;
+        for (size_t k = 0; k < b->size; k++) if (u[k] != 0xDD) { d++; break; }
+    }
+    return d;
+}
+static void mv_release(MvAlloc *m) {
+    while (m->blocks) {
+        MvBlk *b = m->blocks;
+        m->blocks = b->next;
+        kl_free(&m->inner, b, MV_HDR + b->size);
+    }
+}
+
+/* The same split header block as above, on a server whose allocator moves the read buffer at
+ * every growth: the parse restarted on the moved buffer must see the bytes received before it. */
+UTEST(http_split_request, header_block_growth_when_every_growth_moves_the_buffer) {
+    static char req[24 * 1024];
+    static char big[20000];
+    for (size_t i = 0; i + 1 < sizeof big; i++) big[i] = (char)('a' + (char)(i % 26));
+    big[sizeof big - 1] = '\0';
+    int n = snprintf(req, sizeof req,
+                     "GET /echo?k=v HTTP/1.1\r\nHost: localhost\r\nX-Probe: %s\r\n"
+                     "User-Agent: keel-split-test\r\nConnection: close\r\n\r\n", big);
+    ASSERT_GT(n, 8192);
+    char want[64];
+    snprintf(want, sizeof want, "/echo|k=v|%zu:abcdefgh|4", sizeof big - 1);
+    const size_t cutsets[][3] = { { 100, 9000, 17000 }, { 4000, 8192, 12000 }, { 8190, 8193, 16384 } };
+    for (size_t k = 0; k < sizeof cutsets / sizeof cutsets[0]; k++) {
+        /* A fresh server per cut set: a closed connection's slot may keep its grown buffer, and
+         * every request here must grow from the base size. */
+        static MvAlloc mv;
+        memset(&mv, 0, sizeof mv);
+        mv.inner = kl_allocator_default();
+        static KlAllocator a;
+        a.malloc = mv_malloc; a.realloc = mv_realloc; a.free = mv_free; a.ctx = &mv;
+        static Srv s; ASSERT_EQ(srv_start_alloc(&s, 64 * 1024, &a), 0);
+        KlSocketHandle fd = connect_to(s.port);
+        ASSERT_TRUE(kl_handle_valid(fd));
+        ASSERT_EQ(send_in_pieces(fd, req, (size_t)n, cutsets[k], 3, 20), 0);
+        int status = 0; char body[512];
+        int r = read_response(fd, &status, body, sizeof body);
+        kl_test_closesock(fd);
+        srv_stop(&s);
+        if (r < 0 || status != 200 || strcmp(body, want) != 0)
+            fprintf(stderr, "  cutset %zu: %s\n", k, r < 0 ? "no response" : body);
+        EXPECT_GE(r, 0);
+        EXPECT_EQ(status, 200);
+        EXPECT_STREQ(body, want);
+        EXPECT_GE(mv.moves, 2);                   /* 8 KiB -> 16 KiB -> 32 KiB, each a move */
+        int live = 0;
+        EXPECT_EQ(mv_damaged(&mv, &live), 0);     /* nothing written into a released block */
+        EXPECT_EQ(live, 0);                       /* the server released every block */
+        EXPECT_EQ(mv.size_errors, 0);
+        mv_release(&mv);
+    }
 }
 
 /* The second request on a kept-alive connection, split: the per-request parse state must start

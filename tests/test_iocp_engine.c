@@ -428,7 +428,8 @@ UTEST(iocp, reregister_before_drain_changed_mask) {
 }
 
 /* A poisoning allocator for loop A: freed blocks are kept and filled with 0xDD, so a later write into
- * one (another loop touching A's destroyed state through a foreign op) shows. */
+ * one (another loop touching A's destroyed state through a foreign op) shows. A realloc always moves:
+ * the old block is released (marked and poisoned) like a free, so a use after realloc shows too. */
 #define PMAX 4096
 static unsigned char *p_blk[PMAX];
 static size_t p_len[PMAX];
@@ -441,16 +442,17 @@ static void *pa_malloc(void *c, size_t n) {
     if (p && p_n < PMAX) { p_blk[p_n] = p; p_len[p_n] = n; p_freed[p_n] = 0; p_n++; }
     return p;
 }
-static void *pa_realloc(void *c, void *p, size_t o, size_t n) {
-    void *q = pa_malloc(c, n);
-    if (q && p) memcpy(q, p, o < n ? o : n);
-    return q;
-}
 static void pa_free(void *c, void *p, size_t n) {
     (void)c; (void)n;
     if (p_closed) p_free_after_close++;
     for (int i = 0; i < p_n; i++)
         if (p_blk[i] == p) { p_freed[i] = 1; memset(p, 0xDD, p_len[i]); }
+}
+static void *pa_realloc(void *c, void *p, size_t o, size_t n) {
+    void *q = pa_malloc(c, n);
+    if (!q) return NULL;                          /* failed: p stays allocated */
+    if (p) { memcpy(q, p, o < n ? o : n); pa_free(c, p, o); }
+    return q;
 }
 static int poison_damaged(void) {
     int d = 0;
@@ -462,6 +464,33 @@ static int poison_damaged(void) {
     return d;
 }
 static void poison_reset(void) { p_n = 0; p_closed = 0; p_free_after_close = 0; }
+
+/* The poisoning double itself: a realloc moves and releases the old block (marked, poisoned) as a
+ * free does; a refused realloc leaves the old block allocated and unpoisoned. */
+UTEST(iocp, poisoning_double_releases_the_old_block_on_realloc) {
+    poison_reset();
+    unsigned char *p = pa_malloc(NULL, 32);
+    ASSERT_TRUE(p != NULL);
+    memset(p, 'a', 32);
+    unsigned char *q = pa_realloc(NULL, p, 32, 64);
+    ASSERT_TRUE(q != NULL);
+    EXPECT_TRUE(q != p);
+    EXPECT_EQ(q[31], 'a');
+    EXPECT_EQ(p_n, 2);
+    EXPECT_EQ(p_freed[0], 1);                     /* was 0: the old block stayed live, unpoisoned */
+    EXPECT_EQ(p_blk[0][0], 0xDD);
+    EXPECT_EQ(p_freed[1], 0);
+    EXPECT_EQ(poison_damaged(), 0);
+    void *f = pa_realloc(NULL, q, 64, SIZE_MAX - 4095);   /* refused by the C library */
+    EXPECT_TRUE(f == NULL);
+    EXPECT_EQ(p_freed[1], 0);                     /* q stays allocated */
+    EXPECT_EQ(q[0], 'a');
+    pa_free(NULL, q, 64);
+    EXPECT_EQ(p_freed[1], 1);
+    EXPECT_EQ(poison_damaged(), 0);
+    for (int i = 0; i < p_n; i++) free(p_blk[i]);
+    poison_reset();
+}
 
 /* Loop A's watch is orphaned (closed without del); the value is reused by a socket loop B watches;
  * A's owner then names the value again. ERROR_INVALID_PARAMETER cannot tell A's port from B's, and

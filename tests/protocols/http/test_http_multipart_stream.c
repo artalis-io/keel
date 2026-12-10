@@ -1486,4 +1486,159 @@ UTEST(mp, parts_intact_across_compactions) {
     EXPECT_GT(mp_run_many_parts(300, 1500, 1, 2048), (size_t)0);
 }
 
+/* ── A moving allocator: the input buffer is never grown in place ──── */
+
+/* Every realloc moves to a new block and releases the old one, which is kept (not returned to the
+ * inner allocator) and filled with 0xDD until the test ends. A reader that kept a pointer into its
+ * input across a growth then reads poison, not the stale bytes a real realloc often leaves behind,
+ * and a write into a released block shows as damaged poison. Built on the default allocator, so
+ * this file still makes no direct malloc/realloc/free call. */
+#define MV_HDR 64   /* keeps the payload at the inner allocator's alignment */
+typedef struct MvBlk { struct MvBlk *next; size_t size; int freed; } MvBlk;
+typedef struct {
+    KlAllocator inner;
+    MvBlk      *blocks;
+    int         moves;
+    int         size_errors;   /* a resize or free stated a size other than the block's */
+} MvAlloc;
+
+static void *mv_malloc(void *ctx, size_t n) {
+    MvAlloc *m = ctx;
+    if (n > SIZE_MAX - MV_HDR) return NULL;
+    char *raw = kl_malloc(&m->inner, MV_HDR + n);
+    if (!raw) return NULL;
+    MvBlk *b = (MvBlk *)(void *)raw;
+    b->size = n; b->freed = 0; b->next = m->blocks; m->blocks = b;
+    return raw + MV_HDR;
+}
+static void mv_free(void *ctx, void *p, size_t n) {
+    MvAlloc *m = ctx;
+    MvBlk *b = (MvBlk *)(void *)((char *)p - MV_HDR);
+    if (b->size != n || b->freed) m->size_errors++;
+    memset(p, 0xDD, b->size);
+    b->freed = 1;
+}
+static void *mv_realloc(void *ctx, void *p, size_t o, size_t n) {
+    MvAlloc *m = ctx;
+    void *q = mv_malloc(ctx, n);
+    if (!q) return NULL;
+    if (p) {
+        MvBlk *b = (MvBlk *)(void *)((char *)p - MV_HDR);
+        if (b->size != o) m->size_errors++;
+        memcpy(q, p, b->size < n ? b->size : n);
+        mv_free(ctx, p, b->size);
+        m->moves++;
+    }
+    return q;
+}
+static void mv_init(MvAlloc *m, KlAllocator *out) {
+    memset(m, 0, sizeof(*m));
+    m->inner = kl_allocator_default();
+    out->malloc = mv_malloc; out->realloc = mv_realloc; out->free = mv_free; out->ctx = m;
+}
+/* Released blocks whose poison was overwritten; blocks never released (leaks). */
+static int mv_damaged(const MvAlloc *m, int *live) {
+    int d = 0; *live = 0;
+    for (const MvBlk *b = m->blocks; b; b = b->next) {
+        if (!b->freed) { (*live)++; continue; }
+        const unsigned char *u = (const unsigned char *)b + MV_HDR;
+        for (size_t k = 0; k < b->size; k++) if (u[k] != 0xDD) { d++; break; }
+    }
+    return d;
+}
+static void mv_release(MvAlloc *m) {
+    while (m->blocks) {
+        MvBlk *b = m->blocks;
+        m->blocks = b->next;
+        kl_free(&m->inner, b, MV_HDR + b->size);
+    }
+}
+
+/* Part bodies that grow, so the input buffer keeps growing while earlier bytes are still unread. */
+static size_t mv_body_len(int i) { static const size_t L[] = { 50, 700, 3000, 11000, 33000, 5 }; return L[i]; }
+static char mv_body_byte(int i, size_t j) { return (char)('A' + (char)((i * 5 + (int)(j % 251)) % 26)); }
+#define MV_PARTS 6
+
+UTEST(mp, parts_intact_when_every_growth_moves_the_buffer) {
+    /* A body fed in growing reads, pulling 0, 1 or 2 events after each (never draining), so the
+     * input buffer grows while it holds unread bytes after a consumed prefix: each growth moves it,
+     * and the reader must find its unread input in the new block. PART_BEGIN's meta is read after
+     * a further read (it stays valid until the next kl_http_multipart_next). */
+    MvAlloc mv; KlAllocator a; mv_init(&mv, &a);
+    KlAllocator plain = kl_allocator_default();
+    size_t cap = 64;
+    for (int i = 0; i < MV_PARTS; i++) cap += 128 + mv_body_len(i);
+    char *body = kl_malloc(&plain, cap);
+    ASSERT_TRUE(body != NULL);
+    size_t n = 0;
+    for (int i = 0; i < MV_PARTS; i++) {
+        n += (size_t)snprintf(body + n, cap - n,
+                              "--MOVE\r\nContent-Disposition: form-data; name=\"m%d\"\r\n\r\n", i);
+        for (size_t j = 0; j < mv_body_len(i); j++) body[n++] = mv_body_byte(i, j);
+        body[n++] = '\r'; body[n++] = '\n';
+    }
+    n += (size_t)snprintf(body + n, cap - n, "--MOVE--\r\n");
+
+    KlHttpRequest req = make_mp_request("multipart/form-data; boundary=MOVE");
+    KlHttpBodyReader *br = kl_http_body_reader_multipart(&a, &req, NULL);
+    ASSERT_TRUE(br != NULL);
+    Collector c; collector_init(&c, &plain);
+    int bad = 0, round = 0, meta_bad = 0;
+    size_t off = 0, chunk = 37;
+    while (off < n && !bad) {
+        size_t m = n - off < chunk ? n - off : chunk;
+        if (br->on_data(br, body + off, m) != 0) { bad = 1; break; }
+        off += m;
+        chunk = chunk * 3 / 2 + 11;
+        for (int k = 0; k < round % 3; k++) {
+            KlHttpMultipartPartMeta meta;
+            const char *data = NULL; size_t dlen = 0;
+            KlHttpMultipartEvent e = kl_http_multipart_next(br, &meta, &data, &dlen);
+            if (e == KL_HTTP_MP_EVT_PART_BEGIN) {
+                if (off < n) {                       /* another read before the meta is used */
+                    size_t m2 = n - off < chunk ? n - off : chunk;
+                    if (br->on_data(br, body + off, m2) != 0) { bad = 1; break; }
+                    off += m2;
+                }
+                char want[16];
+                snprintf(want, sizeof want, "m%d", c.count);
+                if (meta.name_len != strlen(want) || memcmp(meta.name, want, meta.name_len) != 0)
+                    meta_bad++;
+                collector_add_part(&c, &meta);
+            } else if (e == KL_HTTP_MP_EVT_PART_DATA) {
+                collector_append_body(&c, data, dlen);
+            } else if (e == KL_HTTP_MP_EVT_NEED_DATA || e == KL_HTTP_MP_EVT_PART_END) {
+                continue;
+            } else {
+                bad = 1; break;
+            }
+        }
+        round++;
+    }
+    br->on_complete(br);
+    KlHttpMultipartEvent last = bad ? KL_HTTP_MP_EVT_ERROR : collect_until_need(br, &c);
+    EXPECT_EQ(last, KL_HTTP_MP_EVT_DONE);
+    EXPECT_EQ(meta_bad, 0);
+    EXPECT_EQ(c.count, MV_PARTS);
+    int wrong = 0;
+    for (int i = 0; i < c.count && i < MV_PARTS; i++) {
+        char want[16];
+        snprintf(want, sizeof want, "m%d", i);
+        if (!c.parts[i].name || strcmp(c.parts[i].name, want) != 0 ||
+            c.parts[i].body_len != mv_body_len(i)) { wrong++; continue; }
+        for (size_t j = 0; j < c.parts[i].body_len; j++)
+            if (c.parts[i].body[j] != mv_body_byte(i, j)) { wrong++; break; }
+    }
+    EXPECT_EQ(wrong, 0);
+    EXPECT_GT(mv.moves, 2);                          /* the input buffer did grow, and move */
+    collector_free(&c);
+    br->destroy(br);
+    kl_free(&plain, body, cap);
+    int live = 0;
+    EXPECT_EQ(mv_damaged(&mv, &live), 0);            /* nothing written into a released block */
+    EXPECT_EQ(live, 0);                              /* the reader released every block */
+    EXPECT_EQ(mv.size_errors, 0);
+    mv_release(&mv);
+}
+
 UTEST_MAIN();

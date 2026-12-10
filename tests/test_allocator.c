@@ -37,9 +37,11 @@ static void *track_malloc(void *ctx, size_t size) {
 
 static void *track_realloc(void *ctx, void *ptr, size_t old_size, size_t new_size) {
     TrackCtx *t = ctx;
+    void *q = realloc(ptr, new_size);
+    if (!q) return NULL;                         /* failed: the old block, and the count, stand */
     t->total_allocated -= old_size;
     t->total_allocated += new_size;
-    return realloc(ptr, new_size);
+    return q;
 }
 
 static void track_free(void *ctx, void *ptr, size_t size) {
@@ -149,6 +151,24 @@ UTEST(allocator, default_realloc_keeps_kl_alloc_alignment) {
         EXPECT_EQ(s[0], 0x3c);
         kl_free(&a, s, n / 2 + 1);
     }
+}
+
+/* The tracking double counts only what the C library did: a realloc it refuses leaves the block
+ * allocated at its old size, so the count must not move. */
+UTEST(allocator, tracking_double_counts_nothing_for_a_failed_realloc) {
+    TrackCtx track = {0};
+    KlAllocator a = { .malloc = track_malloc, .realloc = track_realloc, .free = track_free, .ctx = &track };
+    unsigned char *p = kl_malloc(&a, 64);
+    ASSERT_TRUE(p != NULL);
+    void *f = kl_realloc(&a, p, 64, SIZE_MAX - 4095);   /* refused (see below) */
+    if (f != NULL) {
+        kl_free(&a, f, SIZE_MAX - 4095);
+        ASSERT_TRUE(f == NULL);
+    }
+    EXPECT_EQ(track.total_allocated, (size_t)64);         /* was 64 - 64 + (SIZE_MAX - 4095) */
+    kl_free(&a, p, 64);
+    EXPECT_EQ(track.total_allocated, (size_t)0);
+    EXPECT_EQ(track.allocs, track.frees);
 }
 
 UTEST(allocator, failed_positive_realloc_leaves_original_intact) {
