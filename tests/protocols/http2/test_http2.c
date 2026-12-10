@@ -1333,6 +1333,48 @@ UTEST(h2, cb_on_stream_end_handler) {
     test_teardown();
 }
 
+/* A stream holds the route its request matched (stream->route) until the stream ends. A sealed
+ * router (as a server's is from kl_http_server_run on) refuses every registration, so the table the
+ * held route points into never moves: the handler still runs through it at stream end. */
+UTEST(h2, a_stream_keeps_its_route_on_a_sealed_router) {
+    test_setup();
+    MockH2Session mock;
+    mock_init(&mock);
+    g_mock_session = &mock;
+
+    int pfd[2];
+    ASSERT_EQ(kl_test_socketpair(pfd), 0);
+
+    KlHttpConn conn;
+    memset(&conn, 0, sizeof(conn));
+    conn.stream.fd = pfd[1];
+    conn.stream.alloc = &test_alloc;
+    ASSERT_EQ(kl_http_router_add(&test_router, "GET", "/hello", test_handler, NULL, NULL), 0);
+    kl_http_router_seal(&test_router);
+
+    kl_http2_server_upgrade(&conn, &test_router, &test_h2_cfg, NULL, 0);
+    mock.callbacks.on_request(mock.cb_user_data, 1, "GET", 3, "/hello", 6,
+                              NULL, 0, NULL, NULL, NULL, NULL, 0);
+    KlHttp2ServerStream *st = &conn.h2->streams[0];
+    ASSERT_EQ(st->route_result, 200);
+    ASSERT_TRUE(st->route == &test_router.routes[0]);
+
+    KlHttpRoute *table = test_router.routes;
+    for (int i = 0; i < 64; i++)                 /* past any capacity: unsealed, the table moves */
+        EXPECT_EQ(kl_http_router_add(&test_router, "GET", "/filler", test_handler, NULL, NULL), -1);
+    EXPECT_TRUE(test_router.routes == table);
+    EXPECT_EQ(test_router.count, 1);
+
+    ASSERT_EQ(mock.callbacks.on_stream_end(mock.cb_user_data, 1), 0);
+    ASSERT_EQ(handler_called, 1);
+    ASSERT_EQ(mock.last_status, 200);
+
+    kl_http2_server_cleanup(&conn);
+    kl_test_closesock(pfd[0]);
+    kl_test_closesock(pfd[1]);
+    test_teardown();
+}
+
 UTEST(h2, cb_on_stream_end_404) {
     test_setup();
     MockH2Session mock;

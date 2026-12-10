@@ -762,6 +762,9 @@ void kl_http_server_carry_check(const KlHttpServer *s) {
  * to continue the loop, -1 to break (the completion tick reported a fatal error).
  * The caller owns the `while (running)` guard + drain/running atomics. */
 int kl_http_server_run_completion_loop(KlHttpServer *s) {
+    /* A freestanding server enters its run here (no kl_http_server_run): close registration on its
+     * first tick. On the hosted path kl_http_server_run has already done so; this is one load. */
+    if (!kl_atomic_load_int(&s->run_started)) (void)kl_http_server_open_run(s);
     /* Bound the tick by the nearest async-op deadline / timer so they fire on time
      * (the completion loop is a full event loop; watchers relayed via
      * KL_COMP_WATCHER; timers + async deadlines serviced here). */
@@ -1211,9 +1214,40 @@ void kl_http_server_drain_progress(KlHttpServer *s, uint64_t now) {
 
 /* ── Route + middleware registration (thin router wrappers, seam-only) ───────── */
 
+/* The routing table is fixed once the run starts (http_server.h, kl_http_server_route): a connection
+ * keeps the KlHttpRoute its request matched (c->route, an HTTP/2 stream's route) for the whole
+ * request, and middleware runs from the tables in place, so a registration that grew an array would
+ * leave them pointing into freed memory. The check costs one atomic load at registration, nothing
+ * per request. run_started is atomic so that a registration from another thread is caught at best
+ * effort without being a data race on the flag itself; the run claims it before anything of the
+ * server is observable from another thread (the running flag, bound_port, the "listening" log). */
+int kl_http_server_open_run(KlHttpServer *s) {
+    if (!kl_atomic_cas_int(&s->run_started, 0, 1)) return -1;
+    kl_http_router_seal(&s->router);   /* also closes a direct kl_http_router_add(&s->router, ...) */
+    return 0;
+}
+
+int kl_http_server_registration_closed(KlHttpServer *s, const char *fn) {
+    if (!kl_atomic_load_int(&s->run_started)) return 0;
+    s->last_error = KL_ERR_INVALID_ARG;
+#ifndef KEEL_FREESTANDING
+    kl_http_server_log(s, KL_HTTP_SERVER_LOG_ERROR,
+                       "%s: refused, the routing table is fixed once kl_http_server_run has been "
+                       "entered (register routes and middleware before running the server)", fn);
+#else
+    (void)fn;
+#endif
+#ifdef KEEL_DEBUG
+    assert(0 && "route or middleware registered after kl_http_server_run was entered");
+#endif
+    return 1;
+}
+
 int kl_http_server_route(KlHttpServer *s, const char *method, const char *pattern,
                     KlHttpHandler handler, void *user_data,
                     KlHttpBodyReaderFactory body_reader) {
+    if (!s) return -1;
+    if (kl_http_server_registration_closed(s, "kl_http_server_route")) return -1;
     return kl_http_router_add(&s->router, method, pattern, handler, user_data,
                          body_reader);
 }
@@ -1221,6 +1255,8 @@ int kl_http_server_route(KlHttpServer *s, const char *method, const char *patter
 int kl_http_server_route_streaming(KlHttpServer *s, const char *method, const char *pattern,
                                KlHttpHandler handler, void *user_data,
                                KlHttpBodyReaderFactory body_reader) {
+    if (!s) return -1;
+    if (kl_http_server_registration_closed(s, "kl_http_server_route_streaming")) return -1;
     return kl_http_router_add_streaming(&s->router, method, pattern, handler,
                                     user_data, body_reader);
 }
@@ -1229,17 +1265,23 @@ int kl_http_server_route_streaming_async(KlHttpServer *s, const char *method,
                                        const char *pattern,
                                        KlHttpHandler handler, void *user_data,
                                        KlHttpBodyReaderFactory body_reader) {
+    if (!s) return -1;
+    if (kl_http_server_registration_closed(s, "kl_http_server_route_streaming_async")) return -1;
     return kl_http_router_add_streaming_async(&s->router, method, pattern, handler,
                                             user_data, body_reader);
 }
 
 int kl_http_server_use(KlHttpServer *s, const char *method, const char *pattern,
                   KlHttpMiddleware fn, void *user_data) {
+    if (!s) return -1;
+    if (kl_http_server_registration_closed(s, "kl_http_server_use")) return -1;
     return kl_http_router_use(&s->router, method, pattern, fn, user_data);
 }
 
 int kl_http_server_use_post(KlHttpServer *s, const char *method, const char *pattern,
                        KlHttpMiddleware fn, void *user_data) {
+    if (!s) return -1;
+    if (kl_http_server_registration_closed(s, "kl_http_server_use_post")) return -1;
     return kl_http_router_use_post(&s->router, method, pattern, fn, user_data);
 }
 

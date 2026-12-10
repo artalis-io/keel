@@ -1,6 +1,7 @@
 #include <keel/http_router.h>
 #include "http_router_internal.h"
 #include "../../allocator_validate.h"
+#include "kl_atomic.h"   /* sealed: written by the server's run entry, read by any registration */
 #include <string.h>
 #include <limits.h>
 
@@ -17,8 +18,21 @@ int kl_http_router_init(KlHttpRouter *r, KlAllocator *alloc) {
     r->post_middleware = NULL;
     r->post_mw_count = 0;
     r->post_mw_capacity = 0;
+    kl_atomic_store_int(&r->sealed, 0);
     r->routes = kl_malloc(alloc, sizeof(KlHttpRoute) * (size_t)r->capacity);
     return r->routes ? 0 : -1;
+}
+
+/* http_router.h: a sealed router's tables never move again, so a KlHttpRoute a match returned stays
+ * valid while the router lives. The flag is read and written atomically so that a registration racing
+ * the seal from another thread is itself no data race; it is refused at best effort (registration is
+ * not thread-safe). */
+void kl_http_router_seal(KlHttpRouter *r) {
+    if (r) kl_atomic_store_int(&r->sealed, 1);
+}
+
+int kl_http_router_is_sealed(const KlHttpRouter *r) {
+    return r ? kl_atomic_load_int(&r->sealed) : 0;
 }
 
 int kl_http_router_add(KlHttpRouter *r, const char *method, const char *pattern,
@@ -26,6 +40,7 @@ int kl_http_router_add(KlHttpRouter *r, const char *method, const char *pattern,
                   KlHttpBodyReaderFactory body_reader) {
     /* A route without a handler would call through NULL on its first matching request. */
     if (!r || !method || !pattern || !handler) return -1;
+    if (kl_atomic_load_int(&r->sealed)) return -1;   /* the table is fixed: nothing moves */
     if (r->count >= r->capacity) {
         if (r->capacity > INT_MAX / 2) return -1;
         int new_cap = r->capacity * 2;
@@ -56,7 +71,7 @@ int kl_http_router_add_streaming(KlHttpRouter *r, const char *method, const char
     /* Streaming handlers need a body reader to pump on_data into. */
     if (!body_reader) return -1;
     int rc = kl_http_router_add(r, method, pattern, handler, user_data, body_reader);
-    if (rc < 0) return rc;
+    if (rc < 0) return rc;   /* a sealed router included: the slot below is only written after an add */
     /* kl_http_router_add appended to slot count-1. Mark it streaming. */
     r->routes[r->count - 1].streaming_handler = 1;
     return 0;
@@ -175,6 +190,7 @@ static int match_middleware_pattern(const char *method, size_t method_len,
 int kl_http_router_use(KlHttpRouter *r, const char *method, const char *pattern,
                   KlHttpMiddleware fn, void *user_data) {
     if (!r || !method || !pattern || !fn) return -1;
+    if (kl_atomic_load_int(&r->sealed)) return -1;
     if (r->mw_count >= r->mw_capacity) {
         int new_cap;
         if (r->mw_capacity == 0) {
@@ -221,6 +237,7 @@ int kl_http_router_run_middleware(KlHttpRouter *r, KlHttpRequest *req, KlHttpRes
 int kl_http_router_use_post(KlHttpRouter *r, const char *method, const char *pattern,
                        KlHttpMiddleware fn, void *user_data) {
     if (!r || !method || !pattern || !fn) return -1;
+    if (kl_atomic_load_int(&r->sealed)) return -1;
     /* The connection records which post-body middleware match in a 64-bit set (see
      * kl_http_router_post_match), so refuse more rather than skip them silently later. */
     if (r->post_mw_count >= KL_HTTP_ROUTER_MAX_POST_MIDDLEWARE) return -1;

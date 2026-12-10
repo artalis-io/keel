@@ -471,7 +471,7 @@ static void server_carry_drive(KlHttpServer *s, KlHttpConn *c) {
  * the caller with that owner. A release build compiles this to the plain run. */
 int kl_http_server_run(KlHttpServer *s) {
 #ifdef KEEL_DEBUG
-    const int bind = s && !s->run_started;   /* a refused second run must not unbind the first */
+    const int bind = s && !kl_atomic_load_int(&s->run_started);   /* a refused second run must not unbind the first */
     if (bind) {
         kl_atomic_store_u64_relaxed(&s->exec_owner_tag, kl_plat_thread_tag());
         kl_atomic_store_int(&s->exec_depth, 0);
@@ -565,12 +565,13 @@ static int server_run(KlHttpServer *s) {
     /* Run once per init. A drain closed the listener (an adopted listen_fd too), so re-adopting
      * config.listen_fd could listen on, register and later close an unrelated socket now holding that
      * number; a rerun after a plain stop would leak the first listener. Refused before any state or
-     * descriptor is touched, so a running first run is undisturbed. */
-    if (s->run_started) {
+     * descriptor is touched, so a running first run is undisturbed. Claiming the run also closes
+     * route and middleware registration (kl_http_server_open_run), before anything below makes the
+     * server observable from another thread. */
+    if (kl_http_server_open_run(s) < 0) {
         s->last_error = KL_ERR_INVALID_ARG;
         return -1;
     }
-    s->run_started = 1;
 
     /* Mark the server running BEFORE anything another thread can observe (bound_port, the
      * "listening" log). A kl_http_server_stop issued once a caller has seen the server start (from

@@ -386,6 +386,12 @@ Matching is segment-based (split on `/`). Each segment is compared with `memcmp`
 - `405`: path matched at least one route but method didn't match any
 - `404`: no route matches the path
 
+**Routes are registered before run; the table is immutable while serving.** A request keeps the
+`KlHttpRoute` it matched for its whole life, and adding to a router can move its arrays, so
+`kl_http_server_run` seals the server's router (`kl_http_router_seal`) and every later
+`kl_http_server_route*` / `kl_http_server_use*` / `kl_http_server_ws_upgrade` returns -1
+(`KL_ERR_INVALID_ARG`). Routing that changes at run time dispatches from one wildcard route.
+
 **Why linear scan, not a trie?** For a typical API with 10-50 routes, a linear scan with early-exit is faster than a trie due to cache locality. The route table fits in a few cache lines. A trie adds pointer chasing and memory overhead that only pays off at hundreds of routes.
 
 ## Timeout Mechanism

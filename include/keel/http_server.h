@@ -411,7 +411,8 @@ typedef struct KlHttpServer {
     /* Appended after 3.5.0: graceful drain. INTERNAL. */
     int     drain_listener_closed; /**< 1 = this drain has stopped listening (http_server_core.c) */
     /* Appended after 3.5.0: run-once enforcement. INTERNAL. */
-    int     run_started;           /**< 1 = kl_http_server_run has been entered since init */
+    int     run_started;           /**< 1 = kl_http_server_run (or a freestanding completion loop tick)
+                                        has been entered since init: registration is closed (atomic) */
     int     stop_requested;        /**< nonzero = kl_http_server_stop was called (atomic; honoured by a later run) */
     /* Suspension identity (async.c). INTERNAL. */
     uint64_t async_gen_last;       /**< the last KlAsyncToken generation issued (0 = none yet) */
@@ -530,7 +531,19 @@ int  kl_http_server_init(KlHttpServer *s, const KlHttpServerConfig *config);
 
 /**
  * @brief Register a route on the server.
- * @return 0 on success, -1 on failure.
+ *
+ * Registration is a setup step: call it between kl_http_server_init and kl_http_server_run, from
+ * the thread that will call kl_http_server_run (or one that happens-before it). Once
+ * kl_http_server_run has been entered the routing table is fixed for the life of the server: the
+ * call returns -1 with last_error KL_ERR_INVALID_ARG, logs at KL_HTTP_SERVER_LOG_ERROR and registers
+ * nothing, whether it comes from a handler, middleware, a callback on the loop, or another thread,
+ * and also after kl_http_server_run has returned (a server runs once per init). Routes and
+ * middleware are matched by reference while requests are in flight, so the table cannot change
+ * under them. A call from another thread is caught at best effort: registration is not
+ * thread-safe. A KEEL_DEBUG build asserts instead of returning. For routing that changes at run
+ * time, register one wildcard route and dispatch from the application's own table.
+ *
+ * @return 0 on success, -1 on failure (see kl_http_router_add), or once the server has run.
  */
 int  kl_http_server_route(KlHttpServer *s, const char *method, const char *pattern,
                      KlHttpHandler handler, void *user_data,
@@ -547,7 +560,13 @@ int  kl_http_server_route(KlHttpServer *s, const char *method, const char *patte
  *        Post-body middleware does NOT run for streaming routes.
  *        A non-NULL body_reader factory is required.
  *
- * @return 0 on success, -1 on failure.
+ * Registration is a setup step, under the contract of kl_http_server_route: call it between
+ * kl_http_server_init and kl_http_server_run, from the thread that will run the server (or one that
+ * happens-before it). Once kl_http_server_run has been entered the routing table is fixed for the
+ * life of the server: the call returns -1 with last_error KL_ERR_INVALID_ARG and registers nothing,
+ * from a handler, middleware, a loop callback or another thread alike.
+ *
+ * @return 0 on success, -1 on failure, or once the server has run.
  */
 int  kl_http_server_route_streaming(KlHttpServer *s, const char *method, const char *pattern,
                                 KlHttpHandler handler, void *user_data,
@@ -578,7 +597,13 @@ int  kl_http_server_route_streaming(KlHttpServer *s, const char *method, const c
  *        See http_router.h::kl_http_router_add_streaming_async for the full
  *        contract.
  *
- * @return 0 on success, -1 on failure.
+ * Registration is a setup step, under the contract of kl_http_server_route: call it between
+ * kl_http_server_init and kl_http_server_run, from the thread that will run the server (or one that
+ * happens-before it). Once kl_http_server_run has been entered the routing table is fixed for the
+ * life of the server: the call returns -1 with last_error KL_ERR_INVALID_ARG and registers nothing,
+ * from a handler, middleware, a loop callback or another thread alike.
+ *
+ * @return 0 on success, -1 on failure, or once the server has run.
  */
 int  kl_http_server_route_streaming_async(KlHttpServer *s, const char *method,
                                        const char *pattern,
@@ -592,7 +617,14 @@ int  kl_http_server_route_streaming_async(KlHttpServer *s, const char *method,
  * @param pattern URL pattern: exact or prefix with trailing slash-star.
  * @param fn      Middleware function. Return 0 to continue, non-zero to short-circuit.
  * @param user_data Passed to fn on each invocation.
- * @return 0 on success, -1 on failure.
+ *
+ * Registration is a setup step, under the contract of kl_http_server_route: call it between
+ * kl_http_server_init and kl_http_server_run, from the thread that will run the server (or one that
+ * happens-before it). Once kl_http_server_run has been entered the routing table is fixed for the
+ * life of the server: the call returns -1 with last_error KL_ERR_INVALID_ARG and registers nothing,
+ * from a handler, middleware, a loop callback or another thread alike.
+ *
+ * @return 0 on success, -1 on failure, or once the server has run.
  */
 int  kl_http_server_use(KlHttpServer *s, const char *method, const char *pattern,
                    KlHttpMiddleware fn, void *user_data);
@@ -608,7 +640,14 @@ int  kl_http_server_use(KlHttpServer *s, const char *method, const char *pattern
  * @param pattern URL pattern: exact or prefix with trailing slash-star.
  * @param fn      Middleware function. Return 0 to continue, non-zero to short-circuit.
  * @param user_data Passed to fn on each invocation.
- * @return 0 on success, -1 on failure.
+ *
+ * Registration is a setup step, under the contract of kl_http_server_route: call it between
+ * kl_http_server_init and kl_http_server_run, from the thread that will run the server (or one that
+ * happens-before it). Once kl_http_server_run has been entered the routing table is fixed for the
+ * life of the server: the call returns -1 with last_error KL_ERR_INVALID_ARG and registers nothing,
+ * from a handler, middleware, a loop callback or another thread alike.
+ *
+ * @return 0 on success, -1 on failure, or once the server has run.
  */
 int  kl_http_server_use_post(KlHttpServer *s, const char *method, const char *pattern,
                         KlHttpMiddleware fn, void *user_data);
@@ -618,7 +657,14 @@ int  kl_http_server_use_post(KlHttpServer *s, const char *method, const char *pa
  * @param s       Server instance.
  * @param pattern URL pattern to match.
  * @param config  WebSocket configuration (callbacks, limits). Must remain valid.
- * @return 0 on success, -1 on failure.
+ *
+ * Registration is a setup step, under the contract of kl_http_server_route: call it between
+ * kl_http_server_init and kl_http_server_run, from the thread that will run the server (or one that
+ * happens-before it). Once kl_http_server_run has been entered the routing table is fixed for the
+ * life of the server: the call returns -1 with last_error KL_ERR_INVALID_ARG and registers nothing,
+ * from a handler, middleware, a loop callback or another thread alike.
+ *
+ * @return 0 on success, -1 on failure, or once the server has run.
  */
 int  kl_http_server_ws_upgrade(KlHttpServer *s, const char *pattern, KlWsServerConfig *config);
 
@@ -631,6 +677,11 @@ int  kl_http_server_ws_upgrade(KlHttpServer *s, const char *pattern, KlWsServerC
  * the listener, an adopted `listen_fd` included, and that number may since
  * name an unrelated socket.) To serve again, kl_http_server_free and
  * kl_http_server_init a fresh instance.
+ *
+ * Entering it, the first run included, fixes the routing table: every
+ * kl_http_server_route* / _use* / kl_http_server_ws_upgrade call from then on,
+ * also after this returns, is refused (see kl_http_server_route), and the
+ * server's router is sealed (kl_http_router_seal).
  *
  * @return 0 on clean shutdown, -1 on fatal error or a repeated run.
  */

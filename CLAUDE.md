@@ -53,7 +53,7 @@ Below the axes, orthogonal modules, each independently testable:
 4. **request**: Parsed HTTP request struct (header-only, zero alloc)
 5. **parser**: Pluggable request/response parser vtables (ships with llhttp backend)
 6. **response**: Response builder: buffered (writev), sendfile, or streaming chunked
-7. **router**: Route matching with `:param` extraction + middleware chain
+7. **router**: Route matching with `:param` extraction + middleware chain. Routes are registered before run; the table is immutable while serving (`kl_http_server_run` seals the router, a later `kl_http_server_route*` / `_use*` / `_ws_upgrade` returns -1)
 8. **connection**: Pre-allocated connection pool + state machine + timeout sweep
 9. **server**: Top-level glue: init, bind, async event loop, stop (handlers can be sync or async)
 10. **body_reader**: Pluggable body reader vtable + built-in buffer reader
@@ -112,7 +112,7 @@ Below the axes, orthogonal modules, each independently testable:
 | `KlHttp1RequestParser` | `http1_parser.h` | Vtable: parse (returns KlHttp1ParseResult), reset, destroy |
 | `KlHttp1ResponseParser` | `http1_parser.h` | Client-side response parser vtable |
 | `KlHttpConn` | `http_connection.h` | Connection: fd, state, read_buf, request, response, parser, route |
-| `KlHttpRouter` | `http_router.h` | Route table + match function |
+| `KlHttpRouter` | `http_router.h` | Route table + match function; sealed (`kl_http_router_seal`) once the server runs |
 | `KlHttpRoute` | `http_router.h` | Single route: method, pattern, handler, user_data, body_reader |
 | `KlHttpMiddleware` | `http_router.h` | Middleware function: `int (*)(KlHttpRequest *, KlHttpResponse *, void *)` |
 | `KlHttpMiddlewareEntry` | `http_router.h` | Registered middleware: method, pattern, fn, user_data |

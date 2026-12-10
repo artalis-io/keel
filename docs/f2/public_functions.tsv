@@ -205,9 +205,11 @@ kl_http_router_add_streaming_async	http_router.h
 kl_http_router_dispatch_synthetic	http_router.h
 kl_http_router_free	http_router.h
 kl_http_router_init	http_router.h
+kl_http_router_is_sealed	http_router.h
 kl_http_router_match	http_router.h
 kl_http_router_run_middleware	http_router.h
 kl_http_router_run_post_middleware	http_router.h
+kl_http_router_seal	http_router.h
 kl_http_router_use	http_router.h
 kl_http_router_use_post	http_router.h
 kl_http_server_bound_port	http_server.h

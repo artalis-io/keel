@@ -255,8 +255,42 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   - Migration: setting `reject_drain_max_bytes` to 1 MiB restores the former post-answer allowance.
     It also increases how much the server may drain before answering, which the same field bounds.
 
+- **The routing table is immutable while serving: registration after `kl_http_server_run` is
+  refused.** Registering routes and middleware is a setup step, done between
+  `kl_http_server_init` and `kl_http_server_run`, from the thread that will run the server (or one
+  that happens-before it). Once `kl_http_server_run` has been entered, `kl_http_server_route`,
+  `kl_http_server_route_streaming`, `kl_http_server_route_streaming_async`, `kl_http_server_use`,
+  `kl_http_server_use_post` and `kl_http_server_ws_upgrade` return -1 with `last_error`
+  `KL_ERR_INVALID_ARG` (the error a repeated run already reports), log at
+  `KL_HTTP_SERVER_LOG_ERROR` and register nothing, whether the call comes from a handler,
+  middleware, a timer or watcher on the loop, or another thread, and also after the run has
+  returned (a server runs once per init). A `KEEL_DEBUG` build asserts instead. Such a call was never
+  supported, but nothing said so: the route and middleware arrays grow by reallocation, and an
+  in-flight request holds its matched `KlHttpRoute` (HTTP/1.1 and HTTP/2 alike) for its whole life,
+  so a registration that grew the table left that request reading freed memory, and one from
+  another thread raced the loop. The check is made at registration only (one atomic load); matching
+  and dispatch are unchanged. A freestanding server that drives the completion loop itself closes
+  registration on its first tick.
+  - The run also seals the server's router (`kl_http_router_seal`, see Added), so a direct
+    `kl_http_router_add(&server->router, ...)` is refused too.
+  - ABI: `KlHttpRouter` gains a trailing `int sealed`, which grows `KlHttpServer` (it embeds the
+    router); rebuild against the new headers.
+  - `kl_http_router_add*` / `kl_http_router_use*` document that adding to a router moves its tables:
+    a `KlHttpRoute` returned by `kl_http_router_match` is valid only until the next registration on
+    that router, and registration is not thread-safe.
+  - Migration: register every route and middleware before `kl_http_server_run`. Routing that
+    changes at run time uses one wildcard route (or a `/prefix/*` pre-body middleware) and dispatches
+    from the application's own table, which the application owns and synchronizes.
+
 ### Added
 
+- **`kl_http_router_seal()` / `kl_http_router_is_sealed()` fix a router's tables.** A sealed router
+  refuses every `kl_http_router_add*` / `kl_http_router_use*` (-1, nothing registered), so its tables
+  never move again and every `KlHttpRoute` a match returns stays valid for the router's life.
+  Idempotent, irreversible until `kl_http_router_init`; matching and synthetic dispatch are
+  unaffected. A server seals its own router when its run starts (see Breaking); a standalone router
+  (a test harness driving `kl_http_router_dispatch_synthetic`, say) may seal itself once its setup is
+  done.
 - **`kl_http_response_stream_fail()` fails a begun stream on purpose.** A producer abandoning a
   stream whose head is out (its own work failed, a write of its own could not be completed) set
   `KlHttpResponse.stream_error` itself. The call puts the response in the failed state of Keel's

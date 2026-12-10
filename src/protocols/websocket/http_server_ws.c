@@ -870,7 +870,9 @@ static void ws_route_not_upgraded(KlHttpRequest *req, KlHttpResponse *res, void 
 
 int kl_http_server_ws_upgrade(KlHttpServer *s, const char *pattern, KlWsServerConfig *config) {
     if (!s || !pattern || !config) return -1;
-    /* Register as a GET route; ws_config triggers the upgrade. */
+    if (kl_http_server_registration_closed(s, "kl_http_server_ws_upgrade")) return -1;
+    /* Register as a GET route; ws_config triggers the upgrade. The slot is written at setup only:
+     * once the run starts, the check above (and the router's seal) refuse before the add. */
     if (kl_http_router_add(&s->router, "GET", pattern, ws_route_not_upgraded, NULL, NULL) < 0)
         return -1;
     s->router.routes[s->router.count - 1].ws_config = config;
