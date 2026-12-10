@@ -760,11 +760,19 @@ void kl_http_server_carry_check(const KlHttpServer *s) {
  * BOTH the hosted completion backends (io_uring/IOCP/pollcomp) and a freestanding
  * EFI server share it verbatim. Uses only completion/timer/async seams. Returns 0
  * to continue the loop, -1 to break (the completion tick reported a fatal error).
- * The caller owns the `while (running)` guard + drain/running atomics. */
+ * The caller owns the `while (running)` guard + drain/running atomics.
+ *
+ * Two entries. kl_http_server_run_completion_loop is the run entry of a server that never calls
+ * kl_http_server_run (a freestanding one drives it in a loop of its own): it closes registration
+ * on its first tick, before the tick accepts or matches anything. kl_http_server_completion_tick
+ * is the same tick without that check, for kl_http_server_run, which closed registration before
+ * its loop (its only caller; the hosted loop does no per-tick registration work). */
 int kl_http_server_run_completion_loop(KlHttpServer *s) {
-    /* A freestanding server enters its run here (no kl_http_server_run): close registration on its
-     * first tick. On the hosted path kl_http_server_run has already done so; this is one load. */
     if (!kl_atomic_load_int(&s->run_started)) (void)kl_http_server_open_run(s);
+    return kl_http_server_completion_tick(s);
+}
+
+int kl_http_server_completion_tick(KlHttpServer *s) {
     /* Bound the tick by the nearest async-op deadline / timer so they fire on time
      * (the completion loop is a full event loop; watchers relayed via
      * KL_COMP_WATCHER; timers + async deadlines serviced here). */

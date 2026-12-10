@@ -700,8 +700,10 @@ static int server_run(KlHttpServer *s) {
         kl_http_server_exec_tick_check(s);
         if (completion_loop) {
             /* One completion-loop tick: factored into the freestanding-safe server
-             * core (http_server_core.c) so a freestanding EFI server shares it verbatim. */
-            if (kl_http_server_run_completion_loop(s) < 0) {
+             * core (http_server_core.c) so a freestanding EFI server shares it verbatim
+             * (through kl_http_server_run_completion_loop, which also closes registration;
+             * this run closed it before the loop). */
+            if (kl_http_server_completion_tick(s) < 0) {
                 run_failed = 1;
                 break;
             }

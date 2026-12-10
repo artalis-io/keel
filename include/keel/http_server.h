@@ -539,8 +539,9 @@ int  kl_http_server_init(KlHttpServer *s, const KlHttpServerConfig *config);
  * nothing, whether it comes from a handler, middleware, a callback on the loop, or another thread,
  * and also after kl_http_server_run has returned (a server runs once per init). Routes and
  * middleware are matched by reference while requests are in flight, so the table cannot change
- * under them. A call from another thread is caught at best effort: registration is not
- * thread-safe. A KEEL_DEBUG build asserts instead of returning. For routing that changes at run
+ * under them. A call from another thread is refused at best effort only: registration is not
+ * thread-safe, and the refusal's last_error is meaningful only to the loop thread, or before the
+ * run (it is written without synchronization). A KEEL_DEBUG build asserts instead of returning. For routing that changes at run
  * time, register one wildcard route and dispatch from the application's own table.
  *
  * @return 0 on success, -1 on failure (see kl_http_router_add), or once the server has run.
@@ -564,7 +565,8 @@ int  kl_http_server_route(KlHttpServer *s, const char *method, const char *patte
  * kl_http_server_init and kl_http_server_run, from the thread that will run the server (or one that
  * happens-before it). Once kl_http_server_run has been entered the routing table is fixed for the
  * life of the server: the call returns -1 with last_error KL_ERR_INVALID_ARG and registers nothing,
- * from a handler, middleware, a loop callback or another thread alike.
+ * from a handler, middleware or a loop callback; from another thread at best effort only
+ * (registration is not thread-safe, and that last_error is meaningful only to the loop thread).
  *
  * @return 0 on success, -1 on failure, or once the server has run.
  */
@@ -601,7 +603,8 @@ int  kl_http_server_route_streaming(KlHttpServer *s, const char *method, const c
  * kl_http_server_init and kl_http_server_run, from the thread that will run the server (or one that
  * happens-before it). Once kl_http_server_run has been entered the routing table is fixed for the
  * life of the server: the call returns -1 with last_error KL_ERR_INVALID_ARG and registers nothing,
- * from a handler, middleware, a loop callback or another thread alike.
+ * from a handler, middleware or a loop callback; from another thread at best effort only
+ * (registration is not thread-safe, and that last_error is meaningful only to the loop thread).
  *
  * @return 0 on success, -1 on failure, or once the server has run.
  */
@@ -622,7 +625,8 @@ int  kl_http_server_route_streaming_async(KlHttpServer *s, const char *method,
  * kl_http_server_init and kl_http_server_run, from the thread that will run the server (or one that
  * happens-before it). Once kl_http_server_run has been entered the routing table is fixed for the
  * life of the server: the call returns -1 with last_error KL_ERR_INVALID_ARG and registers nothing,
- * from a handler, middleware, a loop callback or another thread alike.
+ * from a handler, middleware or a loop callback; from another thread at best effort only
+ * (registration is not thread-safe, and that last_error is meaningful only to the loop thread).
  *
  * @return 0 on success, -1 on failure, or once the server has run.
  */
@@ -645,7 +649,8 @@ int  kl_http_server_use(KlHttpServer *s, const char *method, const char *pattern
  * kl_http_server_init and kl_http_server_run, from the thread that will run the server (or one that
  * happens-before it). Once kl_http_server_run has been entered the routing table is fixed for the
  * life of the server: the call returns -1 with last_error KL_ERR_INVALID_ARG and registers nothing,
- * from a handler, middleware, a loop callback or another thread alike.
+ * from a handler, middleware or a loop callback; from another thread at best effort only
+ * (registration is not thread-safe, and that last_error is meaningful only to the loop thread).
  *
  * @return 0 on success, -1 on failure, or once the server has run.
  */
@@ -662,7 +667,8 @@ int  kl_http_server_use_post(KlHttpServer *s, const char *method, const char *pa
  * kl_http_server_init and kl_http_server_run, from the thread that will run the server (or one that
  * happens-before it). Once kl_http_server_run has been entered the routing table is fixed for the
  * life of the server: the call returns -1 with last_error KL_ERR_INVALID_ARG and registers nothing,
- * from a handler, middleware, a loop callback or another thread alike.
+ * from a handler, middleware or a loop callback; from another thread at best effort only
+ * (registration is not thread-safe, and that last_error is meaningful only to the loop thread).
  *
  * @return 0 on success, -1 on failure, or once the server has run.
  */

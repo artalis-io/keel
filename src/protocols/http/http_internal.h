@@ -258,12 +258,16 @@ void kl_async_drive_readiness(KlHttpServer *s, KlHttpConn *conn);
  * server core (http_server_core.c); the idle/drain sweeps stay in http_server.c (they own
  * kl_408_response). One completion iteration; returns 0 to continue, -1 to break. */
 int  kl_http_server_run_completion_loop(KlHttpServer *s);
+/* The same tick without the registration check (http_server_core.c): kl_http_server_run's, which
+ * closed registration before its loop. */
+int  kl_http_server_completion_tick(KlHttpServer *s);
 /* Registration closes when the server's run starts (http_server.h, kl_http_server_route); both in
  * http_server_core.c. kl_http_server_open_run claims the run (run_started 0 -> 1, an atomic
  * compare-and-swap) and seals the router; it returns 0 if this call claimed it, -1 if a run had
  * already started (kl_http_server_run's repeated-run refusal). Every run entry calls it before the
- * server is observable from another thread: kl_http_server_run's, and the completion loop tick's,
- * which is the whole loop of a freestanding server. kl_http_server_registration_closed is each
+ * server is observable from another thread: kl_http_server_run, and
+ * kl_http_server_run_completion_loop on a tick that finds run_started still 0 (the whole loop of a
+ * freestanding server; kl_http_server_run's own loop calls kl_http_server_completion_tick). kl_http_server_registration_closed is each
  * registration's check: 0 while registration is open, else it sets last_error KL_ERR_INVALID_ARG,
  * logs `fn` at ERROR (hosted builds), asserts in a KEEL_DEBUG build, and returns 1. */
 int  kl_http_server_open_run(KlHttpServer *s);

@@ -32,6 +32,9 @@
 #include "net_compat.h"
 #include "platform_thread.h"
 #include "atomic_flags.h"
+#include "socket.h"          /* kl_sock_*: the listener a freestanding server brings up by hand */
+#include "event_caps.h"      /* kl_event_caps: is the loop a completion loop? */
+#include "http_internal.h"   /* kl_http_server_run_completion_loop: the freestanding run entry */
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -456,6 +459,108 @@ UTEST(server_registration, refused_after_a_run_that_returned_at_once) {
 }
 
 #endif /* !KEEL_DEBUG */
+
+/* ── The freestanding run entry: the completion loop driven directly ─────────────────────────────
+ * A freestanding server (the UEFI selftests) never calls kl_http_server_run: it brings its listener
+ * up by hand and calls kl_http_server_run_completion_loop in a loop of its own. That entry closes
+ * registration on its first tick, before the tick accepts or matches anything. Here the same loop
+ * runs on a hosted completion backend (pollcomp, io_uring, IOCP); a readiness build skips. On
+ * POSIX a request is already waiting on a listener brought up by hand, as the UEFI selftests bring
+ * theirs up; on Windows (IOCP) the tick runs without a listener, because a hand-built listener is
+ * not one the IOCP accept path serves (the accept never completes), so only the first-tick claim
+ * and the refusals are checked there. */
+static KlHttpServer fs_srv;
+static int fs_rc = 99, fs_err = -1, fs_sealed_in_handler = -1;
+static void fs_handler(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)req; (void)ud;
+    fs_sealed_in_handler = kl_http_router_is_sealed(&fs_srv.router);
+#ifndef KEEL_DEBUG
+    fs_srv.last_error = KL_ERR_NONE;
+    fs_rc = kl_http_server_route(&fs_srv, "GET", "/late", h_ok, NULL, NULL);   /* refused */
+    fs_err = (int)fs_srv.last_error;
+#endif
+    kl_http_response_json(res, 200, "{\"fs\":1}", 8);
+}
+UTEST(freestanding_entry, the_first_completion_tick_closes_registration) {
+    KlHttpServerConfig cfg = quiet_cfg();
+    ASSERT_EQ(kl_http_server_init(&fs_srv, &cfg), 0);
+    if (!(kl_event_caps(&fs_srv.ev.loop) & KL_EVENT_CAP_COMPLETION)) {
+        kl_http_server_free(&fs_srv);
+        UTEST_SKIP("a readiness loop: the completion loop is not its run");
+    }
+    ASSERT_EQ(kl_http_server_route(&fs_srv, "GET", "/fs", fs_handler, NULL, NULL), 0);
+    const int routes = fs_srv.router.count;
+    T_STORE(g_log_refused, 0);
+    fs_rc = 99; fs_err = -1; fs_sealed_in_handler = -1;
+
+#ifndef _WIN32
+    /* The listener, by hand, as the UEFI selftests bring theirs up. */
+    KlSockAddr sa;
+    ASSERT_EQ(kl_sockaddr_parse(&sa, "127.0.0.1", 0), 0);
+    fs_srv.listen_fd = kl_sock_socket(fs_srv.ev.sockets, AF_INET, SOCK_STREAM, 0);
+    ASSERT_TRUE(kl_handle_valid(fs_srv.listen_fd));
+    kl_sock_set_cloexec(fs_srv.ev.sockets, fs_srv.listen_fd);
+    ASSERT_EQ(kl_sock_bind(fs_srv.ev.sockets, fs_srv.listen_fd, &sa), 0);
+    ASSERT_EQ(kl_sock_listen(fs_srv.ev.sockets, fs_srv.listen_fd, 16), 0);
+    ASSERT_EQ(kl_sock_set_nonblocking(fs_srv.ev.sockets, fs_srv.listen_fd), 0);
+    KlSockAddr la;
+    ASSERT_EQ(kl_sock_get_local_addr(fs_srv.ev.sockets, fs_srv.listen_fd, &la), 0);
+    const int port = (int)kl_sockaddr_port(&la);
+
+    /* A request is already waiting when the first tick runs. */
+    int fd = (int)socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_TRUE(fd >= 0);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    ASSERT_EQ(connect(fd, (struct sockaddr *)&addr, sizeof addr), 0);
+    const char *rq = "GET /fs HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
+    ASSERT_EQ(kl_test_sockwrite(fd, rq, strlen(rq)), (long)strlen(rq));
+#endif
+
+    EXPECT_EQ(kl_http_router_is_sealed(&fs_srv.router), 0);
+    (void)kl_http_server_run_completion_loop(&fs_srv);               /* the first tick */
+    EXPECT_EQ(kl_http_router_is_sealed(&fs_srv.router), 1);
+    EXPECT_EQ(kl_atomic_load_int(&fs_srv.run_started), 1);
+#ifndef KEEL_DEBUG
+    fs_srv.last_error = KL_ERR_NONE;
+    EXPECT_EQ(kl_http_server_use(&fs_srv, "*", "/*", mw_pass, NULL), -1);
+    EXPECT_EQ(fs_srv.last_error, KL_ERR_INVALID_ARG);
+    EXPECT_EQ(kl_http_router_add(&fs_srv.router, "GET", "/direct", h_ok, NULL, NULL), -1);
+#endif
+
+#ifndef _WIN32
+    /* Serve the waiting request: its handler already sees the sealed table and cannot register. */
+    char buf[1024];
+    size_t got = 0;
+    buf[0] = '\0';
+    for (int i = 0; i < 200 && !strstr(buf, "{\"fs\":1}"); i++) {
+        (void)kl_http_server_run_completion_loop(&fs_srv);
+        while (got < sizeof buf - 1 && kl_test_poll1(fd, 0, 0) > 0) {
+            long n = kl_test_sockread(fd, buf + got, sizeof buf - 1 - got);
+            if (n <= 0) break;
+            got += (size_t)n;
+            buf[got] = '\0';
+        }
+    }
+    kl_test_closesock(fd);
+    EXPECT_EQ(strncmp(buf, "HTTP/1.1 200", 12), 0);
+    EXPECT_EQ(fs_sealed_in_handler, 1);
+#ifndef KEEL_DEBUG
+    EXPECT_EQ(fs_rc, -1);
+    EXPECT_EQ(fs_err, (int)KL_ERR_INVALID_ARG);
+    EXPECT_EQ(T_LOAD(g_log_refused), 2);                              /* the use above + the handler's */
+#endif
+#endif /* !_WIN32 */
+    EXPECT_EQ(fs_srv.router.count, routes);
+    /* That was its run, so kl_http_server_run is refused. Only asked when the run was claimed: on
+     * a server whose tick did not claim it, a run would serve here until stopped. */
+    if (kl_atomic_load_int(&fs_srv.run_started))
+        EXPECT_EQ(kl_http_server_run(&fs_srv), -1);
+    kl_http_server_free(&fs_srv);
+}
 
 #if defined(KEEL_DEBUG) && !defined(NDEBUG) && !defined(_WIN32)
 #include <signal.h>

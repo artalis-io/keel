@@ -263,18 +263,22 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   `kl_http_server_use_post` and `kl_http_server_ws_upgrade` return -1 with `last_error`
   `KL_ERR_INVALID_ARG` (the error a repeated run already reports), log at
   `KL_HTTP_SERVER_LOG_ERROR` and register nothing, whether the call comes from a handler,
-  middleware, a timer or watcher on the loop, or another thread, and also after the run has
-  returned (a server runs once per init). A `KEEL_DEBUG` build asserts instead. Such a call was never
+  middleware or a timer or watcher on the loop, and also after the run has returned (a server runs
+  once per init). A call from another thread is refused at best effort only: registration is not
+  thread-safe, and the refusal's `last_error` is written without synchronization, so it is
+  meaningful only to the loop thread (or before the run). A `KEEL_DEBUG` build asserts instead. Such a call was never
   supported, but nothing said so: the route and middleware arrays grow by reallocation, and an
   in-flight request holds its matched `KlHttpRoute` (HTTP/1.1 and HTTP/2 alike) for its whole life,
   so a registration that grew the table left that request reading freed memory, and one from
-  another thread raced the loop. The check is made at registration only (one atomic load); matching
-  and dispatch are unchanged. A freestanding server that drives the completion loop itself closes
-  registration on its first tick.
+  another thread raced the loop. The check is made at registration only (one atomic load); matching,
+  dispatch and the hosted run loops are unchanged. A freestanding server, which drives the
+  completion loop itself (`kl_http_server_run_completion_loop`), closes registration on its first
+  tick, before that tick accepts or matches anything.
   - The run also seals the server's router (`kl_http_router_seal`, see Added), so a direct
     `kl_http_router_add(&server->router, ...)` is refused too.
-  - ABI: `KlHttpRouter` gains a trailing `int sealed`, which grows `KlHttpServer` (it embeds the
-    router); rebuild against the new headers.
+  - ABI: `KlHttpRouter` gains a trailing `int sealed`. `KlHttpServer` embeds the router, so the
+    field grows it and moves the offset of every `KlHttpServer` field after `router` (a 4.0 layout
+    change): recompile everything that includes `<keel/http_server.h>` or `<keel/http_router.h>`.
   - `kl_http_router_add*` / `kl_http_router_use*` document that adding to a router moves its tables:
     a `KlHttpRoute` returned by `kl_http_router_match` is valid only until the next registration on
     that router, and registration is not thread-safe.
