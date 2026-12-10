@@ -60,7 +60,7 @@ allows. `Bugs = {}` is the code at `74654daf`.
 | `CtxRefusesReleased` | invariant | no `_server_ctx`-guarded call through a kept request pointer acts on a free slot | `MC_Buggy_NoCtxClearUse` | `MC_Witness_CtxRefused` |
 | `CtxRefusesIdle` | invariant | no `_server_ctx`-guarded call through a kept request pointer acts on a connection between two requests | `MC_Buggy_KeepAliveKeepsCtx` | `MC_Witness_CtxRefusedIdle` |
 | `OutsideFrameRefused` | invariant | no request writer acts through a pointer used outside every driving frame | `MC_Buggy_NoFrameCheck` | `MC_Witness_FrameRefused` |
-| `NoCrossTenantRawWrite` | invariant | **the caller obligation restated, not a derived result**: no use of a kept pointer reaches its slot after its request ended: a later request in progress (`busy` or `susp`), of its own connection or of the slot's next one, or, on readiness, the idle kept-alive connection. It holds in the configs that assume the obligation because those configs drop the pointer | none: it holds only by the obligation; `MC_Limit_RawPointerKept`, `MC_Limit_RawPointerKept_C` show it fails without | `MC_Witness_CtxABA`, `_FrameABA`, `_ResABA`, `_KeepAliveABA`, `_TenantABA`, `_ResIdleDelivered` |
+| `NoCrossTenantRawWrite` | invariant | **the caller obligation restated, not a derived result**: no use of a kept pointer reaches its slot after its request ended: a later request in progress (`busy` or `susp`), of its own connection or of the slot's next one, or, on readiness, the idle kept-alive connection (as modelled: production now refuses that send, see the consequences below). It holds in the configs that assume the obligation because those configs drop the pointer | none: it holds only by the obligation; `MC_Limit_RawPointerKept`, `MC_Limit_RawPointerKept_C` show it fails without | `MC_Witness_CtxABA`, `_FrameABA`, `_ResABA`, `_KeepAliveABA`, `_TenantABA`, `_ResIdleDelivered` |
 | `ReleasedAcquirable` | temporal | a free slot is eventually taken, or offered: the listener is LISTENING with an accept posted (`FairSpec`) | `MC_Buggy_ReleaseNoNotifyAcq`; Limit below | |
 | `PausedResumes` | temporal | a paused listener eventually listens again (`FairSpec`) | `MC_Buggy_ReleaseNoNotifyLive`; Limits below | |
 
@@ -103,7 +103,7 @@ is internal: no request API reads it, and it would not separate two requests of 
 | **`_server_ctx` only** (callable outside frames by design) | `kl_http_request_pause_body` (http_server_core.c:1307), `kl_http_request_resume_body` (:1318), `kl_http_request_peer_cred`, `_peer_label`, `_peer_sockaddr`, `_peer_addr`, `_peer_cert` (http_server.c:142-195), and `kl_http_request_conn` itself (http_request.h:119) | refused while the slot holds no request (`CtxRefusesReleased`, `MC_Witness_CtxRefused`; `CtxRefusesIdle`, `MC_Witness_CtxRefusedIdle`); **accepted for any later request of the slot**: the next tenant's body is paused or resumed, the next client's address or certificate is read (`MC_Witness_CtxABA`) |
 | **`_server_ctx` and the frame authority** | `kl_http_request_await_body` (http_server_core.c:1438), `kl_http_request_send_response` (:1467), both through `request_handling_conn` (:1407-1410: `kl_http_conn_in_driving_frame`, then the state), and `kl_http_request_end_keepalive` (:1479) | refused outside every frame that drives the slot (`OutsideFrameRefused`, `MC_Witness_FrameRefused`): a timer, a watcher or a done_fn cannot use a kept pointer here. Inside a frame driving the slot's later request (its handler or a body reader reading a global it kept) the pointer is that request's pointer and the call is accepted (`MC_Witness_FrameABA`) |
 | `kl_async_suspend(s, conn, ...)` (async.c:375) | pool membership, the state and the frame authority, on a raw `KlHttpConn *`: no generation | the same as the line above: refused outside a driving frame; inside one, the kept pointer is the current tenant's connection |
-| **Neither: the caller obligation only** | `kl_http_conn_response` / `_const` (http_connection.c:225-231), `kl_http_conn_peer_addr` (:221), every `kl_http_response_*` writer on that pointer, `kl_http_response_send` (http_response.c:635) included; the inline request readers (`kl_http_request_header`, `_param`, the fields); `kl_async_suspended(s, conn)` (async.c:694: the slot's current state); `kl_http_cors_middleware` (http_cors.c:83), `kl_http_router_run_middleware` (http_router.c:207), `_run_post_middleware`, `kl_http_router_dispatch_synthetic` (:286), the body-reader factories `kl_http_body_reader_buffer` (http_body_reader_buffer.c:62) and `kl_http_body_reader_multipart` (http_body_reader_multipart.c:730), all called on a kept request or response; a kept `KlHttpSse` (`kl_http_sse_begin`, http_sse.c:5) or `KlHttpCompressStream` (`kl_http_compress_stream_begin`, http_compress.c:233) handle, which writes through the response's stream writers | accepted always: a write lands on whatever response the slot holds now, the next tenant's included (`MC_Witness_ResABA`, `MC_Witness_TenantABA`). The stream writers (and the SSE and compression handles over them) are sealed between requests (`stream_ended`, http_connection.c:1672, and `kl_http_response_free` at the release) and answer CLOSED there, until the next request begins a stream. A buffered response is not sealed: between two requests `kl_http_response_reset` keeps its `conn_fd`, `tls` and `ctx` (http_response.c:227-237), so on readiness a kept pointer's `kl_http_response_send` writes a whole response onto the idle connection (`MC_Witness_ResIdleDelivered`); a completion-driven slot refuses that send (`kl_http_comp_owns_output`, http_response.c:636). A buffered writer on a released slot's response is refused: each head and body setter checks `kl_http_response_released` (http_response_internal.h) first, and `kl_http_response_send` has no write target there; see [Production finding](#production-finding) (hardened) |
+| **Neither: the caller obligation only** | `kl_http_conn_response` / `_const` (http_connection.c:225-231), `kl_http_conn_peer_addr` (:221), every `kl_http_response_*` writer on that pointer, `kl_http_response_send` (http_response.c:635) included; the inline request readers (`kl_http_request_header`, `_param`, the fields); `kl_async_suspended(s, conn)` (async.c:694: the slot's current state); `kl_http_cors_middleware` (http_cors.c:83), `kl_http_router_run_middleware` (http_router.c:207), `_run_post_middleware`, `kl_http_router_dispatch_synthetic` (:286), the body-reader factories `kl_http_body_reader_buffer` (http_body_reader_buffer.c:62) and `kl_http_body_reader_multipart` (http_body_reader_multipart.c:730), all called on a kept request or response; a kept `KlHttpSse` (`kl_http_sse_begin`, http_sse.c:5) or `KlHttpCompressStream` (`kl_http_compress_stream_begin`, http_compress.c:233) handle, which writes through the response's stream writers | accepted always: a write lands on whatever response the slot holds now, the next tenant's included (`MC_Witness_ResABA`, `MC_Witness_TenantABA`). The stream writers (and the SSE and compression handles over them) are sealed between requests (`stream_ended`, http_connection.c:1672, and `kl_http_response_free` at the release) and answer CLOSED there, until the next request begins a stream. A buffered response is not sealed, but between two requests it is unbound from the wire (hardened): `kl_http_response_reset` keeps its `conn_fd`, `tls` and `ctx`, and `conn_keepalive_reset` then sets `conn_fd` invalid and `tls` NULL until the next request's `conn_init_response` binds it again, so a kept pointer's `kl_http_response_send` there is refused on readiness too (`res_has_wire`), as a completion-driven slot already refused it (`kl_http_comp_owns_output`), and the buffered write is reset by the next request: a lost write. Before the hardening the readiness send wrote a whole response onto the idle connection; `MC_Witness_ResIdleDelivered` still reaches that send, which the model records as delivered. A buffered writer on a released slot's response is refused: each head and body setter checks `kl_http_response_released` (http_response_internal.h) first, and `kl_http_response_send` has no write target there; see [Production finding](#production-finding) (hardened) |
 
 **The caller obligation** that closes the last two rows is include/keel/async.h:127-133 (outside a frame
 the request's storage is used only through `kl_async_conn(token)`, while that token is pending, and the
@@ -123,8 +123,8 @@ of the slot's later request (`FrameUse`), through each of the three kinds of cal
   writers still refuse a call from outside a frame (`OutsideFrameRefused`).
 - `MC_Limit_RawPointerKept` (readiness) and `MC_Limit_RawPointerKept_C` (completion) fail
   `NoCrossTenantRawWrite`: the stated limitation. TLC's shortest traces are within one kept-alive
-  connection (readiness: request 1's pointer sends a response onto the idle connection; completion:
-  request 2 is in progress when the pointer is used); the
+  connection (readiness: request 1's pointer sends a response onto the idle connection, a send
+  production now refuses, see below; completion: request 2 is in progress when the pointer is used); the
   same across tenants is `MC_Witness_TenantABA` (trace `Hangup`, `DispatchListen`, `HolderRaw`: a
   suspended request's pointer kept, the client hung up, the slot released and taken by the next
   client, whose request is in progress when the kept pointer is used). They are Limits, not defects:
@@ -133,11 +133,18 @@ of the slot's later request (`FrameUse`), through each of the three kinds of cal
   obligation:
   - while a later request is in progress, that request (`crossRaw`): its body paused or resumed, its
     response written, its peer read;
-  - between two requests of a kept-alive connection, on readiness, the connection itself: the
-    response keeps its `conn_fd` across `kl_http_response_reset`, so `kl_http_response_send` writes a
-    whole response the client never asked for, which it reads as the answer to its next request
-    (`crossRaw`, `MC_Witness_ResIdleDelivered`); on completion that send is refused and the buffered
-    write is reset by the next request (`resLost`, recorded only);
+  - between two requests of a kept-alive connection, the response the connection keeps for its next
+    request. On readiness the model records `kl_http_response_send` as written onto the idle
+    connection, a whole response the client never asked for, which it reads as the answer to its
+    next request (`crossRaw`, `MC_Witness_ResIdleDelivered`). That was production's behaviour while the
+    response kept its `conn_fd` and `tls` across `kl_http_response_reset`. Hardened (done):
+    `conn_keepalive_reset` now unbinds the response (`conn_fd` invalid, `tls` NULL) until the next
+    request's `conn_init_response` binds it again, so the send is refused (`res_has_wire`) and writes
+    nothing, as on completion, where it was always refused (`kl_http_comp_owns_output`); the buffered
+    write is reset by the next request (`resLost`, recorded only on completion). The attempt is still
+    possible (the witness shows it); its consequence is now a refused, lost write. Tests:
+    `test_stream_termination` (`a_stale_send_between_requests_writes_nothing`,
+    `a_stale_send_between_tls_requests_writes_nothing`);
   - on a free slot, or on its next tenant before that tenant's first request, the response the release
     freed: a buffered write there is the [production finding](#production-finding)
     (`MC_Witness_ResOnFreed`), now refused (`kl_http_response_released`): a lost write.
@@ -145,7 +152,8 @@ of the slot's later request (`FrameUse`), through each of the three kinds of cal
   windows in which `_server_ctx` does refuse: released, between requests), `MC_Witness_CtxABA` (it accepts a later request), `MC_Witness_FrameABA` (the frame authority
   accepts it inside the later request's frame), `MC_Witness_ResABA` (no check at all),
   `MC_Witness_KeepAliveABA` (one connection, its next request), `MC_Witness_TenantABA` (the slot's next
-  client), `MC_Witness_ResIdleDelivered` (a response sent onto the idle connection),
+  client), `MC_Witness_ResIdleDelivered` (a response sent onto the idle connection, as modelled;
+  production now refuses the send),
   `MC_Witness_ResOnFreed` (a response write attempted after the release freed the response; production
   now refuses it).
 

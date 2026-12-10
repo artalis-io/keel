@@ -492,6 +492,19 @@ static void handle_stale(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
     kl_http_response_json(res, 200, "{\"ok\":true}", 11);
     (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 100, stale_begin, NULL);
 }
+/* The same producer sending a whole buffered response between requests instead. */
+static int g_stale_send_rc;
+static void stale_send(void *ud) {
+    (void)ud;
+    (void)kl_http_response_json(g_stale_res, 200, "{\"stale\":1}", 11);
+    g_stale_send_rc = kl_http_response_send(g_stale_res);
+}
+static void handle_stale_send(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
+    (void)req; (void)ctx;
+    g_stale_res = res;
+    kl_http_response_json(res, 200, "{\"ok\":true}", 11);
+    (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 100, stale_send, NULL);
+}
 
 /* A streaming-async handler that ended a stream larger than the socket takes, then parks on the
  * body, which then fails its reader: the response is sent in full before the connection ends (the
@@ -652,6 +665,7 @@ static int server_start(size_t capacity, int tls) {
     kl_http_server_route(&g_srv, "POST", "/buf", handle_hello, NULL, kl_http_body_reader_buffer);
     kl_http_server_route(&g_srv, "GET", "/inline", handle_inline, NULL, NULL);
     kl_http_server_route(&g_srv, "GET", "/stale", handle_stale, NULL, NULL);
+    kl_http_server_route(&g_srv, "GET", "/stale-send", handle_stale_send, NULL, NULL);
     kl_http_server_route(&g_srv, "GET", "/where/:id", handle_where, NULL, NULL);
     kl_http_server_route(&g_srv, "GET", "/ac/buf", handle_app_close, (void *)(size_t)AC_BUFFER, NULL);
     kl_http_server_route(&g_srv, "GET", "/ac/stream", handle_app_close, (void *)(size_t)AC_STREAM, NULL);
@@ -879,6 +893,43 @@ UTEST(stream_termination, a_stale_begin_between_requests_writes_nothing) {
     EXPECT_EQ(g_stale_rc, -1);
     ASSERT_TWO_RESPONSES(p);
     pair_free(&p);
+}
+
+/* The same producer sending a whole response between requests: kl_http_response_send on the idle
+ * kept-alive connection's reset response is refused (readiness: the response is unbound from the
+ * wire until the next request binds it; completion: the connection's driver owns its output) and
+ * nothing reaches the client, whose next request gets its own answer at the boundary. */
+static void stale_send_case(int *utest_result, int tls) {
+    g_stale_send_rc = 0;
+    g_stale_res = NULL;
+    int port = server_start(0, tls);
+    ASSERT_GT(port, 0);
+    Pair p;
+    g_pair_gap_ms = 300;
+    run_pair(port, "/stale-send", 0, &p);
+    g_pair_gap_ms = 0;
+    server_stop();
+    /* Read before the checks, so a failing check does not leak the pair. */
+    const int two = !p.reset && p.first_len > 0 && p.second_len > 0 &&
+                    p.wire_len == (size_t)(p.first_len + p.second_len) &&
+                    find(p.wire + p.first_len, (size_t)p.second_len, "{\"ok\":true}") != NULL;
+    const int stale = p.wire && find(p.wire, p.wire_len, "stale") != NULL;
+    /* Both requests are answered {"ok":true} the same way: the second answer is the first's bytes. */
+    const int same = two && p.second_len == p.first_len &&
+                     memcmp(p.wire, p.wire + p.first_len, (size_t)p.first_len) == 0;
+    printf("  first %ld, second %ld, wire %zu, stale bytes on the wire %d\n", p.first_len,
+           p.second_len, p.wire_len, stale);
+    pair_free(&p);
+    EXPECT_EQ(g_stale_send_rc, -1);
+    EXPECT_TRUE(two);       /* the next request's own answer, at the boundary */
+    EXPECT_FALSE(stale);    /* nothing of the stale response reached the client */
+    EXPECT_TRUE(same);
+}
+UTEST(stream_termination, a_stale_send_between_requests_writes_nothing) {
+    stale_send_case(utest_result, 0);
+}
+UTEST(stream_termination, a_stale_send_between_tls_requests_writes_nothing) {
+    stale_send_case(utest_result, 1);
 }
 
 /* Readiness TLS: the next request's plaintext already decrypted in the engine with this one (no
