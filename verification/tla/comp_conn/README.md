@@ -45,7 +45,7 @@ writes to a connection being released (`AppWrite`).
 | `OpsAccounted` | invariant | `comp_ops` is exactly the number of ops posted and not yet dispatched, and `comp_recv_posted` says whether a receive is (so one receive at a time: a second would count two against one record); a deferred receive is no op and is not counted | `MC_Buggy_CountDeferred` | |
 | `NoReleaseWithOp` | invariant | the slot returns to the pool only once no op of its connection can complete | `MC_Buggy_Site2FreesSlot` | `MC_Witness_ClosingWaits` |
 | `NoStaleDispatch` | invariant | no completion is dispatched to a slot on the free list | `MC_Buggy_ReleaseIgnoresOps` | `MC_Witness_SlotReused` |
-| `NoPostWhileClosing` | invariant | nothing is posted for a closing or released connection | `MC_Buggy_PostIgnoresClosing` | |
+| `NoPostWhileClosing` | invariant | nothing is posted for a closing connection (`comp_closing`). A released slot is not covered: `conn_comp_tlsq_reset` clears `comp_closing` at the release, so no code check refuses a stale producer there; see A2 below | `MC_Buggy_PostIgnoresClosing` | |
 | `NoOrphanRead` | invariant | a driven connection waiting for input (a head or a body), not closing, has a receive posted or the carry mark. A paused body read (not modelled) has neither by design: its resume posts it (`kl_http_comp_post_read`), and the sweep releases it at its timeout (http_server_core.c:1067-1080) | `MC_Buggy_DeferNoMark` | `MC_Witness_Site2Deferred` |
 | `CancelOnlyHasOp` | invariant | no cancel-only site (:964, :1032) runs on a connection with no op outstanding | `MC_Buggy_NoCarryGuard` (site 2), `MC_Buggy_UndrivenWsNoRecv` (site 1) | `MC_Witness_Site2Op` |
 | `QuietCloseHoldsNothing` | invariant | the drain's quiet keep-alive close never cancels (and so ends) a connection whose TLS engine holds a request | `MC_Buggy_TlsKeepAliveNoMark` | `MC_Witness_HeldCarried` |
@@ -127,9 +127,14 @@ Both results are conditional. The fairness and provider-progress assumptions, ea
 | the loop runs: the carry pass, the batch's end, the sweep, the dispatch of a completion that arrived | `LoopFair` (weak) | `kl_http_server_run` keeps ticking | `MC_Limit_LoopStops` (`Ends`) |
 | a cancelled op completes | `CancelFair` (weak) | completion_retire L2 `CancelledRetires`: pollcomp unconditionally; IOCP under K8; io_uring under K3, K11, K17 (see its Liveness table) | `MC_Limit_CancelNeverRetires` (`DrainEndsIdle`) |
 | time passes the slot's deadline | `TickFair` (weak) | the idle, header, body, drain and close-after-output timeouts | `MC_Limit_NoTick` (`Ends`) |
-| the application ends a suspension it started | `ResumeFair` (strong: a resume is enabled only during the batch) | `kl_async_complete`, `kl_async_cancel` or the op's deadline; a suspension with none is unbounded by the application's choice (CLAUDE.md, the async contract) | `MC_Limit_NeverResumed` (`Ends`) |
+| the application ends a suspension it started | `ResumeFair` (strong: a resume is enabled only during the batch) | `kl_async_complete`, `kl_async_cancel` or the op's deadline; a suspension with none is unbounded by the application's choice (include/keel/async.h:87) | `MC_Limit_NeverResumed` (`Ends`) |
 
-There is **no** fairness for the client: it may never send, never read, never close. A posted
+There is **no** fairness for the client: it may never send, never read, never close. Nor for `Hangup`:
+`suspended_hangup = CANCEL` is the server's default, but `RESET_ONLY` and `OFF` exist, and where the
+loop lacks `KL_EVENT_CAP_HANGUP` the detection is a best-effort sweep. So `MC_Limit_NeverResumed`'s
+lasso includes a `ClientFin` after which `Hangup` is enabled and never taken: with the default policy
+and a prompt hang-up report the server itself would end that suspension, and the Limit shows only the
+case in which neither the application nor the hang-up ends it. A posted
 receive completes only when the client sends or ends; a posted send only when it reads. `Ends`
 (`FairSpec`: all four) holds because every state that waits on the client has a deadline that ends it
 through a cancel (L2). `DrainEndsIdle` (`DrainSpec`: no `TickFair`) holds without any deadline: in a
@@ -212,8 +217,8 @@ To completion_retire (its A1 to A3, which it lists as comp_conn's to show; A4 is
 | # | completion_retire's assumption | Shown here by |
 | --- | --- | --- |
 | A1 | `comp_ops` equals the ops posted and not yet complete; a slot returns to the pool only with `comp_ops == 0`; a deferred receive is not counted and is not an op | `OpsAccounted` (control `MC_Buggy_CountDeferred`), `NoReleaseWithOp` (control `MC_Buggy_Site2FreesSlot`) |
-| A2 | a released or closing connection posts nothing; the release clears a carry mark | `NoPostWhileClosing` (control `MC_Buggy_PostIgnoresClosing`); `Release` and `FreeSlot` clear `carry`, and `Accept` clears it again (:1096) |
-| A3 | one receive at a time into `read_buf[0]` | `OpsAccounted`'s count: a second receive would count two against the one record (A-SC1, sends from backend copies, stays a backend fact) |
+| A2 | a closing connection posts nothing; the release clears a carry mark; no completion lands on a released slot | **Closing only**: `NoPostWhileClosing` (control `MC_Buggy_PostIgnoresClosing`). `Release` and `FreeSlot` clear `carry`, and `Accept` clears it again (:1096); the driver itself posts nothing for a released slot (the carry pass skips a CLOSED slot, `kl_http_conn_carry_drivable`; a completion of a released slot does not exist, `NoStaleDispatch`, which is completion_retire's `NoLateCallback` from this side). **Not shown here: a stale producer** (a timer or a done_fn of an ended suspension) writing to the response of a released or re-acquired slot. `comp_closing` is 0 again after the release, so no code check refuses it; it is excluded by the caller's contract: the slot's response is used outside a frame only through `kl_async_conn(token)`, which is NULL once the suspension ended, and the pointer must not be kept (include/keel/async.h:127-133, :271-275); `on_cancel` runs before the slot returns (http_server_core.c:831) and must not write to the response (async.h:242-243); the request API refuses a released slot (`req._server_ctx = NULL`, http_connection.c:366). A caller obligation, not a model result |
+| A3 | one receive at a time into `read_buf[0]` | **Over the modelled paths only**: `OpsAccounted`'s count (a second receive would count two against the one record). The model never has a receive posted while SENDING, so the `comp_recv_posted` checks that guard it on the way back to READING (completion_http_server.c:232 `comp_after_send_complete`, :1646 `kl_http_comp_resume`, :1752 `kl_http_comp_carry_drive`) are never exercised: a mutation that drops them survives. The path that makes them matter, the rejected request's discarding receive posted while the answer is sent (`reject_discard`, :765-768, :1365), is not modelled. A-SC1 (sends from backend copies) stays a backend fact |
 
 To `slot_pool` (M7):
 
@@ -243,6 +248,15 @@ and that `kl_http_conn_acquire` hands out only a slot on the free list.
   carry pass the same marked slot as a resume during the batch whose sweep did nothing to it.
 - A handler that completes its own suspension inside its frame, or one run by the carry pass, is a
   suspension resumed in the same iteration: the same mark.
+- **Over-approximation:** `Accept` is not gated on the drain. The code refuses a connection whose
+  accept completes during a drain (completion_http_server.c:1224-1228 on the counted listener,
+  :1245-1248 on the autonomous path), so the model has more behaviours than the code: a connection
+  taken while draining. Every property still holds over them.
+- **The TLS 408 into DRAINING with no receive posted.** A body whose receive was deferred (marked) and
+  that times out is answered 408 into DRAINING through `kl_http_comp_tls_finish(s, tc, 1)`, which
+  sends and settles but posts no receive (`Timeout408`). Nothing then reads the client: the drain ends
+  at its deadline (the sweep's DRAINING branch, `Release`). The model matches the code here; it is a
+  drain that only waits, not a lost connection (`Ends` covers it through `TickFair`).
 
 ## Not modelled
 
@@ -258,6 +272,17 @@ and that `kl_http_conn_acquire` hands out only a slot on the free list.
   slot's deadline.
 - The io_uring hang-up watch of a suspended connection (completion_retire's A-CC1 caveat 3: not
   counted in `comp_ops`, removed before any release).
+- A SUSPENDED connection with a send in flight: a suspended streamed response whose producer writes
+  (the writable edge, `comp_stream_edge_idle`, completion_http_server.c:1663, and `comp_tls_on_write`'s
+  SUSPENDED branch). Here a suspension holds no op; only a closing connection's producer writes
+  (`AppWrite`, refused).
+- A stale producer writing to a released or re-acquired slot (a caller obligation; see A2).
+- The drain's own progress (`kl_http_server_drain_progress`, http_server_core.c:1192-1210): the
+  WebSocket `drain_close`, the listener's close, and the run's stop once no connection is active
+  (`active == 0`, :1205-1209) or at the drain deadline. `draining` here is only the flag the sweep and
+  `conn_send_complete` read; the run never stops.
+- The rejected request's discarding receive while its answer is sent (`reject_discard`), and with it a
+  receive posted while SENDING (see A3).
 
 ## Evidence
 
@@ -270,8 +295,9 @@ the `server_integration.a_drain*` cases passed on both (5 of 5 each).
 See [`tiers.txt`](tiers.txt): 30 configs in the subset, 4 more in the full tier (the deep bounds).
 Every claim a full-only config makes is made by a subset config under the same `Tls` setting.
 
-Measured CI-like (`tools/check_tla.sh` on an x86-64 Linux host, pinned to 4 CPUs, `TLC_JOBS=4`,
-`TLC_HEAP_MB=2558`, TLC 1.7.4, JDK 21, one run at a time):
+**This model's own cost: about 21 s for its full tier (34 configs) and about 16 s for its subset (30
+configs), at 4 jobs.** Measured CI-like (`tools/check_tla.sh` on an x86-64 Linux host, pinned to 4
+CPUs, `TLC_JOBS=4`, `TLC_HEAP_MB=2558`, TLC 1.7.4, JDK 21, one run at a time):
 
 | Run | Configs | Wall |
 | --- | --- | --- |
@@ -282,8 +308,10 @@ Measured CI-like (`tools/check_tla.sh` on an x86-64 Linux host, pinned to 4 CPUs
 | whole tree, full, `d15a0b23` | 439 | 1030.0 s |
 | whole tree, full, with this model | 473 | 1040.1 s (+10.1 s) |
 
-The whole-tree runs ran one after the other on the same CPUs; their difference is within run-to-run
-variation of the same order (an earlier draft of this model measured +26.2 s and +25.1 s). The
+The whole-tree deltas are within run-to-run noise: the runs ran one after the other on the same
+CPUs, and an earlier draft of this model measured +26.2 s and +25.1 s for the same two tiers. Both
+whole-tree tiers stay far inside `tla.yml`'s step limits (50 minutes for the subset, 70 for the
+full tier). The
 slowest config is `MC_Live_EndsDeep_Tls` (about 8 s); none needs a `\* timeout:` allowance.
 
 ## Regression tests
