@@ -1413,6 +1413,168 @@ static void test_client_verified_flag(KlAllocator *alloc, PemPair *ca, PemPair *
     kl_tls_openssl_ctx_destroy(sctx);
 }
 
+#if !defined(OPENSSL_IS_BORINGSSL)
+/* Drive a raw server's renegotiation (SSL_renegotiate already called) against an adapter client
+ * reading on cfd, then one application byte from the server, read by the client. 0 = done. */
+static int drive_renegotiation(SSL *ssl, KlTls *cli, int cfd) {
+    int sent = 0;
+    for (int iter = 0; iter < 400; iter++) {
+        if (!sent) {
+            /* The server sends its HelloRequest from SSL_do_handshake, then reads the client's
+             * new handshake through SSL_read until the renegotiation is no longer pending. */
+            int rc = SSL_renegotiate_pending(ssl) ? SSL_do_handshake(ssl) : 1;
+            if (rc == 1 && SSL_renegotiate_pending(ssl)) {
+                char t;
+                rc = SSL_read(ssl, &t, 1);
+                if (rc > 0) { fprintf(stderr, "reneg: unexpected app data\n"); return -1; }
+            }
+            if (rc != 1) {
+                int e = SSL_get_error(ssl, rc);
+                if (e != SSL_ERROR_WANT_READ && e != SSL_ERROR_WANT_WRITE) {
+                    fprintf(stderr, "reneg: server error %d\n", e);
+                    ERR_print_errors_fp(stderr);
+                    return -1;
+                }
+            }
+            if (!SSL_renegotiate_pending(ssl)) {
+                if (SSL_write(ssl, "x", 1) != 1) { fprintf(stderr, "reneg: write\n"); return -1; }
+                sent = 1;
+            }
+        }
+        char b[16];
+        kl_ssize_t n = cli->read(cli, cfd, b, sizeof(b));
+        if (n < 0) { fprintf(stderr, "reneg: client read error\n"); return -1; }
+        if (n > 0) return (sent && n == 1 && b[0] == 'x') ? 0 : -1;
+    }
+    fprintf(stderr, "reneg: no progress\n");
+    return -1;
+}
+#endif
+
+/* KlPeerCert.der stays valid, at the same address and with the same bytes, until the session's
+ * next reset()/destroy(): a repeated peer_cert() never moves or rewrites it. The peer's certificate
+ * can only change within one session through a TLS 1.2 renegotiation; here a raw OpenSSL server
+ * renegotiates with a different certificate (larger: the old DER buffer would have to grow; then
+ * smaller: it would be rewritten in place). The earlier DER must survive, and the call that would
+ * describe a different certificate is refused (-1). */
+static void test_peer_cert_der_stable_in_session(KlAllocator *alloc, EVP_PKEY *ca_key,
+                                                 X509 *ca_crt)
+{
+#if defined(OPENSSL_IS_BORINGSSL)
+    (void)alloc; (void)ca_key; (void)ca_crt;
+    printf("== peer_cert DER stable within a session: BoringSSL has no renegotiation, skipped ==\n");
+#else
+    printf("== peer_cert DER stable within a session (repeat call, renegotiation) ==\n");
+
+    for (int larger = 1; larger >= 0; larger--) {
+        /* The first certificate and the one the server renegotiates with. */
+        const char *cn1 = larger ? "s.local"
+                                 : "first-certificate-with-a-long-common-name.local";
+        const char *cn2 = larger ? "second-certificate-with-a-long-common-name.local"
+                                 : "t.local";
+        PemPair p1 = {0}, p2 = {0};
+        EVP_PKEY *k1 = NULL, *k2 = NULL;
+        X509 *c1 = NULL, *c2 = NULL;
+        gen_cert(cn1, 0, ca_key, ca_crt, &p1, &k1, &c1);
+        gen_cert(cn2, 0, ca_key, ca_crt, &p2, &k2, &c2);
+        int l1 = i2d_X509(c1, NULL), l2 = i2d_X509(c2, NULL);
+        assert(larger ? l2 > l1 : l2 < l1);
+
+        SSL_CTX *rctx = SSL_CTX_new(TLS_server_method());
+        assert(rctx);
+        assert(SSL_CTX_set_max_proto_version(rctx, TLS1_2_VERSION) == 1);
+        /* A full renegotiation (a resumed one would not send a certificate). */
+        SSL_CTX_set_session_cache_mode(rctx, SSL_SESS_CACHE_OFF);
+        SSL_CTX_set_options(rctx, SSL_OP_NO_SESSION_RESUMPTION_ON_RENEGOTIATION | SSL_OP_NO_TICKET);
+        assert(SSL_CTX_use_certificate(rctx, c1) == 1);
+        assert(SSL_CTX_use_PrivateKey(rctx, k1) == 1);
+        SSL *ssl = SSL_new(rctx);
+        assert(ssl);
+
+        KlTlsCtx *cctx = kl_tls_openssl_client_ctx_create_insecure(alloc);
+        assert(cctx);
+        KlTls *cli = kl_tls_openssl_create(cctx, alloc);
+        assert(cli);
+
+        int fds[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        assert(nonblock(fds[0]) == 0 && nonblock(fds[1]) == 0);
+        int cfd = fds[0], sfd = fds[1];
+        SSL_set_fd(ssl, sfd);
+        SSL_set_accept_state(ssl);
+
+        int cdone = 0, sdone = 0;
+        for (int iter = 0; iter < 400 && (!cdone || !sdone); iter++) {
+            if (!cdone) {
+                KlTlsResult r = cli->handshake(cli, cfd);
+                assert(r != KL_TLS_ERROR);
+                if (r == KL_TLS_OK) cdone = 1;
+            }
+            if (!sdone) {
+                int rc = SSL_do_handshake(ssl);
+                if (rc == 1) sdone = 1;
+                else {
+                    int e = SSL_get_error(ssl, rc);
+                    assert(e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE);
+                }
+            }
+        }
+        assert(cdone && sdone);
+
+        /* First call, then a repeat on the unchanged session: same storage, same bytes. */
+        KlPeerCert pc1, pc_again;
+        memset(&pc1, 0, sizeof(pc1));
+        assert(cli->peer_cert(cli, &pc1) == 0);
+        assert(pc1.der && pc1.der_len == (size_t)l1);
+        assert(strcmp(pc1.subject_cn, cn1) == 0);
+        const uint8_t *der1 = pc1.der;
+        unsigned char *snap = malloc(pc1.der_len);
+        assert(snap);
+        memcpy(snap, pc1.der, pc1.der_len);
+        size_t snap_len = pc1.der_len;
+        memset(&pc_again, 0, sizeof(pc_again));
+        assert(cli->peer_cert(cli, &pc_again) == 0);
+        assert(pc_again.der == der1 && pc_again.der_len == snap_len);
+        assert(strcmp(pc_again.fingerprint_sha256, pc1.fingerprint_sha256) == 0);
+        assert(memcmp(der1, snap, snap_len) == 0);
+
+        /* The server renegotiates (TLS 1.2) presenting the other certificate. */
+        assert(SSL_use_certificate(ssl, c2) == 1);
+        assert(SSL_use_PrivateKey(ssl, k2) == 1);
+        assert(SSL_renegotiate(ssl) == 1);
+        assert(drive_renegotiation(ssl, cli, cfd) == 0);
+
+        /* A call after the change: refused, and the DER the first call returned is still in
+         * place and unchanged (ASan reports a read of a moved buffer; a rewrite fails memcmp). */
+        KlPeerCert pc2;
+        memset(&pc2, 0, sizeof(pc2));
+        int rc2 = cli->peer_cert(cli, &pc2);
+        if (rc2 == 0)
+            fprintf(stderr, "  peer_cert after renegotiation: subject_cn='%s' der_len=%zu (first: %zu)\n",
+                   pc2.subject_cn, pc2.der_len, snap_len);
+        assert(memcmp(der1, snap, snap_len) == 0);
+        assert(rc2 == -1);
+        printf("  PASS: %s certificate after renegotiation: earlier DER intact, call refused\n",
+               larger ? "larger" : "smaller");
+
+        /* reset() ends the session; the next one starts fresh (no handshake yet: -1). */
+        cli->reset(cli);
+        assert(cli->peer_cert(cli, &pc2) == -1);
+
+        free(snap);
+        SSL_free(ssl);
+        SSL_CTX_free(rctx);
+        close(cfd);
+        close(sfd);
+        cli->destroy(cli);
+        kl_tls_openssl_ctx_destroy(cctx);
+        EVP_PKEY_free(k1); EVP_PKEY_free(k2);
+        X509_free(c1); X509_free(c2);
+        pem_pair_free(&p1); pem_pair_free(&p2);
+    }
+#endif
+}
+
 /* A CN that would not fit KlPeerCert.subject_cn[256] must be
  * OMITTED, not truncated: two long CNs sharing a 255-byte prefix must never
  * collapse to the same exposed string. The issuer CN (short) is unaffected. */
@@ -1648,6 +1810,7 @@ int main(void) {
     test_obsolete_protocol_rejected(&alloc, &server);
     test_identity_canonicalization(&alloc, ca_key, ca_crt, &ca, &server);
     test_client_verified_flag(&alloc, &ca, &server);
+    test_peer_cert_der_stable_in_session(&alloc, ca_key, ca_crt);
     test_overlong_cn_omitted(&alloc, ca_key, ca_crt, &ca, &server);
     test_error_queue_discipline(&alloc, &ca, &server);
     test_comp_large_write(&alloc, &ca, &server);
