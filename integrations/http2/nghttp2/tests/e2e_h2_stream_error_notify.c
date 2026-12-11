@@ -26,7 +26,8 @@
  * from inside its own call, all while the connection stays open. The connection is closed only
  * after that check, so a stream that is not reset is reported as such rather than ended by the close.
  *
- * Exits non-zero on any failure. Builds on POSIX and on Windows (MinGW, Winsock).
+ * Exits non-zero on any failure. Runs on POSIX (the e2e target) and in the Windows CI jobs
+ * (MinGW, the e2e-stream-error target, over Winsock select() and over IOCP).
  */
 #ifdef _WIN32
 #include <winsock2.h>

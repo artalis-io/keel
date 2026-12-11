@@ -230,6 +230,16 @@ e2e-tls: $(LIB)
 	  -L$(OPENSSL_DIR)/lib -lssl -lcrypto -lpthread $(E2E_TLS_SYSLIBS)
 	./tests/e2e_h2_drain_linger_tls
 
+# The stream-error e2e alone (response-layer failures on HTTP/2 streams, one stream alone on its
+# connection included), for the Windows jobs, which run it on their own loop (Winsock select, IOCP)
+# without the rest of the e2e target. Requires NGHTTP2_DIR. Windows (MinGW): OS=windows, or the
+# Windows_NT the environment sets, links the system libraries (E2E_TLS_SYSLIBS above).
+e2e-stream-error: $(LIB)
+	@test -f $(KEEL_ROOT)/libkeel.a || { echo "build core first: (cd $(KEEL_ROOT) && make)"; exit 1; }
+	$(CC) $(CFLAGS) -o tests/e2e_h2_stream_error_notify tests/e2e_h2_stream_error_notify.c \
+	  -L. -lkeel_http2_nghttp2 -L$(KEEL_ROOT) -lkeel $(NGHTTP2_LIBS) -lpthread $(E2E_TLS_SYSLIBS)
+	./tests/e2e_h2_stream_error_notify
+
 clean:
 	rm -f $(LIB) $(OBJ) http2_nghttp2_client.d http2_nghttp2_server.d \
 	      tests/test_roundtrip tests/test_destroy_open_streams tests/test_rst_after_response tests/test_h2_limits tests/e2e_socket tests/e2e_idle tests/e2e_h2c_upgrade tests/interop_server tests/client_probe \
@@ -238,7 +248,7 @@ clean:
 	      tests/e2e_h2_request_deadline tests/e2e_h2_timeout_holes tests/test_request_timeout
 	rm -rf tests/*.dSYM
 
-.PHONY: e2e-tls all test e2e interop-curl h2spec h2load interop-nghttpd alpn-interop clean
+.PHONY: e2e-tls e2e-stream-error all test e2e interop-curl h2spec h2load interop-nghttpd alpn-interop clean
 
 # The adapter objects follow the archive's value: a rebuild of libkeel.a with another value rewrites
 # keel_alloc.mk, which rebuilds them.
