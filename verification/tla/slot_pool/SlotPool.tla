@@ -42,7 +42,7 @@
 \*   include/keel/listener.h: KlSlotLease kl_slot_lease_release KL_LISTENER_STATE_PAUSED kl_listener_notify_slot_free
 \* End of models.
 \*
-\* Action map (lines at 74654daf; one line each):
+\* Action map (lines at 87b277b8; one line each):
 \*   Connect         a client connects: it waits in the kernel backlog (pend)
 \*   Poll            R: kl_event_wait returns a batch; event_gen[i] = comp_gen of each connection
 \*                   event's slot (http_server.c:771-778); the listen fd's event when armed
@@ -99,7 +99,7 @@
 \*   Notify          kl_listener_notify_slot_free (listener.c:292): PAUSED -> LISTENING, then l_pump
 \*   ConnStep        the connection's own I/O and its frames: a request head (conn_init_response sets
 \*                   _server_ctx, http_connection.c:518), the handler's outcome (answer and keep-alive:
-\*                   conn_keepalive_reset clears req, :1668-1674; a pending answer or body; a
+\*                   conn_keepalive_reset clears req, :1668-1681; a pending answer or body; a
 \*                   suspension; a close; a write failure that releases another connection), the
 \*                   client's FIN
 \*   Suspend         kl_async_suspend (async.c:375-430): gen = ++async_gen_last (:405), the token
@@ -116,7 +116,7 @@ CONSTANTS
   MaxReq,           \* requests per connection
   MaxSusp,          \* suspensions over the run
   NH,               \* holders: work outside the frames that keeps a token or a pointer
-  CallerObligation, \* TRUE: a kept pointer is dropped when its request ends (async.h:127-133)
+  CallerObligation, \* TRUE: a kept pointer is dropped when its request ends (async.h:129-135)
   Track,            \* the reachability facts recorded (witnesses); error facts are always recorded
   Bugs              \* mutations (controls); {} is the code at 74654daf
 
@@ -239,7 +239,7 @@ AcceptCredit(v) ==
 
 Busy(v, s) == [v EXCEPT !.st[s] = "busy", !.ctx[s] = TRUE]
 
-\* conn_keepalive_reset: the request ends, req cleared (_server_ctx NULL, http_connection.c:1674).
+\* conn_keepalive_reset: the request ends, req cleared (_server_ctx NULL, http_connection.c:1681).
 KeepAlive(v, s) ==
   [v EXCEPT !.st[s] = "idle", !.ctx[s] = IF "KeepAliveKeepsCtx" \in Bugs THEN v.ctx[s] ELSE FALSE,
             !.hold = DropRaw(v.hold, v.own[s])]

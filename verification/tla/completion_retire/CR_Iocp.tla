@@ -27,7 +27,7 @@
 \*   CloseBegin      kl_event_close_builtin :691 -> iocp_quiesce_port_for_close :1936
 \*   Prep            the re-arm-waiting probes freed (:1943-1952), CancelIoEx every registered op (:1953)
 \*   CloseReap       a dequeued packet of this loop's op: freed after its dequeue (:1983-1997); any
-\*                   dequeue restarts the stall budget (:1979); ForeignReset another loop's packet
+\*                   dequeue restarts the stall budget (:1981); ForeignReset another loop's packet
 \*   Tick            the stall budget KL_IOCP_QUIESCE_STALL_MS :1915 passes without a dequeue
 \*   CloseRelease    nothing registered; CloseRetain the budget passed and only probes are left
 \*                   (iocp_only_probes_left :1930, :1976): their records retained (leaked)
