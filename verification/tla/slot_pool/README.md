@@ -105,10 +105,10 @@ is internal: no request API reads it, and it would not separate two requests of 
 | `kl_async_suspend(s, conn, ...)` (async.c:375) | pool membership, the state and the frame authority, on a raw `KlHttpConn *`: no generation | the same as the line above: refused outside a driving frame; inside one, the kept pointer is the current tenant's connection |
 | **Neither: the caller obligation only** | `kl_http_conn_response` / `_const` (http_connection.c:225-231), `kl_http_conn_peer_addr` (:221), every `kl_http_response_*` writer on that pointer, `kl_http_response_send` (http_response.c:635) included; the inline request readers (`kl_http_request_header`, `_param`, the fields); `kl_async_suspended(s, conn)` (async.c:694: the slot's current state); `kl_http_cors_middleware` (http_cors.c:83), `kl_http_router_run_middleware` (http_router.c:207), `_run_post_middleware`, `kl_http_router_dispatch_synthetic` (:286), the body-reader factories `kl_http_body_reader_buffer` (http_body_reader_buffer.c:62) and `kl_http_body_reader_multipart` (http_body_reader_multipart.c:730), all called on a kept request or response; a kept `KlHttpSse` (`kl_http_sse_begin`, http_sse.c:5) or `KlHttpCompressStream` (`kl_http_compress_stream_begin`, http_compress.c:233) handle, which writes through the response's stream writers | accepted always: a write lands on whatever response the slot holds now, the next tenant's included (`MC_Witness_ResABA`, `MC_Witness_TenantABA`). The stream writers (and the SSE and compression handles over them) are sealed between requests (`stream_ended`, http_connection.c:1672, and `kl_http_response_free` at the release) and answer CLOSED there, until the next request begins a stream. A buffered response is not sealed, but between two requests it is unbound from the wire (hardened): `kl_http_response_reset` keeps its `conn_fd`, `tls` and `ctx`, and `conn_keepalive_reset` then sets `conn_fd` invalid and `tls` NULL until the next request's `conn_init_response` binds it again, so a kept pointer's `kl_http_response_send` there is refused on readiness too (`res_has_wire`), as a completion-driven slot already refused it (`kl_http_comp_owns_output`), and the buffered write is reset by the next request: a lost write. Before the hardening the readiness send wrote a whole response onto the idle connection; the model now records the send as refused on every model (`MC_Witness_ResIdleRefused`). A buffered writer on a released slot's response is refused: each head and body setter checks `kl_http_response_released` (http_response_internal.h) first, and `kl_http_response_send` has no write target there; see [Production finding](#production-finding) (hardened) |
 
-**The caller obligation** that closes the last two rows is include/keel/async.h:127-133 (outside a frame
+**The caller obligation** that closes the last two rows is include/keel/async.h:129-135 (outside a frame
 the request's storage is used only through `kl_async_conn(token)`, while that token is pending, and the
-pointer must not be kept), :191 ("A KlHttpConn pointer kept past its request names a slot that may
-already serve another client") and :242-243 (`on_cancel` must not write the response).
+pointer must not be kept), :198 ("A KlHttpConn pointer kept past its request names a slot that may
+already serve another client") and :249-250 (`on_cancel` must not write the response).
 
 **What the model shows.** `hold[h]` is work outside the frames that keeps either a token or a pointer.
 With `CallerObligation = TRUE` a kept pointer is dropped when its request ends (the obligation);
@@ -278,7 +278,7 @@ guard table). The model does not show that the C code implements the mechanism.
 | A-M1-S4 = completion_retire S4 | no completion is dispatched to a released or reused target | `NoStaleDispatch` through `CoreRefinement`: `MC_IOU_ReuseSlot`, `MC_IOCP_ReuseSlot`, `MC_PC_ReuseSlot` (full tier); control `MC_Buggy_DispatchToReleasedSlot` | with A-SP2: the provider side of `NoStaleCompletion` |
 | A-M1-S6 = completion_retire S6 | a reused record or token address never names the wrong op or token | `IdentityAcrossReuse`: `MC_IOU_ReuseToken`, `MC_IOCP_ReuseToken`, `MC_PC_ReuseToken`; control `MC_Buggy_TokenNoRefAtPost` | a completion's target is the slot's stream of the tenant that posted it, so `ops[s]` may carry the poster's identity |
 | A-AO = async_op | one op's suspensions: each terminal acts on the suspension its token names; the op owns the request while pending | async_op `NoStaleResume`, `ExactlyOneTerminalAtMost`, `PendingOwnsLifecycle`: `MC_Safety_CANCEL`, `_RESET_ONLY`, `_OFF`; controls `MC_Buggy_StaleReuse`, `MC_Buggy_NoGuard`, `MC_Buggy_ForeignAdvance` | a suspension here is atomic with its terminal; this model adds the slot's reuse by other tenants and several slots |
-| A-CALLER | the caller obligation: a request pointer is not kept past its request (async.h:127-133, :191, :242-243) | **nobody**: a caller obligation. `MC_Limit_RawPointerKept*` shows what it costs | `NoCrossTenantRawWrite`, and the configs with `CallerObligation = TRUE` |
+| A-CALLER | the caller obligation: a request pointer is not kept past its request (async.h:129-135, :198, :249-250) | **nobody**: a caller obligation. `MC_Limit_RawPointerKept*` shows what it costs | `NoCrossTenantRawWrite`, and the configs with `CallerObligation = TRUE` |
 
 ### What this model guarantees
 
@@ -377,7 +377,7 @@ The slot was poisoned for its next tenant too: the next request's `conn_init_res
 ordinary first header write (`kl_http_response_json`) reached the same loop: a double free under ASan
 on glibc (the independent review's reproduction).
 
-It needs the documented misuse (a pointer kept past its request, async.h:127-133, :191), so it was a
+It needs the documented misuse (a pointer kept past its request, async.h:129-135, :198), so it was a
 hardening item, not a contract break. **The hardening (done):** a response with no header buffer
 (`kl_http_response_released`, src/protocols/http/http_response_internal.h) is refused by the head and body
 setters before anything changes: `kl_http_response_header` (and so `_json`, `_error`, SSE and compression),

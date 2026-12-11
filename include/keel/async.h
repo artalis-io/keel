@@ -108,8 +108,10 @@ typedef struct KlAsyncToken {
  * an op never completed is ended by its deadline, a hang-up or the server's free
  * (kl_http_server_free), with on_cancel.
  *
- * **Three authorities.** Advancing a request (kl_http_request_send_response,
- * kl_http_request_await_body) and suspending it (kl_async_suspend) require that the innermost frame
+ * **Three authorities** (frame, token and storage; the storage rule below is the suspended HTTP/1.x
+ * case, and the other out-of-frame authorities are listed after it). Advancing a request
+ * (kl_http_request_send_response, kl_http_request_await_body) and suspending it (kl_async_suspend)
+ * require that the innermost frame
  * on the calling thread drives that request's connection: its handler, a body reader's callback (for
  * a suspension: a streaming route's on_data, or a refused body's on_error; see kl_async_suspend), or
  * an op's on_resume, or a thread such a frame has handed its execution context to with
@@ -124,13 +126,18 @@ typedef struct KlAsyncToken {
  * frame of the connection (an on_cancel run by a kl_async_cancel that frame made) is inside it.
  * Ending an op (kl_async_complete, kl_async_cancel) needs only its current token and the loop's
  * execution context, never a frame; so do kl_http_request_pause_body / kl_http_request_resume_body.
- * A request's storage (the request, its
- * headers, its response, kl_http_conn_response) may be used inside such a frame. Outside one it may
- * be used only through the connection kl_async_conn(token) returns, and only while that token is
- * still the pending suspension's and the caller holds the loop's execution context. The pointer has
- * no lifetime of its own: it must be fetched again after anything that could end the suspension or
- * give up the execution context (a terminal call, a return to the loop, an exec_transfer_out), and
- * must not be kept.
+ * A request's storage (the request, its headers, its response, kl_http_conn_response) may be used
+ * inside such a frame. Outside one, a suspended HTTP/1.x request's storage may be used only through
+ * the connection kl_async_conn(token) returns, and only while that token is still the pending
+ * suspension's and the caller holds the loop's execution context. The pointer has no lifetime of its
+ * own: it must be fetched again after anything that could end the suspension or give up the
+ * execution context (a terminal call, a return to the loop, an exec_transfer_out), and must not be
+ * kept. An HTTP/1.x request that is not suspended (one parked with kl_http_request_await_body
+ * included) has no out-of-frame access beyond the narrow authorities below. The other out-of-frame
+ * authorities are separate and narrow, each with its own end (docs/contracts/streaming.md,
+ * "Lifetime"): an HTTP/2 stream's producer until the stream's close notification, an HTTP/1.x
+ * response's on_drain callback during the call, and a kept request pointer for
+ * kl_http_request_pause_body / kl_http_request_resume_body only.
  *
  * **Initialisation.** Zero-initialise an op before its first suspension (`= {0}`, a designated
  * initializer, calloc or memset), then set the public fields. The fields marked internal are KEEL's
