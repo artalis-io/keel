@@ -395,22 +395,22 @@ RawFacts(v, h, api, inFrame) ==
       \* The slot's response freed by the release (kl_http_response_free) and not yet set up again
       \* by a request (conn_init_response): a free slot, or its next tenant before its first request.
       freed == v.st[s] = "free" \/ (v.st[s] = "idle" /\ v.own[s].r = 0)
-      \* Between two requests of a connection: kl_http_response_reset keeps the response's
-      \* conn_fd, tls and ctx (http_response.c:209-240, kept at :227-237), so on readiness a kept pointer's
-      \* kl_http_response_send writes a whole response onto the idle connection, which the client
-      \* takes as the answer to its next request. A completion-driven slot refuses the send
-      \* (kl_http_comp_owns_output, http_response.c:636): the write stays in the response and the
-      \* next request's conn_init_response resets it (lost).
+      \* Between two requests of a connection the response is unbound from the wire on every
+      \* model (lines at 309cc233): kl_http_response_reset keeps conn_fd and tls, but
+      \* conn_keepalive_reset then sets conn_fd invalid and tls NULL (http_connection.c:1678-1679)
+      \* until the next request's conn_init_response binds them again (:526-527). So a kept
+      \* pointer's kl_http_response_send is refused on readiness by res_has_wire
+      \* (http_response.c:417, read at :670), as a completion-driven slot refuses it by
+      \* kl_http_comp_owns_output (:661): nothing reaches the idle connection, the write stays in
+      \* the response and the next request's conn_init_response resets it (a lost write).
       between == v.st[s] = "idle" /\ v.own[s].r > 0
-      idleSend == api = "res" /\ between /\ Model = "R"
       F == IF ~acc THEN (IF api = "ctx" /\ v.st[s] = "idle" THEN {"ctxRefusedIdle"}
                          ELSE IF api = "ctx" THEN {"ctxRefused"}
                          ELSE IF api = "frame" THEN {"frameRefused"} ELSE {})
            ELSE (IF v.st[s] = "free" /\ api = "ctx" THEN {"ctxOnFree"} ELSE {})
                 \cup (IF v.st[s] = "idle" /\ api = "ctx" THEN {"ctxOnIdle"} ELSE {})
                 \cup (IF api = "res" /\ freed THEN {"resOnFreed"} ELSE {})
-                \cup (IF idleSend THEN {"crossRaw", "resIdleDelivered"} ELSE {})
-                \cup (IF api = "res" /\ between /\ Model # "R" THEN {"resLost"} ELSE {})
+                \cup (IF api = "res" /\ between THEN {"resIdleRefused"} ELSE {})
                 \cup (IF cross THEN {"crossRaw"} \cup
                          (IF api = "ctx" THEN {"ctxABA"} ELSE IF api = "frame" THEN {"frameABA"} ELSE {"resABA"}) \cup
                          (IF v.own[s].t = o.t THEN {"keepAliveABA"} ELSE {"tenantABA"})
@@ -531,8 +531,8 @@ CtxRefusesIdle == "ctxOnIdle" \notin w.seen
 OutsideFrameRefused == "frameOutside" \notin w.seen
 
 \* The caller obligation restated, not derived: no use of a kept pointer reaches its slot after its
-\* request ended (a later request in progress, or on readiness the idle connection). It holds in
-\* the configs that assume the obligation, and fails without it (MC_Limit_RawPointerKept*).
+\* request ended (a later request in progress; between requests the send is refused, resIdleRefused).
+\* It holds in the configs that assume the obligation, and fails without it (MC_Limit_RawPointerKept*).
 NoCrossTenantRawWrite == "crossRaw" \notin w.seen
 
 \* Liveness.
@@ -548,7 +548,7 @@ W_StaleEventSkipped == "staleSkipped" \notin w.seen
 W_TokenRefusedAfterReuse == "tokRefusedReuse" \notin w.seen
 W_CtxRefused == "ctxRefused" \notin w.seen
 W_CtxRefusedIdle == "ctxRefusedIdle" \notin w.seen
-W_ResIdleDelivered == "resIdleDelivered" \notin w.seen
+W_ResIdleRefused == "resIdleRefused" \notin w.seen
 W_FrameRefused == "frameRefused" \notin w.seen
 W_CtxABA == "ctxABA" \notin w.seen
 W_FrameABA == "frameABA" \notin w.seen
