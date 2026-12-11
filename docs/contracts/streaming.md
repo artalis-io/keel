@@ -142,10 +142,11 @@ response:
     unflushed, while 1 to 4 KiB writes cost 1.6 points and 64 KiB writes nothing measurable; the
     unflushed stream delivered none of those events until it ended.
 
-**Producing later: suspend.** A stream belongs to its producer only while the handler runs or the
-connection is suspended (`kl_async_suspend`). To push events later (an SSE feed driven by a timer,
-a watcher or another connection), begin the stream, suspend, write while suspended, and end the
-stream from the resume (`on_resume`). The begin may come later too: while the suspension is
+**Producing later: suspend.** On HTTP/1.x a stream belongs to its producer only while the handler
+runs or the connection is suspended (`kl_async_suspend`); a drain callback's narrower authority and
+HTTP/2's stream ownership are separate ("Lifetime" below). To push events later (an SSE feed
+driven by a timer, a watcher or another connection), begin the stream, suspend, write while
+suspended, and end the stream from the resume (`on_resume`). The begin may come later too: while the suspension is
 pending, a producer holding the loop's execution context may begin the stream out of frame on the
 response of the connection the token names (fetched again with `kl_async_conn` and
 `kl_http_conn_response` for each access, never kept), setting its headers first, as it may write
@@ -169,13 +170,13 @@ static void feed_tick(void *ud) {                  /* a timer: outside the conne
     Feed *f = ud;
     f->timer = -1;
     KlHttpConn *conn = kl_async_conn(f->server, f->tok);
-    if (!conn) return;                             /* not pending: on_resume / on_cancel own f */
+    if (!conn) return;  /* defensive: cannot happen while this tick is armed (on_cancel cancels it) */
     KlHttpResponse *res = kl_http_conn_response(conn);   /* this access sequence only */
     char ev[32];
     int n = snprintf(ev, sizeof ev, "data: %d\n\n", f->sent);
     KlHttpStreamStatus st = kl_http_response_stream_try_write(res, ev, (size_t)n);
     if (st == KL_HTTP_STREAM_ACCEPTED) f->sent++;
-    else if (st != KL_HTTP_STREAM_WOULD_BLOCK) {   /* closed or failed: give up */
+    else if (st != KL_HTTP_STREAM_WOULD_BLOCK) {   /* CLOSED, ERROR or TOO_LARGE: give up */
         kl_async_cancel(f->server, f->tok);        /* on_cancel frees f; conn, res now stale */
         return;
     }
@@ -272,7 +273,9 @@ pointer then names the later request's response. The *permitted access* is what 
 authorities below grant, and nothing else. The application cannot observe the HTTP/1.x end of the
 identity directly, so it relies on the storage only within one of those authorities, each of which
 ends no later than that bound: `on_cancel` or the op's completion for a suspended producer, the
-close notification for an HTTP/2 stream, the return of a drain callback. Once the authority it
+close notification for an HTTP/2 stream, the return of a drain callback, and for body pause and
+resume through a kept request pointer the body reader's `destroy` at the latest (without a reader,
+outside a suspension, the caller bounds it; see that exception below). Once the authority it
 holds has ended, it does not use the response, nor a `KlHttpCompressStream` or SSE handle over it.
 The bound is necessary, not sufficient: it grants no access by itself. What a stream call does in
 each state:
@@ -300,9 +303,10 @@ callbacks, so none of it reaches a later request.
 grants only what it lists; none extends another.
 
 - *A driving frame.* When the innermost frame on the calling thread drives the connection (its
-  handler, a body reader's callback, an op's `on_resume`, or a thread such a frame has handed its
-  execution context to with `kl_http_server_exec_transfer_in`, which carries the frame), the
-  request's storage (the request, its headers, its response, `kl_http_conn_response`) may be used.
+  handler, its pre- or post-body middleware, a body reader's callback, an op's `on_resume`, or a
+  thread such a frame has handed its execution context to with `kl_http_server_exec_transfer_in`,
+  which carries the frame), the request's storage (the request, its headers, its response,
+  `kl_http_conn_response`) may be used.
   A frame of another connection does not count, even one running on top of a frame of this
   connection (`async.h`, "Three authorities").
 - *A suspension's token (a suspended HTTP/1.x producer).* This is the rule of
@@ -346,8 +350,8 @@ grants only what it lists; none extends another.
   response never has an outbound buffer (`res->drain`): its body goes to the stream's own buffer.
   Keel calls the callback for the response named by its registration, which a reset clears and a
   release disables before the slot serves anything else, and Keel's deferred work is re-validated as
-  above. For the duration of that invocation it may use that response and make the documented stream
-  calls on it (more chunks, the terminating chunk), with no token, suspended or not; what it writes
+  above. For the duration of that invocation it may make the documented stream calls on that
+  response (more chunks, the terminating chunk), with no token, suspended or not; what it writes
   before it returns is still this response's (see "Producing later: suspend"). The authority ends
   when the callback returns: it does not let the callback keep the response pointer for later use,
   grants no request-writer authority (`kl_http_request_send_response`,

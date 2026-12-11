@@ -107,8 +107,8 @@ is internal: no request API reads it, and it would not separate two requests of 
 
 **The caller obligation** that closes the last two rows is include/keel/async.h:129-135 (outside a frame
 the request's storage is used only through `kl_async_conn(token)`, while that token is pending, and the
-pointer must not be kept), :198 ("A KlHttpConn pointer kept past its request names a slot that may
-already serve another client") and :249-250 (`on_cancel` must not write the response).
+pointer must not be kept), :200 ("A KlHttpConn pointer kept past its request names a slot that may
+already serve another client") and :251-252 (`on_cancel` must not write the response).
 
 **What the model shows.** `hold[h]` is work outside the frames that keeps either a token or a pointer.
 With `CallerObligation = TRUE` a kept pointer is dropped when its request ends (the obligation);
@@ -278,7 +278,7 @@ guard table). The model does not show that the C code implements the mechanism.
 | A-M1-S4 = completion_retire S4 | no completion is dispatched to a released or reused target | `NoStaleDispatch` through `CoreRefinement`: `MC_IOU_ReuseSlot`, `MC_IOCP_ReuseSlot`, `MC_PC_ReuseSlot` (full tier); control `MC_Buggy_DispatchToReleasedSlot` | with A-SP2: the provider side of `NoStaleCompletion` |
 | A-M1-S6 = completion_retire S6 | a reused record or token address never names the wrong op or token | `IdentityAcrossReuse`: `MC_IOU_ReuseToken`, `MC_IOCP_ReuseToken`, `MC_PC_ReuseToken`; control `MC_Buggy_TokenNoRefAtPost` | a completion's target is the slot's stream of the tenant that posted it, so `ops[s]` may carry the poster's identity |
 | A-AO = async_op | one op's suspensions: each terminal acts on the suspension its token names; the op owns the request while pending | async_op `NoStaleResume`, `ExactlyOneTerminalAtMost`, `PendingOwnsLifecycle`: `MC_Safety_CANCEL`, `_RESET_ONLY`, `_OFF`; controls `MC_Buggy_StaleReuse`, `MC_Buggy_NoGuard`, `MC_Buggy_ForeignAdvance` | a suspension here is atomic with its terminal; this model adds the slot's reuse by other tenants and several slots |
-| A-CALLER | the caller obligation: a request pointer is not kept past its request (async.h:129-135, :198, :249-250) | **nobody**: a caller obligation. `MC_Limit_RawPointerKept*` shows what it costs | `NoCrossTenantRawWrite`, and the configs with `CallerObligation = TRUE` |
+| A-CALLER | the caller obligation: a request pointer is not kept past its request (async.h:129-135, :200, :251-252) | **nobody**: a caller obligation. `MC_Limit_RawPointerKept*` shows what it costs | `NoCrossTenantRawWrite`, and the configs with `CallerObligation = TRUE` |
 
 ### What this model guarantees
 
@@ -377,7 +377,7 @@ The slot was poisoned for its next tenant too: the next request's `conn_init_res
 ordinary first header write (`kl_http_response_json`) reached the same loop: a double free under ASan
 on glibc (the independent review's reproduction).
 
-It needs the documented misuse (a pointer kept past its request, async.h:129-135, :198), so it was a
+It needs the documented misuse (a pointer kept past its request, async.h:129-135, :200), so it was a
 hardening item, not a contract break. **The hardening (done):** a response with no header buffer
 (`kl_http_response_released`, src/protocols/http/http_response_internal.h) is refused by the head and body
 setters before anything changes: `kl_http_response_header` (and so `_json`, `_error`, SSE and compression),

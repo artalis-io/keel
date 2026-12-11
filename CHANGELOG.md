@@ -1032,6 +1032,19 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ### Documentation
 
+- **Who may use a response or request outside a driving frame, and when, is stated per authority.**
+  `docs/contracts/streaming.md` ("Lifetime") separates the storage's lifetime (an outer bound: slot
+  memory is reused in place), the access authority the caller holds and each call's eligibility.
+  The out-of-frame authorities are: a suspension's token for a suspended HTTP/1.x request (the
+  connection from `kl_async_conn(token)`, fetched again for each access and never kept); an HTTP/2
+  stream's producer over its begun response, until the stream's close notification; an HTTP/1.x
+  response's `on_drain` callback, for its call only; and `kl_http_request_pause_body` /
+  `_resume_body` through a kept request pointer, at the latest until the body reader's `destroy`.
+  There is no other: an HTTP/1.x request that is not suspended (one parked with
+  `kl_http_request_await_body` included) and an HTTP/2 stream's request, or its response unless
+  begun as a stream, are used only in a frame. `<keel/async.h>` ("Three authorities"),
+  `<keel/http_response.h>` and `CLAUDE.md` say the same; "Producing later: suspend" shows a
+  timer-driven producer that keeps the token, not the response. No behaviour changes.
 - **The allocator `realloc` contract is stated in full** in "Obligations of every allocator"
   (`<keel/allocator.h>`) and on `kl_realloc`. It binds every allocator, custom ones included. For a
   live block of `old_size` bytes and a `new_size` greater than zero:

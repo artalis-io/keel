@@ -194,10 +194,10 @@ void kl_http_response_file(KlHttpResponse *res, int fd, uint64_t size);
  * descriptor with the caller). A second free is harmless. This is a lifecycle state, not
  * stale-pointer protection: once the storage is initialized for another response, a pointer kept
  * from before acts on that response. A server connection's response is freed when the connection
- * is released, and initialized again for the slot's next connection. A producer does not keep this
- * pointer: outside a driving frame a suspended HTTP/1.x producer takes it from kl_async_conn(token)
- * for each access, and an HTTP/2 producer holds it only until the stream's close notification
- * (docs/contracts/streaming.md, "Lifetime").
+ * is released, and initialized again for the slot's next connection. An HTTP/1.x producer does not
+ * keep this pointer: outside a driving frame a suspended one takes it from kl_async_conn(token) for
+ * each access. An HTTP/2 producer holds its begun stream's response only until the stream's close
+ * notification (docs/contracts/streaming.md, "Lifetime").
  */
 void kl_http_response_free(KlHttpResponse *res);
 
@@ -347,10 +347,10 @@ typedef enum {
  * - TOO_LARGE: the framed chunk exceeds the capacity (or its size overflows): it can never fit.
  * - CLOSED: the stream was not begun, was ended, or the response was reset or released. A
  *   released or reset response answers CLOSED to every stream call until a new stream is begun on
- *   it; on a server connection that is the slot's next request. A producer does not keep this
- *   pointer: outside a driving frame a suspended HTTP/1.x producer takes it from
- *   kl_async_conn(token) for each access, and an HTTP/2 producer holds it only until the stream's
- *   close notification (docs/contracts/streaming.md, "Lifetime").
+ *   it; on a server connection that is the slot's next request. An HTTP/1.x producer does not keep
+ *   this pointer: outside a driving frame a suspended one takes it from kl_async_conn(token) for
+ *   each access. An HTTP/2 producer holds its begun stream's response only until the stream's close
+ *   notification (docs/contracts/streaming.md, "Lifetime").
  * - ERROR: the stream failed earlier or now; every later write and kl_http_response_end_stream()
  *   fail too, and the connection closes. Invalid arguments (a NULL vector with a count, more than
  *   32 entries) are ERROR as well.

@@ -137,7 +137,9 @@ typedef struct KlAsyncToken {
  * authorities are separate and narrow, each with its own end (docs/contracts/streaming.md,
  * "Lifetime"): an HTTP/2 stream's producer until the stream's close notification, an HTTP/1.x
  * response's on_drain callback during the call, and a kept request pointer for
- * kl_http_request_pause_body / kl_http_request_resume_body only.
+ * kl_http_request_pause_body / kl_http_request_resume_body only. No other out-of-frame access
+ * exists: an HTTP/2 stream's request, and its response unless begun as a stream, are used only in
+ * its handler's frame; the HTTP/2 producer authority covers its begun response only.
  *
  * **Initialisation.** Zero-initialise an op before its first suspension (`= {0}`, a designated
  * initializer, calloc or memset), then set the public fields. The fields marked internal are KEEL's
