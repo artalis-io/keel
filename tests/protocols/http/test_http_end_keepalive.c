@@ -395,7 +395,7 @@ static int ek_data(KlHttpBodyReader *self, const char *d, size_t n) { (void)self
 static void ek_complete(KlHttpBodyReader *self) { (void)self; }
 static void ek_error(KlHttpBodyReader *self) {
     EkReader *r = (EkReader *)self;
-    g_rc[3] = kl_http_request_end_keepalive(r->req);
+    T_STORE(g_rc[3], kl_http_request_end_keepalive(r->req));   /* the cut case waits for it */
 }
 static void ek_destroy(KlHttpBodyReader *self) { free(self); }
 static KlHttpBodyReader *ek_factory(KlAllocator *a, const KlHttpRequest *req, void *ud) {
@@ -411,7 +411,9 @@ static void h_body(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
     (void)ud; g_calls++;
     if (kl_http_request_await_body(req) != 0) kl_http_response_json(res, 200, "{}", 2);
 }
-/* U1: the handler writes a raw 503 itself and shuts its write side, then ends keep-alive. */
+/* U1: the handler writes a raw 503 itself and shuts its write side, then ends keep-alive. The client
+ * can see that answer and the close before the call returns, so its result is stored atomically and
+ * the test waits for it. */
 static void h_raw503(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
     (void)ud; g_calls++;
     static const char raw[] = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -422,7 +424,7 @@ static void h_raw503(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
 #else
     (void)shutdown((int)fd, SHUT_WR);
 #endif
-    g_rc[0] = kl_http_request_end_keepalive(req);
+    T_STORE(g_rc[0], kl_http_request_end_keepalive(req));
     kl_http_response_json(res, 200, "{}", 2);
 }
 /* U2(i): the handler hands its execution context to another thread and blocks until it is back
@@ -760,7 +762,8 @@ static void wire_cases(int *utest_result, int tls) {
     if (!tls) {
         rc_reset();
         seq(port, REQ("/raw503"), 0, NULL, 1500);
-        EXPECT_EQ(g_rc[0], 0);
+        for (int i = 0; i < 200 && T_LOAD(g_rc[0]) == 99; i++) kl_test_sleep_ms(10);
+        EXPECT_EQ(T_LOAD(g_rc[0]), 0);
         EXPECT_EQ(strncmp(g_first, "HTTP/1.1 503", 12), 0);
         EXPECT_EQ(count_of(g_first, "HTTP/1."), 1);
         EXPECT_EQ(g_closed || g_first_closed, 1);
@@ -861,8 +864,8 @@ static void wire_cases(int *utest_result, int tls) {
 #endif
         read_until(fd, 800);
         kl_test_closesock(fd);
-        for (int i = 0; i < 100 && g_rc[3] == 99; i++) kl_test_sleep_ms(10);
-        EXPECT_EQ(g_rc[3], 0);
+        for (int i = 0; i < 100 && T_LOAD(g_rc[3]) == 99; i++) kl_test_sleep_ms(10);
+        EXPECT_EQ(T_LOAD(g_rc[3]), 0);
     }
     /* A refused body (bad chunked framing): on_error's call returns 0; then the close. */
     rc_reset();
