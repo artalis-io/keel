@@ -17,6 +17,10 @@
  *               stream (ERROR: the stream already failed);
  *   /okay:      ends the stream: it arrives whole and its producer hears completed 1.
  *
+ * Then a second connection carries one stream alone, /lone (failed as /iov is): with no sibling
+ * stream and no other event on the connection, only the failure itself can get the stream's reset
+ * sent, so this case fails if the failure does not schedule the flush that sends it.
+ *
  * For each failing stream the client must see RST_STREAM INTERNAL_ERROR exactly once and never
  * END_STREAM, and the producer must hear the close notification exactly once with completed 0, never
  * from inside its own call, all while the connection stays open. The connection is closed only
@@ -104,9 +108,9 @@ static size_t tc_bound(KlCompress *self, size_t len, int final) {
     return len + 16;
 }
 
-enum { R_IOV, R_IOVCNT, R_CODEC, R_ACTIVE, R_FAILCODEC, R_OKAY, R_N };
+enum { R_IOV, R_IOVCNT, R_CODEC, R_ACTIVE, R_FAILCODEC, R_OKAY, R_LONE, R_N };
 static const char *const g_paths[R_N] = { "/iov", "/iovcnt", "/codec", "/active", "/failcodec",
-                                          "/okay" };
+                                          "/okay", "/lone" };
 
 static TestCodec g_codecs[R_N];
 static KlCompress *tc_factory(KlCompressCtx *ctx, KlAllocator *alloc) {
@@ -153,6 +157,7 @@ static void producer_tick(void *ud) {
     int rc = 99;
     switch (p->route) {
     case R_IOV:
+    case R_LONE:
         rc = (int)kl_http_response_stream_try_write(p->res, NULL, 5);
         break;
     case R_IOVCNT: {
@@ -287,13 +292,13 @@ static int32_t cli_get(const char *path) {
     return nghttp2_submit_request(c.ng, NULL, nva, 4, NULL, NULL);
 }
 
-static int all_closed(void) {
-    for (int i = 0; i < R_N; i++) if (!c.s[i].closed || !atomic_load(&g_p[i].closed)) return 0;
+static int all_closed(int lo, int hi) {
+    for (int i = lo; i < hi; i++) if (!c.s[i].closed || !atomic_load(&g_p[i].closed)) return 0;
     return 1;
 }
 
-static void report(const char *when) {
-    for (int i = 0; i < R_N; i++) {
+static void report(const char *when, int lo, int hi) {
+    for (int i = lo; i < hi; i++) {
         printf("%s %-10s: client bytes %zu rst %d (code %u) END_STREAM %d closed %d | producer "
                "ticked %d rc %d fail_rc %d closed %d completed %d closed-during-call %d\n",
                when, g_paths[i], c.s[i].bytes, c.s[i].rst, c.s[i].code, c.s[i].end_stream,
@@ -304,9 +309,9 @@ static void report(const char *when) {
     fflush(stdout);
 }
 
-static int check(void) {
+static int check(int lo, int hi) {
     int bad = 0;
-    for (int i = 0; i < R_N; i++) {
+    for (int i = lo; i < hi; i++) {
         Producer *p = &g_p[i];
         CliStream *s = &c.s[i];
         char m[160];
@@ -345,6 +350,51 @@ static int check(void) {
     return bad;
 }
 
+/* One client connection requesting routes [lo, hi), checked with the connection still open, then
+ * closed (and what its close does to the rest reported). 0 when every check held. */
+static int run_phase(int lo, int hi, const char *open_tag, const char *closed_tag) {
+    memset(&c, 0, sizeof(c));
+    for (int i = 0; i < R_N; i++) c.s[i].id = -1;
+    c.fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (c.fd == CLI_BAD_SOCK) return fail("socket");
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((uint16_t)kl_http_server_bound_port(&g_srv));
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(c.fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) return fail("connect");
+    if (cli_nonblock(c.fd) != 0) return fail("nonblocking");
+
+    nghttp2_session_callbacks *cbs;
+    nghttp2_session_callbacks_new(&cbs);
+    nghttp2_session_callbacks_set_send_callback(cbs, cli_send);
+    nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cbs, cli_on_data);
+    nghttp2_session_callbacks_set_on_frame_recv_callback(cbs, cli_on_frame_recv);
+    nghttp2_session_callbacks_set_on_stream_close_callback(cbs, cli_on_close);
+    nghttp2_session_client_new(&c.ng, cbs, NULL);
+    nghttp2_session_callbacks_del(cbs);
+    nghttp2_submit_settings(c.ng, NGHTTP2_FLAG_NONE, NULL, 0);
+
+    for (int i = lo; i < hi; i++) c.s[i].id = cli_get(g_paths[i]);
+    /* Up to 2 s with the connection open: every stream should have closed long before. */
+    int io = 0;
+    for (int i = 0; i < 200 && !all_closed(lo, hi); i++)
+        if (cli_pump(10) < 0) { io = 1; break; }
+    report(open_tag, lo, hi);
+    int rc = io ? fail("client I/O") : check(lo, hi);
+
+    nghttp2_session_del(c.ng);
+    cli_close(c.fd);
+    for (int i = 0; i < 200; i++) {                /* what the connection's end does to the rest */
+        int all = 1;
+        for (int k = lo; k < hi; k++) all &= atomic_load(&g_p[k].closed) >= 1;
+        if (all) break;
+        nap(5);
+    }
+    report(closed_tag, lo, hi);
+    return rc;
+}
+
 int main(void) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -369,51 +419,13 @@ int main(void) {
     for (int i = 0; i < 400 && kl_http_server_bound_port(&g_srv) == 0; i++) nap(5);
     if (kl_http_server_bound_port(&g_srv) <= 0) return fail("server never bound");
 
-    memset(&c, 0, sizeof(c));
-    c.fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (c.fd == CLI_BAD_SOCK) return fail("socket");
-    struct sockaddr_in sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons((uint16_t)kl_http_server_bound_port(&g_srv));
-    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (connect(c.fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) return fail("connect");
-    if (cli_nonblock(c.fd) != 0) return fail("nonblocking");
-
-    nghttp2_session_callbacks *cbs;
-    nghttp2_session_callbacks_new(&cbs);
-    nghttp2_session_callbacks_set_send_callback(cbs, cli_send);
-    nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cbs, cli_on_data);
-    nghttp2_session_callbacks_set_on_frame_recv_callback(cbs, cli_on_frame_recv);
-    nghttp2_session_callbacks_set_on_stream_close_callback(cbs, cli_on_close);
-    nghttp2_session_client_new(&c.ng, cbs, NULL);
-    nghttp2_session_callbacks_del(cbs);
-    nghttp2_submit_settings(c.ng, NGHTTP2_FLAG_NONE, NULL, 0);
-
-    for (int i = 0; i < R_N; i++) {
-        c.s[i].id = -1;
-        c.s[i].id = cli_get(g_paths[i]);
-    }
-    /* Up to 2 s with the connection open: every stream should have closed long before. */
-    int io = 0;
-    for (int i = 0; i < 200 && !all_closed(); i++)
-        if (cli_pump(10) < 0) { io = 1; break; }
-    report("connection-open");
-    int rc = io ? fail("client I/O") : check();
-
-    nghttp2_session_del(c.ng);
-    cli_close(c.fd);
-    for (int i = 0; i < 200; i++) {                /* what the connection's end does to the rest */
-        int all = 1;
-        for (int k = 0; k < R_N; k++) all &= atomic_load(&g_p[k].closed) >= 1;
-        if (all) break;
-        nap(5);
-    }
-    report("after-client-close");
+    /* Phase A: every route but /lone on one connection; phase B: /lone alone on another. */
+    int rc = run_phase(0, R_LONE, "connection-open", "after-client-close");
+    rc |= run_phase(R_LONE, R_N, "lone-open", "lone-after-client-close");
     kl_http_server_stop(&g_srv);
     pthread_join(tid, NULL);
     kl_http_server_free(&g_srv);
     if (rc == 0) printf("nghttp2 stream error notify: every response-layer failure resets its "
-                        "stream once and closes it once, idle or not, OK\n");
+                        "stream once and closes it once, idle or not, alone or not, OK\n");
     return rc;
 }
