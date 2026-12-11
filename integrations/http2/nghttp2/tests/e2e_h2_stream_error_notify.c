@@ -419,7 +419,7 @@ int main(void) {
     for (int i = 0; i < 400 && kl_http_server_bound_port(&g_srv) == 0; i++) nap(5);
     if (kl_http_server_bound_port(&g_srv) <= 0) return fail("server never bound");
 
-    /* Phase A: every route but /lone on one connection; phase B: /lone alone on another. */
+    /* Every route but /lone on one connection, then /lone alone on another. */
     int rc = run_phase(0, R_LONE, "connection-open", "after-client-close");
     rc |= run_phase(R_LONE, R_N, "lone-open", "lone-after-client-close");
     kl_http_server_stop(&g_srv);
