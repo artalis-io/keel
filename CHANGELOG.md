@@ -1053,11 +1053,14 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   those probes' operation records for the life of the process, because the kernel or another loop's
   port may still touch them (no caller memory is involved). Any dequeue, another loop's packet
   included, restarts the 2 s budget. Any other outstanding operation is waited for without a time
-  limit, so a completion that never arrives keeps the free from returning. The TLA+ model
+  limit, so a completion that never arrives (or a failed port, while one is outstanding) keeps the
+  free from returning. A retained record is never dereferenced: another loop's drain reads only its
+  owner tag. The TLA+ model
   `verification/tla/completion_retire/` covers both (its finding F1): `MC_Limit_IOCP_ProbeRetained`
   and `MC_Witness_ProbeLeaked` show the retention, `MC_Live_IOCP_Probe` that the close returns once
   foreign packets stop (`CloseEndsK14`), and `MC_Limit_IOCP_NoPacket` and
-  `MC_Limit_IocpForeignTraffic` the two waits that never end.
+  `MC_Limit_IocpForeignTraffic` the two waits that never end. The model does not represent the
+  port-failure exit.
 - **The allocator `realloc` contract is stated in full** in "Obligations of every allocator"
   (`<keel/allocator.h>`) and on `kl_realloc`. It binds every allocator, custom ones included. For a
   live block of `old_size` bytes and a `new_size` greater than zero:

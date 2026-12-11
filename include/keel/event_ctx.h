@@ -132,18 +132,20 @@ int  kl_event_ctx_init_ex(KlEventCtx *ctx, KlAllocator *alloc,
  *     outstanding is a watch probe (normally only such lost probes; after a port failure, any),
  *     the close stops waiting: it frees the loop's own state and closes the port, but keeps those
  *     probes' operation records allocated instead of freeing them, because the kernel may still
- *     write them and another loop may still dequeue one (it drops a foreign one untouched). This is
- *     retention for memory safety, not an accidental leak. No caller memory is involved. The
- *     records stay allocated from the context's KlAllocator for the life of the process (an
- *     allocator torn down after the free defeats it), with no limit across repeated closes. Any
+ *     write them and another loop may still dequeue one (it drops a foreign one untouched). A
+ *     retained record is never dereferenced afterwards: the kernel writes only its OVERLAPPED, and
+ *     another loop's drain reads only its owner tag. This is retention for memory safety, not an
+ *     accidental leak. No caller memory is involved. The records stay allocated from the context's
+ *     KlAllocator for the life of the process (an allocator torn down after the free defeats it),
+ *     with no limit across repeated closes. Any
  *     dequeue restarts the 2 s budget, another loop's packet included, so the close gives up only
  *     once such foreign packets stop arriving on this port.
  *   - Unbounded wait for every other operation. A receive into an attached stream's or connection's
  *     buffer, a send, an accept, a connect, a datagram or a pipe operation completes on this loop's
- *     port, and the memory it targets is freed by its owner after this call, so the close waits for
- *     its completion with no time limit and never retains it. If such a completion never arrives,
- *     the call does not return. While any such operation is outstanding, outstanding probes are
- *     waited for too.
+ *     port, so the close waits for its completion with no time limit and never retains it. If such
+ *     a completion never arrives, the call does not return. That includes a failed port: with a
+ *     non-probe operation outstanding, the close retries the port forever. While any such operation
+ *     is outstanding, outstanding probes are waited for too.
  * io_uring gives the same no-reference guarantee by its own means: it cancels every posted
  * operation and reaps each one's final completion before releasing anything, even when another
  * process still holds the ring. If that takes longer than one second, the loop keeps
