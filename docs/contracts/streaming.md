@@ -114,8 +114,9 @@ response:
     output. A HEAD response takes writes without running the codec.
   - *Failure.* A codec without `flush_bound` is refused (`ERROR`) and never fed. Once a write is
     admitted, a failed staging allocation, a codec failure, or output past the codec's own bound is
-    `ERROR` for the compressed stream and the response's stream alike (sticky; the connection
-    closes): the codec may have advanced, so nothing could resume it.
+    `ERROR` for the compressed stream and the response's stream alike (sticky; on HTTP/1.x the
+    connection closes, on HTTP/2 the stream is reset): the codec may have advanced, so nothing could
+    resume it.
   - *Closed.* A write that answers `CLOSED` (the response's stream ended, or was reset or
     released) releases the codec and staging buffer at once, as `_try_end` does; later calls answer
     `CLOSED` too, and `_release` remains safe.
@@ -495,7 +496,13 @@ compressed writers, `kl_http_response_end_stream`). The differences follow from 
   `kl_http_response_stream_abort` (see `docs/architecture/overview.md`, Timeout Mechanism).
 - **Failure.** A write that cannot be buffered (allocation, or the legacy writer past the bound)
   fails the stream: its response answers ERROR and the stream is reset (RST_STREAM
-  INTERNAL_ERROR); the close notification follows with `completed` 0. A flush that fails (the
+  INTERNAL_ERROR); the close notification follows with `completed` 0. A failure the response layer
+  records (a write refused as invalid, a bounded compressed stream's codec failure after admission,
+  `kl_http_response_stream_fail`) does the same: it tells the stream's sink, which resets the stream
+  from the next flush whether or not the session is waiting for more body (a stream that sent all it
+  was given), so the reset never depends on the session pulling the stream again. Nothing runs from
+  inside the failing call; a stream already failed is not reset again; a HEAD stream (its head is
+  its whole response) is not reset. A flush that fails (the
   session cannot send) fails the connection, on both event models: no later flush reaches the
   session, its input is no longer read, and every write, end or begin on its streams answers ERROR
   at once. The connection's own event that saw the failure or, for a failure outside its events,
@@ -582,7 +589,8 @@ A producer that must abandon a stream whose head is out, for a reason Keel canno
 failed after the head; a write of its own could not be completed), fails it with
 `kl_http_response_stream_fail`. It puts the response in the failed state Keel's response-layer
 failures leave (a codec failure, a write refused as invalid) and the handling of that state applies.
-On HTTP/2 it also tells the stream's sink, which a response-layer failure does not, and the sink
+On HTTP/2 that state is told to the stream's sink, by this call as by those failures
+(`kl_http_response_stream_error`, the one place the response layer records a failure), and the sink
 resets the stream. Unlike a transport or allocation failure inside the outbound buffer, which ends the
 connection and cancels a pending suspension itself, it cancels nothing: the suspension stays the
 producer's to complete.
@@ -626,7 +634,9 @@ producer's to complete.
   `kl_async_conn` then failed through it), and
   `integrations/http2/nghttp2/tests/e2e_h2_stream_fail.c` (a real HTTP/2 client: the producer fails
   its stream from a timer, with output pending and idle, RST_STREAM `INTERNAL_ERROR`, the sibling
-  stream completes).
+  stream completes). Response-layer failures on a sink stream: `test_http_response.c`
+  (`stream_error.*`), `test_http2.c` (`h2_stream_error.*`: every site, deferred and pulled, two
+  failures of one stream) and `integrations/http2/nghttp2/tests/e2e_h2_stream_error_notify.c`.
 
 ## Termination (both sides): exactly one terminal outcome
 

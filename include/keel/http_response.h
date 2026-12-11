@@ -352,8 +352,9 @@ typedef enum {
  *   each access. An HTTP/2 producer holds its begun stream's response only until the stream's close
  *   notification (docs/contracts/streaming.md, "Lifetime").
  * - ERROR: the stream failed earlier or now; every later write and kl_http_response_end_stream()
- *   fail too, and the connection closes. Invalid arguments (a NULL vector with a count, more than
- *   32 entries) are ERROR as well.
+ *   fail too, and the connection closes (HTTP/1.x) or the stream is reset (HTTP/2, from the next
+ *   flush, its close notification once with completed 0). Invalid arguments (a NULL vector with a
+ *   count, more than 32 entries, a NULL base with a length) are ERROR as well.
  *
  * Loop thread only, like every response call.
  */
@@ -465,8 +466,9 @@ int kl_http_response_stream_abort(KlHttpResponse *res);
  * For a producer that must abandon a stream whose head is out, for a reason Keel cannot see (its
  * own work failed after the head, a write of its own could not be completed). It puts the response
  * in the failed state Keel's response-layer failures leave (a codec failure on a compressed
- * stream, a write refused as invalid), and the handling of that state applies. On HTTP/2 it also
- * tells the stream's sink, which a response-layer failure does not, and the sink resets the stream:
+ * stream, a write refused as invalid), and the handling of that state applies. On HTTP/2 that
+ * state is told to the stream's sink, by this call as by those failures, and the sink resets the
+ * stream:
  * - every later write answers KL_HTTP_STREAM_ERROR (the writer from kl_http_response_begin_stream()
  *   returns -1) and kl_http_response_end_stream() returns -1, so the stream can never complete;
  * - an armed writable edge is disarmed and never fires (no callback runs from inside this call);

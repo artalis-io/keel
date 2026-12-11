@@ -15,6 +15,8 @@
 #include "atomic_flags.h"    /* the mock's recv_count, polled across threads by one test */
 #include "platform_thread.h"   /* Keel PAL threads: portable to MSVC */
 #include "http_internal.h"     /* kl_http_server_sweep_conn_timeouts, kl_http_server_settle_h2 */
+#include "../../../src/protocols/http/http_response_internal.h"   /* KL_HTTP_STREAM_IOV_MAX */
+#include <keel/http_compress.h>
 #include "event_caps.h"        /* kl_event_caps: is the server's loop a completion loop? */
 #include "kl_atomic.h"         /* a destroy count read from the test thread */
 #include <keel/clock.h>
@@ -5468,6 +5470,276 @@ UTEST(h2, stream_fail_refuses_a_head_stream) {
     ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
     ASSERT_EQ(0, r.mock.reset_count);
     rig_close(&r);
+}
+
+/* ── A failure the response layer records on a stream reaches its sink ──────────────────────────
+ * Whatever fails a streamed response (an invalid write, a compressed stream's codec, the producer's
+ * kl_http_response_stream_fail, the sink's own refusal of a write) resets the stream once and its
+ * producer hears the close once, from the session's close: never from inside the failing call, and
+ * whether or not the session is waiting for more body (deferred) and so would never pull it. */
+
+typedef struct { KlCompress base; int fail_feed; int overshoot; } FailCodec;
+static int fc_compress(KlCompress *self, const char *in, size_t n, char **out, size_t *ol,
+                       KlAllocator *a) {
+    (void)self; (void)in; (void)n; (void)out; (void)ol; (void)a;
+    return -1;
+}
+static int fc_feed(KlCompress *self, const char *data, size_t len, int flush,
+                   int (*emit)(void *ctx, const char *data, size_t len), void *ectx) {
+    (void)flush;
+    FailCodec *f = (FailCodec *)self;
+    if (f->fail_feed) return -1;
+    if (f->overshoot) {                              /* more than its own bound: a codec defect */
+        static const char big[64] = {0};
+        return emit(ectx, big, sizeof big);
+    }
+    return len ? emit(ectx, data, len) : 0;
+}
+static const char *fc_encoding(KlCompress *self) { (void)self; return "x-test"; }
+static void fc_destroy(KlCompress *self) { (void)self; }
+static size_t fc_bound(KlCompress *self, size_t len, int final) { (void)self; (void)final; return len + 8; }
+static FailCodec g_fc;
+static KlCompress *fc_factory(KlCompressCtx *ctx, KlAllocator *alloc) {
+    (void)ctx; (void)alloc;
+    g_fc.base.compress = fc_compress;
+    g_fc.base.feed = fc_feed;
+    g_fc.base.encoding = fc_encoding;
+    g_fc.base.reset = NULL;
+    g_fc.base.destroy = fc_destroy;
+    g_fc.base.flush_bound = fc_bound;
+    return &g_fc.base;
+}
+static KlHttpCompressStream g_fcs[8];   /* by g_sres index */
+static void compressed_streaming_handler(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)req; (void)ud;
+    handler_called++;
+    KlCompressConfig cc = { .ctx = NULL, .factory = fc_factory, .ctx_destroy = NULL };
+    memset(&g_fc, 0, sizeof g_fc);
+    int i = g_nsres;
+    if (kl_http_compress_stream_begin(res, &cc, 200, &g_fcs[i]) < 0) return;
+    g_nsres++;
+    g_sres[i] = res;
+    g_sclose_calls[i] = 0;
+    g_sclose_completed[i] = -1;
+    kl_http_response_stream_on_close(res, sclose, (void *)(intptr_t)i);
+    (void)kl_http_compress_stream_try_write(&g_fcs[i], "hi", 2);
+}
+
+static KlHttp2ServerStream *sf_find(StreamRig *r, uint32_t id) {
+    for (int i = 0; i < r->conn.h2->slots_hwm; i++)
+        if (r->conn.h2->streams[i].in_use && r->conn.h2->streams[i].stream_id == id)
+            return &r->conn.h2->streams[i];
+    return NULL;
+}
+
+static void sf_release(void) {                      /* the codecs and their staging buffers */
+    for (int i = 0; i < 8; i++) kl_http_compress_stream_release(&g_fcs[i]);
+}
+
+enum { SF_NULL_BASE, SF_IOVCNT_OVER, SF_IOVCNT_NEG, SF_NULL_IOV, SF_CODEC, SF_CODEC_OVER,
+       SF_STREAM_FAIL, SF_LEGACY_CAP, SF_N };
+
+/* The failure under test, on stream 1's response. ERROR (or -1 for the legacy writer and 0 for
+ * kl_http_response_stream_fail) is what each answers. */
+static int sf_trigger(int site, KlHttpResponse *res) {
+    KlIoVec iov[KL_HTTP_STREAM_IOV_MAX + 1];
+    for (int i = 0; i <= KL_HTTP_STREAM_IOV_MAX; i++) iov[i] = (KlIoVec){ .base = "x", .len = 1 };
+    switch (site) {
+    case SF_NULL_BASE:   return (int)kl_http_response_stream_try_write(res, NULL, 3);
+    case SF_IOVCNT_OVER: return (int)kl_http_response_stream_try_writev(res, iov,
+                                                                       KL_HTTP_STREAM_IOV_MAX + 1);
+    case SF_IOVCNT_NEG:  return (int)kl_http_response_stream_try_writev(res, iov, -1);
+    case SF_NULL_IOV:    return (int)kl_http_response_stream_try_writev(res, NULL, 1);
+    case SF_CODEC:       g_fc.fail_feed = 1;
+                         return (int)kl_http_compress_stream_try_write(&g_fcs[0], "abc", 3);
+    case SF_CODEC_OVER:  g_fc.overshoot = 1;
+                         return (int)kl_http_compress_stream_try_write(&g_fcs[0], "abc", 3);
+    case SF_STREAM_FAIL: return kl_http_response_stream_fail(res) == 0 ? (int)KL_HTTP_STREAM_ERROR
+                                                                       : -99;
+    default: {                                       /* the legacy writer past the sink's cap */
+        static char big[256];
+        res->stream_capacity = 64;
+        return kl_http_response_stream_write(res, big, sizeof big) < 0 ? (int)KL_HTTP_STREAM_ERROR
+                                                                        : -99;
+    }
+    }
+}
+
+static void sf_stream_open(int *utest_result, StreamRig *r, int site) {
+    rig_open(r);
+    int comp = site == SF_CODEC || site == SF_CODEC_OVER;
+    kl_http_router_add(&test_router, "GET", "/s", comp ? compressed_streaming_handler
+                                                      : streaming_handler, NULL, NULL);
+    kl_http2_server_upgrade(&r->conn, &test_router, &test_h2_cfg, NULL, 0);
+    for (uint32_t id = 1; id <= 3; id += 2) {        /* 3: a sibling that must stay untouched */
+        ASSERT_EQ(0, r->mock.callbacks.on_request(r->mock.cb_user_data, id, "GET", 3, "/s", 2,
+                                                  NULL, 0, NULL, NULL, NULL, NULL, 0));
+        ASSERT_EQ(0, r->mock.callbacks.on_stream_end(r->mock.cb_user_data, id));
+    }
+    ASSERT_EQ(2, g_nsres);
+    ASSERT_EQ(0, r->mock.reset_count);
+}
+
+/* The session took what was written and waits (DEFERRED) for more: it will not pull this stream
+ * again. The failure must still reset it, once, and its producer must hear the close once. */
+static void sf_deferred_case(int *utest_result, int site) {
+    StreamRig r;
+    sf_stream_open(utest_result, &r, site);
+    char buf[16];
+    int eof = 0;
+    ASSERT_EQ((kl_ssize_t)2, rig_pull(&r, 1, buf, sizeof buf, &eof));
+    ASSERT_EQ(KL_HTTP2_BODY_DEFERRED, rig_pull(&r, 1, buf, sizeof buf, &eof));
+    KlHttp2ServerStream *s = sf_find(&r, 1);
+    ASSERT_TRUE(s != NULL);
+    ASSERT_EQ(1, s->deferred);
+    r.conn.h2->flush_due = 0;
+
+    ASSERT_EQ((int)KL_HTTP_STREAM_ERROR, sf_trigger(site, g_sres[0]));
+    ASSERT_EQ(1, g_sres[0]->stream_error);
+    ASSERT_EQ(0, g_sclose_calls[0]);                 /* nothing ran inside the call */
+    ASSERT_EQ(0, r.mock.reset_count);                /* nothing sent by it either */
+    ASSERT_EQ(1, r.conn.h2->flush_due);              /* the loop's pass flushes it, no event needed */
+
+    ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
+    ASSERT_EQ(1, r.mock.reset_count);
+    ASSERT_EQ(1u, r.mock.last_reset_id);
+    ASSERT_EQ(2u, r.mock.last_reset_code);           /* INTERNAL_ERROR */
+    ASSERT_EQ(0, g_sclose_calls[0]);                 /* the close is the session's to report */
+    /* Later failures of the same stream reset nothing more. */
+    ASSERT_EQ(0, kl_http_response_stream_fail(g_sres[0]));
+    ASSERT_EQ(KL_HTTP_STREAM_ERROR, kl_http_response_stream_try_write(g_sres[0], NULL, 3));
+    ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
+    ASSERT_EQ(1, r.mock.reset_count);
+
+    r.mock.callbacks.on_stream_reset(r.mock.cb_user_data, 1, 2);   /* the RST went out */
+    ASSERT_EQ(1, g_sclose_calls[0]);
+    ASSERT_EQ(0, g_sclose_completed[0]);
+    ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
+    ASSERT_EQ(1, r.mock.reset_count);
+    ASSERT_EQ(0, g_sclose_calls[1]);                 /* the sibling: untouched, still writable */
+    ASSERT_EQ(1, r.conn.h2->num_streams);
+    ASSERT_EQ(0, kl_http_response_end_stream(g_sres[1]));
+    rig_close(&r);
+    sf_release();
+    ASSERT_EQ(1, g_sclose_calls[0]);                 /* still once */
+}
+
+UTEST(h2_stream_error, deferred_null_base_write) { sf_deferred_case(utest_result, SF_NULL_BASE); }
+UTEST(h2_stream_error, deferred_too_many_iovecs) { sf_deferred_case(utest_result, SF_IOVCNT_OVER); }
+UTEST(h2_stream_error, deferred_negative_iovcnt) { sf_deferred_case(utest_result, SF_IOVCNT_NEG); }
+UTEST(h2_stream_error, deferred_null_iov) { sf_deferred_case(utest_result, SF_NULL_IOV); }
+UTEST(h2_stream_error, deferred_codec_failure) { sf_deferred_case(utest_result, SF_CODEC); }
+UTEST(h2_stream_error, deferred_codec_past_its_bound) {
+    sf_deferred_case(utest_result, SF_CODEC_OVER);
+}
+UTEST(h2_stream_error, deferred_stream_fail) { sf_deferred_case(utest_result, SF_STREAM_FAIL); }
+UTEST(h2_stream_error, deferred_legacy_writer_past_the_cap) {
+    sf_deferred_case(utest_result, SF_LEGACY_CAP);
+}
+
+/* Not deferred: bytes are still waiting (the session will pull the stream) when it fails. Keel's
+ * reset goes first, at the flush; the session's pull, if it comes, answers -1 and is not a second
+ * reset of Keel's. */
+static void sf_active_case(int *utest_result, int site) {
+    StreamRig r;
+    sf_stream_open(utest_result, &r, site);
+    KlHttp2ServerStream *s = sf_find(&r, 1);
+    ASSERT_TRUE(s != NULL);
+    ASSERT_EQ(0, s->deferred);
+    ASSERT_EQ((size_t)2, kl_http_response_stream_pending(g_sres[0]));
+
+    ASSERT_EQ((int)KL_HTTP_STREAM_ERROR, sf_trigger(site, g_sres[0]));
+    ASSERT_EQ(0, g_sclose_calls[0]);
+    ASSERT_EQ(0, r.mock.reset_count);
+    char buf[16];
+    int eof = 0;
+    ASSERT_TRUE(rig_pull(&r, 1, buf, sizeof buf, &eof) < 0);       /* nothing more is pulled */
+    ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
+    ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
+    ASSERT_EQ(1, r.mock.reset_count);                /* once */
+    ASSERT_EQ(2u, r.mock.last_reset_code);
+    r.mock.callbacks.on_stream_reset(r.mock.cb_user_data, 1, 2);
+    ASSERT_EQ(1, g_sclose_calls[0]);
+    ASSERT_EQ(0, g_sclose_completed[0]);
+    rig_close(&r);
+    sf_release();
+    ASSERT_EQ(1, g_sclose_calls[0]);
+}
+
+UTEST(h2_stream_error, active_null_base_write) { sf_active_case(utest_result, SF_NULL_BASE); }
+UTEST(h2_stream_error, active_too_many_iovecs) { sf_active_case(utest_result, SF_IOVCNT_OVER); }
+UTEST(h2_stream_error, active_codec_failure) { sf_active_case(utest_result, SF_CODEC); }
+UTEST(h2_stream_error, active_stream_fail) { sf_active_case(utest_result, SF_STREAM_FAIL); }
+UTEST(h2_stream_error, active_legacy_writer_past_the_cap) {
+    sf_active_case(utest_result, SF_LEGACY_CAP);
+}
+
+/* Two failures of one stream, in either order (the producer's stream_fail and a codec failure; the
+ * sink's own refusal and an invalid write): one reset, one close notification. */
+UTEST(h2_stream_error, stream_fail_then_codec_failure_resets_once) {
+    StreamRig r;
+    sf_stream_open(utest_result, &r, SF_CODEC);
+    ASSERT_EQ(0, kl_http_response_stream_fail(g_sres[0]));
+    g_fc.fail_feed = 1;
+    ASSERT_EQ(KL_HTTP_STREAM_ERROR, kl_http_compress_stream_try_write(&g_fcs[0], "abc", 3));
+    ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
+    ASSERT_EQ(1, r.mock.reset_count);
+    r.mock.callbacks.on_stream_reset(r.mock.cb_user_data, 1, 2);
+    ASSERT_EQ(1, g_sclose_calls[0]);
+    ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
+    ASSERT_EQ(1, r.mock.reset_count);
+    rig_close(&r);
+    sf_release();
+    ASSERT_EQ(1, g_sclose_calls[0]);
+}
+
+UTEST(h2_stream_error, codec_failure_then_stream_fail_resets_once) {
+    StreamRig r;
+    sf_stream_open(utest_result, &r, SF_CODEC);
+    g_fc.fail_feed = 1;
+    ASSERT_EQ(KL_HTTP_STREAM_ERROR, kl_http_compress_stream_try_write(&g_fcs[0], "abc", 3));
+    ASSERT_EQ(0, kl_http_response_stream_fail(g_sres[0]));         /* already failed: 0 */
+    ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
+    ASSERT_EQ(1, r.mock.reset_count);
+    r.mock.callbacks.on_stream_reset(r.mock.cb_user_data, 1, 2);
+    ASSERT_EQ(1, g_sclose_calls[0]);
+    rig_close(&r);
+    sf_release();
+    ASSERT_EQ(1, g_sclose_calls[0]);
+}
+
+UTEST(h2_stream_error, sink_refusal_then_invalid_write_resets_once) {
+    StreamRig r;
+    sf_stream_open(utest_result, &r, SF_LEGACY_CAP);
+    ASSERT_EQ((int)KL_HTTP_STREAM_ERROR, sf_trigger(SF_LEGACY_CAP, g_sres[0]));
+    ASSERT_EQ(KL_HTTP_STREAM_ERROR, kl_http_response_stream_try_write(g_sres[0], NULL, 3));
+    ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
+    ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
+    ASSERT_EQ(1, r.mock.reset_count);
+    r.mock.callbacks.on_stream_reset(r.mock.cb_user_data, 1, 2);
+    ASSERT_EQ(1, g_sclose_calls[0]);
+    rig_close(&r);
+    sf_release();
+    ASSERT_EQ(1, g_sclose_calls[0]);
+}
+
+/* A HEAD stream's head is its whole response: an invalid write there still answers ERROR, as before,
+ * and resets nothing (kl_http_response_stream_fail refuses a HEAD stream for the same reason). */
+UTEST(h2_stream_error, a_head_stream_is_not_reset) {
+    StreamRig r;
+    rig_open(&r);
+    kl_http_router_add(&test_router, "HEAD", "/s", streaming_handler, NULL, NULL);
+    kl_http2_server_upgrade(&r.conn, &test_router, &test_h2_cfg, NULL, 0);
+    ASSERT_EQ(0, r.mock.callbacks.on_request(r.mock.cb_user_data, 1, "HEAD", 4, "/s", 2,
+                                             NULL, 0, NULL, NULL, NULL, NULL, 0));
+    ASSERT_EQ(0, r.mock.callbacks.on_stream_end(r.mock.cb_user_data, 1));
+    ASSERT_EQ(1, g_nsres);
+    ASSERT_EQ(KL_HTTP_STREAM_ERROR, kl_http_response_stream_try_write(g_sres[0], NULL, 3));
+    ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
+    ASSERT_EQ(0, r.mock.reset_count);
+    ASSERT_EQ(0, g_sclose_calls[0]);
+    rig_close(&r);
+    sf_release();
 }
 
 /* A body refused after the response began streaming (over the limit): a 413 can no longer be sent,

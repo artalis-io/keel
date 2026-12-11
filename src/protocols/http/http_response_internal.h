@@ -134,13 +134,23 @@ typedef struct KlHttpStreamSink {
     /* The producer gives up: drop what is buffered and reset the stream; its close notification
      * follows from the loop. 0, or -1 when the stream is not open. May be NULL (no abort). */
     int    (*abort)(void *ctx);
-    /* The response failed (kl_http_response_stream_fail): fail the stream as the sink fails it
-     * itself after a write it could not take. Nothing is called back from inside it. May be NULL
-     * (the response's own state is all there is). */
+    /* The response's stream failed (kl_http_response_stream_error: a failure the response layer
+     * recorded, or kl_http_response_stream_fail): fail the stream as the sink fails it itself after
+     * a write it could not take. Called at most once per response. Nothing is called back from
+     * inside it. May be NULL (the response's own state is all there is). */
     void   (*fail)(void *ctx);
 } KlHttpStreamSink;
 
 /* The close notification: fire it once and clear it (the HTTP/2 stream is being released). */
 void kl_http_response_stream_closed(KlHttpResponse *res, int completed);
+
+/* Record that the response's stream failed (stream_error: sticky, every later write answers ERROR
+ * and the end is refused). Every failure the response layer records goes through here, in this TU
+ * and in the wrappers built on it (a bounded compressed stream's failure after admission), and so
+ * does kl_http_response_stream_fail. The first failure of a stream that has a sink and can still be
+ * failed (begun, head out, not ended, not HEAD) also calls the sink's fail op, so the transport ends
+ * the stream whether or not it asks for more body; a later one does not. Nothing is called back from
+ * inside it. Without a sink (HTTP/1.x) it sets the flag and nothing else. */
+void kl_http_response_stream_error(KlHttpResponse *res);
 
 #endif /* KEEL_SRC_HTTP_RESPONSE_INTERNAL_H */

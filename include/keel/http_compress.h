@@ -154,8 +154,10 @@ int kl_http_compress_stream_bounded(const KlHttpCompressStream *cs);
  *   released before it returns (later calls answer CLOSED; kl_http_compress_stream_release is safe).
  * - ERROR: sticky. The codec lacks flush_bound or data is NULL with a length (nothing was fed); or,
  *   once admitted, the staging buffer could not be allocated, the codec failed or emitted more than
- *   its bound: the response's stream then fails as well and the connection closes. Also when the
- *   response's stream had already failed. Release with kl_http_compress_stream_release().
+ *   its bound: the response's stream then fails as well and the connection closes (HTTP/1.x) or the
+ *   stream is reset (HTTP/2, RST_STREAM INTERNAL_ERROR, whether or not the session is waiting for
+ *   more body). Also when the response's stream had already failed. Release with
+ *   kl_http_compress_stream_release().
  *
  * On a HEAD response the write is ACCEPTED without running the codec (no body is sent).
  * KlCompress.flush_bound answering SIZE_MAX (its overflow value) is TOO_LARGE.

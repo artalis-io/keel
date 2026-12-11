@@ -759,7 +759,7 @@ int kl_http_response_send_driven(KlHttpResponse *res) {
              * the connection closes rather than resume it. Nothing sent: still uncommitted. */
             if (head_sent > 0) {
                 res->headers_sent = 1;
-                res->stream_error = 1;
+                kl_http_response_stream_error(res);
             }
             return -1;
         }
@@ -985,14 +985,26 @@ int kl_http_response_stream_abort(KlHttpResponse *res) {
     return 0;
 }
 
+void kl_http_response_stream_error(KlHttpResponse *res) {
+    /* Only the first failure tells the sink: once stream_error is set (by this, by an abort, or by
+     * the sink's own reset at its flush) the sink already knows, and a second fail op could reset
+     * the stream twice. A stream that cannot be failed any more (ended, a HEAD response whose head
+     * is the whole response, no head out) is marked as before and its sink left alone, as
+     * kl_http_response_stream_fail refuses it. */
+    if (!res->stream_error && res->stream_sink && res->stream_sink->fail &&
+        res->body_mode == KL_HTTP_BODY_STREAM && res->headers_sent && !res->stream_ended &&
+        !res->head_request)
+        res->stream_sink->fail(res->stream_sink_ctx);
+    res->stream_error = 1;
+}
+
 int kl_http_response_stream_fail(KlHttpResponse *res) {
     if (!res || res->body_mode != KL_HTTP_BODY_STREAM) return -1;
     if (res->stream_error) return 0;             /* failed already: idempotent */
     /* Ended, a HEAD response (it carries no body: Keel's own failures cannot reach it, and its
      * response is complete once the head is out), or no head out yet. */
     if (res->stream_ended || res->head_request || !res->headers_sent) return -1;
-    if (res->stream_sink && res->stream_sink->fail) res->stream_sink->fail(res->stream_sink_ctx);
-    res->stream_error = 1;                       /* the state Keel's own failures set */
+    kl_http_response_stream_error(res);          /* the state Keel's own failures set, sink told */
     res->stream_writable_armed = 0;              /* no edge after it (stream_progress checks too) */
     return 0;
 }
@@ -1046,14 +1058,14 @@ int kl_http_response_stream_writev(KlHttpResponse *res, const KlIoVec *iov, int 
     if (!kl_http_response_stream_open(res)) return -1;
     if (res->head_request) return 0;
     if (iovcnt < 0 || iovcnt > KL_HTTP_STREAM_IOV_MAX || (iovcnt > 0 && !iov)) {
-        res->stream_error = 1;
+        kl_http_response_stream_error(res);
         return -1;
     }
 
     size_t len = 0;
     for (int i = 0; i < iovcnt; i++) {
         if (iov[i].len > SIZE_MAX - len) {
-            res->stream_error = 1;
+            kl_http_response_stream_error(res);
             return -1;
         }
         len += iov[i].len;
@@ -1062,7 +1074,7 @@ int kl_http_response_stream_writev(KlHttpResponse *res, const KlIoVec *iov, int 
 
     if (res->stream_sink) {                     /* unframed: the sink's transport frames it */
         if (res->stream_sink->write(res->stream_sink_ctx, iov, iovcnt, len, 0) < 0) {
-            res->stream_error = 1;
+            kl_http_response_stream_error(res);
             return -1;
         }
         return 0;
@@ -1078,7 +1090,7 @@ int kl_http_response_stream_writev(KlHttpResponse *res, const KlIoVec *iov, int 
             wire_iov[i + 1] = iov[i];
         wire_iov[iovcnt + 1] = (KlIoVec){ .base = (void *)"\r\n", .len = 2 };
         if (drain_writev_coalesced(&res->drain, wire_iov, iovcnt + 2) < 0) {
-            res->stream_error = 1;
+            kl_http_response_stream_error(res);
             return -1;
         }
         return 0;
@@ -1096,7 +1108,7 @@ int kl_http_response_stream_writev(KlHttpResponse *res, const KlIoVec *iov, int 
         if (count > KL_SOCK_IOV_MAX) count = KL_SOCK_IOV_MAX;
         if (stream_writev_all(res_provider(res), res->conn_fd, res->tls,
                               wire_iov + first, count) < 0) {
-            res->stream_error = 1;
+            kl_http_response_stream_error(res);
             return -1;
         }
     }
@@ -1114,13 +1126,13 @@ KlHttpStreamStatus kl_http_response_stream_try_writev(KlHttpResponse *res, const
     if (res->stream_error) return KL_HTTP_STREAM_ERROR;
     if (!kl_http_response_stream_open(res)) return KL_HTTP_STREAM_CLOSED;
     if (iovcnt < 0 || iovcnt > KL_HTTP_STREAM_IOV_MAX || (iovcnt > 0 && !iov)) {
-        res->stream_error = 1;
+        kl_http_response_stream_error(res);
         return KL_HTTP_STREAM_ERROR;
     }
     size_t len = 0;
     for (int i = 0; i < iovcnt; i++) {
         if (iov[i].len > 0 && !iov[i].base) {
-            res->stream_error = 1;
+            kl_http_response_stream_error(res);
             return KL_HTTP_STREAM_ERROR;
         }
         if (iov[i].len > SIZE_MAX / 2 - len) return KL_HTTP_STREAM_TOO_LARGE;
@@ -1137,7 +1149,7 @@ KlHttpStreamStatus kl_http_response_stream_try_writev(KlHttpResponse *res, const
             return KL_HTTP_STREAM_WOULD_BLOCK;
         }
         if (res->stream_sink->write(res->stream_sink_ctx, iov, iovcnt, len, 1) < 0) {
-            res->stream_error = 1;
+            kl_http_response_stream_error(res);
             return KL_HTTP_STREAM_ERROR;
         }
         res->stream_writable_armed = 0;
@@ -1145,7 +1157,7 @@ KlHttpStreamStatus kl_http_response_stream_try_writev(KlHttpResponse *res, const
     }
     /* Without an outbound buffer (no allocator) a write could only block: not this API. */
     if (!res->drain_enabled) {
-        res->stream_error = 1;
+        kl_http_response_stream_error(res);
         return KL_HTTP_STREAM_ERROR;
     }
     char hdr[24];
@@ -1166,7 +1178,7 @@ KlHttpStreamStatus kl_http_response_stream_try_writev(KlHttpResponse *res, const
         wire_iov[i + 1] = iov[i];
     wire_iov[iovcnt + 1] = (KlIoVec){ .base = (void *)"\r\n", .len = 2 };
     if (drain_writev_coalesced(&res->drain, wire_iov, iovcnt + 2) < 0) {
-        res->stream_error = 1;
+        kl_http_response_stream_error(res);
         return KL_HTTP_STREAM_ERROR;
     }
     res->stream_writable_armed = 0;
@@ -1193,7 +1205,7 @@ KlHttpStreamStatus kl_http_response_stream_admit(KlHttpResponse *res, size_t len
         return KL_HTTP_STREAM_ACCEPTED;
     }
     if (!res->drain_enabled) {
-        res->stream_error = 1;
+        kl_http_response_stream_error(res);
         return KL_HTTP_STREAM_ERROR;
     }
     char hdr[24];
@@ -1279,7 +1291,7 @@ int kl_http_response_begin_stream(KlHttpResponse *res, int status,
     if (res->drain_enabled) {
         for (int i = 0; i < iovcnt; i++) {
             if (kl_drain_write(&res->drain, iov[i].base, iov[i].len) < 0) {
-                res->stream_error = 1;
+                kl_http_response_stream_error(res);
                 return -1;
             }
         }
@@ -1300,7 +1312,7 @@ int kl_http_response_end_stream(KlHttpResponse *res) {
         if (res->stream_ended) return 0;        /* already ended: nothing more to say */
         if (!res->head_request &&               /* a HEAD stream was ended by its head */
             res->stream_sink->end(res->stream_sink_ctx) < 0) {
-            res->stream_error = 1;
+            kl_http_response_stream_error(res);
             return -1;
         }
         res->stream_ended = 1;
@@ -1348,7 +1360,7 @@ int kl_http_response_end_stream(KlHttpResponse *res) {
         int wr = kl_drain_write(&res->drain, "0\r\n\r\n", 5);
         res->drain.max_size = cap;
         if (wr < 0) {
-            res->stream_error = 1;
+            kl_http_response_stream_error(res);
             return -1;
         }
         res->stream_ended = 1;
@@ -1358,7 +1370,7 @@ int kl_http_response_end_stream(KlHttpResponse *res) {
 
     KlIoVec iov = { .base = (void *)"0\r\n\r\n", .len = 5 };
     if (stream_writev_all(res_provider(res), res->conn_fd, res->tls, &iov, 1) < 0) {
-        res->stream_error = 1;
+        kl_http_response_stream_error(res);
         return -1;
     }
     res->stream_ended = 1;

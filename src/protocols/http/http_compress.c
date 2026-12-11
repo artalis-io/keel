@@ -126,11 +126,11 @@ static int stage_emit(void *ctx, const char *data, size_t len) {
 }
 
 /* A bounded write that failed once admitted: the stream and the response's stream both fail, so the
- * connection closes rather than carry a body the client cannot decode (a later write through the
- * response itself is refused too). */
+ * connection closes (HTTP/1.x) or the stream is reset (HTTP/2) rather than carry a body the client
+ * cannot decode (a later write through the response itself is refused too). */
 static KlHttpStreamStatus bounded_fail(KlHttpCompressStream *cs) {
     cs->error = 1;
-    cs->res->stream_error = 1;
+    kl_http_response_stream_error(cs->res);   /* the sink, if any, is told */
     return KL_HTTP_STREAM_ERROR;
 }
 

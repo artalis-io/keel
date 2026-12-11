@@ -5,6 +5,7 @@
 #include <keel/socket.h>
 #include "event_caps.h"   /* kl_event_caps: the loop's drive model decides the stream writer */
 #include "http_response_internal.h"
+#include <keel/http_compress.h>
 #include "net_compat.h"
 #include <stdint.h>
 #include <string.h>
@@ -1320,6 +1321,7 @@ UTEST(stream_termination, a_first_begin_and_a_head_begin_still_work) {
 
 typedef struct {
     int begins, ends, fail_begin, aborts, fails;
+    int fail_write, fail_end;   /* the transport refuses every write / the end (a failed session) */
     char buf[256];
     size_t len, taken;          /* taken: bytes the "transport" pulled (pending = len - taken) */
     int last_bounded;
@@ -1329,6 +1331,7 @@ static int fs_begin(void *ctx) { FakeSink *f = ctx; f->begins++; return f->fail_
 static int fs_write(void *ctx, const KlIoVec *iov, int iovcnt, size_t len, int bounded) {
     FakeSink *f = ctx;
     f->last_bounded = bounded;
+    if (f->fail_write) return -1;
     if (!bounded && f->len - f->taken + len > 64) return -1;      /* the hard cap (= capacity) */
     for (int i = 0; i < iovcnt; i++) {
         if (f->len + iov[i].len > sizeof(f->buf)) return -1;
@@ -1337,7 +1340,7 @@ static int fs_write(void *ctx, const KlIoVec *iov, int iovcnt, size_t len, int b
     }
     return 0;
 }
-static int fs_end(void *ctx) { FakeSink *f = ctx; f->ends++; return 0; }
+static int fs_end(void *ctx) { FakeSink *f = ctx; f->ends++; return f->fail_end ? -1 : 0; }
 static size_t fs_pending(const void *ctx) { const FakeSink *f = ctx; return f->len - f->taken; }
 static int fs_abort(void *ctx) {
     FakeSink *f = ctx;
@@ -1874,6 +1877,146 @@ UTEST(stream_fail, an_already_failed_stream_answers_0_unchanged) {
     ASSERT_EQ(0, memcmp(&before, &res, sizeof before));
     ASSERT_EQ(0, f.fails);
     kl_http_response_free(&res);
+}
+
+/* ── kl_http_response_stream_error: every failure the response layer records ───────────────────── */
+
+enum { RE_NULL_BASE, RE_IOVCNT_OVER, RE_IOVCNT_NEG, RE_NULL_IOV, RE_LEGACY_NULL_IOV,
+       RE_LEGACY_CAP, RE_SINK_WRITE, RE_SINK_END, RE_N };
+
+static int re_trigger(int site, KlHttpResponse *res) {
+    KlIoVec iov[KL_HTTP_STREAM_IOV_MAX + 1];
+    for (int i = 0; i <= KL_HTTP_STREAM_IOV_MAX; i++) iov[i] = (KlIoVec){ .base = "x", .len = 1 };
+    static char big[128];
+    switch (site) {
+    case RE_NULL_BASE:   return kl_http_response_stream_try_write(res, NULL, 3) == KL_HTTP_STREAM_ERROR;
+    case RE_IOVCNT_OVER: return kl_http_response_stream_try_writev(res, iov, KL_HTTP_STREAM_IOV_MAX + 1)
+                                == KL_HTTP_STREAM_ERROR;
+    case RE_IOVCNT_NEG:  return kl_http_response_stream_try_writev(res, iov, -1) == KL_HTTP_STREAM_ERROR;
+    case RE_NULL_IOV:    return kl_http_response_stream_try_writev(res, NULL, 1) == KL_HTTP_STREAM_ERROR;
+    case RE_LEGACY_NULL_IOV: return kl_http_response_stream_writev(res, NULL, 1) == -1;
+    case RE_LEGACY_CAP:  return kl_http_response_stream_write(res, big, sizeof big) == -1;
+    case RE_SINK_WRITE:  ((FakeSink *)res->stream_sink_ctx)->fail_write = 1;   /* sink responses only */
+                         return kl_http_response_stream_try_write(res, "c", 1) == KL_HTTP_STREAM_ERROR;
+    default:             ((FakeSink *)res->stream_sink_ctx)->fail_end = 1;
+                         return kl_http_response_end_stream(res) == -1;
+    }
+}
+
+/* A sink stream (HTTP/2's shape): each failure the response layer records tells the sink, once,
+ * keeps what it buffered and runs nothing; a second failure, and kl_http_response_stream_fail after
+ * it, tell it nothing more. */
+UTEST(stream_error, each_recorded_failure_tells_a_sink_once) {
+    for (int site = 0; site < RE_N; site++) {
+        KlAllocator a = kl_allocator_default();
+        KlHttpResponse res;
+        FakeSink f;
+        sink_res(&res, &a, &f);
+        KlHttpResponseWriteFn w; void *wc;
+        ASSERT_EQ(0, kl_http_response_begin_stream(&res, 200, &w, &wc));
+        ASSERT_EQ(0, kl_http_response_stream_on_close(&res, on_sink_close, NULL));
+        ASSERT_EQ(KL_HTTP_STREAM_ACCEPTED, kl_http_response_stream_try_write(&res, "ab", 2));
+        g_close_calls = 0;
+        ASSERT_TRUE(re_trigger(site, &res));
+        ASSERT_EQ(1, res.stream_error);
+        ASSERT_EQ(1, f.fails);
+        ASSERT_EQ(0, f.aborts);
+        ASSERT_EQ((size_t)2, kl_http_response_stream_pending(&res));    /* not dropped */
+        ASSERT_EQ(0, g_close_calls);
+        ASSERT_TRUE(re_trigger(RE_NULL_BASE, &res));
+        ASSERT_EQ(0, kl_http_response_stream_fail(&res));
+        ASSERT_EQ(1, f.fails);                                          /* told once */
+        ASSERT_EQ(-1, kl_http_response_end_stream(&res));
+        ASSERT_EQ(site == RE_SINK_END ? 1 : 0, f.ends);                 /* the refused end only */
+        kl_http_response_stream_closed(&res, 0);
+        ASSERT_EQ(1, g_close_calls);
+        kl_http_response_free(&res);
+    }
+}
+
+/* A compressed stream whose output the sink refuses: the response's write fails (the sink told
+ * once) and then the compressed stream's own bounded failure records it again; the sink is not
+ * told a second time. */
+static int stage_codec_feed(KlCompress *self, const char *data, size_t len, int flush,
+                            int (*emit)(void *ctx, const char *data, size_t len), void *ectx) {
+    (void)self; (void)flush;
+    return len ? emit(ectx, data, len) : 0;
+}
+static int stage_codec_compress(KlCompress *self, const char *in, size_t n, char **out, size_t *ol,
+                                KlAllocator *a) {
+    (void)self; (void)in; (void)n; (void)out; (void)ol; (void)a;
+    return -1;
+}
+static const char *stage_codec_enc(KlCompress *self) { (void)self; return "x-test"; }
+static void stage_codec_destroy(KlCompress *self) { (void)self; }
+static size_t stage_codec_bound(KlCompress *self, size_t len, int final) {
+    (void)self; (void)final;
+    return len + 8;
+}
+static KlCompress g_stage_codec = { stage_codec_compress, stage_codec_feed, stage_codec_enc, NULL,
+                                    stage_codec_destroy, stage_codec_bound };
+static KlCompress *stage_codec_factory(KlCompressCtx *ctx, KlAllocator *a) {
+    (void)ctx; (void)a;
+    return &g_stage_codec;
+}
+UTEST(stream_error, a_compressed_write_the_sink_refuses_tells_it_once) {
+    KlAllocator a = kl_allocator_default();
+    KlHttpResponse res;
+    FakeSink f;
+    sink_res(&res, &a, &f);
+    KlCompressConfig cc = { .factory = stage_codec_factory };
+    KlHttpCompressStream cs;
+    ASSERT_EQ(0, kl_http_compress_stream_begin(&res, &cc, 200, &cs));
+    ASSERT_EQ(KL_HTTP_STREAM_ACCEPTED, kl_http_compress_stream_try_write(&cs, "ab", 2));
+    f.fail_write = 1;
+    ASSERT_EQ(KL_HTTP_STREAM_ERROR, kl_http_compress_stream_try_write(&cs, "cd", 2));
+    ASSERT_EQ(1, res.stream_error);
+    ASSERT_EQ(1, f.fails);                                              /* once, not twice */
+    kl_http_compress_stream_release(&cs);
+    kl_http_response_free(&res);
+}
+
+/* A sink stream that cannot be failed any more is not told: a HEAD stream (its head is the whole
+ * response) and an aborted one (the abort already reset it). The write still answers ERROR. */
+UTEST(stream_error, a_sink_stream_that_cannot_fail_is_not_told) {
+    KlAllocator a = kl_allocator_default();
+    KlHttpResponse res;
+    FakeSink f;
+    KlHttpResponseWriteFn w; void *wc;
+    sink_res(&res, &a, &f);
+    res.head_request = 1;
+    ASSERT_EQ(0, kl_http_response_begin_stream(&res, 200, &w, &wc));
+    ASSERT_TRUE(re_trigger(RE_NULL_BASE, &res));
+    ASSERT_EQ(0, f.fails);
+    kl_http_response_free(&res);
+
+    sink_res(&res, &a, &f);
+    ASSERT_EQ(0, kl_http_response_begin_stream(&res, 200, &w, &wc));
+    ASSERT_EQ(0, kl_http_response_stream_abort(&res));
+    ASSERT_EQ(KL_HTTP_STREAM_ERROR, kl_http_response_stream_try_write(&res, NULL, 3));
+    ASSERT_EQ(0, f.fails);
+    kl_http_response_free(&res);
+}
+
+/* HTTP/1.x (no sink): a recorded failure changes the stream_error flag and nothing else in the
+ * response, exactly as before the helper; nothing reaches the wire. */
+UTEST(stream_error, http11_records_the_flag_alone) {
+    for (int site = 0; site < RE_N; site++) {
+        if (site >= RE_LEGACY_CAP) continue;          /* a drain past its cap: covered elsewhere;
+                                                         the sink refusals need a sink */
+        Gate t;
+        ASSERT_EQ(0, gate_begin(&t, 4096));
+        ASSERT_EQ(KL_HTTP_STREAM_ACCEPTED, kl_http_response_stream_try_write(&t.res, "ab", 2));
+        size_t wire = t.g.wire_len;
+        KlHttpResponse before;
+        memcpy(&before, &t.res, sizeof before);
+        ASSERT_TRUE(re_trigger(site, &t.res));
+        before.stream_error = 1;
+        ASSERT_EQ(0, memcmp(&before, &t.res, sizeof before));
+        ASSERT_EQ(wire, t.g.wire_len);
+        ASSERT_EQ(0, t.fired);
+        kl_http_response_free(&t.res);
+    }
 }
 
 /* The call acts on the response it is given and on nothing else: a second live stream (another
