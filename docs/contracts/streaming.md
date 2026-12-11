@@ -503,7 +503,9 @@ compressed writers, `kl_http_response_end_stream`). The differences follow from 
   reset never depends on the session pulling the stream again. The reset and the close notification
   come after the failing call returns, possibly in the same event; nothing runs from inside the
   failing call; a stream already failed is not reset again; a HEAD stream (its head is its whole
-  response) is not reset. A flush that fails (the
+  response) is not reset. A failed stream the session pulls before Keel's reset is submitted
+  (`read_body` answers -1) is reset by the session, and Keel then submits no reset of its own:
+  one RST_STREAM in all, and the close notification still fires once. A flush that fails (the
   session cannot send) fails the connection, on both event models: no later flush reaches the
   session, its input is no longer read, and every write, end or begin on its streams answers ERROR
   at once. The connection's own event that saw the failure or, for a failure outside its events,

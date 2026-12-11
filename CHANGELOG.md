@@ -462,8 +462,10 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   stayed open, with no reset and no close notification, until the client or the connection ended it.
   The failing call itself is unchanged (it answers as before, runs no callback and sends nothing), a
   stream already failed is not reset again, a HEAD stream is not reset, and the connection's other
-  streams are unaffected. HTTP/1.x is unchanged: there the failure still sets only the response's
-  failed state.
+  streams are unaffected. A failed stream the session pulls before Keel's own reset is submitted
+  (the session then resets it itself) is reset once, by the session, and Keel submits none: a
+  duplicate RST_STREAM window found by code review; not reproduced. HTTP/1.x is unchanged: there
+  the failure still sets only the response's failed state.
 
 - **OpenSSL-family adapter: a returned `KlPeerCert.der` keeps its address and bytes until the
   session's `reset()` or `destroy()`.** Upgrade: applications using the OpenSSL, LibreSSL or

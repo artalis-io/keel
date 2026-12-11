@@ -5331,11 +5331,12 @@ UTEST(h2, abort_resets_only_its_stream_without_a_writable_edge) {
 
     char buf[16];
     int eof = 0;
-    ASSERT_TRUE(rig_pull(&r, 1, buf, sizeof(buf), &eof) < 0);   /* nothing more to pull */
+    /* Keel's flush submits the reset before the session sends (and so before it could pull). */
     ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
     ASSERT_EQ(1, r.mock.reset_count);
     ASSERT_EQ(1u, r.mock.last_reset_id);
     ASSERT_EQ(8u, r.mock.last_reset_code);
+    ASSERT_TRUE(rig_pull(&r, 1, buf, sizeof(buf), &eof) < 0);   /* nothing more to pull */
     ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
     ASSERT_EQ(1, r.mock.reset_count);                /* reset once */
 
@@ -5654,8 +5655,10 @@ static void sf_active_case(int *utest_result, int site) {
     ASSERT_EQ(0, r.mock.reset_count);
     char buf[16];
     int eof = 0;
-    ASSERT_TRUE(rig_pull(&r, 1, buf, sizeof buf, &eof) < 0);       /* nothing more is pulled */
+    /* Keel's flush submits the reset before the session sends, so before it could pull the bytes
+     * still waiting (the pull-first ordering: pull_before_the_flush_* below). */
     ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
+    ASSERT_TRUE(rig_pull(&r, 1, buf, sizeof buf, &eof) < 0);       /* nothing more is pulled */
     ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
     ASSERT_EQ(1, r.mock.reset_count);                /* once */
     ASSERT_EQ(2u, r.mock.last_reset_code);
@@ -5673,6 +5676,61 @@ UTEST(h2_stream_error, active_codec_failure) { sf_active_case(utest_result, SF_C
 UTEST(h2_stream_error, active_stream_fail) { sf_active_case(utest_result, SF_STREAM_FAIL); }
 UTEST(h2_stream_error, active_legacy_writer_past_the_cap) {
     sf_active_case(utest_result, SF_LEGACY_CAP);
+}
+
+/* The stream failed (Keel owes its reset) and the session pulls it before Keel's flush submits that
+ * reset: read_body answers -1, which makes the session reset the stream itself (the contract; nghttp2
+ * through TEMPORAL_CALLBACK_FAILURE). Keel then drops its own pending reset: one RST_STREAM in all,
+ * the session's (a duplicate RST_STREAM window found by code review; not reproduced). The close
+ * notification still comes once, when the session reports the close. `aborted` takes the abort
+ * path instead of a failure (its reset is then the session's INTERNAL_ERROR, not CANCEL). */
+static void sf_pull_first_case(int *utest_result, int site, int aborted) {
+    StreamRig r;
+    sf_stream_open(utest_result, &r, site);
+    KlHttp2ServerStream *s = sf_find(&r, 1);
+    ASSERT_TRUE(s != NULL);
+    if (aborted) ASSERT_EQ(0, kl_http_response_stream_abort(g_sres[0]));
+    else ASSERT_EQ((int)KL_HTTP_STREAM_ERROR, sf_trigger(site, g_sres[0]));
+    ASSERT_EQ(1, s->reset_due);                      /* Keel owes the reset */
+    char buf[16];
+    int eof = 0;
+    int session_resets = 0;
+    if (rig_pull(&r, 1, buf, sizeof buf, &eof) < 0) session_resets++;   /* the session resets */
+    ASSERT_EQ(1, session_resets);
+    ASSERT_EQ(0, s->reset_due);                      /* Keel's is dropped, nothing else */
+    ASSERT_EQ(1, s->streaming);
+    ASSERT_EQ(0, g_sclose_calls[0]);
+    ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
+    ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
+    ASSERT_EQ(0, r.mock.reset_count);                /* Keel submits none */
+    ASSERT_EQ(1, session_resets + r.mock.reset_count);   /* one RST_STREAM in all */
+    ASSERT_EQ(0, g_sclose_calls[0]);
+    r.mock.callbacks.on_stream_reset(r.mock.cb_user_data, 1, 2);   /* the session's RST went out */
+    ASSERT_EQ(1, g_sclose_calls[0]);
+    ASSERT_EQ(0, g_sclose_completed[0]);
+    ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
+    ASSERT_EQ(0, r.mock.reset_count);
+    ASSERT_EQ(0, g_sclose_calls[1]);                 /* the sibling: untouched */
+    ASSERT_EQ(0, kl_http_response_end_stream(g_sres[1]));
+    rig_close(&r);
+    sf_release();
+    ASSERT_EQ(1, g_sclose_calls[0]);                 /* still once */
+}
+
+UTEST(h2_stream_error, pull_before_the_flush_null_base_write) {
+    sf_pull_first_case(utest_result, SF_NULL_BASE, 0);
+}
+UTEST(h2_stream_error, pull_before_the_flush_codec_failure) {
+    sf_pull_first_case(utest_result, SF_CODEC, 0);
+}
+UTEST(h2_stream_error, pull_before_the_flush_stream_fail) {
+    sf_pull_first_case(utest_result, SF_STREAM_FAIL, 0);
+}
+UTEST(h2_stream_error, pull_before_the_flush_legacy_writer_past_the_cap) {
+    sf_pull_first_case(utest_result, SF_LEGACY_CAP, 0);
+}
+UTEST(h2_stream_error, pull_before_the_flush_abort) {
+    sf_pull_first_case(utest_result, SF_NULL_BASE, 1);
 }
 
 /* Two failures of one stream, in either order (the producer's stream_fail and a codec failure; the

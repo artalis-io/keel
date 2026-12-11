@@ -440,7 +440,15 @@ static kl_ssize_t h2_cb_read_body(void *ud, uint32_t stream_id, void *buf, size_
     *eof = 0;
     KlHttp2ServerStream *s = h2_stream_find(h2c, stream_id);
     if (!s || !s->streaming) { *eof = 1; return 0; }  /* no body here (anymore): end it */
-    if (s->res.stream_error || s->reset_due) return -1;
+    if (s->res.stream_error || s->reset_due) {
+        /* -1: the session resets the stream itself (read_body's contract; nghttp2 through
+         * TEMPORAL_CALLBACK_FAILURE). A reset Keel still owes the stream (it failed, and the
+         * session pulls it before Keel's flush submits that reset) would then be a second
+         * RST_STREAM: the session's takes its place. Only that pending reset is dropped; the
+         * stream's close notification still comes once, from the session's report of the close. */
+        s->reset_due = 0;
+        return -1;
+    }
     size_t avail = s->olen - s->ooff;
     size_t n = avail < len ? avail : len;
     if (n > 0) {
