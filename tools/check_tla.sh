@@ -109,7 +109,8 @@
 # a step the counterexample lacks fails and keeps its log, that each run parses TLC's standard modules
 # from its private tmpdir, that the four runs overlap, that each config runs exactly once (also with
 # a mkdir(1) on PATH that exits 0 for an existing directory), that a fast config finishing before
-# a slow one still prints after it, that a model of two modules runs each config on its named root
+# a slow one still prints after it (the four-job pass runs once more when the fast one did not end
+# first, and must then show it), that a model of two modules runs each config on its named root
 # with the other module next to it, and that an action property violation (expect: action) counts,
 # but neither a temporal violation nor a cfg that also checks an invariant does. KEEL_TLA_MODELS overrides the directory of models (default
 # verification/tla); KEEL_TLA_SCHEDLOG names a file that gets a "start <model>/<config>" and an
@@ -316,7 +317,23 @@ if [ "${1:-}" = --selftest ]; then
     vcase 'two time allowances' fail 'want one .* timeout: <seconds>. line'
 
     # ---- the TLC runner over tools/tla_fixtures/ ----
-    for j in 1 4; do
+    # b_ended_first <schedlog>: order/MC_B_Fast ended before order/MC_A_Slow in that run.
+    b_ended_first() {
+        a=$(grep -n '^end order/MC_A_Slow$' "$1" | cut -d: -f1)
+        b=$(grep -n '^end order/MC_B_Fast$' "$1" | cut -d: -f1)
+        [ -n "$a" ] && [ -n "$b" ] && [ "$b" -lt "$a" ]
+    }
+    # The four-job pass runs once more (4r) only when MC_B_Fast did not end first in it: without that
+    # the order check below proves nothing about that pass. One scheduling hiccup (a slow JVM start on
+    # a loaded machine) then cannot fail the self-test, while an ordering bug, or a B that never ends
+    # first, still does: every assertion runs on both passes, and the final pass must show B first.
+    for p in 1 4 4r; do
+        j=${p%r}
+        if [ "$p" = 4r ]; then
+            ! b_ended_first "$st/sched4" || break
+            echo "check-tla selftest: note (jobs 4): MC_B_Fast did not finish before MC_A_Slow; running the four-job pass once more"
+            for f in logs sched done out order; do mv "$st/${f}4" "$st/${f}4.try1"; done
+        fi
         mkdir "$st/logs$j"
         echo 'stale' > "$st/done$j"
         out=$(KEEL_TLA_MODELS="$ROOT/tools/tla_fixtures" TLC_JOBS=$j KEEL_TLA_LOGS="$st/logs$j" \
@@ -359,7 +376,8 @@ order/MC_A_Slow ok
 order/MC_B_Fast ok
 order/MC_C_Frozen ok
 order/MC_C_FrozenInv FAIL'
-    for j in 1 4; do
+    for j in 1 4.try1 4; do
+        [ "$j" != 4.try1 ] || [ -f "$st/order$j" ] || continue
         [ "$(cat "$st/order$j")" = "$want" ] \
             || { echo "check-tla selftest: FAIL (jobs $j): the verdicts are not in config order"; fail=1; }
     done
@@ -438,7 +456,7 @@ order/MC_C_FrozenInv FAIL'
     vcheck 'complete, step failed'   "$okm" full failure   1 'FAILED'
     vcheck 'complete with failures'  'tier full;configs 4;verdicts 4;failed 2;result FAILED' full failure 1 'FAILED: 2 of 4'
     if [ $fail -ne 0 ]; then
-        for j in 1 4 -shim -to; do
+        for j in 1 4.try1 4 -shim -to; do
             [ -f "$st/out$j" ] || continue
             echo "  jobs $j:"
             sed 's/^/    /' "$st/out$j"
