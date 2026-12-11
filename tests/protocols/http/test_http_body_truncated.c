@@ -92,7 +92,8 @@ static KlAsyncOp g_op;
 static KlAsyncToken g_tok;
 static int g_suspend_rc, g_send_rc, g_on_cancel, g_on_resume;
 static int g_send_resp_rc, g_await_rc;   /* kl_http_request_send_response / _await_body from on_error */
-static int g_resumed;                  /* atomic: on_resume ran (read by the client thread) */
+static int g_resumed;                  /* atomic: the resume that answers the request ran (read by
+                                        * the client thread); a resume that suspends again is not it */
 static void op_cancel(KlAsyncOp *op, void *ud) { (void)op; (void)ud; g_on_cancel++; }
 static int g_mode;
 static const KlHttpRequest *g_req;     /* the request the reader belongs to */
@@ -110,11 +111,12 @@ static void op2_complete_timer(void *ud) { (void)ud; (void)kl_async_complete(&g_
 static void op2_resume_bare_200(KlAsyncOp *op, void *ud) {
     (void)ud; g_on_resume++;
     kl_http_response_status(kl_http_conn_response(op->conn), 200);
+    T_STORE(g_resumed, 1);
 }
 static void op_resume(KlAsyncOp *op, void *ud) {
     (void)op; (void)ud;
     g_on_resume++;
-    T_STORE(g_resumed, 1);
+    int chained = 0;   /* suspended again: that suspension's resume answers, not this one */
     if (g_mode == R_SUSPEND_AWAIT_ON_ERROR) {   /* ask for the body again: it must not be read */
         g_await_rc = kl_http_request_await_body(g_req);
         kl_http_request_resume_body(g_req);
@@ -128,12 +130,15 @@ static void op_resume(KlAsyncOp *op, void *ud) {
         memset(&g_op2, 0, sizeof g_op2);
         g_op2.on_cancel = op_cancel;
         g_op2.on_resume = op2_resume_bare_200;
-        if (kl_async_suspend(&g_srv, op->conn, &g_op2, &g_tok2) == 0)
+        if (kl_async_suspend(&g_srv, op->conn, &g_op2, &g_tok2) == 0) {
+            chained = 1;
             (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 20,
                                g_mode == R_RESUME_AWAIT_RESUSPEND ? op2_cancel_timer : op2_complete_timer, NULL);
+        }
     }
     if (g_mode == R_RESUME_BARE_200 || g_mode == R_RESUME_AWAIT_BARE_200)
         kl_http_response_status(kl_http_conn_response(op->conn), 200);
+    if (!chained) T_STORE(g_resumed, 1);
 }
 static void op_complete_timer(void *ud) { (void)ud; (void)kl_async_complete(&g_srv, g_tok); }
 
@@ -387,7 +392,9 @@ static void run_case(int *utest_result, const char *name, const char *head, cons
     kl_test_sleep_ms(50);   /* the part is read into the body before the end arrives */
     if (SUSPENDS_IN_ON_ERROR(mode)) {
         /* The suspension is answered from its on_resume: end the input only after that ran, or a
-         * hang-up seen first would cancel it (suspended_hangup) on a slow host. Bounded: 5 s. */
+         * hang-up seen first would cancel it (suspended_hangup) on a slow host. Where the resume
+         * suspends again, the answer is that second suspension's resume: under the default CANCEL
+         * policy a FIN while it is pending cancels it too, so wait for the last one. Bounded: 5 s. */
         int resumed = 0;
         for (int waited = 0; waited < 5000 && !(resumed = T_LOAD(g_resumed)); waited += 5)
             kl_test_sleep_ms(5);
