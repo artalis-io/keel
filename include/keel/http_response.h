@@ -352,9 +352,10 @@ typedef enum {
  *   each access. An HTTP/2 producer holds its begun stream's response only until the stream's close
  *   notification (docs/contracts/streaming.md, "Lifetime").
  * - ERROR: the stream failed earlier or now; every later write and kl_http_response_end_stream()
- *   fail too, and the connection closes (HTTP/1.x) or the stream is reset (HTTP/2, from the next
- *   flush, its close notification once with completed 0). Invalid arguments (a NULL vector with a
- *   count, more than 32 entries, a NULL base with a length) are ERROR as well.
+ *   fail too, and the connection closes (HTTP/1.x) or the stream is reset (HTTP/2: the reset and
+ *   the close notification, once with completed 0, come after the failing call returns, possibly in
+ *   the same event). Invalid arguments (a NULL vector with a count, more than 32 entries, a NULL
+ *   base with a length) are ERROR as well.
  *
  * Loop thread only, like every response call.
  */
@@ -478,11 +479,12 @@ int kl_http_response_stream_abort(KlHttpResponse *res);
  *   The client receives some prefix of the accepted bytes - possibly none (the head itself may still
  *   be buffered), possibly cut inside a chunk - or a reset; never the terminating chunk. A readiness
  *   loop drops what is still buffered at the handover; a completion loop delivers what it queued;
- * - on HTTP/2 the sink resets the stream (RST_STREAM INTERNAL_ERROR) at the next flush, as it does
- *   for a write it could not buffer; its buffered bytes are not dropped first (that is
- *   kl_http_response_stream_abort(), which resets with CANCEL). The connection and its other streams
- *   are unaffected, and the close notification (kl_http_response_stream_on_close()) fires once,
- *   with completed 0, from the loop.
+ * - on HTTP/2 the sink resets the stream (RST_STREAM INTERNAL_ERROR) after the failing call
+ *   returns, possibly in the same event, as it does for a write it could not buffer; its buffered
+ *   bytes are not dropped first (that is kl_http_response_stream_abort(), which resets with
+ *   CANCEL). The connection and its other streams are unaffected, and the close notification
+ *   (kl_http_response_stream_on_close()) fires once, with completed 0, after the failing call
+ *   returns, possibly in the same event.
  *
  * Unlike a transport or allocation failure inside Keel's outbound buffer, which ends the connection
  * itself and cancels a pending suspension (on_cancel), this call cancels nothing: a pending

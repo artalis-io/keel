@@ -416,8 +416,9 @@ static int h2_sink_abort(void *ctx) {
 
 /* The response's stream failed (kl_http_response_stream_error: a failure the response layer
  * recorded, or the producer's kl_http_response_stream_fail): the stream is reset as for a write that
- * could not be buffered (h2_stream_fail), from the next flush, whether or not the session is waiting
- * for more body (deferred). The close notification follows from the session's close, on the loop. */
+ * could not be buffered (h2_stream_fail), whether or not the session is waiting for more body
+ * (deferred). The reset and the close notification (from the session's close) come after the
+ * failing call returns, possibly in the same event. */
 static void h2_sink_fail(void *ctx) {
     KlHttp2ServerStream *s = ctx;
     if (!s->in_use || !s->streaming || s->reset_due) return;

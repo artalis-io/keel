@@ -5355,7 +5355,8 @@ UTEST(h2, abort_resets_only_its_stream_without_a_writable_edge) {
 }
 
 /* kl_http_response_stream_fail on an HTTP/2 stream: the stream is reset as for a write it could not
- * buffer (INTERNAL_ERROR), from the next flush, once; nothing runs inside the call; the stream can
+ * buffer (INTERNAL_ERROR), after the failing call returns, possibly in the same event, once; nothing
+ * runs inside the call; the stream can
  * never complete; its sibling is untouched. */
 UTEST(h2, stream_fail_resets_only_its_stream_with_internal_error_once) {
     StreamRig r;

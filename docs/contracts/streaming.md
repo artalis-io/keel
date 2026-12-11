@@ -495,14 +495,15 @@ compressed writers, `kl_http_response_end_stream`). The differences follow from 
   is not idle while the stream is open. A producer that stalls ends it with
   `kl_http_response_stream_abort` (see `docs/architecture/overview.md`, Timeout Mechanism).
 - **Failure.** A write that cannot be buffered (allocation, or the legacy writer past the bound)
-  fails the stream: its response answers ERROR and the stream is reset (RST_STREAM
-  INTERNAL_ERROR); the close notification follows with `completed` 0. A failure the response layer
-  records (a write refused as invalid, a bounded compressed stream's codec failure after admission,
+  fails the stream: its response answers ERROR and the stream is reset (RST_STREAM INTERNAL_ERROR);
+  the close notification follows with `completed` 0. A failure the response layer records (a write
+  refused as invalid, a bounded compressed stream's codec failure after admission,
   `kl_http_response_stream_fail`) does the same: it tells the stream's sink, which resets the stream
-  from the next flush whether or not the session is waiting for more body (a stream that sent all it
-  was given), so the reset never depends on the session pulling the stream again. Nothing runs from
-  inside the failing call; a stream already failed is not reset again; a HEAD stream (its head is
-  its whole response) is not reset. A flush that fails (the
+  whether or not the session is waiting for more body (a stream that sent all it was given), so the
+  reset never depends on the session pulling the stream again. The reset and the close notification
+  come after the failing call returns, possibly in the same event; nothing runs from inside the
+  failing call; a stream already failed is not reset again; a HEAD stream (its head is its whole
+  response) is not reset. A flush that fails (the
   session cannot send) fails the connection, on both event models: no later flush reaches the
   session, its input is no longer read, and every write, end or begin on its streams answers ERROR
   at once. The connection's own event that saw the failure or, for a failure outside its events,
@@ -604,10 +605,11 @@ producer's to complete.
   keep flowing. The client gets some prefix of the accepted bytes (possibly none, possibly cut
   inside a chunk) or a reset; never the terminator. A readiness loop drops what is still buffered at
   the handover; a completion loop delivers what it queued.
-- *HTTP/2.* The sink resets the stream (`RST_STREAM` `INTERNAL_ERROR`) from the next flush, as it
-  does for a write it could not buffer; its buffered bytes are not dropped first (that is
-  `kl_http_response_stream_abort`, which resets with `CANCEL`). The close notification fires once,
-  with `completed` 0. The connection and its other streams are unaffected.
+- *HTTP/2.* The sink resets the stream (`RST_STREAM` `INTERNAL_ERROR`) after the failing call
+  returns, possibly in the same event, as it does for a write it could not buffer; its buffered
+  bytes are not dropped first (that is `kl_http_response_stream_abort`, which resets with `CANCEL`).
+  The close notification fires once, with `completed` 0, after the failing call returns, possibly in
+  the same event. The connection and its other streams are unaffected.
 - *Refused, nothing changed* (-1): no response; a body that is not a stream; a stream that is
   over (ended, its terminator committed, or on HTTP/2 closed by the peer or the connection); a HEAD
   response (no body to fail); a stream whose head has not gone out - a response with no head out

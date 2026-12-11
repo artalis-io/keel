@@ -302,9 +302,10 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   writes answer `ERROR`, the end is refused, an armed writable edge is disarmed, nothing runs from
   inside it, and a pending suspension is not cancelled (the producer completes it); HTTP/1.1 ends
   the connection at the handover with no terminating chunk and no reuse. On HTTP/2 the call also
-  tells the stream sink (a response-layer failure does not), which resets the stream
-  (`INTERNAL_ERROR`) at the next flush. Idempotent (an already-failed or aborted stream answers 0,
-  without telling the sink, so it promises no further reset);
+  tells the stream sink, as a response-layer failure now does (see Fixed), which resets the stream
+  (`INTERNAL_ERROR`) after the failing call returns, possibly in the same event. Idempotent (an
+  already-failed or aborted stream answers 0, without telling the sink, so it promises no further
+  reset);
   refused, nothing changed, for no response, a body that is not a stream, a stream that is over, a
   HEAD response and a stream whose head has not gone out. Its authority is the stream writes' own
   (callable where they are, a caller obligation as for them). The stream sink gains an
@@ -449,19 +450,20 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ### Fixed
 
-- **HTTP/2: a streamed response that fails in the response layer resets its stream.** A failure the
-  response layer records on a begun HTTP/2 stream (a write refused as invalid: a NULL base with a
-  non-zero length, a negative or over-limit iovec count, a NULL iovec array; a bounded compressed
+- **HTTP/2: a streamed response that fails in the response layer resets its stream.** A failure
+  the response layer records on a begun HTTP/2 stream (a write refused as invalid: a NULL base with
+  a non-zero length, a negative or over-limit iovec count, a NULL iovec array; a bounded compressed
   stream whose codec fails, emits past its own bound or cannot stage its output after admission) now
   reaches the stream's sink, as `kl_http_response_stream_fail` and a write the sink could not buffer
-  already did: the stream is reset (RST_STREAM INTERNAL_ERROR) from the next flush and the close
-  notification (`kl_http_response_stream_on_close`) fires once with `completed` 0, from the loop.
-  Before, the reset depended on the session asking the stream for more body: a stream that had sent
-  everything it was given and was waiting for more (deferred) stayed open, with no reset and no close
-  notification, until the client or the connection ended it. The failing call itself is unchanged
-  (it answers as before, runs no callback and sends nothing), a stream already failed is not reset
-  again, a HEAD stream is not reset, and the connection's other streams are unaffected. HTTP/1.x is
-  unchanged: there the failure still sets only the response's failed state.
+  already did: the stream is reset (RST_STREAM INTERNAL_ERROR) and the close notification
+  (`kl_http_response_stream_on_close`) fires once with `completed` 0, both after the failing call
+  returns, possibly in the same event. Before, the reset depended on the session asking the stream
+  for more body: a stream that had sent everything it was given and was waiting for more (deferred)
+  stayed open, with no reset and no close notification, until the client or the connection ended it.
+  The failing call itself is unchanged (it answers as before, runs no callback and sends nothing), a
+  stream already failed is not reset again, a HEAD stream is not reset, and the connection's other
+  streams are unaffected. HTTP/1.x is unchanged: there the failure still sets only the response's
+  failed state.
 
 - **OpenSSL-family adapter: a returned `KlPeerCert.der` keeps its address and bytes until the
   session's `reset()` or `destroy()`.** Upgrade: applications using the OpenSSL, LibreSSL or
