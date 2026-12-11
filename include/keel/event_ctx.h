@@ -116,14 +116,37 @@ int  kl_event_ctx_init_ex(KlEventCtx *ctx, KlAllocator *alloc,
  * DELIVERS NO FURTHER CALLBACK to anything attached to the loop:
  *   - a pending timer is discarded without firing (even one already due);
  *   - a registered watcher is removed without its callback (even if its handle is already ready);
- *   - on a completion engine (IOCP / io_uring / pollcomp), every posted operation is cancelled and
- *     reclaimed without a terminal event, so an object waiting on one never sees its on_data
- *     terminal, on_close, done callback or detachment.
- * Everything the loop itself allocated is freed. On the readiness engines, IOCP and pollcomp the free
- * also leaves no registration or operation referencing an attached object's storage (each is removed,
- * or cancelled and dequeued, before the call returns). io_uring gives the same guarantee: it cancels
- * every posted operation and reaps each one's final completion before releasing anything, even
- * when another process still holds the ring. If that takes longer than one second, the loop keeps
+ *   - on a completion engine (IOCP / io_uring / pollcomp), every posted operation is cancelled
+ *     without a terminal event (its memory reclaimed, or retained where stated below), so an object
+ *     waiting on one never sees its on_data terminal, on_close, done callback or detachment.
+ * On the readiness engines and pollcomp, everything the loop itself allocated is freed, and the free
+ * leaves no registration or operation referencing an attached object's storage (each is removed, or
+ * cancelled and dequeued, before the call returns). IOCP cancels every posted operation and frees
+ * each one only after dequeuing its completion, so it never frees memory the kernel may still write
+ * (a watch waiting to be re-armed owns no kernel I/O and is freed at once). That rule has two
+ * consequences on IOCP (modeled in verification/tla/completion_retire, finding F1):
+ *   - Deliberate retention of watch probes. A watcher's probe (a zero-byte receive that moves no
+ *     data) posted on a handle value that Windows reused after a socket was closed without
+ *     kl_watcher_del can complete on another loop's port, or on none (see kl_event_del in event.h).
+ *     When nothing has been dequeued for about 2 s, or the port fails, AND every operation still
+ *     outstanding is a watch probe (normally only such lost probes; after a port failure, any),
+ *     the close stops waiting: it frees the loop's own state and closes the port, but keeps those
+ *     probes' operation records allocated instead of freeing them, because the kernel may still
+ *     write them and another loop may still dequeue one (it drops a foreign one untouched). This is
+ *     retention for memory safety, not an accidental leak. No caller memory is involved. The
+ *     records stay allocated from the context's KlAllocator for the life of the process (an
+ *     allocator torn down after the free defeats it), with no limit across repeated closes. Any
+ *     dequeue restarts the 2 s budget, another loop's packet included, so the close gives up only
+ *     once such foreign packets stop arriving on this port.
+ *   - Unbounded wait for every other operation. A receive into an attached stream's or connection's
+ *     buffer, a send, an accept, a connect, a datagram or a pipe operation completes on this loop's
+ *     port, and the memory it targets is freed by its owner after this call, so the close waits for
+ *     its completion with no time limit and never retains it. If such a completion never arrives,
+ *     the call does not return. While any such operation is outstanding, outstanding probes are
+ *     waited for too.
+ * io_uring gives the same no-reference guarantee by its own means: it cancels every posted
+ * operation and reaps each one's final completion before releasing anything, even when another
+ * process still holds the ring. If that takes longer than one second, the loop keeps
  * the memory it owns, and the ring, for the life of the process instead of freeing them; that
  * includes a datagram receive buffer, which the operation's token reference keeps alive. Kept memory
  * stays allocated from the context's KlAllocator, so an allocator torn down after the free defeats

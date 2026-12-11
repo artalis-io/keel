@@ -1045,6 +1045,19 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   begun as a stream, are used only in a frame. `<keel/async.h>` ("Three authorities"),
   `<keel/http_response.h>` and `CLAUDE.md` say the same; "Producing later: suspend" shows a
   timer-driven producer that keeps the token, not the response. No behaviour changes.
+- **The `kl_event_ctx_free` contract no longer promises that an IOCP loop frees everything it
+  allocated.** The behaviour is unchanged; `<keel/event_ctx.h>` now states it. The close frees an
+  operation only after dequeuing its completion. Once nothing has been dequeued for about 2 s (or
+  the port fails) and every outstanding operation is a watch probe (normally one posted on a handle
+  value reused after a close without `kl_watcher_del`), it stops waiting and deliberately retains
+  those probes' operation records for the life of the process, because the kernel or another loop's
+  port may still touch them (no caller memory is involved). Any dequeue, another loop's packet
+  included, restarts the 2 s budget. Any other outstanding operation is waited for without a time
+  limit, so a completion that never arrives keeps the free from returning. The TLA+ model
+  `verification/tla/completion_retire/` covers both (its finding F1): `MC_Limit_IOCP_ProbeRetained`
+  and `MC_Witness_ProbeLeaked` show the retention, `MC_Live_IOCP_Probe` that the close returns once
+  foreign packets stop (`CloseEndsK14`), and `MC_Limit_IOCP_NoPacket` and
+  `MC_Limit_IocpForeignTraffic` the two waits that never end.
 - **The allocator `realloc` contract is stated in full** in "Obligations of every allocator"
   (`<keel/allocator.h>`) and on `kl_realloc`. It binds every allocator, custom ones included. For a
   live block of `old_size` bytes and a `new_size` greater than zero:
