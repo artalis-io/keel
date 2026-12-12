@@ -682,8 +682,8 @@ producer's to complete.
   failures of one stream, the legacy compressed writer's write and finish) and
   `integrations/http2/nghttp2/tests/e2e_h2_stream_error_notify.c` (including the legacy compressed
   writer, alone on its connection too). The legacy compressed writer's failure on HTTP/1.x, live:
-  `test_stream_fail.c` (`compressed_stream_fail.*`: from the handler, `on_resume` and `on_drain`
-  after the handover, plaintext and TLS, every loop).
+  `test_stream_fail.c` (`compressed_stream_fail.*`: from the handler, with and without output held
+  at the handover, `on_resume` and `on_drain` after the handover, plaintext and TLS, every loop).
 
 ## Termination (both sides): exactly one terminal outcome
 

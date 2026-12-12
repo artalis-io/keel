@@ -782,6 +782,8 @@ enum {
     CSM_ON_DRAIN,   /* begin, suspend; a timer writes 2 MiB, installs on_drain, completes the op;
                      * on_drain (after the handover) fails, then tries the end */
     CSM_ABANDON,    /* begin, write, fail the write, kl_http_compress_stream_end, return */
+    CSM_BACKED,     /* as CSM_INFRAME, after 1 MiB the client does not read yet: output is held at
+                     * the handover, which a readiness loop drops (an unfailed stream sends it) */
 };
 
 typedef struct {
@@ -854,7 +856,9 @@ static void handle_cs(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
     KlCompressConfig cc = { .factory = csc_factory };
     if (kl_http_compress_stream_begin(res, &cc, 200, &g_cs.cs) < 0) { g_cs.failed = 1; return; }
     if (g_cs.mode != CSM_ON_DRAIN && cs_write_fill() < 0) { g_cs.failed = 1; return; }
-    if (g_cs.mode == CSM_INFRAME || g_cs.mode == CSM_ABANDON) {
+    for (int i = 1; g_cs.mode == CSM_BACKED && i < 64; i++)
+        if (cs_write_fill() < 0) { g_cs.failed = 1; return; }
+    if (g_cs.mode == CSM_INFRAME || g_cs.mode == CSM_ABANDON || g_cs.mode == CSM_BACKED) {
         cs_fail_now();
         return;
     }
@@ -879,7 +883,8 @@ static void cs_case(int *utest_result, int mode, int site, int tls) {
     Wire w;
     int second;
     const char *rq = "GET /cs HTTP/1.1\r\nHost: x\r\n\r\n";
-    exchange(port, rq, strlen(rq), NULL, mode == CSM_ON_DRAIN ? 400 : 0, &w, &second);
+    exchange(port, rq, strlen(rq), NULL, mode == CSM_ON_DRAIN || mode == CSM_BACKED ? 400 : 0, &w,
+             &second);
     server_stop();
     kl_http_compress_stream_release(&g_cs.cs);
     Decoded d = decode_first(&w, 'F');
@@ -901,6 +906,8 @@ static void cs_case(int *utest_result, int mode, int site, int tls) {
         EXPECT_TRUE(g_cs.drain_pending);                 /* premise: on_drain follows the handover */
         EXPECT_GE(g_cs.drains, 1);
     }
+    if (mode == CSM_BACKED && !completion)
+        EXPECT_TRUE(d.body < g_cs.accepted);             /* closed at the handover, rest not sent */
     EXPECT_TRUE(d.has_head);
     EXPECT_TRUE(find(w.wire, w.len, "Content-Encoding: x-test") != NULL);
     EXPECT_FALSE(d.bad);
@@ -939,6 +946,12 @@ UTEST(compressed_stream_fail, codec_fails_the_legacy_end_from_on_drain_after_the
 }
 UTEST(compressed_stream_fail, abandoned_after_a_failed_legacy_write) {
     cs_case(utest_result, CSM_ABANDON, CS_WRITE, 0);
+}
+UTEST(compressed_stream_fail, codec_fails_a_legacy_write_with_output_backed_up) {
+    cs_case(utest_result, CSM_BACKED, CS_WRITE, 0);
+}
+UTEST(compressed_stream_fail, codec_fails_a_legacy_write_with_output_backed_up_tls) {
+    cs_case(utest_result, CSM_BACKED, CS_WRITE, 1);
 }
 
 UTEST_MAIN();
