@@ -84,19 +84,26 @@ int kl_http_compress_stream_begin(KlHttpResponse *res, KlCompressConfig *cfg,
  * Refused (-1, the codec not fed) once the response's stream has ended or was reset or released.
  * Refused (-1, nothing fed or recorded) for NULL data with a length.
  *
+ * On a HEAD response (no body leaves it) a valid write returns 0 without feeding the codec, as
+ * kl_http_compress_stream_try_write() does there (-1 when the response's stream already failed);
+ * so a codec cannot fail a HEAD stream. The checks above still come first.
+ *
  * A failure (-1, sticky): the codec's feed failed, or the response's stream refused its output. The
  * codec may have advanced, so the stream can never finish: the response's stream fails with it
  * (kl_http_response_stream_error), as for a bounded write. The call writes nothing more and runs
  * nothing. HTTP/1.x: no terminating chunk is ever written; the connection ends at the handover (the
- * handler returns, or the op holding the connection completes), or at its next send if the handover
- * already happened (a write from on_drain), and is never kept alive. The client reads a truncated
+ * handler returns, or the op holding the connection completes), or once its buffered output is
+ * handled if the handover already happened (a write from on_drain), and is never kept alive. The
+ * client reads a truncated
  * chunked body and the connection's end. HTTP/2: the stream is reset once (RST_STREAM
  * INTERNAL_ERROR) and its close notification (kl_http_response_stream_on_close) fires once with
  * completed 0, both after the failing call returns, possibly in the same event.
  *
  * After a failure the producer must not write or end again (every write and end, through this
  * stream or the response, is refused); it releases the codec (kl_http_compress_stream_release, or
- * kl_http_compress_stream_end, which then writes nothing). kl_http_response_stream_fail is not
+ * kl_http_compress_stream_end, which then writes nothing, but only while the response is still the
+ * producer's: never after the HTTP/2 close notification or once the HTTP/1.x connection released it,
+ * where kl_http_compress_stream_release is the call). kl_http_response_stream_fail is not
  * needed (it answers 0 and changes nothing), and kl_http_response_stream_abort is refused (-1,
  * nothing changed). On HTTP/1.x it hands the response back as usual (returns, or completes its op:
  * the failure cancels nothing); on HTTP/2 it drops the response at the close notification. See
@@ -125,12 +132,21 @@ int kl_http_compress_stream_write(KlHttpCompressStream *cs, const char *data,
  * chunk, where the client reads it as the start of the next response. The session is released and
  * it returns -1 (the body the client got ends in a truncated member). The response is left as it is.
  *
- * A failure (-1): the codec's finish failed, or the compressed stream had failed before (a failed
- * write; a bounded write refused for a codec without flush_bound). On a response whose stream is
+ * A failure (-1): the codec's finish failed, or the compressed stream had failed before (every such
+ * failure has already failed an open response; this is a safeguard). On a response whose stream is
  * still open the response's stream then fails with it, exactly as for a failed
  * kl_http_compress_stream_write (no terminating chunk on HTTP/1.x; one reset and one close
  * notification on HTTP/2, after the call returns), and the session is released. The producer then
  * neither writes nor ends the response again, and needs no further call.
+ *
+ * On a HEAD response there is no codec finish (no body leaves it; the session is not fed), as
+ * kl_http_compress_stream_try_end() does there: the session is released and the response ended.
+ *
+ * It reads (and may fail) the response, so call it only while the response is still the
+ * producer's: before the HTTP/2 close notification (kl_http_response_stream_on_close) and before
+ * the HTTP/1.x connection released it (on_cancel, a closed connection). Afterwards the response may
+ * be another request's or stream's: use kl_http_compress_stream_release(), which touches only the
+ * codec and its staging buffer.
  *
  * @param cs  Compress stream handle.
  * @return 0 on success, -1 on error (including a response stream already ended).
@@ -146,7 +162,9 @@ int kl_http_compress_stream_end(KlHttpCompressStream *cs);
  * one chunk. Admission is decided before the codec is touched, against the codec's worst case for
  * this input (KlCompress.flush_bound) framed as one chunk: a refused write leaves the codec and the
  * output exactly as they were. Only a codec that supplies flush_bound can be used
- * (kl_http_compress_stream_bounded); any other gets ERROR and is never fed.
+ * (kl_http_compress_stream_bounded, to check before the first bounded call); on any other,
+ * try_write and try_end answer ERROR, never feed it, and fail the response's stream as any bounded
+ * ERROR does (below): one terminal-error contract for every ERROR.
  *
  * Flushing every write costs some ratio on very small writes (each flush ends a deflate block);
  * a producer of many tiny fragments that can wait may batch them into fewer writes. Memory: one
@@ -178,15 +196,19 @@ int kl_http_compress_stream_bounded(const KlHttpCompressStream *cs);
  * - TOO_LARGE: the worst case exceeds the capacity (or does not fit a size_t): split the input.
  * - CLOSED: the stream has ended or the response is gone. Final: the codec and staging buffer are
  *   released before it returns (later calls answer CLOSED; kl_http_compress_stream_release is safe).
- * - ERROR: sticky. The codec lacks flush_bound (nothing was fed; the response is left as it is). Or
- *   data is NULL with a length (refused as invalid, nothing fed), or, once admitted, the staging
- *   buffer could not be allocated, the codec failed or emitted more than its bound: the response's
- *   stream then fails as well and the connection closes (HTTP/1.x) or the stream is reset (HTTP/2,
- *   RST_STREAM INTERNAL_ERROR, whether or not the session is waiting for more body), after the call
- *   returns. Also when the response's stream had already failed. Release with
+ * - ERROR: sticky and terminal. The codec lacks flush_bound or data is NULL with a length (refused,
+ *   nothing fed), or, once admitted, the staging buffer could not be allocated, the codec failed or
+ *   emitted more than its bound. In every case the response's stream, if still open, fails as well
+ *   and the connection closes (HTTP/1.x) or the stream is reset (HTTP/2, RST_STREAM INTERNAL_ERROR,
+ *   whether or not the session is waiting for more body), after the call returns; an ended, reset
+ *   or released response is left as it is. Also when the response's stream had already failed.
+ *   Release with
  *   kl_http_compress_stream_release(); the producer's obligations are kl_http_compress_stream_write's.
  *
- * On a HEAD response the write is ACCEPTED without running the codec (no body is sent).
+ * On a HEAD response the write is ACCEPTED without running the codec (no body is sent), as the
+ * legacy kl_http_compress_stream_write() returns 0 there; a codec without flush_bound still answers
+ * ERROR (the capability check comes first, the one difference from the legacy writer), and the
+ * HEAD stream fails as above.
  * KlCompress.flush_bound answering SIZE_MAX (its overflow value) is TOO_LARGE.
  */
 KlHttpStreamStatus kl_http_compress_stream_try_write(KlHttpCompressStream *cs, const char *data,
@@ -204,6 +226,10 @@ KlHttpStreamStatus kl_http_compress_stream_try_write(KlHttpCompressStream *cs, c
  * written, so it fits as soon as pending output drains far enough. TOO_LARGE means it can never fit:
  * the stream's capacity is smaller than the codec's finish (a few dozen bytes for gzip). That is
  * permanent; release the stream with kl_http_compress_stream_release().
+ *
+ * ERROR follows kl_http_compress_stream_try_write's terminal-error contract, a codec without
+ * flush_bound included (never fed; the session is still released): the response's stream, if
+ * still open, fails with it, so it is never terminated.
  */
 KlHttpStreamStatus kl_http_compress_stream_try_end(KlHttpCompressStream *cs);
 

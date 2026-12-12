@@ -113,7 +113,7 @@ static const KlEventOps g_gate_ev = { .caps = gate_caps };
 static void gate_on_writable(void *ctx) { ((Gate *)ctx)->fired++; }
 
 /* A compressed stream begun with capacity `cap`; the head is on the wire, then the gate closes. */
-static int gate_begin(Gate *t, size_t cap) {
+static int gate_begin_ex(Gate *t, size_t cap, int head) {
     memset(t, 0, sizeof *t);
     t->provider = (KlSocketProvider){ .ops = &g_gate_ops, .context = &t->g };
     t->ev.loop.ops = &g_gate_ev;
@@ -123,6 +123,7 @@ static int gate_begin(Gate *t, size_t cap) {
     t->res.conn_fd = 1;
     t->res.ctx = &t->ev;
     t->res.stream_capacity = cap;
+    t->res.head_request = head;
     t->g.open = 1;
     KlCompressConfig cfg = { .factory = bmock_factory };
     if (kl_http_compress_stream_begin(&t->res, &cfg, 200, &t->cs) < 0) return -1;
@@ -130,6 +131,7 @@ static int gate_begin(Gate *t, size_t cap) {
     t->g.open = 0;
     return kl_http_response_stream_on_writable(&t->res, gate_on_writable, t);
 }
+static int gate_begin(Gate *t, size_t cap) { return gate_begin_ex(t, cap, 0); }
 static void gate_progress(Gate *t) {
     t->g.open = 1;
     (void)kl_drain_flush(&t->res.drain);
@@ -212,12 +214,132 @@ UTEST(compress_bounded, a_codec_without_flush_bound_is_refused_and_never_fed) {
     EXPECT_EQ(kl_http_compress_stream_try_write(&t.cs, "abc", 3), KL_HTTP_STREAM_ERROR);
     EXPECT_EQ(g_m.feeds, 0);
     EXPECT_EQ(t.g.wire_len, (size_t)0);
+    EXPECT_TRUE(t.res.stream_error);                       /* the response failed with it */
+    EXPECT_EQ(kl_http_response_end_stream(&t.res), -1);    /* so it can never be ended */
+    EXPECT_EQ(t.g.wire_len, (size_t)0);
     EXPECT_EQ(kl_http_compress_stream_try_write(&t.cs, "abc", 3), KL_HTTP_STREAM_ERROR); /* sticky */
     EXPECT_EQ(kl_http_compress_stream_try_end(&t.cs), KL_HTTP_STREAM_ERROR);
     EXPECT_EQ(g_m.feeds, 0);
     EXPECT_TRUE(g_m.destroyed);                            /* try_end released it */
     EXPECT_TRUE(t.cs.comp == NULL);
     EXPECT_EQ(kl_http_compress_stream_try_end(&t.cs), KL_HTTP_STREAM_CLOSED);
+    gate_free(&t);
+}
+
+/* The same codec after legacy compressed output went out: try_write or try_end (each the first
+ * bounded call) answers ERROR without feeding it, the response's stream fails with it, and no
+ * terminating chunk follows, now or from a later end. try_end still releases the codec. */
+UTEST(compress_bounded, a_codec_without_flush_bound_fails_the_stream_after_legacy_output) {
+    for (int end = 0; end <= 1; end++) {
+        g_no_bound = 1;
+        Gate t;
+        ASSERT_EQ(gate_begin(&t, 4096), 0);
+        g_no_bound = 0;
+        t.g.open = 1;
+        ASSERT_EQ(kl_http_compress_stream_write(&t.cs, "abc", 3), 0);   /* legacy: accepted */
+        (void)kl_drain_flush(&t.res.drain);
+        size_t wire = t.g.wire_len;
+        ASSERT_GT(wire, (size_t)0);
+        int feeds = g_m.feeds;
+        KlHttpStreamStatus st = end ? kl_http_compress_stream_try_end(&t.cs)
+                                    : kl_http_compress_stream_try_write(&t.cs, "def", 3);
+        EXPECT_EQ(st, KL_HTTP_STREAM_ERROR);
+        EXPECT_EQ(g_m.feeds, feeds);                           /* never fed */
+        EXPECT_TRUE(t.cs.error);
+        EXPECT_TRUE(t.res.stream_error);
+        EXPECT_EQ(t.cs.comp == NULL, end);                     /* try_end released it, as before */
+        EXPECT_EQ(g_m.destroyed, end);
+        EXPECT_EQ(t.fired, 0);                                 /* nothing ran inside the call */
+        EXPECT_EQ(kl_http_response_end_stream(&t.res), -1);
+        EXPECT_EQ(kl_http_compress_stream_end(&t.cs), -1);     /* writes nothing, releases */
+        (void)kl_drain_flush(&t.res.drain);
+        EXPECT_EQ(t.g.wire_len, wire);                         /* no terminator, no codec finish */
+        EXPECT_EQ(kl_http_response_stream_fail(&t.res), 0);    /* already failed: harmless */
+        gate_free(&t);
+    }
+}
+
+/* A stream that is over (ended directly, the response reset for the next request, or released) is
+ * not this compressed stream's to fail: the bounded calls still answer ERROR, the response is
+ * untouched. `over`: 0 ended, 1 reset, 2 released. */
+UTEST(compress_bounded, a_codec_without_flush_bound_leaves_an_ended_reset_or_released_response) {
+    for (int over = 0; over <= 2; over++) {
+        for (int end = 0; end <= 1; end++) {
+            g_no_bound = 1;
+            Gate t;
+            ASSERT_EQ(gate_begin(&t, 4096), 0);
+            g_no_bound = 0;
+            t.g.open = 1;
+            ASSERT_EQ(kl_http_compress_stream_write(&t.cs, "abc", 3), 0);
+            if (over == 1) kl_http_response_reset(&t.res);
+            else if (over == 0) ASSERT_EQ(kl_http_response_end_stream(&t.res), 0);
+            else { (void)kl_drain_flush(&t.res.drain); kl_http_response_free(&t.res); }
+            if (over != 2) (void)kl_drain_flush(&t.res.drain);
+            size_t wire = t.g.wire_len;
+            KlHttpStreamStatus st = end ? kl_http_compress_stream_try_end(&t.cs)
+                                        : kl_http_compress_stream_try_write(&t.cs, "def", 3);
+            EXPECT_EQ(st, KL_HTTP_STREAM_ERROR);
+            EXPECT_FALSE(t.res.stream_error);
+            if (over == 2) {                                   /* released: nothing more to free */
+                kl_http_compress_stream_release(&t.cs);
+                EXPECT_EQ(t.g.wire_len, wire);
+                continue;
+            }
+            (void)kl_drain_flush(&t.res.drain);
+            EXPECT_EQ(t.g.wire_len, wire);
+            if (over == 0) EXPECT_EQ(kl_http_response_end_stream(&t.res), 0);   /* still ended */
+            gate_free(&t);
+        }
+    }
+}
+
+/* HEAD: no body leaves the response, so neither writer feeds the codec. The legacy write and
+ * finish (`legacy`) and the bounded ones succeed without a feed, write nothing after the head,
+ * release the codec and end the response; a HEAD stream is never failed by them. */
+UTEST(compress_bounded, head_feeds_no_codec_on_either_writer) {
+    for (int legacy = 0; legacy <= 1; legacy++) {
+        Gate t;
+        ASSERT_EQ(gate_begin_ex(&t, 4096, 1), 0);
+        t.g.open = 1;
+        if (legacy) {
+            EXPECT_EQ(kl_http_compress_stream_write(&t.cs, "abc", 3), 0);
+            EXPECT_EQ(kl_http_compress_stream_write(&t.cs, "def", 3), 0);
+        } else {
+            EXPECT_EQ(kl_http_compress_stream_try_write(&t.cs, "abc", 3), KL_HTTP_STREAM_ACCEPTED);
+            EXPECT_EQ(kl_http_compress_stream_try_write(&t.cs, "def", 3), KL_HTTP_STREAM_ACCEPTED);
+        }
+        EXPECT_EQ(g_m.feeds, 0);
+        if (legacy) EXPECT_EQ(kl_http_compress_stream_end(&t.cs), 0);
+        else EXPECT_EQ(kl_http_compress_stream_try_end(&t.cs), KL_HTTP_STREAM_ACCEPTED);
+        EXPECT_EQ(g_m.feeds, 0);                               /* no finish either */
+        EXPECT_TRUE(g_m.destroyed);                            /* released */
+        EXPECT_TRUE(t.cs.comp == NULL);
+        EXPECT_TRUE(t.res.stream_ended);
+        EXPECT_FALSE(t.res.stream_error);
+        (void)kl_drain_flush(&t.res.drain);
+        EXPECT_EQ(t.g.wire_len, (size_t)0);                    /* nothing after the head */
+        gate_free(&t);
+    }
+}
+
+/* HEAD argument checks are kept: the legacy write with NULL data and a length is refused as before
+ * (-1, nothing recorded, the stream still finishes), and a bounded write with NULL data and a length
+ * fails the stream as it always did (checked before the HEAD shortcut). */
+UTEST(compress_bounded, head_keeps_the_argument_checks) {
+    Gate t;
+    ASSERT_EQ(gate_begin_ex(&t, 4096, 1), 0);
+    EXPECT_EQ(kl_http_compress_stream_write(&t.cs, NULL, 3), -1);
+    EXPECT_FALSE(t.cs.error);
+    EXPECT_FALSE(t.res.stream_error);
+    EXPECT_EQ(kl_http_compress_stream_end(&t.cs), 0);
+    EXPECT_TRUE(t.res.stream_ended);
+    gate_free(&t);
+
+    ASSERT_EQ(gate_begin_ex(&t, 4096, 1), 0);
+    EXPECT_EQ(kl_http_compress_stream_try_write(&t.cs, NULL, 3), KL_HTTP_STREAM_ERROR);
+    EXPECT_TRUE(t.res.stream_error);
+    EXPECT_EQ(kl_http_compress_stream_write(&t.cs, "abc", 3), -1);   /* failed: refused */
+    EXPECT_EQ(g_m.feeds, 0);
     gate_free(&t);
 }
 

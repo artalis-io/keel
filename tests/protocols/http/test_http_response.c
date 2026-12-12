@@ -1996,14 +1996,23 @@ static KlCompress *lc_factory(KlCompressCtx *ctx, KlAllocator *a) {
     return &g_lc_codec;
 }
 
-enum { LC_WRITE, LC_END, LC_NULL_TRY, LC_N };
+/* The same codec without flush_bound: a bounded call on it is refused (never fed). */
+static KlCompress g_lc_unbounded = { stage_codec_compress, lc_feed, stage_codec_enc, NULL,
+                                     stage_codec_destroy, NULL };
+
+enum { LC_WRITE, LC_END, LC_NULL_TRY, LC_UNB_TRY_WRITE, LC_UNB_TRY_END, LC_N };
 static int lc_trigger(int site, KlHttpCompressStream *cs) {
     switch (site) {
     case LC_WRITE: g_lc_fail = 1; return kl_http_compress_stream_write(cs, "cd", 2) == -1;
     case LC_END:   g_lc_fail = 1; return kl_http_compress_stream_end(cs) == -1;
-    default:       return kl_http_compress_stream_try_write(cs, NULL, 3) == KL_HTTP_STREAM_ERROR;
+    case LC_NULL_TRY: return kl_http_compress_stream_try_write(cs, NULL, 3) == KL_HTTP_STREAM_ERROR;
+    case LC_UNB_TRY_WRITE: cs->comp = &g_lc_unbounded;
+                   return kl_http_compress_stream_try_write(cs, "cd", 2) == KL_HTTP_STREAM_ERROR;
+    default:       cs->comp = &g_lc_unbounded;
+                   return kl_http_compress_stream_try_end(cs) == KL_HTTP_STREAM_ERROR;
     }
 }
+static int lc_released_by(int site) { return site == LC_END || site == LC_UNB_TRY_END; }
 
 UTEST(stream_error, a_legacy_compressed_failure_tells_a_sink_once) {
     for (int site = 0; site < LC_N; site++) {
@@ -2027,8 +2036,8 @@ UTEST(stream_error, a_legacy_compressed_failure_tells_a_sink_once) {
         ASSERT_EQ(0, g_close_calls);                                    /* nothing ran inside */
         /* Everything later is refused and tells the sink nothing more. */
         ASSERT_EQ(-1, kl_http_compress_stream_write(&cs, "ef", 2));
-        ASSERT_EQ(site == LC_END ? KL_HTTP_STREAM_CLOSED : KL_HTTP_STREAM_ERROR,  /* end released */
-                  kl_http_compress_stream_try_write(&cs, NULL, 3));
+        ASSERT_EQ(lc_released_by(site) ? KL_HTTP_STREAM_CLOSED : KL_HTTP_STREAM_ERROR,
+                  kl_http_compress_stream_try_write(&cs, NULL, 3));   /* an end released it */
         ASSERT_EQ(-1, kl_http_compress_stream_end(&cs));
         ASSERT_EQ(0, kl_http_response_stream_fail(&res));
         ASSERT_EQ(-1, kl_http_response_end_stream(&res));
@@ -2082,25 +2091,22 @@ UTEST(stream_error, a_legacy_compressed_failure_fails_an_http11_stream) {
     g_lc_fail = 0;
 }
 
-/* A legacy finish on a compressed stream that failed before without failing the response (a bounded
- * write refused for a codec without flush_bound, which feeds nothing) cannot finish it either: the
- * open stream fails then, once, rather than stay open with nothing left to end it. */
-UTEST(stream_error, a_legacy_end_after_an_earlier_refusal_fails_the_stream) {
+/* A legacy finish on a compressed stream marked failed while its response's stream is still open
+ * cannot finish it either: the open stream fails then, once, rather than stay open with nothing
+ * left to end it. Every failure Keel records on a compressed stream now fails an open response
+ * itself, so the state is set directly here (white-box): this is the finish's own safeguard. */
+UTEST(stream_error, a_legacy_end_after_an_earlier_failure_fails_the_stream) {
     KlAllocator a = kl_allocator_default();
     KlHttpResponse res;
     FakeSink f;
     sink_res(&res, &a, &f);
-    KlCompress unbounded = g_lc_codec;
-    unbounded.flush_bound = NULL;
     g_lc_fail = 0;
     KlHttpCompressStream cs;
     KlCompressConfig cc = { .factory = lc_factory };
     ASSERT_EQ(0, kl_http_compress_stream_begin(&res, &cc, 200, &cs));
-    cs.comp = &unbounded;                                /* the same codec, without flush_bound */
     ASSERT_EQ(0, kl_http_compress_stream_write(&cs, "ab", 2));
-    ASSERT_EQ(KL_HTTP_STREAM_ERROR, kl_http_compress_stream_try_write(&cs, "cd", 2));
-    ASSERT_EQ(0, res.stream_error);                      /* the refusal fed nothing */
-    ASSERT_EQ(0, f.fails);
+    cs.error = 1;                                        /* failed, the response not (yet) */
+    ASSERT_EQ(0, res.stream_error);
     ASSERT_EQ(-1, kl_http_compress_stream_end(&cs));
     ASSERT_EQ(1, res.stream_error);
     ASSERT_EQ(1, f.fails);
@@ -2131,6 +2137,15 @@ UTEST(stream_error, a_legacy_compressed_refusal_on_an_ended_stream_fails_nothing
             ASSERT_EQ(0, kl_http_response_end_stream(&res));
         }
         g_lc_fail = 1;                                /* would fail, if it were fed */
+        cs.comp = &g_lc_unbounded;                    /* and no bounded call can use it */
+        ASSERT_EQ(KL_HTTP_STREAM_ERROR, kl_http_compress_stream_try_write(&cs, "cd", 2));
+        ASSERT_EQ(0, res.stream_error);
+        cs.error = 0;
+        ASSERT_EQ(KL_HTTP_STREAM_ERROR, kl_http_compress_stream_try_end(&cs));   /* released */
+        ASSERT_EQ(0, res.stream_error);
+        cs.comp = &g_lc_codec;                        /* the legacy calls on the same response */
+        cs.res = &res;
+        cs.error = 0;
         ASSERT_EQ(-1, kl_http_compress_stream_write(&cs, "cd", 2));
         ASSERT_EQ(KL_HTTP_STREAM_ERROR, kl_http_compress_stream_try_write(&cs, NULL, 3));
         ASSERT_EQ(-1, kl_http_compress_stream_end(&cs));

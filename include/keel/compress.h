@@ -79,7 +79,9 @@ struct KlCompress {
      * all of the input and emit everything needed to decode all input fed so far, leaving the
      * stream open, so the codec retains no output for later. It is what a bounded compressed
      * stream admits against (kl_http_compress_stream_try_write); a codec without it cannot be used
-     * for one, and nothing else changes.
+     * for one: a bounded call on it answers ERROR without feeding it and fails the stream, as any
+     * bounded ERROR does (check kl_http_compress_stream_bounded first). The legacy writer uses
+     * either kind.
      *
      * Returns an upper bound on the bytes that feed(self, data, len, flush) would emit, with flush
      * KL_COMPRESS_FLUSH_SYNC when @p final is 0 and 1 when it is 1, given the session's current

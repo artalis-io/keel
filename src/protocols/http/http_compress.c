@@ -135,11 +135,12 @@ static KlHttpStreamStatus bounded_fail(KlHttpCompressStream *cs) {
 }
 
 /* A failure that leaves the compressed stream unable to finish while the response's stream is still
- * open (a codec that failed on a legacy write or finish, a write refused as invalid): the response's
- * stream fails with it, as for a bounded write, so it can never be ended cleanly around a truncated
- * codec member. HTTP/1.x closes the connection at the handover; HTTP/2 resets the stream once, after
- * the failing call returns (kl_http_response_stream_error runs nothing from inside it). A response
- * whose stream is over (ended, reset or released) is not this stream's to fail: it is left as is. */
+ * open (a codec that failed on a legacy write or finish, a write refused as invalid, a bounded call
+ * on a codec without flush_bound): the response's stream fails with it, as for a bounded write, so
+ * it can never be ended cleanly around a truncated codec member. HTTP/1.x closes the connection at
+ * the handover; HTTP/2 resets the stream once, after the failing call returns
+ * (kl_http_response_stream_error runs nothing from inside it). A response whose stream is over
+ * (ended, reset or released) is not this stream's to fail: it is left as is. */
 static void stream_fail_open(KlHttpCompressStream *cs) {
     cs->error = 1;
     if (kl_http_response_stream_open(cs->res)) kl_http_response_stream_error(cs->res);
@@ -190,8 +191,11 @@ KlHttpStreamStatus kl_http_compress_stream_try_write(KlHttpCompressStream *cs, c
         stream_fail_open(cs);
         return KL_HTTP_STREAM_ERROR;
     }
+    /* A codec that cannot bound its output: refused, never fed. The compressed stream cannot go on
+     * (the error is sticky), so the response's stream fails with it, as for any bounded ERROR; a
+     * producer picks the legacy writer beforehand with kl_http_compress_stream_bounded(). */
     if (!cs->comp->flush_bound) {
-        cs->error = 1;
+        stream_fail_open(cs);
         return KL_HTTP_STREAM_ERROR;
     }
     KlHttpStreamStatus st;
@@ -212,8 +216,10 @@ KlHttpStreamStatus kl_http_compress_stream_try_end(KlHttpCompressStream *cs) {
     if (!cs) return KL_HTTP_STREAM_ERROR;
     if (!cs->comp) return KL_HTTP_STREAM_CLOSED;
     KlHttpStreamStatus st;
-    if (cs->error || !cs->comp->flush_bound) {
-        cs->error = 1;
+    if (cs->error) {
+        st = KL_HTTP_STREAM_ERROR;
+    } else if (!cs->comp->flush_bound) {
+        stream_fail_open(cs);                /* as kl_http_compress_stream_try_write: never fed */
         st = KL_HTTP_STREAM_ERROR;
     } else if (cs->res->head_request) {
         /* No body leaves a HEAD response: end it without sizing or running the codec (whatever
@@ -298,6 +304,10 @@ int kl_http_compress_stream_write(KlHttpCompressStream *cs, const char *data,
      * the codec is not fed input whose output could never be sent. */
     if (!kl_http_response_stream_open(cs->res)) return -1;
     if (len == 0) return 0;
+    /* No body leaves a HEAD response: the codec is not fed (its output could never be sent), as a
+     * bounded write on HEAD does not run it. The response's own answer for an empty write: 0, or -1
+     * for a response whose stream already failed. */
+    if (cs->res->head_request) return cs->res->stream_error ? -1 : 0;
 
     if (cs->comp->feed(cs->comp, data, len, 0, stream_emit, cs) < 0) {
         stream_fail_open(cs);                /* the codec may have advanced: nothing can resume it */
@@ -319,7 +329,10 @@ int kl_http_compress_stream_end(KlHttpCompressStream *cs) {
         cs->error = 1;
         rc = -1;
     } else if (!cs->error) {
-        if (cs->comp->feed(cs->comp, NULL, 0, 1, stream_emit, cs) < 0) {
+        /* HEAD: no codec finish (none of its output is sent), as the bounded finish on HEAD; the
+         * response is still ended below. */
+        if (!cs->res->head_request &&
+            cs->comp->feed(cs->comp, NULL, 0, 1, stream_emit, cs) < 0) {
             stream_fail_open(cs);
             rc = -1;
         }

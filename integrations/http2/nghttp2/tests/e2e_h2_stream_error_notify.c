@@ -20,10 +20,16 @@
  *   /lwrite:    writes through the legacy compressed writer, whose codec fails the feed (-1);
  *   /lend:      ends through the legacy compressed finish, whose codec fails the feed (-1);
  *   /csnull:    a bounded compressed write with NULL data and a length (ERROR, refused as invalid);
+ *   /unbw:      a codec without flush_bound, after legacy output: a bounded write (ERROR);
+ *   /unbe:      the same, a bounded finish (ERROR, the codec released);
+ *   /headlegacy: a HEAD request: a legacy compressed write and end in the handler (a HEAD stream
+ *               is whole once its head is out), with a codec that fails if it is fed: on HEAD the
+ *               codec is not fed, so the stream completes (END_STREAM, no
+ *               RST) and its producer hears completed 1;
  *   /okay:      ends the stream: it arrives whole and its producer hears completed 1.
  *
- * Then a second connection carries one stream alone, /lone (failed as /iov is), and a third one
- * /lonelegacy (failed as /lwrite is): with no sibling stream and no other event on the connection,
+ * Then a second connection carries one stream alone, /lone (failed as /iov is), a third one
+ * /lonelegacy (failed as /lwrite is) and a fourth /loneunb (failed as /unbw is): with no sibling stream and no other event on the connection,
  * only the failure itself can get the stream's reset sent, so each case fails if the failure does
  * not schedule the flush that sends it.
  *
@@ -94,7 +100,7 @@ static int fail(const char *m) { fprintf(stderr, "FAIL: %s\n", m); return 1; }
 
 /* ── a codec that copies its input, and fails the feed on demand ─────────────────────────────── */
 
-typedef struct { KlCompress base; int fail_feed; } TestCodec;
+typedef struct { KlCompress base; int fail_feed; int unbounded; } TestCodec;
 
 static int tc_compress(KlCompress *self, const char *in, size_t n, char **out, size_t *out_len,
                        KlAllocator *alloc) {
@@ -115,11 +121,13 @@ static size_t tc_bound(KlCompress *self, size_t len, int final) {
     return len + 16;
 }
 
-enum { R_IOV, R_IOVCNT, R_CODEC, R_ACTIVE, R_FAILCODEC, R_LWRITE, R_LEND, R_CSNULL, R_OKAY, R_LONE,
-       R_LONE_LEGACY, R_N };
+enum { R_IOV, R_IOVCNT, R_CODEC, R_ACTIVE, R_FAILCODEC, R_LWRITE, R_LEND, R_CSNULL, R_UNBW, R_UNBE,
+       R_HEADLEG, R_OKAY, R_LONE, R_LONE_LEGACY, R_LONE_UNB, R_N };
 static const char *const g_paths[R_N] = { "/iov", "/iovcnt", "/codec", "/active", "/failcodec",
-                                          "/lwrite", "/lend", "/csnull", "/okay", "/lone",
-                                          "/lonelegacy" };
+                                          "/lwrite", "/lend", "/csnull", "/unbw", "/unbe",
+                                          "/headlegacy", "/okay", "/lone", "/lonelegacy",
+                                          "/loneunb" };
+static const char *method_of(int route) { return route == R_HEADLEG ? "HEAD" : "GET"; }
 
 static TestCodec g_codecs[R_N];
 static KlCompress *tc_factory(KlCompressCtx *ctx, KlAllocator *alloc) {
@@ -130,7 +138,7 @@ static KlCompress *tc_factory(KlCompressCtx *ctx, KlAllocator *alloc) {
     t->base.encoding = tc_encoding;
     t->base.reset = NULL;
     t->base.destroy = tc_destroy;
-    t->base.flush_bound = tc_bound;
+    t->base.flush_bound = t->unbounded ? NULL : tc_bound;
     return &t->base;
 }
 
@@ -202,6 +210,18 @@ static void producer_tick(void *ud) {
     case R_CSNULL:
         rc = (int)kl_http_compress_stream_try_write(&p->cs, NULL, 5);
         break;
+    case R_UNBW:
+    case R_LONE_UNB:
+        rc = (int)kl_http_compress_stream_try_write(&p->cs, g_chunk, CHUNK);
+        break;
+    case R_UNBE:
+        rc = (int)kl_http_compress_stream_try_end(&p->cs);
+        break;
+    case R_HEADLEG:                             /* 0: both succeed without feeding the codec */
+        g_codecs[R_HEADLEG].fail_feed = 1;
+        rc = kl_http_compress_stream_write(&p->cs, g_chunk, CHUNK) < 0 ? -1 : 0;
+        if (kl_http_compress_stream_end(&p->cs) < 0) rc = -1;
+        break;
     default:
         rc = kl_http_response_end_stream(p->res);
         break;
@@ -219,7 +239,10 @@ static void handle(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
         if (kl_http_compress_stream_begin(res, &p->ccfg, 200, &p->cs) < 0) return;
         p->res = res;
         kl_http_response_stream_on_close(res, producer_closed, p);
-        (void)kl_http_compress_stream_try_write(&p->cs, g_chunk, CHUNK);
+        if (g_codecs[p->route].unbounded || p->route == R_HEADLEG)   /* legacy output first */
+            (void)kl_http_compress_stream_write(&p->cs, g_chunk, CHUNK);
+        else
+            (void)kl_http_compress_stream_try_write(&p->cs, g_chunk, CHUNK);
     } else {
         KlHttpResponseWriteFn w; void *wctx;
         if (kl_http_response_begin_stream(res, 200, &w, &wctx) < 0) return;
@@ -227,7 +250,9 @@ static void handle(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
         kl_http_response_stream_on_close(res, producer_closed, p);
         (void)kl_http_response_stream_try_write(res, g_chunk, CHUNK);
     }
-    (void)kl_timer_add(ev(), 100, producer_tick, p);
+    /* A HEAD stream is whole once its head is out, so its producer works in the handler. */
+    if (p->route == R_HEADLEG) producer_tick(p);
+    else (void)kl_timer_add(ev(), 100, producer_tick, p);
 }
 
 static void *srv_thread(void *a) { (void)a; kl_http_server_run(&g_srv); return NULL; }
@@ -305,9 +330,9 @@ static int cli_pump(int ms) {
     return nghttp2_session_send(c.ng) == 0 ? 0 : -1;
 }
 
-static int32_t cli_get(const char *path) {
+static int32_t cli_get(const char *method, const char *path) {
     const nghttp2_nv nva[] = {
-        { (uint8_t *)":method", (uint8_t *)"GET", 7, 3, NGHTTP2_NV_FLAG_NONE },
+        { (uint8_t *)":method", (uint8_t *)method, 7, strlen(method), NGHTTP2_NV_FLAG_NONE },
         { (uint8_t *)":scheme", (uint8_t *)"http", 7, 4, NGHTTP2_NV_FLAG_NONE },
         { (uint8_t *)":authority", (uint8_t *)"localhost", 10, 9, NGHTTP2_NV_FLAG_NONE },
         { (uint8_t *)":path", (uint8_t *)path, 5, strlen(path), NGHTTP2_NV_FLAG_NONE },
@@ -346,6 +371,12 @@ static int check(int lo, int hi) {
         if (atomic_load(&p->closed_during) != 0) {
             snprintf(m, sizeof m, "%s: the close notification ran inside the call", g_paths[i]);
             bad |= fail(m);
+        }
+        if (i == R_HEADLEG) {                   /* the head alone, ended, never reset */
+            if (!s->end_stream || s->rst || s->bytes != 0 || atomic_load(&p->write_rc) != 0 ||
+                atomic_load(&p->closed) != 1 || atomic_load(&p->completed) != 1)
+                bad |= fail("/headlegacy did not complete as a whole HEAD response, once");
+            continue;
         }
         if (i == R_OKAY) {
             if (!s->end_stream || s->rst || s->bytes != CHUNK || atomic_load(&p->closed) != 1 ||
@@ -398,7 +429,7 @@ static int run_phase(int lo, int hi, const char *open_tag, const char *closed_ta
     nghttp2_session_callbacks_del(cbs);
     nghttp2_submit_settings(c.ng, NGHTTP2_FLAG_NONE, NULL, 0);
 
-    for (int i = lo; i < hi; i++) c.s[i].id = cli_get(g_paths[i]);
+    for (int i = lo; i < hi; i++) c.s[i].id = cli_get(method_of(i), g_paths[i]);
     /* Up to 2 s with the connection open: every stream should have closed long before. */
     int io = 0;
     for (int i = 0; i < 200 && !all_closed(lo, hi); i++)
@@ -427,7 +458,9 @@ int main(void) {
     for (int i = 0; i < R_N; i++) {
         g_p[i].route = i;
         g_p[i].compressed = i == R_CODEC || i == R_FAILCODEC || i == R_LWRITE || i == R_LEND ||
-                            i == R_CSNULL || i == R_LONE_LEGACY;
+                            i == R_CSNULL || i == R_LONE_LEGACY || i == R_UNBW || i == R_UNBE ||
+                            i == R_LONE_UNB || i == R_HEADLEG;
+        g_codecs[i].unbounded = i == R_UNBW || i == R_UNBE || i == R_LONE_UNB;
         atomic_store(&g_p[i].write_rc, 99);
         atomic_store(&g_p[i].fail_rc, 99);
         atomic_store(&g_p[i].closed_during, 99);
@@ -437,7 +470,7 @@ int main(void) {
     KlHttpServerConfig cfg = { .port = 0, .bind_addr = "127.0.0.1", .h2 = &h2cfg };
     if (kl_http_server_init(&g_srv, &cfg) < 0) return fail("server init");
     for (int i = 0; i < R_N; i++)
-        kl_http_server_route(&g_srv, "GET", g_paths[i], handle, &g_p[i], NULL);
+        kl_http_server_route(&g_srv, method_of(i), g_paths[i], handle, &g_p[i], NULL);
     pthread_t tid;
     if (pthread_create(&tid, NULL, srv_thread, NULL) != 0) return fail("server thread");
     for (int i = 0; i < 400 && kl_http_server_bound_port(&g_srv) == 0; i++) nap(5);
@@ -446,7 +479,9 @@ int main(void) {
     /* Every route but the lone ones on one connection, then each lone route alone on another. */
     int rc = run_phase(0, R_LONE, "connection-open", "after-client-close");
     rc |= run_phase(R_LONE, R_LONE + 1, "lone-open", "lone-after-client-close");
-    rc |= run_phase(R_LONE_LEGACY, R_N, "lone-legacy-open", "lone-legacy-after-client-close");
+    rc |= run_phase(R_LONE_LEGACY, R_LONE_LEGACY + 1, "lone-legacy-open",
+                    "lone-legacy-after-client-close");
+    rc |= run_phase(R_LONE_UNB, R_N, "lone-unbounded-open", "lone-unbounded-after-client-close");
     kl_http_server_stop(&g_srv);
     pthread_join(tid, NULL);
     kl_http_server_free(&g_srv);
