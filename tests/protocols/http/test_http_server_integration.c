@@ -157,6 +157,80 @@ static void wait_for_bind(KlHttpServer *s) {
     for (int i = 0; i < 200 && kl_http_server_bound_port(s) == 0; i++) kl_test_sleep_ms(10);
 }
 
+/* ── A failed body_copy keeps the previous body, on the wire ──────── */
+
+/* The server's allocator, refusing allocations while `fail` is set. Only the handler sets it, on
+ * the server thread, around the one copy that is meant to fail. */
+typedef struct { KlAllocator base; int fail; } CopySwitchAlloc;
+static CopySwitchAlloc g_copy_switch;
+static void *csw_malloc(void *c, size_t n) {
+    CopySwitchAlloc *s = c;
+    return s->fail ? NULL : s->base.malloc(s->base.ctx, n);
+}
+static void *csw_realloc(void *c, void *p, size_t o, size_t n) {
+    CopySwitchAlloc *s = c;
+    return s->fail ? NULL : s->base.realloc(s->base.ctx, p, o, n);
+}
+static void csw_free(void *c, void *p, size_t n) {
+    CopySwitchAlloc *s = c;
+    s->base.free(s->base.ctx, p, n);
+}
+
+#define COPY_FIRST_LEN 300
+static void handle_copy_twice(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
+    (void)req; (void)ctx;
+    char first[COPY_FIRST_LEN];
+    for (size_t i = 0; i < sizeof first; i++) first[i] = (char)('a' + (i % 26));
+    int ok = kl_http_response_body_copy(res, first, sizeof first) == 0;
+    g_copy_switch.fail = 1;
+    int refused = kl_http_response_body_copy(res, "replacement", 11) == -1;
+    g_copy_switch.fail = 0;
+    kl_http_response_status(res, ok && refused ? 200 : 500);
+}
+
+UTEST(server_integration, a_failed_body_copy_sends_the_previous_body) {
+    g_copy_switch.base = kl_allocator_default();
+    g_copy_switch.fail = 0;
+    KlAllocator sw = { .malloc = csw_malloc, .realloc = csw_realloc, .free = csw_free,
+                       .ctx = &g_copy_switch };
+    KlHttpServer srv;
+    KlHttpServerConfig cfg = { .port = 0, .alloc = &sw };
+    ASSERT_EQ(0, kl_http_server_init(&srv, &cfg));
+    kl_http_server_route(&srv, "GET", "/copy", handle_copy_twice, NULL, NULL);
+
+    KlPlatThread tid;
+    kl_plat_thread_create(&tid, server_thread_fn, &srv);
+    wait_for_bind(&srv);
+    int port = kl_http_server_bound_port(&srv);
+    ASSERT_TRUE(port > 0);
+
+    char want[COPY_FIRST_LEN];
+    for (size_t i = 0; i < sizeof want; i++) want[i] = (char)('a' + (i % 26));
+
+    int fd = connect_to(port);
+    ASSERT_TRUE(fd >= 0);
+    /* Two requests on one connection: the slot's response is reused after the failed copy. */
+    for (int round = 0; round < 2; round++) {
+        const char *rq = "GET /copy HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        ASSERT_TRUE(kl_test_sockwrite(fd, rq, strlen(rq)) > 0);
+        char buf[2048];
+        kl_ssize_t n = read_one_response(fd, buf, sizeof(buf), 2000);
+        ASSERT_TRUE(n > 0);
+        EXPECT_TRUE(strstr(buf, "HTTP/1.1 200 ") == buf);
+        EXPECT_TRUE(strstr(buf, "Content-Length: 300\r\n") != NULL);
+        const char *body = strstr(buf, "\r\n\r\n");
+        ASSERT_TRUE(body != NULL);
+        body += 4;
+        ASSERT_EQ((size_t)(n - (body - buf)), sizeof want);
+        EXPECT_EQ(memcmp(body, want, sizeof want), 0);
+    }
+    kl_test_closesock(fd);
+
+    kl_http_server_stop(&srv);
+    kl_plat_thread_join(&tid);
+    kl_http_server_free(&srv);
+}
+
 /* ── Pool exhaustion ────────────────────────────────────────────────── */
 
 UTEST(server_integration, pool_exhaustion_rejects) {

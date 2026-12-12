@@ -107,6 +107,9 @@ e2e: $(LIB)
 	$(CC) $(CFLAGS) -o tests/e2e_h2_timeout_holes tests/e2e_h2_timeout_holes.c \
 	  -L. -lkeel_http2_nghttp2 -L$(KEEL_ROOT) -lkeel $(NGHTTP2_LIBS) -lpthread
 	./tests/e2e_h2_timeout_holes
+	$(CC) $(CFLAGS) -o tests/e2e_h2_body_copy tests/e2e_h2_body_copy.c \
+	  -L. -lkeel_http2_nghttp2 -L$(KEEL_ROOT) -lkeel $(NGHTTP2_LIBS) -lpthread
+	./tests/e2e_h2_body_copy
 	@echo "integrations/http2/nghttp2: e2e (real socket) OK"
 	$(CC) $(CFLAGS) -o tests/test_client_interim tests/test_client_interim.c \
 	  -L. -lkeel_http2_nghttp2 -L$(KEEL_ROOT) -lkeel $(NGHTTP2_LIBS)

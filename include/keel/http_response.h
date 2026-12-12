@@ -144,10 +144,23 @@ void kl_http_response_body_borrow(KlHttpResponse *res, const char *data, size_t 
  * allocation that is freed by kl_http_response_reset() / kl_http_response_free().
  * Safe when the source may be freed before the response is sent.
  *
+ * @p data may point into the response's current body, including the response's owned body (one
+ * set by this function or by kl_http_response_body_compress()): the copy is taken before that
+ * body is released.
+ *
+ * On -1 the response is unchanged: it keeps its body, length, body mode and owned body, and that
+ * body is what a later send transmits. A caller that does not want it sent sets another body;
+ * kl_http_response_body_borrow() allocates nothing.
+ *
+ * Memory: a replacement briefly holds the response's owned body and the new copy together, so
+ * under a bounded allocator a large replacement can return -1 (keeping the previous body) where
+ * the same body set on an empty response would fit.
+ *
  * @param res  Response.
- * @param data Body bytes (copied).
- * @param len  Length in bytes.
- * @return 0 on success, -1 on allocation failure.
+ * @param data Body bytes (copied). May be NULL when @p len is 0.
+ * @param len  Length in bytes. 0 sets an empty body and allocates nothing.
+ * @return 0 on success; -1 if the allocation fails, if @p data is NULL with a nonzero @p len, or on
+ *         a response that is released or whose stream has begun. On -1 the response is unchanged.
  */
 int kl_http_response_body_copy(KlHttpResponse *res, const char *data, size_t len);
 

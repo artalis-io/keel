@@ -450,6 +450,15 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ### Fixed
 
+- **`kl_http_response_body_copy`: on -1 the response is unchanged, and `data` may point into the
+  response's current body.** A call that returns -1 (the allocation fails, NULL `data` with a
+  length, or a released response or one whose stream has begun) leaves the body, length, body mode
+  and the response's owned body as they were, and a later send transmits that body. `data` may
+  point into the response's current body, including the response's owned body set by `body_copy`
+  or `kl_http_response_body_compress`. A replacement briefly holds the response's owned body and
+  the new copy together, so under a bounded allocator a large replacement can return -1 and keep
+  the previous body. `http_response.h` states this contract.
+
 - **The legacy stream writer refuses invalid input as the bounded writer does (HTTP/1.x and
   HTTP/2).** The writer `kl_http_response_begin_stream` returns, and the scatter-gather form SSE
   uses internally, did not check for NULL data with a length (a NULL base with a length): the

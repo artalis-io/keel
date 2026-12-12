@@ -9,6 +9,7 @@
 #include "net_compat.h"
 #include <stdint.h>
 #include <string.h>
+#include <stdlib.h>
 #include <fcntl.h>
 #include <errno.h>
 
@@ -444,6 +445,155 @@ UTEST(response, body_copy_returns_minus1_on_alloc_failure) {
 
     /* Restore for cleanup */
     res.alloc = &a;
+    kl_http_response_free(&res);
+}
+
+/* An allocator that fails on request and otherwise uses the default one, so a test can let one
+ * body_copy succeed and make the next one fail on the same response. */
+typedef struct { KlAllocator base; int fail; } SwitchAlloc;
+static void *switch_malloc(void *ctx, size_t size) {
+    SwitchAlloc *s = ctx;
+    return s->fail ? NULL : s->base.malloc(s->base.ctx, size);
+}
+static void *switch_realloc(void *ctx, void *ptr, size_t old, size_t new_size) {
+    SwitchAlloc *s = ctx;
+    return s->fail ? NULL : s->base.realloc(s->base.ctx, ptr, old, new_size);
+}
+static void switch_free(void *ctx, void *ptr, size_t size) {
+    SwitchAlloc *s = ctx;
+    s->base.free(s->base.ctx, ptr, size);
+}
+static KlAllocator switch_alloc(SwitchAlloc *s) {
+    s->base = kl_allocator_default();
+    s->fail = 0;
+    KlAllocator a = { .malloc = switch_malloc, .realloc = switch_realloc, .free = switch_free,
+                      .ctx = s };
+    return a;
+}
+
+/* A failed body_copy leaves the response as it was: the previous owned body, its length, mode and
+ * ownership, and that body is what a send then transmits. */
+UTEST(response, body_copy_failure_keeps_the_previous_owned_body) {
+    SwitchAlloc sa;
+    KlAllocator a = switch_alloc(&sa);
+    KlHttpResponse res;
+    ASSERT_EQ(kl_http_response_init(&res, &a), 0);
+
+    char first[48];
+    memset(first, 'P', sizeof first);
+    ASSERT_EQ(kl_http_response_body_copy(&res, first, sizeof first), 0);
+    const char *body = res.body;
+    char *owned = res.body_owned;
+    size_t owned_size = res.body_owned_size;
+
+    sa.fail = 1;
+    ASSERT_EQ(kl_http_response_body_copy(&res, "replacement", 11), -1);
+    sa.fail = 0;
+
+    EXPECT_EQ(res.body_mode, KL_HTTP_BODY_BUFFER);
+    EXPECT_TRUE(res.body == body);
+    EXPECT_TRUE(res.body_owned == owned);
+    EXPECT_EQ(res.body_owned_size, owned_size);
+    EXPECT_EQ(res.body_len, sizeof first);
+    EXPECT_EQ(memcmp(res.body, first, sizeof first), 0);
+
+    int sv[2];
+    ASSERT_EQ(kl_test_socketpair(sv), 0);
+    res.conn_fd = sv[1];
+    ASSERT_EQ(kl_http_response_send(&res), 0);
+    kl_test_closesock(sv[1]);
+    char buf[1024];
+    size_t got = 0;
+    for (;;) {
+        kl_ssize_t n = kl_test_sockread(sv[0], buf + got, sizeof buf - 1 - got);
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    buf[got] = '\0';
+    kl_test_closesock(sv[0]);
+    EXPECT_TRUE(strstr(buf, "Content-Length: 48\r\n") != NULL);
+    const char *sep = strstr(buf, "\r\n\r\n");
+    ASSERT_TRUE(sep != NULL);
+    EXPECT_EQ(got - (size_t)(sep + 4 - buf), sizeof first);
+    EXPECT_EQ(memcmp(sep + 4, first, sizeof first), 0);
+
+    kl_http_response_free(&res);
+}
+
+/* The same holds for a borrowed body: a failed copy neither drops it nor claims ownership. */
+UTEST(response, body_copy_failure_keeps_a_borrowed_body) {
+    SwitchAlloc sa;
+    KlAllocator a = switch_alloc(&sa);
+    KlHttpResponse res;
+    ASSERT_EQ(kl_http_response_init(&res, &a), 0);
+    static const char lent[] = "borrowed";
+    kl_http_response_body_borrow(&res, lent, sizeof lent - 1);
+
+    sa.fail = 1;
+    ASSERT_EQ(kl_http_response_body_copy(&res, "other", 5), -1);
+    sa.fail = 0;
+    EXPECT_EQ(res.body_mode, KL_HTTP_BODY_BUFFER);
+    EXPECT_TRUE(res.body == lent);
+    EXPECT_EQ(res.body_len, sizeof lent - 1);
+    EXPECT_TRUE(res.body_owned == NULL);
+    EXPECT_EQ(res.body_owned_size, (size_t)0);
+
+    /* And a response with no body yet keeps none. */
+    KlHttpResponse empty;
+    ASSERT_EQ(kl_http_response_init(&empty, &a), 0);
+    sa.fail = 1;
+    ASSERT_EQ(kl_http_response_body_copy(&empty, "other", 5), -1);
+    sa.fail = 0;
+    EXPECT_EQ(empty.body_mode, KL_HTTP_BODY_NONE);
+    EXPECT_TRUE(empty.body_owned == NULL);
+    EXPECT_EQ(empty.body_len, (size_t)0);
+
+    kl_http_response_free(&empty);
+    kl_http_response_free(&res);
+}
+
+/* The source may lie inside the body the response already owns: it is copied before that body
+ * is freed. */
+UTEST(response, body_copy_from_the_current_owned_body) {
+    KlAllocator a = kl_allocator_default();
+    KlHttpResponse res;
+    ASSERT_EQ(kl_http_response_init(&res, &a), 0);
+    ASSERT_EQ(kl_http_response_body_copy(&res, "0123456789", 10), 0);
+    ASSERT_EQ(kl_http_response_body_copy(&res, res.body + 3, 4), 0);
+    EXPECT_EQ(res.body_len, (size_t)4);
+    EXPECT_EQ(memcmp(res.body, "3456", 4), 0);
+    EXPECT_TRUE(res.body == res.body_owned);
+
+    /* A large owned body (above typical mmap thresholds), copied from an offset into itself. */
+    enum { BIG = 200000, OFF = 10, SUB = 150000 };
+    char *big = malloc(BIG);
+    ASSERT_TRUE(big != NULL);
+    for (size_t i = 0; i < BIG; i++) big[i] = (char)('a' + (i % 26));
+    ASSERT_EQ(kl_http_response_body_copy(&res, big, BIG), 0);
+    ASSERT_EQ(kl_http_response_body_copy(&res, res.body + OFF, SUB), 0);
+    EXPECT_EQ(res.body_len, (size_t)SUB);
+    EXPECT_EQ(memcmp(res.body, big + OFF, SUB), 0);
+    free(big);
+    kl_http_response_free(&res);
+}
+
+/* Length 0 sets an empty body (NULL data allowed) and frees an owned one; NULL with a length is
+ * refused and changes nothing. */
+UTEST(response, body_copy_empty_and_null_semantics) {
+    KlAllocator a = kl_allocator_default();
+    KlHttpResponse res;
+    ASSERT_EQ(kl_http_response_init(&res, &a), 0);
+    ASSERT_EQ(kl_http_response_body_copy(&res, "abc", 3), 0);
+    const char *body = res.body;
+    ASSERT_EQ(kl_http_response_body_copy(&res, NULL, 3), -1);
+    EXPECT_TRUE(res.body == body);
+    EXPECT_EQ(res.body_len, (size_t)3);
+    ASSERT_EQ(kl_http_response_body_copy(&res, NULL, 0), 0);
+    EXPECT_EQ(res.body_mode, KL_HTTP_BODY_BUFFER);
+    EXPECT_EQ(res.body_len, (size_t)0);
+    EXPECT_TRUE(res.body != NULL);
+    EXPECT_TRUE(res.body_owned == NULL);
+    EXPECT_EQ(res.body_owned_size, (size_t)0);
     kl_http_response_free(&res);
 }
 
