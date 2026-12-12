@@ -1227,8 +1227,14 @@ KlHttpStreamStatus kl_http_response_stream_admit(KlHttpResponse *res, size_t len
     return KL_HTTP_STREAM_ACCEPTED;
 }
 
+/* A response begins a stream only while it has no body at all: no head sent, no stream begun or
+ * ended, and no body set. A body set by any setter (borrowed, copied, JSON, error, compressed or a
+ * file, an explicitly empty one included) is the response's answer, and a begin would discard it
+ * (on HTTP/2 the stream then answered 500 with the body lost), so the begin is refused and the
+ * response is sent as it was built. This is the one gate of kl_http_response_begin_stream, SSE and
+ * compressed streaming, so each refuses before it adds a header. */
 int kl_http_response_stream_can_begin(const KlHttpResponse *res) {
-    return res && !res->headers_sent && !res->stream_ended && res->body_mode != KL_HTTP_BODY_STREAM;
+    return res && !res->headers_sent && !res->stream_ended && res->body_mode == KL_HTTP_BODY_NONE;
 }
 
 int kl_http_response_begin_stream(KlHttpResponse *res, int status,
@@ -1236,8 +1242,9 @@ int kl_http_response_begin_stream(KlHttpResponse *res, int status,
     /* One stream per response. A second begin (after the first, or after its end) wrote a second
      * head after the terminating chunk, and left a response that could never be ended (stream_ended
      * was already set): the connection was then kept alive behind it. A response that was reset
-     * between requests is sealed the same way until its next request initializes it. Refused before
-     * anything changes. */
+     * between requests is sealed the same way until its next request initializes it. A response
+     * that already has a body (any body setter, an empty body included) keeps it: the begin is
+     * refused and the buffered answer is what is sent. Refused before anything changes. */
     if (!kl_http_response_stream_can_begin(res)) return -1;
     res->body_mode = KL_HTTP_BODY_STREAM;
     /* Refuse before the status line, the headers and the first chunk are written: this function

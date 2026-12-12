@@ -19,6 +19,30 @@ physical retirement. Keel pins a borrowed region until that completion; growing 
 queue must not move or release it. This backend policy does not change the immediate copying of
 application bytes: Keel never borrows or takes ownership of the caller's write buffer.
 
+**One body per response: buffered or streamed, never both.** A response's body is set either by a
+buffered setter (`kl_http_response_body_borrow`, `kl_http_response_body_copy`,
+`kl_http_response_json`, `kl_http_response_error`, `kl_http_response_body_compress`,
+`kl_http_response_file`) or by beginning a stream (`kl_http_response_begin_stream`,
+`kl_http_sse_begin`, `kl_http_compress_stream_begin`).
+- *Setters replace each other.* Before the response is committed a setter replaces the body an
+  earlier one set; the last body set is the one sent. Headers accumulate rather than being
+  replaced: a header a setter added (Content-Type from `kl_http_response_json` /
+  `kl_http_response_error`, Content-Encoding and Vary from `kl_http_response_body_compress`) stays
+  when a later setter replaces its body. A file body replaced by another file body does not close
+  the first descriptor; that is a known issue, tracked separately.
+- *A body refuses a begin.* Once any setter has set a body, an explicitly empty one (`len` 0)
+  included, every begin is refused (-1): in a frame of the request or out of frame through the
+  suspension's token, over HTTP/1.x and HTTP/2, and for SSE and compressed streaming before they add
+  a header (all three share one check, `kl_http_response_stream_can_begin`). A refused begin
+  preserves the response: its body, status and headers are unchanged and its out-parameters are
+  left untouched, so the buffered response is what is sent (a HEAD request gets its head). A file
+  body's descriptor stays the response's and is closed once, when the response is reset or freed.
+  To answer with a fallback when a stream cannot begin, attempt the begin first and set the fallback
+  body only if the begin fails. There is no call that clears a body.
+- *A stream refuses the setters.* Once a stream has begun, every buffered setter is refused and
+  changes nothing: the stream is the body. `kl_http_response_status` and `kl_http_response_header`
+  are not refused there; the head is already out, so they change nothing on the wire.
+
 **Backpressure: four outcomes** (via the drain, `KlDrain.max_size` bound):
 - *accepted*: buffered (and, on readiness, opportunistically sent inline);
 - *would-block / queue-full*: the write hit `max_size`; the producer must stop and wait for drain;
@@ -354,7 +378,8 @@ it was taken for, so that window is the caller's to avoid (stop producing at the
 the authority it holds: `on_cancel` or before completing the op, the HTTP/2 close notification; a
 suspended producer that reaches the response only through `kl_async_conn(token)`, as below, avoids
 it, since the lookup answers NULL once the suspension is no longer pending). A response begins at
-most one stream: a begin after the first, or after its end, is refused and changes nothing. Keel's
+most one stream: a begin after the first, or after its end, is refused and changes nothing, as is a
+begin after a body was set ("One body per response" above). Keel's
 own deferred work (the writable edge, on_drain, the op's deadline and hang-up watch, completion
 callbacks) is tied to the connection and re-validated (the op still attached, the connection's
 generation unchanged, its state) before it acts, and a reset or release clears the response's
@@ -546,7 +571,12 @@ compressed writers, `kl_http_response_end_stream`). The differences follow from 
   or 404 runs. A body refused after the stream began (over `max_body_size`, or a reader that refuses
   it) can no longer be answered 413, so the stream is reset (INTERNAL_ERROR). The body setters
   (`kl_http_response_body_borrow` / `_copy`, `kl_http_response_file`, `kl_http_response_json`,
-  `kl_http_response_error`) refuse a response whose stream has begun.
+  `kl_http_response_error`, `kl_http_response_body_compress`) refuse a response whose stream has
+  begun.
+- **A body set first.** A begin on a response that already has a body is refused before the
+  session sees it ("One body per response" above): no HEADERS are submitted for a stream, and the
+  buffered body, status and headers are submitted as an ordinary response once the handler returns
+  (on a HEAD request, the head alone).
 - **Body reader.** A request body that completed got `on_complete`; it never gets `on_error`
   afterwards, when its streamed response closes, is reset or is aborted.
 - **Timeouts.** A streamed response is the application's: the request deadline
@@ -575,7 +605,9 @@ compressed writers, `kl_http_response_end_stream`). The differences follow from 
   completion loop).
 
 Tests: `tests/protocols/http/test_http_response.c` (the response layer over a stream sink, abort,
-the body setters' refusal), `tests/protocols/http2/test_http2.c` (middleware-begun streams, the
+the body setters' refusal), `tests/protocols/http/test_http_begin_after_body.c` (every body setter
+against every begin, HTTP/1.x, out of frame and HEAD included), `tests/protocols/http2/test_http2.c`
+(a begin refused after a body keeps the buffered answer; middleware-begun streams, the
 body reader's lifecycle, abort, output written outside the connection's events, including output the drain's GOAWAY flush leaves
 held,
 a failed flush that closes the connection, against a mock session),

@@ -59,8 +59,9 @@ int kl_http_response_stream_begun(const KlHttpResponse *res);
 int kl_http_response_released(const KlHttpResponse *res);
 
 /* 1 while kl_http_response_begin_stream() would accept the response: no head sent, no stream begun
- * or ended. Wrappers that add headers first (SSE, compression) check it before touching the
- * response, so a refused begin changes nothing. */
+ * or ended, and no body set (any body setter, an empty body included). Wrappers that add headers
+ * first (SSE, compression) check it before touching the response, so a refused begin changes
+ * nothing. */
 int kl_http_response_stream_can_begin(const KlHttpResponse *res);
 
 /* The built-in chunked stream writer and its scatter-gather form. The latter emits one HTTP chunk

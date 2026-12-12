@@ -19,8 +19,13 @@
  *   - a large body paced by WOULD_BLOCK and the writable edge;
  *   - a begin refused out of frame exactly as in frame (already begun, already ended), a body setter
  *     refused after the begin, and a HEAD request, with "nothing changed" checked on every refusal;
- *     a body set before the begin behaves out of frame as in frame (that contract itself is not yet
- *     specified, so only the equivalence is asserted);
+ *     a body set before the begin refuses it out of frame as in frame, and the buffered response is
+ *     what is sent;
+ *   - every body setter (borrowed, empty, copied, JSON, error, compressed, file) against every begin
+ *     (kl_http_response_begin_stream, kl_http_sse_begin, kl_http_compress_stream_begin), in frame and
+ *     through the token, GET and HEAD: the begin is refused, the response (status, header bytes,
+ *     body) and the out parameters are unchanged, the buffered response is what reaches the client,
+ *     and a file body's descriptor is closed exactly once;
  *   - after the suspension ends, kl_async_conn returns NULL and no terminal call is accepted;
  *   - a client that hangs up after the begin: on_cancel once, the slot released.
  * Plaintext on every loop; the begin and comparison cases also over the identity TLS mock.
@@ -758,9 +763,9 @@ static void ref_script(KlHttpResponse *res) {
         g_ref.rc[5] = kl_http_response_end_stream(res);
         break;
     }
-    case R_BODY_BEFORE:
+    case R_BODY_BEFORE:          /* the begin is refused and the buffered answer stands */
         g_ref.rc[0] = kl_http_response_body_copy(res, "buffered", 8);
-        g_ref.rc[1] = kl_http_response_begin_stream(res, 200, &w, &wc);
+        g_ref.rc[1] = refused_begin(res, &g_ref.unchanged[0]);
         g_ref.rc[2] = (int)kl_http_response_stream_try_write(res, "w", 1);
         g_ref.rc[3] = kl_http_response_end_stream(res);
         break;
@@ -808,8 +813,13 @@ static void routes_ref(KlHttpServer *s) {
     kl_http_server_route(s, "HEAD", "/ref", handle_ref, NULL, NULL);
 }
 
+#define R_BODY_BEFORE_WIRE \
+    "HTTP/1.1 200 OK\r\nX-Begun: later\r\nContent-Length: 8\r\nConnection: keep-alive\r\n\r\nbuffered"
+
 static int done_any_response(const Wire *w) {
-    /* a chunked response ends with its terminator; a HEAD answer is its head */
+    /* a chunked response ends with its terminator; a HEAD answer is its head; the buffered answer
+     * of a refused begin is its whole Content-Length body */
+    if (g_ref_mode == R_BODY_BEFORE) return w->len >= sizeof R_BODY_BEFORE_WIRE - 1;
     return g_ref_mode == R_HEAD ? done_head(w) : done_chunked(w);
 }
 
@@ -917,10 +927,15 @@ static void refusal_case(int *utest_result, int mode) {
         ASSERT_TRUE(strstr(oof_x.resp.buf, "nope") == NULL);
         ASSERT_TRUE(oof_x.hello_on_same_conn);
         break;
-    case R_BODY_BEFORE:
-        /* What a begin after a buffered body does is not yet specified (the body setters refusing a
-         * begun stream is; this direction is not). Only the equivalence with a begin in frame, above,
-         * is asserted. */
+    case R_BODY_BEFORE:    /* a body set first refuses the begin; the buffered response is sent */
+        ASSERT_EQ(0, r->rc[0]);
+        ASSERT_EQ(-1, r->rc[1]);
+        ASSERT_TRUE(r->unchanged[0]);
+        ASSERT_EQ((int)KL_HTTP_STREAM_CLOSED, r->rc[2]);
+        ASSERT_EQ(-1, r->rc[3]);
+        ASSERT_EQ(sizeof R_BODY_BEFORE_WIRE - 1, oof_x.resp.len);
+        ASSERT_TRUE(memcmp(oof_x.resp.buf, R_BODY_BEFORE_WIRE, oof_x.resp.len) == 0);
+        ASSERT_TRUE(oof_x.hello_on_same_conn);
         break;
     case R_HEAD:           /* the head only: body writes accepted and dropped, end without framing */
         ASSERT_EQ(0, r->rc[0]);
@@ -943,6 +958,461 @@ UTEST(stream_begin_suspended, a_begin_after_the_end_is_refused_as_in_frame) { re
 UTEST(stream_begin_suspended, a_body_after_the_begin_is_refused_as_in_frame) { refusal_case(utest_result, R_BODY_AFTER); }
 UTEST(stream_begin_suspended, a_body_set_before_the_begin_behaves_as_in_frame) { refusal_case(utest_result, R_BODY_BEFORE); }
 UTEST(stream_begin_suspended, a_head_request_begun_out_of_frame_behaves_as_in_frame) { refusal_case(utest_result, R_HEAD); }
+
+/* ── e: a body set before the begin: every setter against every begin ───────────────────────── */
+/* A response has one body. Once a setter set one (an empty one included), every begin is refused
+ * before it changes anything (no header added, no codec made, the out parameters untouched), in
+ * frame and through the token, and the buffered response is what the client gets, the head alone
+ * for HEAD. A file body's descriptor stays the response's and is closed exactly once, at the reset. */
+enum { K_BORROW, K_EMPTY, K_COPY, K_JSON, K_ERROR, K_COMPRESS, K_FILE, K_COUNT };
+enum { P_BEGIN, P_SSE, P_CBEGIN, P_COUNT };
+
+static const char BB_BODY[] = "BUFFERED-BODY-0123456789";
+static const char BB_FILE_BODY[] = "FILEBODY!";
+static const char BB_SENTINEL_BODY[] = "A-SENTINEL-OF-ANOTHER-SIZE";
+
+/* A fake codec: the single-shot output is the first half of the input (smaller, so it is used, with
+ * its headers); the stream form is the identity. Counts the sessions it makes (loop thread). */
+static int g_fc_made;
+static int fc_compress(KlCompress *c, const char *in, size_t n, char **out, size_t *ol, KlAllocator *a) {
+    (void)c;
+    size_t h = n / 2 ? n / 2 : 1;
+    *out = kl_malloc(a, h);
+    if (!*out) return -1;
+    memcpy(*out, in, h);
+    *ol = h;
+    return 0;
+}
+static int fc_feed(KlCompress *c, const char *d, size_t n, int fl,
+                   int (*emit)(void *, const char *, size_t), void *ec) {
+    (void)c; (void)fl;
+    return n ? emit(ec, d, n) : 0;
+}
+static const char *fc_encoding(KlCompress *c) { (void)c; return "x-fake"; }
+static void fc_destroy(KlCompress *c) { free(c); }
+static KlCompress *fc_factory(KlCompressCtx *ctx, KlAllocator *a) {
+    (void)ctx; (void)a;
+    KlCompress *c = calloc(1, sizeof *c);
+    if (!c) return NULL;
+    c->compress = fc_compress;
+    c->feed = fc_feed;
+    c->encoding = fc_encoding;
+    c->destroy = fc_destroy;
+    g_fc_made++;
+    return c;
+}
+static KlCompressConfig g_fc_cfg = { NULL, fc_factory, NULL };
+
+/* Files for the file body (binary mode on Windows), and the descriptor checks. */
+#if defined(_WIN32)
+#include <io.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#define BB_OPEN_RD(p) _open((p), _O_RDONLY | _O_BINARY)
+#define BB_CLOSE(fd) _close(fd)
+#define BB_DUP2(a, b) _dup2((a), (b))
+typedef struct _stat BbStat;
+#define BB_FSTAT(fd, st) _fstat((fd), (st))
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#define BB_OPEN_RD(p) open((p), O_RDONLY | O_CLOEXEC)
+#define BB_CLOSE(fd) close(fd)
+#define BB_DUP2(a, b) dup2((a), (b))
+typedef struct stat BbStat;
+#define BB_FSTAT(fd, st) fstat((fd), (st))
+#endif
+static char g_bb_file[96], g_bb_sentinel_file[96];
+static int bb_write_file(const char *path, const char *data) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    size_t n = strlen(data);
+    int ok = fwrite(data, 1, n, f) == n;
+    return fclose(f) == 0 && ok ? 0 : -1;
+}
+/* 1 while fd is open on a file of exactly `size` bytes. */
+static int bb_fd_is(int fd, size_t size) {
+    BbStat st;
+    return fd >= 0 && BB_FSTAT(fd, &st) == 0 && (size_t)st.st_size == size;
+}
+
+typedef struct {        /* the whole response as a begin could change it */
+    int status, body_mode, headers_sent, stream_ended, stream_error, file_fd;
+    uint64_t file_size;
+    size_t hdr_len, body_len, pending;
+    const char *body;
+    char hdr[1024];
+} BbSnap;
+static void bb_snap(const KlHttpResponse *r, BbSnap *s) {
+    memset(s, 0, sizeof *s);
+    s->status = r->status;
+    s->body_mode = (int)r->body_mode;
+    s->headers_sent = r->headers_sent;
+    s->stream_ended = r->stream_ended;
+    s->stream_error = r->stream_error;
+    s->file_fd = r->file_fd;
+    s->file_size = r->file_size;
+    s->hdr_len = r->hdr_len;
+    s->body_len = r->body_len;
+    s->body = r->body;
+    s->pending = kl_http_response_stream_pending(r);
+    if (r->hdr_len <= sizeof s->hdr) memcpy(s->hdr, r->hdr_buf, r->hdr_len);
+}
+
+typedef struct {
+    int set_rc, begin_rc, unchanged, out_untouched, codec_made, try_rc, end_rc;
+    int file_fd, file_kept;
+} BbRec;
+static int g_bb_kind, g_bb_path, g_bb_oof;
+static BbRec g_bb;
+static KlAsyncOp g_bb_op;
+static KlAsyncToken g_bb_tok;
+static int g_bb_complete_rc;
+
+static int bb_set(KlHttpResponse *res, int kind) {
+    switch (kind) {
+    case K_BORROW: kl_http_response_body_borrow(res, BB_BODY, sizeof BB_BODY - 1); return 0;
+    case K_EMPTY: kl_http_response_body_borrow(res, "", 0); return 0;
+    case K_COPY: return kl_http_response_body_copy(res, BB_BODY, sizeof BB_BODY - 1);
+    case K_JSON: return kl_http_response_json(res, 202, "{\"a\":1}", 7);
+    case K_ERROR: return kl_http_response_error(res, 404, "Not Found Body");
+    case K_COMPRESS: return kl_http_response_body_compress(res, &g_fc_cfg, BB_BODY, sizeof BB_BODY - 1);
+    case K_FILE: {
+        int fd = BB_OPEN_RD(g_bb_file);
+        g_bb.file_fd = fd;
+        if (fd < 0) return -1;
+        kl_http_response_file(res, fd, sizeof BB_FILE_BODY - 1);
+        return res->file_fd == fd ? 0 : -1;
+    }
+    default: return -1;
+    }
+}
+
+static void bb_script(KlHttpResponse *res) {
+    memset(&g_bb, 0, sizeof g_bb);
+    g_bb.file_fd = -1;
+    (void)kl_http_response_header(res, "X-Pre", "1");
+    g_bb.set_rc = bb_set(res, g_bb_kind);
+    BbSnap before, after;
+    bb_snap(res, &before);
+    int made = g_fc_made;
+    switch (g_bb_path) {
+    case P_BEGIN: {
+        KlHttpResponseWriteFn w = sentinel_write;
+        void *wc = SENTINEL_CTX;
+        g_bb.begin_rc = kl_http_response_begin_stream(res, 201, &w, &wc);
+        g_bb.out_untouched = w == sentinel_write && wc == SENTINEL_CTX;
+        break;
+    }
+    case P_SSE: {
+        KlHttpSse sse, copy;
+        memset(&sse, 0xA5, sizeof sse);
+        memcpy(&copy, &sse, sizeof sse);
+        g_bb.begin_rc = kl_http_sse_begin(res, &sse);
+        g_bb.out_untouched = memcmp(&sse, &copy, sizeof sse) == 0;
+        break;
+    }
+    case P_CBEGIN: {
+        KlHttpCompressStream cs, copy;
+        memset(&cs, 0xA5, sizeof cs);
+        memcpy(&copy, &cs, sizeof cs);
+        g_bb.begin_rc = kl_http_compress_stream_begin(res, &g_fc_cfg, 201, &cs);
+        g_bb.out_untouched = memcmp(&cs, &copy, sizeof cs) == 0;
+        break;
+    }
+    default: break;
+    }
+    g_bb.codec_made = g_fc_made - made;
+    bb_snap(res, &after);
+    g_bb.unchanged = memcmp(&before, &after, sizeof before) == 0;
+    /* No stream: its calls are refused, and change nothing either. */
+    g_bb.try_rc = (int)kl_http_response_stream_try_write(res, "w", 1);
+    g_bb.end_rc = kl_http_response_end_stream(res);
+    bb_snap(res, &after);
+    g_bb.unchanged = g_bb.unchanged && memcmp(&before, &after, sizeof before) == 0;
+    g_bb.file_kept = g_bb.file_fd >= 0 && res->file_fd == g_bb.file_fd &&
+                     bb_fd_is(g_bb.file_fd, sizeof BB_FILE_BODY - 1);
+}
+
+static void bb_tick(void *ud) {
+    (void)ud;
+    KlHttpConn *c = kl_async_conn(&g_srv, g_bb_tok);
+    if (c) {
+        bb_script(kl_http_conn_response(c));
+        g_bb_complete_rc = kl_async_complete(&g_srv, g_bb_tok);
+    }
+    T_STORE(g_done, 1);
+}
+static void handle_bb(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)ud;
+    if (!g_bb_oof) {
+        bb_script(res);
+        g_bb_complete_rc = 0;
+        T_STORE(g_done, 1);
+        return;
+    }
+    memset(&g_bb_op, 0, sizeof g_bb_op);
+    g_bb_op.on_resume = ref_resume;
+    g_bb_op.on_cancel = prod_cancel;
+    if (kl_async_suspend(&g_srv, kl_http_request_conn(req), &g_bb_op, &g_bb_tok) == 0)
+        (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 0, bb_tick, NULL);
+}
+static void routes_bb(KlHttpServer *s) {
+    kl_http_server_route(s, "GET", "/bb", handle_bb, NULL, NULL);
+    kl_http_server_route(s, "HEAD", "/bb", handle_bb, NULL, NULL);
+}
+
+/* The buffered response, byte for byte, as the client must receive it. */
+static size_t bb_expected(int kind, int head, char *out, size_t cap) {
+    const char *line = "HTTP/1.1 200 OK", *hdrs = "", *body = BB_BODY;
+    size_t blen = sizeof BB_BODY - 1;
+    switch (kind) {
+    case K_EMPTY: body = ""; blen = 0; break;
+    case K_JSON: line = "HTTP/1.1 202 Accepted"; hdrs = "Content-Type: application/json\r\n";
+                 body = "{\"a\":1}"; blen = 7; break;
+    case K_ERROR: line = "HTTP/1.1 404 Not Found"; hdrs = "Content-Type: text/plain\r\n";
+                  body = "Not Found Body"; blen = 14; break;
+    case K_COMPRESS: hdrs = "Content-Encoding: x-fake\r\nVary: Accept-Encoding\r\n";
+                     blen = (sizeof BB_BODY - 1) / 2; break;     /* the fake codec's output */
+    case K_FILE: body = BB_FILE_BODY; blen = sizeof BB_FILE_BODY - 1; break;
+    default: break;
+    }
+    int n = snprintf(out, cap, "%s\r\nX-Pre: 1\r\n%sContent-Length: %zu\r\nConnection: keep-alive\r\n\r\n%.*s",
+                     line, hdrs, blen, head ? 0 : (int)blen, body);
+    return n < 0 ? 0 : (size_t)n;
+}
+
+static size_t g_bb_want;
+static char g_bb_want_buf[512];
+/* Done once the whole expected response is in, or as soon as its head is in and is not the
+ * expected head (a stream's head, say): no need to wait out the timeout to see a mismatch. */
+static int done_bb(const Wire *w) {
+    if (w->len >= g_bb_want) return 1;
+    const char *he = head_end(w), *we = strstr(g_bb_want_buf, "\r\n\r\n");
+    if (!he || !we) return 0;
+    size_t hl = (size_t)(he - w->buf), wl = (size_t)(we + 4 - g_bb_want_buf);
+    return hl != wl || memcmp(w->buf, g_bb_want_buf, hl) != 0;
+}
+
+typedef struct {
+    BbRec rec;
+    int complete_rc, resumed, cancelled, wire_ok, hello_ok, file_closed;
+    size_t got_len;
+    char got[512];
+} BbOut;
+
+/* One exchange: the request, its response read to the expected length, then /hello on the same
+ * connection (its response must start the stream: nothing trails the buffered answer). */
+static void bb_exchange(int port, int kind, int path, int oof, int head, BbOut *o) {
+    memset(o, 0, sizeof *o);
+    g_bb_kind = kind;
+    g_bb_path = path;
+    g_bb_oof = oof;
+    g_bb_complete_rc = -2;
+    T_STORE(g_done, 0);
+    T_STORE(g_resumed, 0);
+    T_STORE(g_cancelled, 0);
+    const char *want = g_bb_want_buf;
+    g_bb_want = bb_expected(kind, head, g_bb_want_buf, sizeof g_bb_want_buf);
+    Wire resp, hello;
+    wire_init(&resp, 4096);
+    wire_init(&hello, 4096);
+    KlSocketHandle fd = cl_connect(port, 0);
+    if (fd != KL_INVALID_SOCKET && resp.buf && hello.buf) {
+        const char *rq = head ? "HEAD /bb HTTP/1.1\r\nHost: x\r\n\r\n" : "GET /bb HTTP/1.1\r\nHost: x\r\n\r\n";
+        (void)kl_test_sockwrite(fd, rq, strlen(rq));
+        /* Generous: a file response on macOS (kqueue, poll) is sometimes held about 5 s before its
+         * body goes out, with or without a begin. */
+        wire_read_until(fd, &resp, done_bb, 10000);
+        const char *h = "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n";
+        if (!resp.closed && resp.len == g_bb_want) {
+            (void)kl_test_sockwrite(fd, h, strlen(h));
+            wire_read_until(fd, &hello, done_hello, 3000);
+        }
+        o->wire_ok = resp.len == g_bb_want && memcmp(resp.buf, want, g_bb_want) == 0;
+        o->hello_ok = done_hello(&hello) && strncmp(hello.buf, "HTTP/1.1 200 OK\r\n", 17) == 0;
+        o->got_len = resp.len < sizeof o->got - 1 ? resp.len : sizeof o->got - 1;
+        memcpy(o->got, resp.buf, o->got_len);
+    }
+    if (fd != KL_INVALID_SOCKET) kl_test_closesock(fd);
+    free(resp.buf);
+    free(hello.buf);
+    if (!wait_done()) return;
+    o->rec = g_bb;
+    o->complete_rc = g_bb_complete_rc;
+    o->resumed = T_LOAD(g_resumed);
+    o->cancelled = T_LOAD(g_cancelled);
+}
+
+static void bb_case(int *utest_result, int kind) {
+    static const char *kinds[K_COUNT] = { "borrow", "empty", "copy", "json", "error", "compress", "file" };
+    static const char *paths[P_COUNT] = { "begin_stream", "sse_begin", "compress_stream_begin" };
+    snprintf(g_bb_file, sizeof g_bb_file, "keel_bb_file_%d_%u.tmp", kind, (unsigned)rand());
+    snprintf(g_bb_sentinel_file, sizeof g_bb_sentinel_file, "keel_bb_sent_%d_%u.tmp", kind, (unsigned)rand());
+    ASSERT_EQ(0, bb_write_file(g_bb_file, BB_FILE_BODY));
+    ASSERT_EQ(0, bb_write_file(g_bb_sentinel_file, BB_SENTINEL_BODY));
+    int port = srv_start(0, 0, routes_bb);
+    ASSERT_GT(port, 0);
+    enum { N = P_COUNT * 2 * 2 };
+    BbOut out[N];
+    int sentinels[N], reused = 0, ns = 0;
+    int i = 0;
+    for (int path = 0; path < P_COUNT; path++)
+        for (int oof = 0; oof < 2; oof++)
+            for (int head = 0; head < 2; head++, i++) {
+                bb_exchange(port, kind, path, oof, head, &out[i]);
+                if (kind == K_FILE && out[i].rec.file_fd >= 0) {
+                    /* The response was reset for /hello: its descriptor is closed now. Put a file
+                     * of another size on that very number, kept open past the server's free: a
+                     * second close of the descriptor would close it. */
+                    const int bfd = out[i].rec.file_fd;
+                    out[i].file_closed = !bb_fd_is(bfd, sizeof BB_FILE_BODY - 1);
+                    int s = BB_OPEN_RD(g_bb_sentinel_file);
+                    if (s >= 0 && s != bfd && out[i].file_closed && BB_DUP2(s, bfd) == bfd) {
+                        (void)BB_CLOSE(s);
+                        s = bfd;
+                    }
+                    if (s >= 0) {
+                        reused += s == bfd;
+                        sentinels[ns++] = s;
+                    }
+                }
+            }
+    srv_stop();
+    int sentinels_intact = 1;
+    for (int k = 0; k < ns; k++) {
+        sentinels_intact = sentinels_intact && bb_fd_is(sentinels[k], sizeof BB_SENTINEL_BODY - 1);
+        (void)BB_CLOSE(sentinels[k]);
+    }
+    remove(g_bb_file);
+    remove(g_bb_sentinel_file);
+    i = 0;
+    for (int path = 0; path < P_COUNT; path++)
+        for (int oof = 0; oof < 2; oof++)
+            for (int head = 0; head < 2; head++, i++) {
+                const BbOut *o = &out[i];
+                const BbRec *r = &o->rec;
+                printf("  %s %s %s %s: set %d begin %d unchanged %d out %d codec %d try %d end %d "
+                       "wire %d hello %d file %d/%d/%d\n", kinds[kind], paths[path],
+                       oof ? "token" : "frame", head ? "HEAD" : "GET", r->set_rc, r->begin_rc,
+                       r->unchanged, r->out_untouched, r->codec_made, r->try_rc, r->end_rc,
+                       o->wire_ok, o->hello_ok, r->file_fd, r->file_kept, o->file_closed);
+                if (!o->wire_ok) printf("    got %zu bytes: %.*s\n", o->got_len, (int)o->got_len, o->got);
+                ASSERT_EQ(0, r->set_rc);
+                ASSERT_EQ(-1, r->begin_rc);
+                ASSERT_TRUE(r->unchanged);
+                ASSERT_TRUE(r->out_untouched);
+                ASSERT_EQ(0, r->codec_made);
+                ASSERT_EQ((int)KL_HTTP_STREAM_CLOSED, r->try_rc);
+                ASSERT_EQ(-1, r->end_rc);
+                ASSERT_TRUE(o->wire_ok);
+                ASSERT_TRUE(o->hello_ok);
+                ASSERT_EQ(0, o->complete_rc);
+                ASSERT_EQ(oof, o->resumed);
+                ASSERT_EQ(0, o->cancelled);
+                if (kind == K_FILE) {
+                    ASSERT_TRUE(r->file_kept);      /* the refused begin left it the response's */
+                    ASSERT_TRUE(o->file_closed);    /* closed at the reset ... */
+                }
+            }
+    if (kind == K_FILE) {
+        printf("  file: %d of %d sentinels hold a closed body descriptor's number\n", reused, ns);
+        ASSERT_EQ(N, ns);
+        ASSERT_EQ(N, reused);
+        ASSERT_TRUE(sentinels_intact);              /* ... and never again */
+    }
+}
+UTEST(stream_begin_suspended, a_borrowed_body_refuses_every_begin) { bb_case(utest_result, K_BORROW); }
+UTEST(stream_begin_suspended, an_empty_body_refuses_every_begin) { bb_case(utest_result, K_EMPTY); }
+UTEST(stream_begin_suspended, a_copied_body_refuses_every_begin) { bb_case(utest_result, K_COPY); }
+UTEST(stream_begin_suspended, a_json_body_refuses_every_begin) { bb_case(utest_result, K_JSON); }
+UTEST(stream_begin_suspended, an_error_body_refuses_every_begin) { bb_case(utest_result, K_ERROR); }
+UTEST(stream_begin_suspended, a_compressed_body_refuses_every_begin) { bb_case(utest_result, K_COMPRESS); }
+UTEST(stream_begin_suspended, a_file_body_refuses_every_begin) { bb_case(utest_result, K_FILE); }
+
+/* Before commitment the setters replace one another: the last body set is sent, and the headers an
+ * earlier setter added stay. Nothing of this involves a begin, which none of them allows. */
+enum { C_COMPRESS_THEN_BORROW, C_JSON_THEN_ERROR, C_FILE_THEN_COPY, C_COPY_THEN_EMPTY };
+static int g_chain;
+static int g_chain_rc[3];
+static void handle_chain(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)req; (void)ud;
+    memset(g_chain_rc, 0, sizeof g_chain_rc);
+    switch (g_chain) {
+    case C_COMPRESS_THEN_BORROW:
+        g_chain_rc[0] = bb_set(res, K_COMPRESS);
+        g_chain_rc[1] = bb_set(res, K_BORROW);
+        break;
+    case C_JSON_THEN_ERROR:
+        g_chain_rc[0] = bb_set(res, K_JSON);
+        g_chain_rc[1] = bb_set(res, K_ERROR);
+        break;
+    case C_FILE_THEN_COPY:
+        g_chain_rc[0] = bb_set(res, K_FILE);
+        g_chain_rc[1] = bb_set(res, K_COPY);
+        break;
+    case C_COPY_THEN_EMPTY:
+        g_chain_rc[0] = bb_set(res, K_COPY);
+        g_chain_rc[1] = bb_set(res, K_EMPTY);
+        break;
+    default: break;
+    }
+    KlHttpResponseWriteFn w = sentinel_write;
+    void *wc = SENTINEL_CTX;
+    g_chain_rc[2] = kl_http_response_begin_stream(res, 200, &w, &wc);   /* still one body */
+    T_STORE(g_done, 1);
+}
+static void routes_chain(KlHttpServer *s) { kl_http_server_route(s, "GET", "/chain", handle_chain, NULL, NULL); }
+
+UTEST(stream_begin_suspended, body_setters_replace_each_other_and_headers_accumulate) {
+    static const char *want[] = {
+        "HTTP/1.1 200 OK\r\nContent-Encoding: x-fake\r\nVary: Accept-Encoding\r\nContent-Length: 24\r\n"
+        "Connection: keep-alive\r\n\r\nBUFFERED-BODY-0123456789",
+        "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Type: text/plain\r\n"
+        "Content-Length: 14\r\nConnection: keep-alive\r\n\r\nNot Found Body",
+        "HTTP/1.1 200 OK\r\nContent-Length: 24\r\nConnection: keep-alive\r\n\r\nBUFFERED-BODY-0123456789",
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
+    };
+    snprintf(g_bb_file, sizeof g_bb_file, "keel_bb_chain_%u.tmp", (unsigned)rand());
+    ASSERT_EQ(0, bb_write_file(g_bb_file, BB_FILE_BODY));
+    int port = srv_start(0, 0, routes_chain);
+    ASSERT_GT(port, 0);
+    int ok[4], rcs[4][3], fds[4];
+    for (int c = 0; c < 4; c++) {
+        g_chain = c;
+        g_bb.file_fd = -1;
+        T_STORE(g_done, 0);
+        Wire w;
+        wire_init(&w, 4096);
+        g_bb_want = strlen(want[c]);
+        snprintf(g_bb_want_buf, sizeof g_bb_want_buf, "%s", want[c]);
+        KlSocketHandle fd = cl_connect(port, 0);
+        ok[c] = 0;
+        if (fd != KL_INVALID_SOCKET && w.buf) {
+            const char *rq = "GET /chain HTTP/1.1\r\nHost: x\r\n\r\n";
+            (void)kl_test_sockwrite(fd, rq, strlen(rq));
+            wire_read_until(fd, &w, done_bb, 10000);
+            ok[c] = w.len == g_bb_want && memcmp(w.buf, want[c], g_bb_want) == 0;
+            if (!ok[c]) printf("  chain %d got: %s\n", c, w.buf);
+        }
+        if (fd != KL_INVALID_SOCKET) kl_test_closesock(fd);
+        free(w.buf);
+        (void)wait_done();
+        memcpy(rcs[c], g_chain_rc, sizeof rcs[c]);
+        fds[c] = g_bb.file_fd;
+    }
+    srv_stop();
+    remove(g_bb_file);
+    for (int c = 0; c < 4; c++) {
+        ASSERT_EQ(0, rcs[c][0]);
+        ASSERT_EQ(0, rcs[c][1]);
+        ASSERT_EQ(-1, rcs[c][2]);
+        ASSERT_TRUE(ok[c]);
+    }
+    /* The file body a copy replaced is still the response's: closed with it, not leaked. */
+    ASSERT_FALSE(bb_fd_is(fds[C_FILE_THEN_COPY], sizeof BB_FILE_BODY - 1));
+}
 
 /* ── f: the client hangs up after a begin out of frame ───────────────────────────────────────── */
 static int g_hup_producing;   /* the producer keeps writing (and cancels on a failed write) */

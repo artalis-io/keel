@@ -137,6 +137,18 @@ int kl_http_response_header(KlHttpResponse *res, const char *name, const char *v
  * value return -1. This one returns nothing, so a caller that may pass NULL checks it first. NULL
  * data with no length is a valid empty body.
  *
+ * A response has one body: buffered (one of these setters) or streamed (a begin), never both.
+ * Before the response is committed the setters may replace one another: the last body set is the
+ * one sent. Headers are not replaced with it: they accumulate, so a header a setter added
+ * (kl_http_response_json() and kl_http_response_error() add Content-Type,
+ * kl_http_response_body_compress() Content-Encoding and Vary) stays when a later setter replaces
+ * its body. (A file body replaced by another file body does not close the first descriptor: a
+ * known issue, tracked separately; do not rely on the replacement to release it.) Once a body has
+ * been set by any of these setters, an explicitly empty one (`len` 0) included, a stream can no
+ * longer begin on the response: kl_http_response_begin_stream(), kl_http_sse_begin() and
+ * kl_http_compress_stream_begin() refuse it and leave the body, the status and the headers as they
+ * were, so the buffered response is what is sent. There is no call that clears a body.
+ *
  * @param res  Response.
  * @param data Body bytes (must remain valid until send completes).
  * @param len  Length in bytes.
@@ -285,6 +297,15 @@ int kl_http_response_enable_drain(KlHttpResponse *res, KlAllocator *alloc,
  * One stream per response: refused (-1, nothing written or changed) once the response's head was
  * sent or a stream was begun or ended on it, and on a server connection's response between requests.
  *
+ * One body per response: refused the same way once a body has been set on it by any body setter
+ * (kl_http_response_body_borrow(), kl_http_response_body_copy(), kl_http_response_json(),
+ * kl_http_response_error(), kl_http_response_body_compress(), kl_http_response_file()), an
+ * explicitly empty body included. The refusal preserves the response: its body (a file body's
+ * descriptor stays the response's and is closed when the response is reset or freed), its status
+ * and its headers are unchanged, @p out_write and @p out_ctx are left untouched, and the buffered
+ * response is what is sent, on HTTP/1.x and HTTP/2 alike. To answer with a fallback body when a
+ * stream cannot begin, attempt the begin first and set the fallback body only if it fails.
+ *
  * On a server connection it may be called as in a frame of the request or, like the body writes
  * and kl_http_response_end_stream(), out of frame while the connection is suspended: on the
  * response of the connection the pending suspension's token names (kl_async_conn(),
@@ -295,7 +316,8 @@ int kl_http_response_enable_drain(KlHttpResponse *res, KlAllocator *alloc,
  * @param status    HTTP status code.
  * @param out_write Receives the write callback function.
  * @param out_ctx   Receives the write callback context.
- * @return 0 on success, -1 on write error or when the response has no HTTP/1.1 write target.
+ * @return 0 on success, -1 on write error, when the response has no HTTP/1.1 write target, or when
+ *         it is refused (a stream or a body already set, above).
  */
 int kl_http_response_begin_stream(KlHttpResponse *res, int status,
                              KlHttpResponseWriteFn *out_write, void **out_ctx);
@@ -589,9 +611,12 @@ int kl_http_response_stream_fail(KlHttpResponse *res);
  * Once any byte of the response head has been sent (by this call or by the server), the response
  * is committed and its serialized layout is immutable. Do not call kl_http_response_status,
  * kl_http_response_header, the body setters, kl_http_response_file, kl_http_response_json,
- * kl_http_response_error or kl_http_response_body_compress on it afterwards. They are not
- * refused, but a change to a committed response no longer matches what is already on the wire,
- * and the resumed send corrupts it. Keel itself never alters a committed response: when it must
+ * kl_http_response_error or kl_http_response_body_compress on it afterwards. On a buffered, empty
+ * or file response they are not refused, but a change to a committed response no longer matches
+ * what is already on the wire, and the resumed send corrupts it. On a begun stream the body
+ * setters (kl_http_response_body_borrow and the others listed there) are refused and change
+ * nothing; kl_http_response_status and kl_http_response_header are not refused, and change only a
+ * head that is already out. Keel itself never alters a committed response: when it must
  * end the connection it clears only the request's keep-alive and closes after the response. A
  * response is valid for its producer only while its request is being handled (see
  * docs/contracts/streaming.md, "Lifetime").

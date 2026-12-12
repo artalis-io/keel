@@ -6947,4 +6947,205 @@ UTEST(h2, server_free_notifies_producers_while_the_loop_is_alive) {
     ASSERT_EQ(0, g_td_on_cancel);
 }
 
+/* A body set before a begin refuses the begin, on an HTTP/2 stream as on HTTP/1.x, before the
+ * session sees it: no HEADERS are submitted for a stream, and the buffered body, status and headers
+ * go out as the stream's ordinary response once the handler returns (the head alone for HEAD).
+ * Both with a session that streams (the begin would reach the stream's sink) and with one that does
+ * not (the begin used to fail there with the body lost and the stream answered 500). Every body
+ * setter, against kl_http_response_begin_stream, kl_http_sse_begin and
+ * kl_http_compress_stream_begin. */
+enum { H2BB_BORROW, H2BB_EMPTY, H2BB_COPY, H2BB_JSON, H2BB_ERROR, H2BB_COMPRESS, H2BB_FILE, H2BB_KINDS };
+enum { H2BB_BEGIN, H2BB_SSE, H2BB_CBEGIN, H2BB_PATHS };
+static const char H2BB_BODY[] = "BUFFERED-BODY-0123456789";
+static const char H2BB_FILE_BODY[] = "FILEBODY!";
+static int g_h2bb_kind, g_h2bb_path, g_h2bb_set_rc, g_h2bb_begin_rc, g_h2bb_unchanged, g_h2bb_fd;
+static int g_h2bb_made;
+static char g_h2bb_path_name[96];
+
+static int h2bb_compress(KlCompress *c, const char *in, size_t n, char **out, size_t *ol, KlAllocator *a) {
+    (void)c;
+    size_t h = n / 2 ? n / 2 : 1;
+    *out = kl_malloc(a, h);
+    if (!*out) return -1;
+    memcpy(*out, in, h);
+    *ol = h;
+    return 0;
+}
+static int h2bb_feed(KlCompress *c, const char *d, size_t n, int fl,
+                     int (*emit)(void *, const char *, size_t), void *ec) {
+    (void)c; (void)fl;
+    return n ? emit(ec, d, n) : 0;
+}
+static const char *h2bb_encoding(KlCompress *c) { (void)c; return "x-fake"; }
+static void h2bb_destroy(KlCompress *c) { free(c); }
+static KlCompress *h2bb_factory(KlCompressCtx *ctx, KlAllocator *a) {
+    (void)ctx; (void)a;
+    KlCompress *c = calloc(1, sizeof *c);
+    if (!c) return NULL;
+    c->compress = h2bb_compress;
+    c->feed = h2bb_feed;
+    c->encoding = h2bb_encoding;
+    c->destroy = h2bb_destroy;
+    g_h2bb_made++;
+    return c;
+}
+static KlCompressConfig g_h2bb_cfg = { NULL, h2bb_factory, NULL };
+
+#if defined(_WIN32)
+#include <sys/stat.h>
+typedef struct _stat H2bbStat;
+#define H2BB_FSTAT(fd, st) _fstat((fd), (st))
+#else
+#include <sys/stat.h>
+typedef struct stat H2bbStat;
+#define H2BB_FSTAT(fd, st) fstat((fd), (st))
+#endif
+static int h2bb_fd_is_body(int fd) {
+    H2bbStat st;
+    return fd >= 0 && H2BB_FSTAT(fd, &st) == 0 && (size_t)st.st_size == sizeof H2BB_FILE_BODY - 1;
+}
+
+static int h2bb_noop_write(void *ctx, const char *d, size_t n) { (void)ctx; (void)d; (void)n; return -7; }
+
+static void h2bb_handler(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)req; (void)ud;
+    (void)kl_http_response_header(res, "X-Pre", "1");
+    switch (g_h2bb_kind) {
+    case H2BB_BORROW: kl_http_response_body_borrow(res, H2BB_BODY, sizeof H2BB_BODY - 1); g_h2bb_set_rc = 0; break;
+    case H2BB_EMPTY: kl_http_response_body_borrow(res, "", 0); g_h2bb_set_rc = 0; break;
+    case H2BB_COPY: g_h2bb_set_rc = kl_http_response_body_copy(res, H2BB_BODY, sizeof H2BB_BODY - 1); break;
+    case H2BB_JSON: g_h2bb_set_rc = kl_http_response_json(res, 202, "{\"a\":1}", 7); break;
+    case H2BB_ERROR: g_h2bb_set_rc = kl_http_response_error(res, 404, "Not Found Body"); break;
+    case H2BB_COMPRESS:
+        g_h2bb_set_rc = kl_http_response_body_compress(res, &g_h2bb_cfg, H2BB_BODY, sizeof H2BB_BODY - 1);
+        break;
+    case H2BB_FILE:
+        g_h2bb_fd = T_OPEN_RD(g_h2bb_path_name);
+        if (g_h2bb_fd >= 0) kl_http_response_file(res, g_h2bb_fd, sizeof H2BB_FILE_BODY - 1);
+        g_h2bb_set_rc = g_h2bb_fd >= 0 && res->file_fd == g_h2bb_fd ? 0 : -1;
+        break;
+    default: break;
+    }
+    int status = res->status, mode = (int)res->body_mode;
+    size_t hdr_len = res->hdr_len, body_len = res->body_len;
+    const char *body = res->body;
+    char hdr[512];
+    memcpy(hdr, res->hdr_buf, hdr_len < sizeof hdr ? hdr_len : sizeof hdr);
+    int made = g_h2bb_made, out_ok = 0;
+    switch (g_h2bb_path) {
+    case H2BB_BEGIN: {
+        KlHttpResponseWriteFn w = h2bb_noop_write;
+        void *wc = &g_h2bb_made;
+        g_h2bb_begin_rc = kl_http_response_begin_stream(res, 201, &w, &wc);
+        out_ok = w == h2bb_noop_write && wc == &g_h2bb_made;
+        break;
+    }
+    case H2BB_SSE: {
+        KlHttpSse sse, copy;
+        memset(&sse, 0x5A, sizeof sse);
+        memcpy(&copy, &sse, sizeof sse);
+        g_h2bb_begin_rc = kl_http_sse_begin(res, &sse);
+        out_ok = memcmp(&sse, &copy, sizeof sse) == 0;
+        break;
+    }
+    case H2BB_CBEGIN: {
+        KlHttpCompressStream cs, copy;
+        memset(&cs, 0x5A, sizeof cs);
+        memcpy(&copy, &cs, sizeof cs);
+        g_h2bb_begin_rc = kl_http_compress_stream_begin(res, &g_h2bb_cfg, 201, &cs);
+        out_ok = memcmp(&cs, &copy, sizeof cs) == 0;
+        break;
+    }
+    default: break;
+    }
+    g_h2bb_unchanged = out_ok && made == g_h2bb_made && status == res->status &&
+                       mode == (int)res->body_mode && hdr_len == res->hdr_len &&
+                       memcmp(hdr, res->hdr_buf, hdr_len) == 0 && body == res->body &&
+                       body_len == res->body_len && !res->headers_sent &&
+                       (g_h2bb_kind != H2BB_FILE || res->file_fd == g_h2bb_fd);
+}
+
+static void h2bb_case(int *utest_result, int with_stream) {
+    snprintf(g_h2bb_path_name, sizeof g_h2bb_path_name, "keel_h2bb_%d_%u.tmp", with_stream, (unsigned)rand());
+    FILE *f = fopen(g_h2bb_path_name, "wb");
+    ASSERT_TRUE(f != NULL);
+    fwrite(H2BB_FILE_BODY, 1, sizeof H2BB_FILE_BODY - 1, f);
+    fclose(f);
+    int failures = 0;
+    for (int kind = 0; kind < H2BB_KINDS; kind++)
+        for (int path = 0; path < H2BB_PATHS; path++)
+            for (int head = 0; head < 2; head++) {
+                test_setup();
+                MockH2Session mock;
+                mock_init(&mock);
+                mock.with_stream = with_stream;
+                g_mock_session = &mock;
+                int pfd[2];
+                ASSERT_EQ(kl_test_socketpair(pfd), 0);
+                KlHttpConn conn;
+                memset(&conn, 0, sizeof(conn));
+                conn.stream.fd = pfd[1];
+                conn.stream.alloc = &test_alloc;
+                kl_http_router_add(&test_router, head ? "HEAD" : "GET", "/bb", h2bb_handler, NULL, NULL);
+                kl_http2_server_upgrade(&conn, &test_router, &test_h2_cfg, NULL, 0);
+                g_h2bb_kind = kind;
+                g_h2bb_path = path;
+                g_h2bb_set_rc = g_h2bb_begin_rc = -9;
+                g_h2bb_unchanged = 0;
+                g_h2bb_fd = -1;
+                mock.callbacks.on_request(mock.cb_user_data, 1, head ? "HEAD" : "GET", head ? 4 : 3,
+                                          "/bb", 3, NULL, 0, NULL, NULL, NULL, NULL, 0);
+                (void)mock.callbacks.on_stream_end(mock.cb_user_data, 1);
+                kl_http2_server_cleanup(&conn);
+                kl_test_closesock(pfd[0]);
+                kl_test_closesock(pfd[1]);
+                test_teardown();
+                int fd_closed = kind != H2BB_FILE || !h2bb_fd_is_body(g_h2bb_fd);   /* released */
+
+                int status = 200;
+                const char *body = H2BB_BODY;
+                size_t blen = sizeof H2BB_BODY - 1;
+                const char *names[3] = { "X-Pre", NULL, NULL }, *values[3] = { "1", NULL, NULL };
+                int nh = 1;
+                switch (kind) {
+                case H2BB_EMPTY: blen = 0; break;
+                case H2BB_JSON: status = 202; body = "{\"a\":1}"; blen = 7;
+                    names[1] = "Content-Type"; values[1] = "application/json"; nh = 2; break;
+                case H2BB_ERROR: status = 404; body = "Not Found Body"; blen = 14;
+                    names[1] = "Content-Type"; values[1] = "text/plain"; nh = 2; break;
+                case H2BB_COMPRESS: blen = (sizeof H2BB_BODY - 1) / 2;
+                    names[1] = "Content-Encoding"; values[1] = "x-fake";
+                    names[2] = "Vary"; values[2] = "Accept-Encoding"; nh = 3; break;
+                case H2BB_FILE: body = H2BB_FILE_BODY; blen = sizeof H2BB_FILE_BODY - 1; break;
+                default: break;
+                }
+                if (head) blen = 0;
+                int hdrs_ok = mock.last_num_headers == nh;
+                for (int k = 0; k < nh && hdrs_ok; k++)
+                    hdrs_ok = strcmp(mock.last_hdr_names[k], names[k]) == 0 &&
+                              strcmp(mock.last_hdr_values[k], values[k]) == 0;
+                int ok = g_h2bb_set_rc == 0 && g_h2bb_begin_rc == -1 && g_h2bb_unchanged &&
+                         mock.stream_submit_count == 0 && mock.submit_count == 1 &&
+                         mock.last_stream_id == 1 && mock.last_status == status && hdrs_ok &&
+                         mock.last_body_len == blen && memcmp(mock.last_body, body, blen) == 0 &&
+                         mock.reset_count == 0 && fd_closed;
+                if (!ok) {
+                    failures++;
+                    printf("  h2 stream=%d kind %d path %d %s: set %d begin %d unchanged %d "
+                           "submits %d/%d status %d headers %d body %zu fd_closed %d\n", with_stream,
+                           kind, path, head ? "HEAD" : "GET", g_h2bb_set_rc, g_h2bb_begin_rc,
+                           g_h2bb_unchanged, mock.submit_count, mock.stream_submit_count,
+                           mock.last_status, hdrs_ok, mock.last_body_len, fd_closed);
+                }
+            }
+    remove(g_h2bb_path_name);
+    ASSERT_EQ(0, failures);
+}
+UTEST(h2, a_body_set_first_refuses_the_begin_and_is_the_answer_on_a_streaming_session) {
+    h2bb_case(utest_result, 1);
+}
+UTEST(h2, a_body_set_first_refuses_the_begin_and_is_the_answer_without_streaming_ops) {
+    h2bb_case(utest_result, 0);
+}
+
 UTEST_MAIN();

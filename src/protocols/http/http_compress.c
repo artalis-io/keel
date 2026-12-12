@@ -257,7 +257,8 @@ static int stream_emit(void *ctx, const char *data, size_t len) {
 int kl_http_compress_stream_begin(KlHttpResponse *res, KlCompressConfig *cfg,
                               int status, KlHttpCompressStream *cs) {
     if (!res || !cfg || !cfg->factory || !cs) return -1;
-    /* Refused before the codec is made or a header added: the response already has a stream. */
+    /* Refused before the codec is made or a header added: the response already has a stream, or a
+     * body (any body setter), which it keeps. */
     if (!kl_http_response_stream_can_begin(res)) return -1;
 
     KlAllocator *alloc = res->alloc;
