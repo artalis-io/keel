@@ -2,14 +2,18 @@
 
 ## Supported Versions
 
-Security fixes target the current stable line (2.9.x). The full version-support and maintenance policy,
-including the 3.x transition and the 2.x maintenance window after 3.0.0, is the single source at
+Security fixes target the current stable line (3.6.x). The 2.x line received critical security and
+correctness fixes for 90 days after 3.0.0 final and has been end-of-life since 2026-12-11: it
+receives no further fixes, and users of 2.x should upgrade to the current 3.6.x release. The full
+version-support and maintenance policy is the single source at
 [docs/operations/platform_support.md](docs/operations/platform_support.md).
 
 | Version | Security fixes |
 |---------|----------------|
-| 2.9.x (current stable) | Yes |
-| < 2.0   | No |
+| `main` (unreleased) | Yes |
+| 3.6.x (current stable) | Yes |
+| 3.0.x to 3.5.x | No |
+| 2.x     | No (end-of-life since 2026-12-11) |
 
 ## Reporting a Vulnerability
 
