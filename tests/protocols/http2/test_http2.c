@@ -1018,6 +1018,69 @@ UTEST(h2, cb_on_stream_end_handler) {
     test_teardown();
 }
 
+/* A handler whose second body_copy fails (its allocator refuses that one allocation) still
+ * answers with its first body: the failed copy changes nothing, and the session is handed the
+ * previous body intact. */
+typedef struct { KlAllocator base; int fail; } H2SwitchAlloc;
+static H2SwitchAlloc g_h2_switch;
+static void *h2sw_malloc(void *c, size_t n) {
+    H2SwitchAlloc *s = c;
+    return s->fail ? NULL : s->base.malloc(s->base.ctx, n);
+}
+static void *h2sw_realloc(void *c, void *p, size_t o, size_t n) {
+    H2SwitchAlloc *s = c;
+    return s->fail ? NULL : s->base.realloc(s->base.ctx, p, o, n);
+}
+static void h2sw_free(void *c, void *p, size_t n) {
+    H2SwitchAlloc *s = c;
+    s->base.free(s->base.ctx, p, n);
+}
+static void copy_fail_handler(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)req; (void)ud;
+    char first[48];
+    memset(first, 'P', sizeof first);
+    int ok = kl_http_response_body_copy(res, first, sizeof first) == 0;
+    g_h2_switch.fail = 1;
+    int refused = kl_http_response_body_copy(res, "replacement", 11) == -1;
+    g_h2_switch.fail = 0;
+    kl_http_response_status(res, ok && refused ? 200 : 500);
+}
+
+UTEST(h2, a_failed_body_copy_keeps_the_previous_body) {
+    test_setup();
+    MockH2Session mock;
+    mock_init(&mock);
+    g_mock_session = &mock;
+    g_h2_switch.base = kl_allocator_default();
+    g_h2_switch.fail = 0;
+    KlAllocator sw = { .malloc = h2sw_malloc, .realloc = h2sw_realloc, .free = h2sw_free,
+                       .ctx = &g_h2_switch };
+
+    int pfd[2];
+    ASSERT_EQ(kl_test_socketpair(pfd), 0);
+    KlHttpConn conn;
+    memset(&conn, 0, sizeof(conn));
+    conn.stream.fd = pfd[1];
+    conn.stream.alloc = &sw;
+    kl_http_router_add(&test_router, "GET", "/copy", copy_fail_handler, NULL, NULL);
+    kl_http2_server_upgrade(&conn, &test_router, &test_h2_cfg, NULL, 0);
+
+    mock.callbacks.on_request(mock.cb_user_data, 1, "GET", 3, "/copy", 5,
+                              NULL, 0, NULL, NULL, NULL, NULL, 0);
+    ASSERT_EQ(mock.callbacks.on_stream_end(mock.cb_user_data, 1), 0);
+    ASSERT_EQ(mock.submit_count, 1);
+    EXPECT_EQ(mock.last_status, 200);
+    char want[48];
+    memset(want, 'P', sizeof want);
+    ASSERT_EQ(mock.last_body_len, sizeof want);
+    EXPECT_EQ(memcmp(mock.last_body, want, sizeof want), 0);
+
+    kl_http2_server_cleanup(&conn);
+    kl_test_closesock(pfd[0]);
+    kl_test_closesock(pfd[1]);
+    test_teardown();
+}
+
 UTEST(h2, cb_on_stream_end_404) {
     test_setup();
     MockH2Session mock;

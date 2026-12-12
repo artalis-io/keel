@@ -302,27 +302,23 @@ void kl_http_response_body_borrow(KlHttpResponse *res, const char *data, size_t 
 int kl_http_response_body_copy(KlHttpResponse *res, const char *data, size_t len) {
     if (len > 0 && !data) return -1;
 
-    /* Free previous owned body if any */
-    if (res->body_owned) {
+    /* Contract (http_response.h): on -1 the response is unchanged, and data may point into the
+     * response's current body. The new body is complete before the response's owned body is
+     * released. */
+    char *owned = NULL;
+    if (len > 0) {
+        owned = kl_malloc(res->alloc, len);
+        if (!owned) return -1;
+        memcpy(owned, data, len);
+    }
+
+    if (res->body_owned)
         kl_free(res->alloc, res->body_owned, res->body_owned_size);
-        res->body_owned = NULL;
-        res->body_owned_size = 0;
-    }
-
-    if (len == 0) {
-        res->body_mode = KL_HTTP_BODY_BUFFER;
-        res->body = "";
-        res->body_len = 0;
-        return 0;
-    }
-
-    res->body_owned = kl_malloc(res->alloc, len);
-    if (!res->body_owned) return -1;
+    res->body_owned = owned;
     res->body_owned_size = len;
-    memcpy(res->body_owned, data, len);
 
     res->body_mode = KL_HTTP_BODY_BUFFER;
-    res->body = res->body_owned;
+    res->body = owned ? owned : "";
     res->body_len = len;
     return 0;
 }
