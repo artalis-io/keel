@@ -2139,10 +2139,11 @@ UTEST(stream_error, a_compressed_write_the_sink_refuses_tells_it_once) {
 }
 
 /* ── The legacy compressed writer: a codec failure fails the response's stream too ─────────────────
- * kl_http_compress_stream_write and kl_http_compress_stream_end whose codec fails, and a bounded
- * write refused as invalid (NULL data with a length), leave the compressed stream unable to finish:
- * the response's stream fails with it (kl_http_response_stream_error), so it can never be ended
- * cleanly around a truncated codec member. On a sink (HTTP/2) the sink is told once and nothing runs
+ * kl_http_compress_stream_write and kl_http_compress_stream_end whose codec fails, and a write
+ * refused as invalid (NULL data with a length, through the bounded or the legacy writer), leave the
+ * compressed stream unable to finish: the response's stream fails with it
+ * (kl_http_response_stream_error), so it can never be ended cleanly around a truncated codec member
+ * or a body missing what the producer meant to write. On a sink (HTTP/2) the sink is told once and nothing runs
  * from inside the call; on HTTP/1.x nothing is written and the driven send refuses to finish it. */
 static int g_lc_fail;                                /* 1: every feed fails */
 static int lc_feed(KlCompress *self, const char *data, size_t len, int flush,
