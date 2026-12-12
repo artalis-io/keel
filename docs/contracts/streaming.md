@@ -605,8 +605,8 @@ compressed writers, `kl_http_response_end_stream`). The differences follow from 
   completion loop).
 
 Tests: `tests/protocols/http/test_http_response.c` (the response layer over a stream sink, abort,
-the body setters' refusal), `tests/protocols/http/test_http_begin_after_body.c` (every body setter
-against every begin, HTTP/1.x, out of frame and HEAD included), `tests/protocols/http2/test_http2.c`
+the body setters' refusal), `tests/protocols/http/test_http_stream_begin_suspended.c` (every body
+setter against every begin, HTTP/1.x, out of frame and HEAD included), `tests/protocols/http2/test_http2.c`
 (a begin refused after a body keeps the buffered answer; middleware-begun streams, the
 body reader's lifecycle, abort, output written outside the connection's events, including output the drain's GOAWAY flush leaves
 held,
