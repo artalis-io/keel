@@ -252,6 +252,12 @@ int kl_http_response_enable_drain(KlHttpResponse *res, KlAllocator *alloc,
  * connection. That refusal leaves the ended body intact. It refuses too when the response was reset
  * or released, and fails (stickily) on a transport or allocation error.
  *
+ * NULL data with a length is an invalid write: on an open stream the writer returns -1 and fails
+ * the stream as kl_http_response_stream_try_write() does with the same input (sticky; HTTP/1.x ends
+ * the connection with no terminating chunk, HTTP/2 resets the stream), on a HEAD response too: the
+ * argument is checked before a HEAD response takes the write. NULL data with no length is a valid
+ * empty write: 0, nothing emitted.
+ *
  * One stream per response: refused (-1, nothing written or changed) once the response's head was
  * sent or a stream was begun or ended on it, and on a server connection's response between requests.
  *
@@ -354,8 +360,10 @@ typedef enum {
  * - ERROR: the stream failed earlier or now; every later write and kl_http_response_end_stream()
  *   fail too, and the connection closes (HTTP/1.x) or the stream is reset (HTTP/2: the reset and
  *   the close notification, once with completed 0, come after the failing call returns, possibly in
- *   the same event). Invalid arguments (a NULL vector with a count, more than 32 entries, a NULL
- *   base with a length) are ERROR as well.
+ *   the same event). Invalid arguments (a NULL vector with a count, a negative count or more than
+ *   32 entries, a NULL base with a length) are ERROR as well, on a HEAD response too: they are
+ *   checked first. The writer from kl_http_response_begin_stream() refuses the same input the
+ *   same way (-1).
  *
  * Loop thread only, like every response call.
  */

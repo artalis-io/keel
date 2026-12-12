@@ -5541,7 +5541,10 @@ static void sf_release(void) {                      /* the codecs and their stag
 
 enum { SF_NULL_BASE, SF_IOVCNT_OVER, SF_IOVCNT_NEG, SF_NULL_IOV, SF_CODEC, SF_CODEC_OVER,
        SF_STREAM_FAIL, SF_LEGACY_CAP, SF_LEGACY_CODEC_WRITE, SF_LEGACY_CODEC_END, SF_CS_NULL,
-       SF_UNB_TRY_WRITE, SF_UNB_TRY_END, SF_N };
+       SF_UNB_TRY_WRITE, SF_UNB_TRY_END,
+       /* the legacy writers' invalid input (kl_http_response_stream_write / _writev) */
+       SF_LEGACY_NULL_DATA, SF_LEGACY_V_NULL_BASE, SF_LEGACY_NULL_IOV, SF_LEGACY_IOVCNT_NEG,
+       SF_LEGACY_IOVCNT_OVER, SF_N };
 
 /* The compressed stream's sites: the bounded writer's, the legacy writer's and its finish. */
 static int sf_compressed(int site) {
@@ -5576,6 +5579,22 @@ static int sf_trigger(int site, KlHttpResponse *res) {
                          if (kl_http_compress_stream_end(&g_fcs[0]) >= 0) return -99;
                          return g_fc.destroys == 1 ? (int)KL_HTTP_STREAM_ERROR : -97;   /* released */
     case SF_CS_NULL:     return (int)kl_http_compress_stream_try_write(&g_fcs[0], NULL, 3);
+    case SF_LEGACY_NULL_DATA:
+                         return kl_http_response_stream_write(res, NULL, 5) == -1
+                                ? (int)KL_HTTP_STREAM_ERROR : -99;
+    case SF_LEGACY_V_NULL_BASE:                      /* after a valid entry */
+                         iov[1] = (KlIoVec){ .base = NULL, .len = 5 };
+                         return kl_http_response_stream_writev(res, iov, 2) == -1
+                                ? (int)KL_HTTP_STREAM_ERROR : -99;
+    case SF_LEGACY_NULL_IOV:
+                         return kl_http_response_stream_writev(res, NULL, 1) == -1
+                                ? (int)KL_HTTP_STREAM_ERROR : -99;
+    case SF_LEGACY_IOVCNT_NEG:
+                         return kl_http_response_stream_writev(res, iov, -1) == -1
+                                ? (int)KL_HTTP_STREAM_ERROR : -99;
+    case SF_LEGACY_IOVCNT_OVER:
+                         return kl_http_response_stream_writev(res, iov, KL_HTTP_STREAM_IOV_MAX + 1)
+                                == -1 ? (int)KL_HTTP_STREAM_ERROR : -99;
     case SF_UNB_TRY_WRITE:                           /* legacy output first, then a bounded call */
     case SF_UNB_TRY_END:                             /* on the codec without flush_bound */
                          if (kl_http_compress_stream_write(&g_fcs[0], "xy", 2) < 0) return -98;
@@ -5681,6 +5700,21 @@ UTEST(h2_stream_error, deferred_unbounded_codec_try_write) {
 UTEST(h2_stream_error, deferred_unbounded_codec_try_end) {
     sf_deferred_case(utest_result, SF_UNB_TRY_END);
 }
+UTEST(h2_stream_error, deferred_legacy_null_data_write) {
+    sf_deferred_case(utest_result, SF_LEGACY_NULL_DATA);
+}
+UTEST(h2_stream_error, deferred_legacy_writev_null_base) {
+    sf_deferred_case(utest_result, SF_LEGACY_V_NULL_BASE);
+}
+UTEST(h2_stream_error, deferred_legacy_writev_null_iov) {
+    sf_deferred_case(utest_result, SF_LEGACY_NULL_IOV);
+}
+UTEST(h2_stream_error, deferred_legacy_writev_negative_iovcnt) {
+    sf_deferred_case(utest_result, SF_LEGACY_IOVCNT_NEG);
+}
+UTEST(h2_stream_error, deferred_legacy_writev_too_many_iovecs) {
+    sf_deferred_case(utest_result, SF_LEGACY_IOVCNT_OVER);
+}
 
 /* Not deferred: bytes are still waiting (the session will pull the stream) when it fails. Keel's
  * reset goes first, at the flush; the session's pull, if it comes, answers -1 and is not a second
@@ -5731,6 +5765,41 @@ UTEST(h2_stream_error, active_unbounded_codec_try_write) {
     sf_active_case(utest_result, SF_UNB_TRY_WRITE);
 }
 UTEST(h2_stream_error, active_unbounded_codec_try_end) { sf_active_case(utest_result, SF_UNB_TRY_END); }
+UTEST(h2_stream_error, active_legacy_null_data_write) {
+    sf_active_case(utest_result, SF_LEGACY_NULL_DATA);
+}
+UTEST(h2_stream_error, active_legacy_writev_null_base) {
+    sf_active_case(utest_result, SF_LEGACY_V_NULL_BASE);
+}
+UTEST(h2_stream_error, active_legacy_writev_null_iov) {
+    sf_active_case(utest_result, SF_LEGACY_NULL_IOV);
+}
+UTEST(h2_stream_error, active_legacy_writev_negative_iovcnt) {
+    sf_active_case(utest_result, SF_LEGACY_IOVCNT_NEG);
+}
+UTEST(h2_stream_error, active_legacy_writev_too_many_iovecs) {
+    sf_active_case(utest_result, SF_LEGACY_IOVCNT_OVER);
+}
+
+/* The legacy writers' valid empty writes (NULL data with no length, a NULL vector with no count)
+ * change nothing: no reset, the stream ends and completes with what was written. */
+UTEST(h2_stream_error, legacy_empty_writes_are_valid) {
+    StreamRig r;
+    sf_stream_open(utest_result, &r, SF_LEGACY_NULL_DATA);
+    ASSERT_EQ(0, kl_http_response_stream_write(g_sres[0], NULL, 0));
+    ASSERT_EQ(0, kl_http_response_stream_writev(g_sres[0], NULL, 0));
+    ASSERT_EQ(0, g_sres[0]->stream_error);
+    ASSERT_EQ((size_t)2, kl_http_response_stream_pending(g_sres[0]));
+    ASSERT_EQ(0, kl_http_response_end_stream(g_sres[0]));
+    char buf[16];
+    int eof = 0;
+    ASSERT_EQ((kl_ssize_t)2, rig_pull(&r, 1, buf, sizeof buf, &eof));
+    ASSERT_EQ(1, eof);
+    ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
+    ASSERT_EQ(0, r.mock.reset_count);
+    rig_close(&r);
+    sf_release();
+}
 
 /* The stream failed (Keel owes its reset) and the session pulls it before Keel's flush submits that
  * reset: read_body answers -1, which makes the session reset the stream itself (the contract; nghttp2
@@ -5794,6 +5863,9 @@ UTEST(h2_stream_error, pull_before_the_flush_unbounded_codec_try_write) {
 }
 UTEST(h2_stream_error, pull_before_the_flush_unbounded_codec_try_end) {
     sf_pull_first_case(utest_result, SF_UNB_TRY_END, 0);
+}
+UTEST(h2_stream_error, pull_before_the_flush_legacy_null_data_write) {
+    sf_pull_first_case(utest_result, SF_LEGACY_NULL_DATA, 0);
 }
 
 /* A stream that already ended is not the compressed stream's to fail: a bounded call on the codec
@@ -5888,6 +5960,35 @@ UTEST(h2_stream_error, a_head_stream_is_not_reset) {
     ASSERT_EQ(0, g_sclose_calls[0]);
     rig_close(&r);
     sf_release();
+}
+
+/* The legacy writers on a HEAD stream: the arguments are checked before the HEAD shortcut, so an
+ * invalid write answers -1 and marks the stream failed, as the bounded writer does; nothing is
+ * reset. A valid write is taken (0) and emits nothing. */
+UTEST(h2_stream_error, a_head_stream_legacy_invalid_write_fails_without_a_reset) {
+    for (int site = SF_LEGACY_NULL_DATA; site <= SF_N; site++) {    /* SF_N: a valid write */
+        StreamRig r;
+        rig_open(&r);
+        kl_http_router_add(&test_router, "HEAD", "/s", streaming_handler, NULL, NULL);
+        kl_http2_server_upgrade(&r.conn, &test_router, &test_h2_cfg, NULL, 0);
+        ASSERT_EQ(0, r.mock.callbacks.on_request(r.mock.cb_user_data, 1, "HEAD", 4, "/s", 2,
+                                                 NULL, 0, NULL, NULL, NULL, NULL, 0));
+        ASSERT_EQ(0, r.mock.callbacks.on_stream_end(r.mock.cb_user_data, 1));
+        ASSERT_EQ(1, g_nsres);
+        if (site == SF_N) {
+            ASSERT_EQ(0, kl_http_response_stream_write(g_sres[0], "abc", 3));
+            ASSERT_EQ(0, g_sres[0]->stream_error);
+        } else {
+            ASSERT_EQ((int)KL_HTTP_STREAM_ERROR, sf_trigger(site, g_sres[0]));
+            ASSERT_EQ(1, g_sres[0]->stream_error);
+        }
+        ASSERT_EQ((size_t)0, kl_http_response_stream_pending(g_sres[0]));
+        ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
+        ASSERT_EQ(0, r.mock.reset_count);
+        ASSERT_EQ(0, g_sclose_calls[0]);
+        rig_close(&r);
+        sf_release();
+    }
 }
 
 /* A HEAD compressed stream: no body leaves it, so neither writer runs the codec. A legacy write and

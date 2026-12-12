@@ -27,6 +27,7 @@
 #include "net_compat.h"
 #include "mock_tls.h"
 #include "http_conn_internal.h"   /* white-box: the server-side socket, to shrink its send buffer */
+#include "http_response_internal.h"   /* kl_http_response_stream_writev, KL_HTTP_STREAM_IOV_MAX */
 #include "platform_thread.h"
 #include "event_caps.h"
 #include "kl_atomic.h"
@@ -387,6 +388,7 @@ static void handle_reject(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
 }
 
 static void handle_cs(KlHttpRequest *req, KlHttpResponse *res, void *ctx);
+static void handle_lw(KlHttpRequest *req, KlHttpResponse *res, void *ctx);
 
 static int server_start(size_t capacity, int tls) {
     static KlTlsConfig tls_cfg = { .ctx = NULL, .factory = mock_tls_create };
@@ -397,6 +399,8 @@ static int server_start(size_t capacity, int tls) {
     kl_http_server_route(&g_srv, "HEAD", "/s", handle_s, NULL, NULL);
     kl_http_server_route(&g_srv, "GET", "/hello", handle_hello, NULL, NULL);
     kl_http_server_route(&g_srv, "GET", "/cs", handle_cs, NULL, NULL);
+    kl_http_server_route(&g_srv, "GET", "/lw", handle_lw, NULL, NULL);
+    kl_http_server_route(&g_srv, "HEAD", "/lw", handle_lw, NULL, NULL);
     kl_http_server_route_streaming_async(&g_srv, "POST", "/reject", handle_reject, NULL,
                                          cap_reader);
     kl_plat_thread_create(&g_tid, server_thread_fn, &g_srv);
@@ -1102,6 +1106,118 @@ UTEST(compressed_stream_fail, head_negative_iovcnt_closes_as_before) {
 }
 UTEST(compressed_stream_fail, head_ended_cleanly_is_kept_alive) {
     cs_case_m(utest_result, CSM_INFRAME, CS_NONE, 0, 1);
+}
+
+/* ── The legacy writers' invalid input, live ──────────────────────────────────────────────────────
+ * The writer from begin_stream (kl_http_response_stream_write) and kl_http_response_stream_writev
+ * refuse an invalid write on an open stream as the bounded writer does: -1 and the stream failed,
+ * so the end is refused, the connection closes with no terminating chunk and is never reused. A
+ * HEAD stream too: the arguments are checked first. The valid empty write is the control (the
+ * stream ends, the connection is reused). */
+enum { LWL_NULL_DATA, LWL_V_NULL_BASE, LWL_V_NULL_IOV, LWL_V_IOVCNT_NEG, LWL_V_IOVCNT_OVER,
+       LWL_EMPTY };
+static struct { int site, rc, end_rc, late_rc, stream_error, failed; } g_lw;
+
+static void handle_lw(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
+    (void)req; (void)ctx;
+    KlHttpResponseWriteFn w;
+    void *wc;
+    if (kl_http_response_begin_stream(res, 200, &w, &wc) < 0) { g_lw.failed = 1; return; }
+    if (w(wc, g_fill, CHUNK) < 0) g_lw.failed = 1;
+    KlIoVec iov[KL_HTTP_STREAM_IOV_MAX + 1];
+    for (int i = 0; i <= KL_HTTP_STREAM_IOV_MAX; i++) iov[i] = (KlIoVec){ .base = g_fill, .len = 1 };
+    switch (g_lw.site) {
+    case LWL_NULL_DATA:     g_lw.rc = w(wc, NULL, 5); break;
+    case LWL_V_NULL_BASE:   iov[1] = (KlIoVec){ .base = NULL, .len = 5 };
+                            g_lw.rc = kl_http_response_stream_writev(res, iov, 2); break;
+    case LWL_V_NULL_IOV:    g_lw.rc = kl_http_response_stream_writev(res, NULL, 1); break;
+    case LWL_V_IOVCNT_NEG:  g_lw.rc = kl_http_response_stream_writev(res, iov, -1); break;
+    case LWL_V_IOVCNT_OVER: g_lw.rc = kl_http_response_stream_writev(res, iov,
+                                                                     KL_HTTP_STREAM_IOV_MAX + 1);
+                            break;
+    default:                g_lw.rc = w(wc, NULL, 0);
+                            if (kl_http_response_stream_writev(res, NULL, 0) != 0) g_lw.failed = 1;
+                            break;
+    }
+    g_lw.stream_error = res->stream_error;
+    g_lw.end_rc = kl_http_response_end_stream(res);
+    g_lw.late_rc = w(wc, "late", 4);
+}
+
+static void lw_case(int *utest_result, int site, int tls, int head) {
+    prod_reset(P_INFRAME);
+    memset(&g_lw, 0, sizeof g_lw);
+    g_lw.site = site;
+    int port = server_start(256u * 1024u, tls);
+    ASSERT_GT(port, 0);
+    Wire w;
+    int second;
+    const char *rq = head ? "HEAD /lw HTTP/1.1\r\nHost: x\r\n\r\n" : "GET /lw HTTP/1.1\r\nHost: x\r\n\r\n";
+    exchange(port, rq, strlen(rq), NULL, 0, &w, &second);
+    server_stop();
+    Decoded d = decode_first(&w, 'F');
+    printf("  site %d%s: rc %d, wire %zu, body %zu, terminated %d, closed %d, reset %d, second %d\n",
+           site, head ? " HEAD" : "", g_lw.rc, w.len, d.body, d.terminated, w.closed, w.reset,
+           second);
+    EXPECT_FALSE(g_lw.failed);
+    EXPECT_TRUE(d.has_head);
+    if (site == LWL_EMPTY) {
+        EXPECT_EQ(g_lw.rc, 0);
+        EXPECT_EQ(g_lw.stream_error, 0);
+        EXPECT_EQ(g_lw.end_rc, 0);
+        EXPECT_TRUE(second);                             /* kept alive, the next answer on it */
+        if (!head) {
+            EXPECT_TRUE(d.terminated);
+            EXPECT_EQ(d.body, (size_t)CHUNK);
+        }
+    } else {
+        EXPECT_EQ(g_lw.rc, -1);
+        EXPECT_EQ(g_lw.stream_error, 1);
+        EXPECT_EQ(g_lw.end_rc, -1);                      /* it can never complete */
+        EXPECT_EQ(g_lw.late_rc, -1);                     /* sticky */
+        EXPECT_FALSE(d.terminated);
+        EXPECT_FALSE(d.bad);
+        EXPECT_TRUE(d.body <= (size_t)CHUNK);            /* a prefix of the valid chunk only */
+        EXPECT_TRUE(w.closed || w.reset);
+        EXPECT_FALSE(second);                            /* never reused */
+    }
+    free(w.wire);
+}
+UTEST(stream_legacy_invalid, null_data_write_closes_without_a_terminator) {
+    lw_case(utest_result, LWL_NULL_DATA, 0, 0);
+}
+UTEST(stream_legacy_invalid, null_data_write_closes_without_a_terminator_tls) {
+    lw_case(utest_result, LWL_NULL_DATA, 1, 0);
+}
+UTEST(stream_legacy_invalid, writev_null_base_closes_without_a_terminator) {
+    lw_case(utest_result, LWL_V_NULL_BASE, 0, 0);
+}
+UTEST(stream_legacy_invalid, writev_null_base_closes_without_a_terminator_tls) {
+    lw_case(utest_result, LWL_V_NULL_BASE, 1, 0);
+}
+UTEST(stream_legacy_invalid, writev_null_iov_closes_without_a_terminator) {
+    lw_case(utest_result, LWL_V_NULL_IOV, 0, 0);
+}
+UTEST(stream_legacy_invalid, writev_negative_iovcnt_closes_without_a_terminator) {
+    lw_case(utest_result, LWL_V_IOVCNT_NEG, 0, 0);
+}
+UTEST(stream_legacy_invalid, writev_too_many_iovecs_closes_without_a_terminator) {
+    lw_case(utest_result, LWL_V_IOVCNT_OVER, 0, 0);
+}
+UTEST(stream_legacy_invalid, empty_writes_complete_and_keep_the_connection) {
+    lw_case(utest_result, LWL_EMPTY, 0, 0);
+}
+UTEST(stream_legacy_invalid, empty_writes_complete_and_keep_the_connection_tls) {
+    lw_case(utest_result, LWL_EMPTY, 1, 0);
+}
+UTEST(stream_legacy_invalid, head_null_data_write_closes) {
+    lw_case(utest_result, LWL_NULL_DATA, 0, 1);
+}
+UTEST(stream_legacy_invalid, head_writev_null_base_closes) {
+    lw_case(utest_result, LWL_V_NULL_BASE, 0, 1);
+}
+UTEST(stream_legacy_invalid, head_valid_writes_are_kept_alive) {
+    lw_case(utest_result, LWL_EMPTY, 0, 1);
 }
 
 UTEST_MAIN();

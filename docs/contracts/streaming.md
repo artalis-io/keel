@@ -98,7 +98,15 @@ response:
   producer's total stays finite (outbound buffer plus the queue's own 1 MiB producer bound); inside
   the handler, on a completion loop, the queue still takes everything the handler writes until it
   returns (nothing can be sent meanwhile), as before. The bounded API counts the queue in both
-  cases, so it is the one to use when the total must be bounded.
+  cases, so it is the one to use when the total must be bounded. Its invalid input is the bounded
+  writer's: NULL data with a length (and, for the internal scatter-gather form SSE uses, a
+  negative count or more than 32 entries, a NULL vector with a count, a NULL base with a length,
+  or a total that overflows) returns -1 and fails the stream ("Failing a stream on purpose": a
+  failure the response layer records), checked before the HEAD shortcut, so a HEAD stream fails
+  too. NULL data with no length is a valid empty write. With no open stream it is refused (-1)
+  and nothing changes. (Tests: `stream_legacy_invalid.*` in `test_http_response.c` and, live on
+  every loop, `test_stream_fail.c`; `h2_stream_error.*legacy*` in `test_http2.c`; `/lwnull` in
+  `integrations/http2/nghttp2/tests/e2e_h2_stream_error_notify.c`.)
 - *Mixing the two writers on one response.* The capacity bound holds only for a response written
   exclusively through the bounded API. Legacy writes count toward pending output but are not refused
   by the bound, so pending can exceed the capacity. Framing and order stay intact either way (both

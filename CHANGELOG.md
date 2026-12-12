@@ -450,6 +450,19 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ### Fixed
 
+- **The legacy stream writer refuses invalid input as the bounded writer does (HTTP/1.x and
+  HTTP/2).** The writer `kl_http_response_begin_stream` returns, and the scatter-gather form SSE
+  uses internally, did not check for NULL data with a length (a NULL base with a length): the
+  write reached the socket, the outbound buffer or the HTTP/2 stream's buffer with a NULL source.
+  They now check the same arguments as `kl_http_response_stream_try_write[v]`, in the same order,
+  through one shared check: on an open stream an invalid write returns -1 and fails the stream
+  (sticky; HTTP/1.x ends the connection with no terminating chunk, HTTP/2 resets the stream once
+  and fires its close notification once with `completed` 0). The argument checks now come before
+  the HEAD shortcut, as in the bounded writer: an invalid write on a HEAD response, which was
+  taken as a no-op (0), now returns -1 and fails the stream (HTTP/1.x then closes the connection
+  instead of keeping it; HTTP/2 does not reset a HEAD stream). NULL data with no length remains a
+  valid empty write (0), and with no open stream the writer still refuses (-1) and changes nothing.
+
 - **A compressed stream that fails, or cannot be used, fails the response's stream (HTTP/1.x and
   HTTP/2).** `kl_http_compress_stream_write` or `kl_http_compress_stream_end` whose codec fails,
   and `kl_http_compress_stream_end` on a compressed stream that failed earlier, now fail the

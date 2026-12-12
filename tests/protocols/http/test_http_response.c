@@ -1129,6 +1129,126 @@ UTEST(stream_admission, invalid_arguments_fail_the_stream) {
     kl_http_response_free(&t.res);
 }
 
+/* ── The legacy writers' invalid input: the bounded writer's rule ─────────────────────────────────
+ * kl_http_response_stream_write (the writer from begin_stream) and kl_http_response_stream_writev
+ * refuse an invalid write on an open stream as the bounded writer does: -1, the stream failed
+ * (sticky, the end refused), nothing emitted. The arguments are checked before the HEAD shortcut. */
+enum { LW_NULL_DATA, LW_V_NULL_BASE, LW_V_NULL_IOV, LW_V_IOVCNT_NEG, LW_V_IOVCNT_OVER, LW_V_OVERFLOW,
+       LW_N };
+static int lw_invalid(int site, KlHttpResponse *res) {
+    KlIoVec iov[KL_HTTP_STREAM_IOV_MAX + 1];
+    for (int i = 0; i <= KL_HTTP_STREAM_IOV_MAX; i++) iov[i] = (KlIoVec){ .base = "x", .len = 1 };
+    switch (site) {
+    case LW_NULL_DATA:     return kl_http_response_stream_write(res, NULL, 5);
+    case LW_V_NULL_BASE:   iov[1] = (KlIoVec){ .base = NULL, .len = 5 };   /* after a valid entry */
+                           return kl_http_response_stream_writev(res, iov, 2);
+    case LW_V_NULL_IOV:    return kl_http_response_stream_writev(res, NULL, 1);
+    case LW_V_IOVCNT_NEG:  return kl_http_response_stream_writev(res, iov, -1);
+    case LW_V_IOVCNT_OVER: return kl_http_response_stream_writev(res, iov, KL_HTTP_STREAM_IOV_MAX + 1);
+    default:               iov[0].len = SIZE_MAX;                  /* the total overflows; never read */
+                           return kl_http_response_stream_writev(res, iov, 2);
+    }
+}
+
+UTEST(stream_legacy_invalid, every_invalid_write_fails_the_stream_and_emits_nothing) {
+    for (int head = 0; head <= 1; head++) {
+        for (int site = 0; site < LW_N; site++) {
+            Gate t;
+            ASSERT_EQ(gate_begin(&t, 1024), 0);
+            t.res.head_request = head;
+            if (!head) ASSERT_EQ(kl_http_response_stream_write(&t.res, "ab", 2), 0);
+            size_t pending = kl_http_response_stream_pending(&t.res);
+            ASSERT_EQ(-1, lw_invalid(site, &t.res));
+            EXPECT_EQ(1, t.res.stream_error);
+            EXPECT_EQ(pending, kl_http_response_stream_pending(&t.res));   /* nothing added */
+            EXPECT_EQ(-1, kl_http_response_stream_write(&t.res, "x", 1));   /* sticky */
+            EXPECT_EQ(-1, kl_http_response_end_stream(&t.res));
+            EXPECT_FALSE(t.res.stream_ended);
+            t.g.open = 1;
+            (void)kl_drain_flush(&t.res.drain);
+            EXPECT_EQ(t.g.wire_len, head ? (size_t)0 : (size_t)7);       /* "2\r\nab\r\n" only */
+            kl_http_response_free(&t.res);
+        }
+    }
+}
+
+/* Valid input keeps its behaviour: an empty write (NULL data with no length, a NULL vector with no
+ * count, an empty entry with a NULL base) is taken and emits nothing, on HEAD too; HEAD takes a
+ * valid write and emits nothing. */
+UTEST(stream_legacy_invalid, empty_writes_and_head_stay_valid) {
+    for (int head = 0; head <= 1; head++) {
+        Gate t;
+        ASSERT_EQ(gate_begin(&t, 1024), 0);
+        t.res.head_request = head;
+        KlIoVec v[2] = { { NULL, 0 }, { "ab", 2 } };
+        EXPECT_EQ(0, kl_http_response_stream_write(&t.res, NULL, 0));
+        EXPECT_EQ(0, kl_http_response_stream_writev(&t.res, NULL, 0));
+        EXPECT_EQ(0, kl_http_response_stream_writev(&t.res, v, 1));
+        EXPECT_EQ((size_t)0, kl_http_response_stream_pending(&t.res));
+        EXPECT_EQ(0, kl_http_response_stream_writev(&t.res, v, 2));     /* a NULL empty entry */
+        EXPECT_EQ(0, t.res.stream_error);
+        EXPECT_EQ(head ? (size_t)0 : (size_t)7, kl_http_response_stream_pending(&t.res));
+        EXPECT_EQ(0, kl_http_response_end_stream(&t.res));
+        t.g.open = 1;
+        (void)kl_drain_flush(&t.res.drain);
+        if (head) EXPECT_EQ((size_t)0, t.g.wire_len);
+        else {
+            EXPECT_EQ((size_t)12, t.g.wire_len);
+            EXPECT_EQ(0, memcmp(t.g.wire, "2\r\nab\r\n0\r\n\r\n", 12));
+        }
+        kl_http_response_free(&t.res);
+    }
+}
+
+/* No open stream: refused before the arguments are looked at, nothing changed (not sticky); no
+ * response at all: -1. As the bounded writer answers CLOSED and ERROR there. */
+UTEST(stream_legacy_invalid, no_stream_is_refused_without_failing_it) {
+    EXPECT_EQ(-1, kl_http_response_stream_write(NULL, NULL, 5));
+    EXPECT_EQ(-1, kl_http_response_stream_writev(NULL, NULL, 1));
+    KlAllocator a = kl_allocator_default();
+    KlHttpResponse res;
+    ASSERT_EQ(kl_http_response_init(&res, &a), 0);
+    for (int site = 0; site < LW_N; site++) {
+        ASSERT_EQ(-1, lw_invalid(site, &res));                          /* not begun */
+        EXPECT_EQ(0, res.stream_error);
+    }
+    kl_http_response_free(&res);
+    Gate t;
+    ASSERT_EQ(gate_begin(&t, 1024), 0);
+    ASSERT_EQ(0, kl_http_response_end_stream(&t.res));
+    for (int site = 0; site < LW_N; site++) {
+        ASSERT_EQ(-1, lw_invalid(site, &t.res));                        /* ended */
+        EXPECT_EQ(0, t.res.stream_error);
+    }
+    EXPECT_EQ(0, kl_http_response_end_stream(&t.res));                  /* still ended cleanly */
+    kl_http_response_free(&t.res);
+}
+
+/* The bounded writer, for reference: the same inputs, ERROR and the stream failed, HEAD included. */
+UTEST(stream_legacy_invalid, the_bounded_writer_refuses_the_same_inputs) {
+    for (int head = 0; head <= 1; head++) {
+        for (int site = 0; site < LW_V_OVERFLOW; site++) {             /* overflow: TOO_LARGE */
+            Gate t;
+            ASSERT_EQ(gate_begin(&t, 1024), 0);
+            t.res.head_request = head;
+            KlIoVec iov[KL_HTTP_STREAM_IOV_MAX + 1];
+            for (int i = 0; i <= KL_HTTP_STREAM_IOV_MAX; i++) iov[i] = (KlIoVec){ "x", 1 };
+            KlHttpStreamStatus st;
+            switch (site) {
+            case LW_NULL_DATA:    st = kl_http_response_stream_try_write(&t.res, NULL, 5); break;
+            case LW_V_NULL_BASE:  iov[1] = (KlIoVec){ NULL, 5 };
+                                  st = kl_http_response_stream_try_writev(&t.res, iov, 2); break;
+            case LW_V_NULL_IOV:   st = kl_http_response_stream_try_writev(&t.res, NULL, 1); break;
+            case LW_V_IOVCNT_NEG: st = kl_http_response_stream_try_writev(&t.res, iov, -1); break;
+            default: st = kl_http_response_stream_try_writev(&t.res, iov, KL_HTTP_STREAM_IOV_MAX + 1);
+            }
+            EXPECT_EQ(KL_HTTP_STREAM_ERROR, st);
+            EXPECT_EQ(1, t.res.stream_error);
+            kl_http_response_free(&t.res);
+        }
+    }
+}
+
 UTEST(stream_admission, capacity_defaults_and_a_smaller_drain_cap_bounds_it) {
     Gate t;
     ASSERT_EQ(gate_begin(&t, 0), 0);
@@ -1882,7 +2002,8 @@ UTEST(stream_fail, an_already_failed_stream_answers_0_unchanged) {
 /* ── kl_http_response_stream_error: every failure the response layer records ───────────────────── */
 
 enum { RE_NULL_BASE, RE_IOVCNT_OVER, RE_IOVCNT_NEG, RE_NULL_IOV, RE_LEGACY_NULL_IOV,
-       RE_LEGACY_CAP, RE_SINK_WRITE, RE_SINK_END, RE_N };
+       RE_LEGACY_CAP, RE_LEGACY_NULL_DATA, RE_LEGACY_V_NULL_BASE, RE_LEGACY_IOVCNT_NEG,
+       RE_LEGACY_IOVCNT_OVER, RE_SINK_WRITE, RE_SINK_END, RE_N };
 
 static int re_trigger(int site, KlHttpResponse *res) {
     KlIoVec iov[KL_HTTP_STREAM_IOV_MAX + 1];
@@ -1896,6 +2017,12 @@ static int re_trigger(int site, KlHttpResponse *res) {
     case RE_NULL_IOV:    return kl_http_response_stream_try_writev(res, NULL, 1) == KL_HTTP_STREAM_ERROR;
     case RE_LEGACY_NULL_IOV: return kl_http_response_stream_writev(res, NULL, 1) == -1;
     case RE_LEGACY_CAP:  return kl_http_response_stream_write(res, big, sizeof big) == -1;
+    case RE_LEGACY_NULL_DATA:   return kl_http_response_stream_write(res, NULL, 3) == -1;
+    case RE_LEGACY_V_NULL_BASE: iov[1] = (KlIoVec){ .base = NULL, .len = 3 };
+                                return kl_http_response_stream_writev(res, iov, 2) == -1;
+    case RE_LEGACY_IOVCNT_NEG:  return kl_http_response_stream_writev(res, iov, -1) == -1;
+    case RE_LEGACY_IOVCNT_OVER: return kl_http_response_stream_writev(res, iov,
+                                                                      KL_HTTP_STREAM_IOV_MAX + 1) == -1;
     case RE_SINK_WRITE:  ((FakeSink *)res->stream_sink_ctx)->fail_write = 1;   /* sink responses only */
                          return kl_http_response_stream_try_write(res, "c", 1) == KL_HTTP_STREAM_ERROR;
     default:             ((FakeSink *)res->stream_sink_ctx)->fail_end = 1;

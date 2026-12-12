@@ -65,7 +65,13 @@ int kl_http_response_stream_can_begin(const KlHttpResponse *res);
 
 /* The built-in chunked stream writer and its scatter-gather form. The latter emits one HTTP chunk
  * whose payload is the concatenation of iov[0..iovcnt). Kept internal so protocol helpers can batch
- * logical output without changing KlHttpResponseWriteFn or the public response ABI. */
+ * logical output without changing KlHttpResponseWriteFn or the public response ABI.
+ * Both refuse an invalid write on an open stream as kl_http_response_stream_try_writev does, with
+ * the same checks in the same order (before the HEAD shortcut), and fail the stream
+ * (kl_http_response_stream_error): -1. Invalid: a negative count or more than
+ * KL_HTTP_STREAM_IOV_MAX entries, a NULL vector with a count, an entry with a NULL base and a
+ * length; for the scatter-gather form also a total that overflows size_t. An empty write (NULL data
+ * with no length, no entries, NULL-based empty entries) is valid: 0, nothing emitted. */
 #define KL_HTTP_STREAM_IOV_MAX 32
 int kl_http_response_stream_write(void *ctx, const char *data, size_t len);
 int kl_http_response_stream_writev(KlHttpResponse *res, const KlIoVec *iov, int iovcnt);

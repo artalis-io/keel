@@ -1048,6 +1048,17 @@ static int drain_writev_coalesced(KlDrain *drain, const KlIoVec *iov, int iovcnt
     return 0;
 }
 
+/* 1 when a vector is not a write any stream writer takes: a count outside 0..KL_HTTP_STREAM_IOV_MAX,
+ * a NULL vector with a count, or an entry with a NULL base and a length. Every stream writer checks
+ * it on an open stream before anything else (a HEAD response included), and refuses such a write as
+ * invalid: the stream fails (kl_http_response_stream_error). An empty entry may have a NULL base. */
+static int stream_iov_invalid(const KlIoVec *iov, int iovcnt) {
+    if (iovcnt < 0 || iovcnt > KL_HTTP_STREAM_IOV_MAX || (iovcnt > 0 && !iov)) return 1;
+    for (int i = 0; i < iovcnt; i++)
+        if (iov[i].len > 0 && !iov[i].base) return 1;
+    return 0;
+}
+
 int kl_http_response_stream_writev(KlHttpResponse *res, const KlIoVec *iov, int iovcnt) {
     if (!res) return -1;
     if (res->stream_error) return -1;
@@ -1056,8 +1067,9 @@ int kl_http_response_stream_writev(KlHttpResponse *res, const KlIoVec *iov, int 
      * this body at all: the client reads it as the start of whatever comes next on the connection.
      * Refused before anything is written, and not sticky: the ended response stays intact. */
     if (!kl_http_response_stream_open(res)) return -1;
-    if (res->head_request) return 0;
-    if (iovcnt < 0 || iovcnt > KL_HTTP_STREAM_IOV_MAX || (iovcnt > 0 && !iov)) {
+    /* The arguments first, as the bounded writer checks them: an invalid write fails the stream,
+     * on a HEAD response too. */
+    if (stream_iov_invalid(iov, iovcnt)) {
         kl_http_response_stream_error(res);
         return -1;
     }
@@ -1070,7 +1082,7 @@ int kl_http_response_stream_writev(KlHttpResponse *res, const KlIoVec *iov, int 
         }
         len += iov[i].len;
     }
-    if (len == 0) return 0;
+    if (len == 0 || res->head_request) return 0;
 
     if (res->stream_sink) {                     /* unframed: the sink's transport frames it */
         if (res->stream_sink->write(res->stream_sink_ctx, iov, iovcnt, len, 0) < 0) {
@@ -1125,16 +1137,12 @@ KlHttpStreamStatus kl_http_response_stream_try_writev(KlHttpResponse *res, const
     if (!res) return KL_HTTP_STREAM_ERROR;
     if (res->stream_error) return KL_HTTP_STREAM_ERROR;
     if (!kl_http_response_stream_open(res)) return KL_HTTP_STREAM_CLOSED;
-    if (iovcnt < 0 || iovcnt > KL_HTTP_STREAM_IOV_MAX || (iovcnt > 0 && !iov)) {
+    if (stream_iov_invalid(iov, iovcnt)) {
         kl_http_response_stream_error(res);
         return KL_HTTP_STREAM_ERROR;
     }
     size_t len = 0;
     for (int i = 0; i < iovcnt; i++) {
-        if (iov[i].len > 0 && !iov[i].base) {
-            kl_http_response_stream_error(res);
-            return KL_HTTP_STREAM_ERROR;
-        }
         if (iov[i].len > SIZE_MAX / 2 - len) return KL_HTTP_STREAM_TOO_LARGE;
         len += iov[i].len;
     }
