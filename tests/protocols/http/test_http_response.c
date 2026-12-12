@@ -626,6 +626,14 @@ static KlCompress *bn_factory(KlCompressCtx *ctx, KlAllocator *a) {
     return &g_bn_codec;
 }
 
+/* The header block holds exactly hdr_len bytes: search within them (memmem is not portable). */
+static int bn_has(const char *buf, size_t len, const char *pat) {
+    size_t m = strlen(pat);
+    for (size_t i = 0; buf && i + m <= len; i++)
+        if (memcmp(buf + i, pat, m) == 0) return 1;
+    return 0;
+}
+
 enum { BN_BORROW, BN_COPY, BN_JSON, BN_COMPRESS, BN_N };
 static int bn_set(int site, KlHttpResponse *res, const char *data, size_t len) {
     KlCompressConfig cc = { .factory = bn_factory };
@@ -668,7 +676,7 @@ UTEST(response, body_setters_take_null_data_with_no_length_as_an_empty_body) {
         EXPECT_EQ((size_t)0, res.body_len);
         if (site == BN_JSON) {
             EXPECT_EQ(500, res.status);
-            EXPECT_TRUE(strstr(res.hdr_buf, "Content-Type: application/json\r\n") != NULL);
+            EXPECT_TRUE(bn_has(res.hdr_buf, res.hdr_len, "Content-Type: application/json\r\n"));
         }
         kl_http_response_free(&res);
     }
