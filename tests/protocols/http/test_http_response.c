@@ -1224,6 +1224,41 @@ UTEST(stream_legacy_invalid, no_stream_is_refused_without_failing_it) {
     kl_http_response_free(&t.res);
 }
 
+/* A NULL base with the smallest length is invalid too, for both legacy writers and the bounded one:
+ * each fails the stream and emits nothing. */
+UTEST(stream_legacy_invalid, a_null_base_of_length_one_fails_the_stream) {
+    for (int site = 0; site < 3; site++) {
+        Gate t;
+        ASSERT_EQ(gate_begin(&t, 1024), 0);
+        KlIoVec v[2] = { { "a", 1 }, { NULL, 1 } };
+        if (site == 0) EXPECT_EQ(-1, kl_http_response_stream_write(&t.res, NULL, 1));
+        else if (site == 1) EXPECT_EQ(-1, kl_http_response_stream_writev(&t.res, v, 2));
+        else EXPECT_EQ(KL_HTTP_STREAM_ERROR, kl_http_response_stream_try_writev(&t.res, v, 2));
+        EXPECT_EQ(1, t.res.stream_error);
+        EXPECT_EQ((size_t)0, kl_http_response_stream_pending(&t.res));
+        EXPECT_EQ(-1, kl_http_response_end_stream(&t.res));
+        kl_http_response_free(&t.res);
+    }
+}
+
+/* ERROR takes precedence over TOO_LARGE: a vector whose total overflows and that also holds a NULL
+ * base with a length is invalid, so the bounded writer fails the stream rather than answer
+ * TOO_LARGE. The lengths are never read. */
+UTEST(stream_legacy_invalid, an_invalid_entry_beats_an_overflowing_total) {
+    Gate t;
+    ASSERT_EQ(gate_begin(&t, 1024), 0);
+    static char big[1];
+    KlIoVec v[3] = { { big, SIZE_MAX / 2 }, { big, SIZE_MAX / 2 }, { NULL, 1 } };
+    EXPECT_EQ(KL_HTTP_STREAM_ERROR, kl_http_response_stream_try_writev(&t.res, v, 3));
+    EXPECT_EQ(1, t.res.stream_error);
+    kl_http_response_free(&t.res);
+    /* Without the NULL entry the same total is TOO_LARGE and the stream is not failed. */
+    ASSERT_EQ(gate_begin(&t, 1024), 0);
+    EXPECT_EQ(KL_HTTP_STREAM_TOO_LARGE, kl_http_response_stream_try_writev(&t.res, v, 2));
+    EXPECT_EQ(0, t.res.stream_error);
+    kl_http_response_free(&t.res);
+}
+
 /* The bounded writer, for reference: the same inputs, ERROR and the stream failed, HEAD included. */
 UTEST(stream_legacy_invalid, the_bounded_writer_refuses_the_same_inputs) {
     for (int head = 0; head <= 1; head++) {

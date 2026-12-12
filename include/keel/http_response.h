@@ -351,6 +351,10 @@ typedef enum {
  * - WOULD_BLOCK: the framed chunk fits the capacity but not the room left now. It arms the writable
  *   edge (kl_http_response_stream_on_writable).
  * - TOO_LARGE: the framed chunk exceeds the capacity (or its size overflows): it can never fit.
+ *   A total above SIZE_MAX / 2 is TOO_LARGE and leaves the stream as it is. The legacy
+ *   scatter-gather writer (internal; SSE uses it) has no TOO_LARGE status: it fails the stream on
+ *   a total that overflows size_t. An invalid argument (below) is ERROR even when the total also
+ *   overflows: the arguments are checked first.
  * - CLOSED: the stream was not begun, was ended, or the response was reset or released. A
  *   released or reset response answers CLOSED to every stream call until a new stream is begun on
  *   it; on a server connection that is the slot's next request. An HTTP/1.x producer does not keep

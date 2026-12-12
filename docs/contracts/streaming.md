@@ -101,7 +101,9 @@ response:
   cases, so it is the one to use when the total must be bounded. Its invalid input is the bounded
   writer's: NULL data with a length (and, for the internal scatter-gather form SSE uses, a
   negative count or more than 32 entries, a NULL vector with a count, a NULL base with a length,
-  or a total that overflows) returns -1 and fails the stream ("Failing a stream on purpose": a
+  or a total that overflows size_t: it has no `TOO_LARGE` status, whereas
+  `kl_http_response_stream_try_writev` answers `TOO_LARGE` for a total above `SIZE_MAX / 2` and
+  does not fail the stream) returns -1 and fails the stream ("Failing a stream on purpose": a
   failure the response layer records), checked before the HEAD shortcut, so a HEAD stream fails
   too. NULL data with no length is a valid empty write. With no open stream it is refused (-1)
   and nothing changes. (Tests: `stream_legacy_invalid.*` in `test_http_response.c` and, live on
