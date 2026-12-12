@@ -22,6 +22,7 @@
  */
 #include "utest.h"
 #include <keel/keel.h>
+#include <keel/http_compress.h>
 #include <keel/tls.h>
 #include "net_compat.h"
 #include "mock_tls.h"
@@ -385,6 +386,8 @@ static void handle_reject(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
     kl_http_request_await_body(req);
 }
 
+static void handle_cs(KlHttpRequest *req, KlHttpResponse *res, void *ctx);
+
 static int server_start(size_t capacity, int tls) {
     static KlTlsConfig tls_cfg = { .ctx = NULL, .factory = mock_tls_create };
     KlHttpServerConfig cfg = { .port = 0, .max_connections = 4, .stream_capacity = capacity,
@@ -393,6 +396,7 @@ static int server_start(size_t capacity, int tls) {
     kl_http_server_route(&g_srv, "GET", "/s", handle_s, NULL, NULL);
     kl_http_server_route(&g_srv, "HEAD", "/s", handle_s, NULL, NULL);
     kl_http_server_route(&g_srv, "GET", "/hello", handle_hello, NULL, NULL);
+    kl_http_server_route(&g_srv, "GET", "/cs", handle_cs, NULL, NULL);
     kl_http_server_route_streaming_async(&g_srv, "POST", "/reject", handle_reject, NULL,
                                          cap_reader);
     kl_plat_thread_create(&g_tid, server_thread_fn, &g_srv);
@@ -735,5 +739,206 @@ static void cancel_case(int *utest_result, int client_leaves) {
 }
 UTEST(stream_fail, the_client_leaving_after_the_failure_cancels_once) { cancel_case(utest_result, 1); }
 UTEST(stream_fail, freeing_the_server_after_the_failure_cancels_once) { cancel_case(utest_result, 0); }
+
+/* ── The legacy compressed writer: a codec failure is a failed stream ────────────────────────────
+ * kl_http_compress_stream_write or kl_http_compress_stream_end whose codec fails fails the
+ * response's stream as well, so HTTP/1.x hands it over as any failed stream: no terminating chunk,
+ * never kept alive, from the handler, from on_resume, and from on_drain after the handover. Each
+ * case then tries what a no-op failure would let through, the response's own end: refused, so the
+ * client reads a truncated chunked body and a closed connection, never a cleanly ended body holding a
+ * truncated codec member. A producer that just abandons the stream after the failure (the usual
+ * shape) gets the same truncated body and close. The codec copies its input, so the body is the
+ * fill bytes. */
+typedef struct { KlCompress base; int fail_write, fail_end; } CsCodec;
+static CsCodec g_csc;
+static int csc_compress(KlCompress *self, const char *in, size_t n, char **out, size_t *ol,
+                        KlAllocator *a) {
+    (void)self; (void)in; (void)n; (void)out; (void)ol; (void)a;
+    return -1;
+}
+static int csc_feed(KlCompress *self, const char *data, size_t len, int flush,
+                    int (*emit)(void *ctx, const char *data, size_t len), void *ectx) {
+    CsCodec *k = (CsCodec *)self;
+    if (flush == 1 ? k->fail_end : k->fail_write) return -1;
+    return len ? emit(ectx, data, len) : 0;
+}
+static const char *csc_encoding(KlCompress *self) { (void)self; return "x-test"; }
+static void csc_destroy(KlCompress *self) { (void)self; }
+static KlCompress *csc_factory(KlCompressCtx *ctx, KlAllocator *a) {
+    (void)ctx; (void)a;
+    g_csc.base.compress = csc_compress;
+    g_csc.base.feed = csc_feed;
+    g_csc.base.encoding = csc_encoding;
+    g_csc.base.reset = NULL;
+    g_csc.base.destroy = csc_destroy;
+    g_csc.base.flush_bound = NULL;
+    return &g_csc.base;
+}
+
+enum { CS_WRITE, CS_END };                       /* the failing call */
+enum {
+    CSM_INFRAME,    /* begin, write, fail, then try the response's end: all inside the handler */
+    CSM_RESUME,     /* begin, write, suspend; a timer completes the op; on_resume fails, tries the end */
+    CSM_ON_DRAIN,   /* begin, suspend; a timer writes 2 MiB, installs on_drain, completes the op;
+                     * on_drain (after the handover) fails, then tries the end */
+    CSM_ABANDON,    /* begin, write, fail the write, kl_http_compress_stream_end, return */
+};
+
+typedef struct {
+    int mode, site;
+    KlAsyncOp op;
+    KlAsyncToken tok;
+    KlHttpResponse *res;
+    KlHttpCompressStream cs;
+    int fail_rc, end_rc, late_rc, cs_end_rc;
+    int stream_error;          /* the response's stream failed with the call */
+    size_t accepted;
+    int resumed, cancelled, failed, drain_pending, drains;
+} CsProd;
+static CsProd g_cs;
+
+static void cs_fail_now(void) {
+    if (g_cs.site == CS_WRITE) {
+        g_csc.fail_write = 1;
+        g_cs.fail_rc = kl_http_compress_stream_write(&g_cs.cs, g_fill, CHUNK);
+    } else {
+        g_csc.fail_end = 1;
+        g_cs.fail_rc = kl_http_compress_stream_end(&g_cs.cs);
+    }
+    g_cs.stream_error = g_cs.res->stream_error;
+    g_cs.late_rc = kl_http_compress_stream_write(&g_cs.cs, g_fill, CHUNK);
+    if (g_cs.mode == CSM_ABANDON) {
+        g_cs.cs_end_rc = kl_http_compress_stream_end(&g_cs.cs);
+        return;
+    }
+    g_cs.end_rc = kl_http_response_end_stream(g_cs.res);      /* what a no-op would let through */
+}
+
+static int cs_write_fill(void) {
+    if (kl_http_compress_stream_write(&g_cs.cs, g_fill, CHUNK) < 0) return -1;
+    g_cs.accepted += CHUNK;
+    return 0;
+}
+
+static void cs_on_drain(void *ctx) {
+    (void)ctx;
+    if (g_cs.drains++) return;
+    cs_fail_now();
+}
+static void cs_on_resume(KlAsyncOp *op, void *ud) {
+    (void)op; (void)ud;
+    g_cs.resumed++;
+    if (g_cs.mode == CSM_RESUME) cs_fail_now();
+}
+static void cs_on_cancel(KlAsyncOp *op, void *ud) { (void)op; (void)ud; g_cs.cancelled++; }
+
+static void cs_timer(void *ud) {
+    (void)ud;
+    KlHttpConn *c = kl_async_conn(&g_srv, g_cs.tok);
+    if (!c) { g_cs.failed = 1; return; }
+    if (g_cs.mode == CSM_ON_DRAIN) {
+        /* 2 MiB: past any socket buffer and a completion queue's bound, so output is still held at
+         * the handover on every loop and on_drain follows it. */
+        for (int i = 0; i < 128; i++)
+            if (cs_write_fill() < 0) { g_cs.failed = 1; break; }
+        g_cs.drain_pending = kl_drain_pending(&g_cs.res->drain);
+        kl_drain_on_drain(&g_cs.res->drain, cs_on_drain, NULL);
+    }
+    kl_async_complete(&g_srv, g_cs.tok);
+}
+
+static void handle_cs(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
+    (void)ctx;
+    shrink_sndbuf(kl_http_request_conn(req)->stream.fd);
+    g_cs.res = res;
+    KlCompressConfig cc = { .factory = csc_factory };
+    if (kl_http_compress_stream_begin(res, &cc, 200, &g_cs.cs) < 0) { g_cs.failed = 1; return; }
+    if (g_cs.mode != CSM_ON_DRAIN && cs_write_fill() < 0) { g_cs.failed = 1; return; }
+    if (g_cs.mode == CSM_INFRAME || g_cs.mode == CSM_ABANDON) {
+        cs_fail_now();
+        return;
+    }
+    g_cs.op = (KlAsyncOp){ .on_resume = cs_on_resume, .on_cancel = cs_on_cancel };
+    if (kl_async_suspend(&g_srv, kl_http_request_conn(req), &g_cs.op, &g_cs.tok) < 0) {
+        g_cs.failed = 1;
+        return;
+    }
+    (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 20, cs_timer, NULL);
+}
+
+static void cs_case(int *utest_result, int mode, int site, int tls) {
+    prod_reset(P_INFRAME);
+    memset(&g_cs, 0, sizeof g_cs);
+    memset(&g_csc, 0, sizeof g_csc);
+    g_cs.mode = mode;
+    g_cs.site = site;
+    g_cs.end_rc = g_cs.cs_end_rc = 99;
+    int port = server_start(8u * 1024u * 1024u, tls);   /* the legacy writer is fatal at its cap */
+    ASSERT_GT(port, 0);
+    int completion = completion_loop();
+    Wire w;
+    int second;
+    const char *rq = "GET /cs HTTP/1.1\r\nHost: x\r\n\r\n";
+    exchange(port, rq, strlen(rq), NULL, mode == CSM_ON_DRAIN ? 400 : 0, &w, &second);
+    server_stop();
+    kl_http_compress_stream_release(&g_cs.cs);
+    Decoded d = decode_first(&w, 'F');
+    printf("  %s: fail_rc %d, stream_error %d, end_rc %d, late %d, accepted %zu, body %zu, "
+           "terminated %d, closed %d, reset %d, second %d\n", completion ? "completion" : "readiness",
+           g_cs.fail_rc, g_cs.stream_error, g_cs.end_rc, g_cs.late_rc, g_cs.accepted, d.body,
+           d.terminated, w.closed, w.reset, second);
+    EXPECT_FALSE(g_cs.failed);
+    EXPECT_EQ(g_cs.fail_rc, -1);
+    EXPECT_EQ(g_cs.stream_error, 1);                     /* the response's stream failed with it */
+    EXPECT_EQ(g_cs.late_rc, -1);
+    if (mode == CSM_ABANDON) EXPECT_EQ(g_cs.cs_end_rc, -1);
+    else EXPECT_EQ(g_cs.end_rc, -1);                     /* it can never be ended cleanly */
+    if (mode == CSM_RESUME) {
+        EXPECT_EQ(g_cs.resumed, 1);
+        EXPECT_EQ(g_cs.cancelled, 0);
+    }
+    if (mode == CSM_ON_DRAIN) {
+        EXPECT_TRUE(g_cs.drain_pending);                 /* premise: on_drain follows the handover */
+        EXPECT_GE(g_cs.drains, 1);
+    }
+    EXPECT_TRUE(d.has_head);
+    EXPECT_TRUE(find(w.wire, w.len, "Content-Encoding: x-test") != NULL);
+    EXPECT_FALSE(d.bad);
+    EXPECT_TRUE(d.body <= g_cs.accepted);                /* a prefix of what was accepted */
+    EXPECT_FALSE(d.terminated);                          /* a truncated chunked body ... */
+    EXPECT_TRUE(w.closed || w.reset);                    /* ... and a closed connection */
+    EXPECT_FALSE(second);                                /* never reused */
+    free(w.wire);
+}
+UTEST(compressed_stream_fail, codec_fails_a_legacy_write_in_the_handler) {
+    cs_case(utest_result, CSM_INFRAME, CS_WRITE, 0);
+}
+UTEST(compressed_stream_fail, codec_fails_a_legacy_write_in_the_handler_tls) {
+    cs_case(utest_result, CSM_INFRAME, CS_WRITE, 1);
+}
+UTEST(compressed_stream_fail, codec_fails_the_legacy_end_in_the_handler) {
+    cs_case(utest_result, CSM_INFRAME, CS_END, 0);
+}
+UTEST(compressed_stream_fail, codec_fails_the_legacy_end_in_the_handler_tls) {
+    cs_case(utest_result, CSM_INFRAME, CS_END, 1);
+}
+UTEST(compressed_stream_fail, codec_fails_a_legacy_write_from_on_resume) {
+    cs_case(utest_result, CSM_RESUME, CS_WRITE, 0);
+}
+UTEST(compressed_stream_fail, codec_fails_the_legacy_end_from_on_resume) {
+    cs_case(utest_result, CSM_RESUME, CS_END, 0);
+}
+UTEST(compressed_stream_fail, codec_fails_a_legacy_write_from_on_drain_after_the_handover) {
+    cs_case(utest_result, CSM_ON_DRAIN, CS_WRITE, 0);
+}
+UTEST(compressed_stream_fail, codec_fails_a_legacy_write_from_on_drain_after_the_handover_tls) {
+    cs_case(utest_result, CSM_ON_DRAIN, CS_WRITE, 1);
+}
+UTEST(compressed_stream_fail, codec_fails_the_legacy_end_from_on_drain_after_the_handover) {
+    cs_case(utest_result, CSM_ON_DRAIN, CS_END, 0);
+}
+UTEST(compressed_stream_fail, abandoned_after_a_failed_legacy_write) {
+    cs_case(utest_result, CSM_ABANDON, CS_WRITE, 0);
+}
 
 UTEST_MAIN();

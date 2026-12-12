@@ -467,7 +467,8 @@ int kl_http_response_stream_abort(KlHttpResponse *res);
  * For a producer that must abandon a stream whose head is out, for a reason Keel cannot see (its
  * own work failed after the head, a write of its own could not be completed). It puts the response
  * in the failed state Keel's response-layer failures leave (a codec failure on a compressed
- * stream, a write refused as invalid), and the handling of that state applies. On HTTP/2 that
+ * stream, on a bounded write or a legacy kl_http_compress_stream_write / _end; a write refused as
+ * invalid), and the handling of that state applies. On HTTP/2 that
  * state is told to the stream's sink, by this call as by those failures, and the sink resets the
  * stream:
  * - every later write answers KL_HTTP_STREAM_ERROR (the writer from kl_http_response_begin_stream()
@@ -478,7 +479,9 @@ int kl_http_response_stream_abort(KlHttpResponse *res);
  *   written and it is never kept alive. Until then, accepted bytes may keep flowing to the client.
  *   The client receives some prefix of the accepted bytes - possibly none (the head itself may still
  *   be buffered), possibly cut inside a chunk - or a reset; never the terminating chunk. A readiness
- *   loop drops what is still buffered at the handover; a completion loop delivers what it queued;
+ *   loop drops what is still buffered at the handover; a completion loop delivers what it queued.
+ *   A stream that fails after the handover (from on_drain) ends the same way at the connection's
+ *   next send. This is the handover of every failed stream, this call's or Keel's own;
  * - on HTTP/2 the sink resets the stream (RST_STREAM INTERNAL_ERROR) after the failing call
  *   returns, possibly in the same event, as it does for a write it could not buffer; its buffered
  *   bytes are not dropped first (that is kl_http_response_stream_abort(), which resets with

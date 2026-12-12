@@ -53,7 +53,9 @@ struct KlCompress {
      *                 codecs ever passed it.
      * @param emit     Callback to receive compressed output chunks.
      * @param emit_ctx Context passed to emit callback.
-     * @return 0 on success, -1 on error.
+     * @return 0 on success, -1 on error. A -1 on a compressed HTTP stream is final: the codec may
+     *         have advanced, so the stream and its response's stream fail (<keel/http_compress.h>,
+     *         kl_http_compress_stream_write, lists what the producer must and must not do then).
      */
     int (*feed)(KlCompress *self, const char *data, size_t len, int flush,
                 int (*emit)(void *ctx, const char *data, size_t len),

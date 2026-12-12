@@ -5475,8 +5475,9 @@ UTEST(h2, stream_fail_refuses_a_head_stream) {
 }
 
 /* ── A failure the response layer records on a stream reaches its sink ──────────────────────────
- * Whatever fails a streamed response (an invalid write, a compressed stream's codec, the producer's
- * kl_http_response_stream_fail, the sink's own refusal of a write) resets the stream once and its
+ * Whatever fails a streamed response (an invalid write, a compressed stream's codec on a bounded
+ * write, a legacy write or the legacy finish, the producer's kl_http_response_stream_fail, the
+ * sink's own refusal of a write) resets the stream once and its
  * producer hears the close once, from the session's close: never from inside the failing call, and
  * whether or not the session is waiting for more body (deferred) and so would never pull it. */
 
@@ -5539,7 +5540,13 @@ static void sf_release(void) {                      /* the codecs and their stag
 }
 
 enum { SF_NULL_BASE, SF_IOVCNT_OVER, SF_IOVCNT_NEG, SF_NULL_IOV, SF_CODEC, SF_CODEC_OVER,
-       SF_STREAM_FAIL, SF_LEGACY_CAP, SF_N };
+       SF_STREAM_FAIL, SF_LEGACY_CAP, SF_LEGACY_CODEC_WRITE, SF_LEGACY_CODEC_END, SF_CS_NULL, SF_N };
+
+/* The compressed stream's sites: the bounded writer's, the legacy writer's and its finish. */
+static int sf_compressed(int site) {
+    return site == SF_CODEC || site == SF_CODEC_OVER || site == SF_LEGACY_CODEC_WRITE ||
+           site == SF_LEGACY_CODEC_END || site == SF_CS_NULL;
+}
 
 /* The failure under test, on stream 1's response. ERROR (or -1 for the legacy writer and 0 for
  * kl_http_response_stream_fail) is what each answers. */
@@ -5558,6 +5565,15 @@ static int sf_trigger(int site, KlHttpResponse *res) {
                          return (int)kl_http_compress_stream_try_write(&g_fcs[0], "abc", 3);
     case SF_STREAM_FAIL: return kl_http_response_stream_fail(res) == 0 ? (int)KL_HTTP_STREAM_ERROR
                                                                        : -99;
+    case SF_LEGACY_CODEC_WRITE:                      /* the legacy writer's codec fails the feed */
+                         g_fc.fail_feed = 1;
+                         return kl_http_compress_stream_write(&g_fcs[0], "abc", 3) < 0
+                                ? (int)KL_HTTP_STREAM_ERROR : -99;
+    case SF_LEGACY_CODEC_END:                        /* the legacy finish's codec fails */
+                         g_fc.fail_feed = 1;
+                         return kl_http_compress_stream_end(&g_fcs[0]) < 0
+                                ? (int)KL_HTTP_STREAM_ERROR : -99;
+    case SF_CS_NULL:     return (int)kl_http_compress_stream_try_write(&g_fcs[0], NULL, 3);
     default: {                                       /* the legacy writer past the sink's cap */
         static char big[256];
         res->stream_capacity = 64;
@@ -5569,7 +5585,7 @@ static int sf_trigger(int site, KlHttpResponse *res) {
 
 static void sf_stream_open(int *utest_result, StreamRig *r, int site) {
     rig_open(r);
-    int comp = site == SF_CODEC || site == SF_CODEC_OVER;
+    int comp = sf_compressed(site);
     kl_http_router_add(&test_router, "GET", "/s", comp ? compressed_streaming_handler
                                                       : streaming_handler, NULL, NULL);
     kl_http2_server_upgrade(&r->conn, &test_router, &test_h2_cfg, NULL, 0);
@@ -5601,6 +5617,8 @@ static void sf_deferred_case(int *utest_result, int site) {
     ASSERT_EQ(0, g_sclose_calls[0]);                 /* nothing ran inside the call */
     ASSERT_EQ(0, r.mock.reset_count);                /* nothing sent by it either */
     ASSERT_EQ(1, r.conn.h2->flush_due);              /* the loop's pass flushes it, no event needed */
+    ASSERT_EQ(-1, kl_http_response_stream_abort(g_sres[0]));   /* failed: refused, harmless */
+    ASSERT_EQ(0, kl_http_response_stream_fail(g_sres[0]));     /* failed already: 0, harmless */
 
     ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
     ASSERT_EQ(1, r.mock.reset_count);
@@ -5638,6 +5656,13 @@ UTEST(h2_stream_error, deferred_stream_fail) { sf_deferred_case(utest_result, SF
 UTEST(h2_stream_error, deferred_legacy_writer_past_the_cap) {
     sf_deferred_case(utest_result, SF_LEGACY_CAP);
 }
+UTEST(h2_stream_error, deferred_legacy_compressed_write_codec_failure) {
+    sf_deferred_case(utest_result, SF_LEGACY_CODEC_WRITE);
+}
+UTEST(h2_stream_error, deferred_legacy_compressed_end_codec_failure) {
+    sf_deferred_case(utest_result, SF_LEGACY_CODEC_END);
+}
+UTEST(h2_stream_error, deferred_compressed_null_write) { sf_deferred_case(utest_result, SF_CS_NULL); }
 
 /* Not deferred: bytes are still waiting (the session will pull the stream) when it fails. Keel's
  * reset goes first, at the flush; the session's pull, if it comes, answers -1 and is not a second
@@ -5677,6 +5702,13 @@ UTEST(h2_stream_error, active_stream_fail) { sf_active_case(utest_result, SF_STR
 UTEST(h2_stream_error, active_legacy_writer_past_the_cap) {
     sf_active_case(utest_result, SF_LEGACY_CAP);
 }
+UTEST(h2_stream_error, active_legacy_compressed_write_codec_failure) {
+    sf_active_case(utest_result, SF_LEGACY_CODEC_WRITE);
+}
+UTEST(h2_stream_error, active_legacy_compressed_end_codec_failure) {
+    sf_active_case(utest_result, SF_LEGACY_CODEC_END);
+}
+UTEST(h2_stream_error, active_compressed_null_write) { sf_active_case(utest_result, SF_CS_NULL); }
 
 /* The stream failed (Keel owes its reset) and the session pulls it before Keel's flush submits that
  * reset: read_body answers -1, which makes the session reset the stream itself (the contract; nghttp2
@@ -5728,6 +5760,12 @@ UTEST(h2_stream_error, pull_before_the_flush_stream_fail) {
 }
 UTEST(h2_stream_error, pull_before_the_flush_legacy_writer_past_the_cap) {
     sf_pull_first_case(utest_result, SF_LEGACY_CAP, 0);
+}
+UTEST(h2_stream_error, pull_before_the_flush_legacy_compressed_write_codec_failure) {
+    sf_pull_first_case(utest_result, SF_LEGACY_CODEC_WRITE, 0);
+}
+UTEST(h2_stream_error, pull_before_the_flush_legacy_compressed_end_codec_failure) {
+    sf_pull_first_case(utest_result, SF_LEGACY_CODEC_END, 0);
 }
 UTEST(h2_stream_error, pull_before_the_flush_abort) {
     sf_pull_first_case(utest_result, SF_NULL_BASE, 1);

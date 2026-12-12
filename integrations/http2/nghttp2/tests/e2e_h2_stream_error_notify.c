@@ -2,6 +2,8 @@
  * e2e_h2_stream_error_notify.c: a failure the response layer records on an HTTP/2 streamed
  * response (an invalid write, a compressed stream's codec failure) reaches the stream's sink, so the
  * stream is reset and its producer hears the close, whether or not the session asks for more data.
+ * That includes the legacy compressed writer (kl_http_compress_stream_write / _end): its codec
+ * failure fails the response's stream too.
  *
  * A real KEEL server (KlHttpServerConfig.h2 with the nghttp2 factory, h2c prior knowledge, a real
  * loopback socket) and a raw nghttp2 client. Every route's handler begins a stream, writes one
@@ -15,11 +17,15 @@
  *               the same tick: the stream is not idle when it fails;
  *   /failcodec: fails the stream (kl_http_response_stream_fail), then writes through its compressed
  *               stream (ERROR: the stream already failed);
+ *   /lwrite:    writes through the legacy compressed writer, whose codec fails the feed (-1);
+ *   /lend:      ends through the legacy compressed finish, whose codec fails the feed (-1);
+ *   /csnull:    a bounded compressed write with NULL data and a length (ERROR, refused as invalid);
  *   /okay:      ends the stream: it arrives whole and its producer hears completed 1.
  *
- * Then a second connection carries one stream alone, /lone (failed as /iov is): with no sibling
- * stream and no other event on the connection, only the failure itself can get the stream's reset
- * sent, so this case fails if the failure does not schedule the flush that sends it.
+ * Then a second connection carries one stream alone, /lone (failed as /iov is), and a third one
+ * /lonelegacy (failed as /lwrite is): with no sibling stream and no other event on the connection,
+ * only the failure itself can get the stream's reset sent, so each case fails if the failure does
+ * not schedule the flush that sends it.
  *
  * For each failing stream the client must see RST_STREAM INTERNAL_ERROR exactly once and never
  * END_STREAM, and the producer must hear the close notification exactly once with completed 0, never
@@ -109,9 +115,11 @@ static size_t tc_bound(KlCompress *self, size_t len, int final) {
     return len + 16;
 }
 
-enum { R_IOV, R_IOVCNT, R_CODEC, R_ACTIVE, R_FAILCODEC, R_OKAY, R_LONE, R_N };
+enum { R_IOV, R_IOVCNT, R_CODEC, R_ACTIVE, R_FAILCODEC, R_LWRITE, R_LEND, R_CSNULL, R_OKAY, R_LONE,
+       R_LONE_LEGACY, R_N };
 static const char *const g_paths[R_N] = { "/iov", "/iovcnt", "/codec", "/active", "/failcodec",
-                                          "/okay", "/lone" };
+                                          "/lwrite", "/lend", "/csnull", "/okay", "/lone",
+                                          "/lonelegacy" };
 
 static TestCodec g_codecs[R_N];
 static KlCompress *tc_factory(KlCompressCtx *ctx, KlAllocator *alloc) {
@@ -148,6 +156,7 @@ static void producer_closed(void *ud, int completed) {
     atomic_store(&p->completed, completed);
     atomic_fetch_add(&p->closed, 1);
     p->res = NULL;                              /* no longer ours */
+    if (p->compressed) kl_http_compress_stream_release(&p->cs);   /* its codec and staging are */
 }
 
 static void producer_tick(void *ud) {
@@ -179,6 +188,19 @@ static void producer_tick(void *ud) {
         atomic_store(&p->fail_rc, kl_http_response_stream_fail(p->res));
         g_codecs[R_FAILCODEC].fail_feed = 1;
         rc = (int)kl_http_compress_stream_try_write(&p->cs, g_chunk, CHUNK);
+        break;
+    case R_LWRITE:                              /* -1 from the legacy writers reads as ERROR */
+    case R_LONE_LEGACY:
+        g_codecs[p->route].fail_feed = 1;
+        rc = kl_http_compress_stream_write(&p->cs, g_chunk, CHUNK) < 0 ? (int)KL_HTTP_STREAM_ERROR
+                                                                         : 0;
+        break;
+    case R_LEND:
+        g_codecs[R_LEND].fail_feed = 1;
+        rc = kl_http_compress_stream_end(&p->cs) < 0 ? (int)KL_HTTP_STREAM_ERROR : 0;
+        break;
+    case R_CSNULL:
+        rc = (int)kl_http_compress_stream_try_write(&p->cs, NULL, 5);
         break;
     default:
         rc = kl_http_response_end_stream(p->res);
@@ -404,7 +426,8 @@ int main(void) {
     memset(g_chunk, 'e', sizeof(g_chunk));
     for (int i = 0; i < R_N; i++) {
         g_p[i].route = i;
-        g_p[i].compressed = i == R_CODEC || i == R_FAILCODEC;
+        g_p[i].compressed = i == R_CODEC || i == R_FAILCODEC || i == R_LWRITE || i == R_LEND ||
+                            i == R_CSNULL || i == R_LONE_LEGACY;
         atomic_store(&g_p[i].write_rc, 99);
         atomic_store(&g_p[i].fail_rc, 99);
         atomic_store(&g_p[i].closed_during, 99);
@@ -420,9 +443,10 @@ int main(void) {
     for (int i = 0; i < 400 && kl_http_server_bound_port(&g_srv) == 0; i++) nap(5);
     if (kl_http_server_bound_port(&g_srv) <= 0) return fail("server never bound");
 
-    /* Every route but /lone on one connection, then /lone alone on another. */
+    /* Every route but the lone ones on one connection, then each lone route alone on another. */
     int rc = run_phase(0, R_LONE, "connection-open", "after-client-close");
-    rc |= run_phase(R_LONE, R_N, "lone-open", "lone-after-client-close");
+    rc |= run_phase(R_LONE, R_LONE + 1, "lone-open", "lone-after-client-close");
+    rc |= run_phase(R_LONE_LEGACY, R_N, "lone-legacy-open", "lone-legacy-after-client-close");
     kl_http_server_stop(&g_srv);
     pthread_join(tid, NULL);
     kl_http_server_free(&g_srv);

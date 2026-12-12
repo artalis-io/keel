@@ -116,7 +116,9 @@ response:
     admitted, a failed staging allocation, a codec failure, or output past the codec's own bound is
     `ERROR` for the compressed stream and the response's stream alike (sticky; on HTTP/1.x the
     connection closes, on HTTP/2 the stream is reset): the codec may have advanced, so nothing could
-    resume it.
+    resume it. A write with NULL data and a length is refused as invalid, as
+    `kl_http_response_stream_try_write` refuses one: `ERROR` for both as well, while the response's
+    stream is open.
   - *Closed.* A write that answers `CLOSED` (the response's stream ended, or was reset or
     released) releases the codec and staging buffer at once, as `_try_end` does; later calls answer
     `CLOSED` too, and `_release` remains safe.
@@ -131,6 +133,32 @@ response:
     a later bounded write or finish stays within what it was admitted against. The capacity bound
     itself holds, as for uncompressed streams, only for a response written exclusively through the
     bounded API: the legacy writer is not refused by it.
+  - *The legacy compressed writer's failure.* `kl_http_compress_stream_write` or
+    `kl_http_compress_stream_end` whose codec fails (or whose output the response's stream refuses)
+    returns -1 and fails the response's stream as well (`kl_http_response_stream_error`), as a
+    bounded write's codec failure does: the codec may have advanced, so the body could only ever end
+    in a truncated member. So does `kl_http_compress_stream_end` on a compressed stream that failed
+    earlier without failing the response (a bounded write refused for a codec without
+    `flush_bound`): it cannot finish either. The failing call writes nothing and runs nothing.
+    HTTP/1.x then ends the connection with no terminating chunk ("Failing a stream on purpose",
+    HTTP/1.1, which states the handover for every failed stream); HTTP/2 resets the stream once
+    (RST_STREAM `INTERNAL_ERROR`) and fires its close notification once with `completed` 0, both
+    after the failing call returns, possibly in the same event, and whether or not the session waits
+    for more body. Not failures, and leaving the response as it is: -1 for a NULL handle, a
+    released codec, NULL data with a length on `_write` (nothing fed, nothing recorded), or a
+    response whose stream is over (ended, reset or released; "Termination is final" below).
+  - *The producer after a failure* (-1 above, or `ERROR` from a bounded call). It must not write
+    or end again: every write through the compressed stream or the response is refused, and so is
+    the end, so the response can never complete; a retry is pointless. It releases the codec with
+    `kl_http_compress_stream_release` (or `_end`, which on a failed stream writes nothing and
+    releases it; a failed `_end` or `_try_end` has released it already). It need not call
+    `kl_http_response_stream_fail` (0, nothing changed) or, on HTTP/2,
+    `kl_http_response_stream_abort` (refused, -1, nothing changed); both are harmless. On HTTP/1.x
+    the failure cancels nothing: the producer hands the response back as usual, by returning from
+    the handler or completing the op holding the connection (`kl_async_complete`), and from
+    `on_drain` after the handover there is nothing to hand back. On HTTP/2 the close notification
+    is the producer's terminal signal as for any stream: the response pointer stays the producer's
+    until it fires, for nothing but calls that are refused, and is dropped then.
   - *Memory.* In addition to the stream's own terms above: the codec's session (fixed; miniz's
     deflate state is 319,352 bytes) and one staging buffer holding a flush's output before it is
     admitted, at most the largest admitted bound and so under C (kept and reused, freed when the
@@ -497,8 +525,8 @@ compressed writers, `kl_http_response_end_stream`). The differences follow from 
 - **Failure.** A write that cannot be buffered (allocation, or the legacy writer past the bound)
   fails the stream: its response answers ERROR and the stream is reset (RST_STREAM INTERNAL_ERROR);
   the close notification follows with `completed` 0. A failure the response layer records (a write
-  refused as invalid, a bounded compressed stream's codec failure after admission,
-  `kl_http_response_stream_fail`) does the same: it tells the stream's sink, which resets the stream
+  refused as invalid, a bounded compressed stream's codec failure after admission, a legacy
+  compressed write or finish whose codec fails, `kl_http_response_stream_fail`) does the same: it tells the stream's sink, which resets the stream
   whether or not the session is waiting for more body (a stream that sent all it was given), so the
   reset never depends on the session pulling the stream again. The reset and the close notification
   come after the failing call returns, possibly in the same event; nothing runs from inside the
@@ -607,7 +635,16 @@ producer's to complete.
   connection ends with no terminating chunk and is never kept alive. Until then accepted bytes may
   keep flowing. The client gets some prefix of the accepted bytes (possibly none, possibly cut
   inside a chunk) or a reset; never the terminator. A readiness loop drops what is still buffered at
-  the handover; a completion loop delivers what it queued.
+  the handover; a completion loop delivers what it queued. A stream that fails after the handover
+  (from `on_drain`, while the connection sends what is still buffered) ends the same way at the
+  connection's next send pass, on both event models: the driven send answers -1 and the connection
+  closes, with what that pass had already sent delivered and no terminator. This is the handover of
+  every failed stream, whatever failed it: this call, or a failure the response layer records (a
+  write refused as invalid, a codec failure on a bounded or legacy compressed write or finish, a
+  transport or allocation failure in the outbound buffer). Enforced by `conn_stream_handed_over`
+  (the handler returns), `kl_async_complete` (the op completes) and `kl_http_response_send_driven`
+  (after the handover). So a client reading the chunked framing always sees a truncated body and
+  the connection's end, never a clean end of a body that failed.
 - *HTTP/2.* The sink resets the stream (`RST_STREAM` `INTERNAL_ERROR`) after the failing call
   returns, possibly in the same event, as it does for a write it could not buffer; its buffered
   bytes are not dropped first (that is `kl_http_response_stream_abort`, which resets with `CANCEL`).
@@ -642,7 +679,11 @@ producer's to complete.
   stream completes; CI runs it in the Integrations job (Linux, epoll) and in the Windows (MinGW, full
   core) and Windows (IOCP) jobs, over Winsock select() and IOCP). Response-layer failures on a sink stream: `test_http_response.c`
   (`stream_error.*`), `test_http2.c` (`h2_stream_error.*`: every site, deferred and pulled, two
-  failures of one stream) and `integrations/http2/nghttp2/tests/e2e_h2_stream_error_notify.c`.
+  failures of one stream, the legacy compressed writer's write and finish) and
+  `integrations/http2/nghttp2/tests/e2e_h2_stream_error_notify.c` (including the legacy compressed
+  writer, alone on its connection too). The legacy compressed writer's failure on HTTP/1.x, live:
+  `test_stream_fail.c` (`compressed_stream_fail.*`: from the handler, `on_resume` and `on_drain`
+  after the handover, plaintext and TLS, every loop).
 
 ## Termination (both sides): exactly one terminal outcome
 

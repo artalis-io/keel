@@ -134,6 +134,17 @@ static KlHttpStreamStatus bounded_fail(KlHttpCompressStream *cs) {
     return KL_HTTP_STREAM_ERROR;
 }
 
+/* A failure that leaves the compressed stream unable to finish while the response's stream is still
+ * open (a codec that failed on a legacy write or finish, a write refused as invalid): the response's
+ * stream fails with it, as for a bounded write, so it can never be ended cleanly around a truncated
+ * codec member. HTTP/1.x closes the connection at the handover; HTTP/2 resets the stream once, after
+ * the failing call returns (kl_http_response_stream_error runs nothing from inside it). A response
+ * whose stream is over (ended, reset or released) is not this stream's to fail: it is left as is. */
+static void stream_fail_open(KlHttpCompressStream *cs) {
+    cs->error = 1;
+    if (kl_http_response_stream_open(cs->res)) kl_http_response_stream_error(cs->res);
+}
+
 /* Admit the codec's worst case for (len, final), then feed it, flushing, into the staging buffer and
  * hand the output to the response as one chunk. Everything that can refuse runs before the feed. */
 static KlHttpStreamStatus bounded_feed(KlHttpCompressStream *cs, const char *data, size_t len,
@@ -172,7 +183,14 @@ KlHttpStreamStatus kl_http_compress_stream_try_write(KlHttpCompressStream *cs, c
     if (!cs) return KL_HTTP_STREAM_ERROR;
     if (!cs->comp) return KL_HTTP_STREAM_CLOSED;
     if (cs->error) return KL_HTTP_STREAM_ERROR;
-    if ((len > 0 && !data) || !cs->comp->flush_bound) {
+    /* Refused as invalid, as kl_http_response_stream_try_write refuses NULL data with a length:
+     * sticky here, so the response's stream fails too rather than stay open with nothing able to
+     * finish it. */
+    if (len > 0 && !data) {
+        stream_fail_open(cs);
+        return KL_HTTP_STREAM_ERROR;
+    }
+    if (!cs->comp->flush_bound) {
         cs->error = 1;
         return KL_HTTP_STREAM_ERROR;
     }
@@ -282,7 +300,7 @@ int kl_http_compress_stream_write(KlHttpCompressStream *cs, const char *data,
     if (len == 0) return 0;
 
     if (cs->comp->feed(cs->comp, data, len, 0, stream_emit, cs) < 0) {
-        cs->error = 1;
+        stream_fail_open(cs);                /* the codec may have advanced: nothing can resume it */
         return -1;
     }
     return 0;
@@ -302,10 +320,12 @@ int kl_http_compress_stream_end(KlHttpCompressStream *cs) {
         rc = -1;
     } else if (!cs->error) {
         if (cs->comp->feed(cs->comp, NULL, 0, 1, stream_emit, cs) < 0) {
-            cs->error = 1;
+            stream_fail_open(cs);
             rc = -1;
         }
     } else {
+        /* Failed before: it cannot finish, so the open stream fails (once: already, as a rule). */
+        stream_fail_open(cs);
         rc = -1;
     }
 

@@ -450,6 +450,26 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ### Fixed
 
+- **A legacy compressed stream whose codec fails fails the response's stream (HTTP/1.x and
+  HTTP/2).** `kl_http_compress_stream_write` or `kl_http_compress_stream_end` whose codec fails,
+  and `kl_http_compress_stream_end` on a compressed stream that failed earlier, now fail the
+  response's stream as well, as a bounded compressed write's codec failure already did; so does a
+  bounded `kl_http_compress_stream_try_write` with NULL data and a length, which is refused as
+  invalid like `kl_http_response_stream_try_write`'s. Before, only the compressed stream recorded
+  the failure: the response stayed open and unended. On HTTP/2 the stream then had no reset and no
+  close notification until the producer failed or aborted it, or the client or the connection
+  ended it; on HTTP/1.x the response could still be ended cleanly (`kl_http_response_end_stream`),
+  so the client could read a terminated body holding a truncated codec member on a connection kept
+  alive. Now HTTP/2 resets the stream once (RST_STREAM INTERNAL_ERROR) and fires the close
+  notification once with `completed` 0, both after the failing call returns, possibly in the same
+  event; HTTP/1.x refuses every later write and end and ends the connection at the handover, or at
+  its next send when the handover already happened, with no terminating chunk, as for any failed
+  stream. The failing call still returns -1 (or `ERROR`), writes nothing and runs no callback. A
+  refusal on a stream that is over (ended, reset or released) still leaves the response as it is.
+  The producer's obligations after the failure are documented in `<keel/http_compress.h>` and
+  `docs/contracts/streaming.md`: write and end nothing more, release the codec; neither
+  `kl_http_response_stream_fail` nor `kl_http_response_stream_abort` is needed.
+
 - **HTTP/2: a streamed response that fails in the response layer resets its stream.** A failure
   the response layer records on a begun HTTP/2 stream (a write refused as invalid: a NULL base with
   a non-zero length, a negative or over-limit iovec count, a NULL iovec array; a bounded compressed
