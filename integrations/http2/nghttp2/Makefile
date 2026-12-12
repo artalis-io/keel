@@ -262,6 +262,8 @@ clean:
 	      tests/test_roundtrip tests/test_destroy_open_streams tests/test_rst_after_response tests/test_h2_limits tests/e2e_socket tests/e2e_idle tests/e2e_h2c_upgrade tests/interop_server tests/client_probe \
 	      tests/alpn_server tests/alpn_client tests/test_client_interim \
 	      tests/e2e_h2_drain_linger tests/e2e_h2_drain_linger_tls \
+	      tests/e2e_h2_stream_flow tests/e2e_h2_stream_control tests/e2e_h2_stream_fail \
+	      tests/e2e_h2_stream_error_notify \
 	      tests/e2e_h2_request_deadline tests/e2e_h2_timeout_holes tests/test_request_timeout
 	rm -rf tests/*.dSYM
 
