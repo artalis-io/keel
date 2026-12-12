@@ -299,7 +299,13 @@ int kl_http_compress_stream_write(KlHttpCompressStream *cs, const char *data,
                               size_t len) {
     if (!cs || !cs->comp) return -1;
     if (cs->error) return -1;
-    if (len > 0 && !data) return -1;
+    /* Refused as invalid, as kl_http_compress_stream_try_write refuses it and in the same place
+     * (before the HEAD skip): sticky, and the response's stream, if still open, fails with it, so
+     * it cannot be ended cleanly around a body the producer meant to write. */
+    if (len > 0 && !data) {
+        stream_fail_open(cs);
+        return -1;
+    }
     /* The response's stream ended (or was reset or released): nothing may be appended to it, and
      * the codec is not fed input whose output could never be sent. */
     if (!kl_http_response_stream_open(cs->res)) return -1;

@@ -5542,6 +5542,7 @@ static void sf_release(void) {                      /* the codecs and their stag
 enum { SF_NULL_BASE, SF_IOVCNT_OVER, SF_IOVCNT_NEG, SF_NULL_IOV, SF_CODEC, SF_CODEC_OVER,
        SF_STREAM_FAIL, SF_LEGACY_CAP, SF_LEGACY_CODEC_WRITE, SF_LEGACY_CODEC_END, SF_CS_NULL,
        SF_UNB_TRY_WRITE, SF_UNB_TRY_END,
+       SF_LEGACY_CS_NULL,   /* the legacy compressed write with NULL data and a length */
        /* the legacy writers' invalid input (kl_http_response_stream_write / _writev) */
        SF_LEGACY_NULL_DATA, SF_LEGACY_V_NULL_BASE, SF_LEGACY_NULL_IOV, SF_LEGACY_IOVCNT_NEG,
        SF_LEGACY_IOVCNT_OVER, SF_N };
@@ -5550,7 +5551,7 @@ enum { SF_NULL_BASE, SF_IOVCNT_OVER, SF_IOVCNT_NEG, SF_NULL_IOV, SF_CODEC, SF_CO
 static int sf_compressed(int site) {
     return site == SF_CODEC || site == SF_CODEC_OVER || site == SF_LEGACY_CODEC_WRITE ||
            site == SF_LEGACY_CODEC_END || site == SF_CS_NULL || site == SF_UNB_TRY_WRITE ||
-           site == SF_UNB_TRY_END;
+           site == SF_UNB_TRY_END || site == SF_LEGACY_CS_NULL;
 }
 
 /* The failure under test, on stream 1's response. ERROR (or -1 for the legacy writer and 0 for
@@ -5579,6 +5580,10 @@ static int sf_trigger(int site, KlHttpResponse *res) {
                          if (kl_http_compress_stream_end(&g_fcs[0]) >= 0) return -99;
                          return g_fc.destroys == 1 ? (int)KL_HTTP_STREAM_ERROR : -97;   /* released */
     case SF_CS_NULL:     return (int)kl_http_compress_stream_try_write(&g_fcs[0], NULL, 3);
+    case SF_LEGACY_CS_NULL:                          /* never fed */
+                         g_fc.fail_feed = 1;
+                         return kl_http_compress_stream_write(&g_fcs[0], NULL, 3) == -1
+                                ? (int)KL_HTTP_STREAM_ERROR : -99;
     case SF_LEGACY_NULL_DATA:
                          return kl_http_response_stream_write(res, NULL, 5) == -1
                                 ? (int)KL_HTTP_STREAM_ERROR : -99;
@@ -5694,6 +5699,9 @@ UTEST(h2_stream_error, deferred_legacy_compressed_end_codec_failure) {
     sf_deferred_case(utest_result, SF_LEGACY_CODEC_END);
 }
 UTEST(h2_stream_error, deferred_compressed_null_write) { sf_deferred_case(utest_result, SF_CS_NULL); }
+UTEST(h2_stream_error, deferred_legacy_compressed_null_write) {
+    sf_deferred_case(utest_result, SF_LEGACY_CS_NULL);
+}
 UTEST(h2_stream_error, deferred_unbounded_codec_try_write) {
     sf_deferred_case(utest_result, SF_UNB_TRY_WRITE);
 }
@@ -5761,6 +5769,9 @@ UTEST(h2_stream_error, active_legacy_compressed_end_codec_failure) {
     sf_active_case(utest_result, SF_LEGACY_CODEC_END);
 }
 UTEST(h2_stream_error, active_compressed_null_write) { sf_active_case(utest_result, SF_CS_NULL); }
+UTEST(h2_stream_error, active_legacy_compressed_null_write) {
+    sf_active_case(utest_result, SF_LEGACY_CS_NULL);
+}
 UTEST(h2_stream_error, active_unbounded_codec_try_write) {
     sf_active_case(utest_result, SF_UNB_TRY_WRITE);
 }
@@ -5866,6 +5877,9 @@ UTEST(h2_stream_error, pull_before_the_flush_unbounded_codec_try_end) {
 }
 UTEST(h2_stream_error, pull_before_the_flush_legacy_null_data_write) {
     sf_pull_first_case(utest_result, SF_LEGACY_NULL_DATA, 0);
+}
+UTEST(h2_stream_error, pull_before_the_flush_legacy_compressed_null_write) {
+    sf_pull_first_case(utest_result, SF_LEGACY_CS_NULL, 0);
 }
 
 /* A stream that already ended is not the compressed stream's to fail: a bounded call on the codec
@@ -5994,11 +6008,12 @@ UTEST(h2_stream_error, a_head_stream_legacy_invalid_write_fails_without_a_reset)
 /* A HEAD compressed stream: no body leaves it, so neither writer runs the codec. A legacy write and
  * end (with a codec that fails if it is fed) and the bounded try_write and try_end both complete
  * it: nothing reset, the codec released, the close notification once with completed 1. A bounded
- * call on a codec without flush_bound still marks it failed (the capability check comes first),
- * but a HEAD stream is never reset (the sink's guard): its head, its whole response, went out, and
- * it closes completed 1 as well. */
+ * call on a codec without flush_bound, and NULL data with a length through either writer, still
+ * mark it failed (those checks come first), but a HEAD stream is never reset (the sink's guard):
+ * its head, its whole response, went out, and it closes completed 1 as well. */
 UTEST(h2_stream_error, a_head_compressed_stream_completes_without_the_codec) {
-    for (int site = 0; site <= 2; site++) {          /* 0 legacy, 1 bounded, 2 no flush_bound */
+    /* 0 legacy, 1 bounded, 2 no flush_bound, 3 legacy NULL data, 4 bounded NULL data */
+    for (int site = 0; site <= 4; site++) {
         StreamRig r;
         rig_open(&r);
         kl_http_router_add(&test_router, "HEAD", "/s", compressed_streaming_handler, NULL, NULL);
@@ -6018,10 +6033,16 @@ UTEST(h2_stream_error, a_head_compressed_stream_completes_without_the_codec) {
             ASSERT_EQ(KL_HTTP_STREAM_ACCEPTED, kl_http_compress_stream_try_end(&g_fcs[0]));
             ASSERT_EQ(1, g_fc.destroys);
             ASSERT_EQ(0, g_sres[0]->stream_error);
-        } else {
+        } else if (site == 2) {
             g_fc.base.flush_bound = NULL;
             ASSERT_EQ(KL_HTTP_STREAM_ERROR, kl_http_compress_stream_try_write(&g_fcs[0], "abc", 3));
             ASSERT_EQ(1, g_sres[0]->stream_error);
+        } else {
+            if (site == 3) ASSERT_EQ(-1, kl_http_compress_stream_write(&g_fcs[0], NULL, 3));
+            else ASSERT_EQ(KL_HTTP_STREAM_ERROR, kl_http_compress_stream_try_write(&g_fcs[0], NULL, 3));
+            ASSERT_EQ(1, g_sres[0]->stream_error);
+            ASSERT_EQ(-1, kl_http_compress_stream_end(&g_fcs[0]));     /* it cannot finish */
+            ASSERT_EQ(1, g_fc.destroys);
         }
         ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
         ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));

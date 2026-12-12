@@ -463,6 +463,20 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   instead of keeping it; HTTP/2 does not reset a HEAD stream). NULL data with no length remains a
   valid empty write (0), and with no open stream the writer still refuses (-1) and changes nothing.
 
+- **The legacy compressed writer fails the stream on NULL data with a length, as the bounded one
+  does (HTTP/1.x and HTTP/2).** `kl_http_compress_stream_write(cs, NULL, n)` with `n > 0` returned
+  -1 and recorded nothing, so the response's stream stayed open and could still be ended cleanly
+  around a body missing what the producer meant to write. It now fails the compressed stream and
+  the response's stream while that is open, as `kl_http_compress_stream_try_write` does for the
+  same input: the codec is not fed, HTTP/1.x ends the connection with no terminating chunk, HTTP/2
+  resets the stream once and fires its close notification once with `completed` 0. The check
+  comes before the HEAD shortcut, as in the bounded writer, so such a write fails a HEAD stream
+  too (HTTP/1.x then closes the connection; HTTP/2 does not reset a HEAD stream). With the
+  response's stream over (ended, reset or released) the call is still only refused (-1) and the
+  response is left as it is. NULL data with no length remains a valid empty write. SSE is
+  unchanged and now documented: `kl_http_sse_event` and `kl_http_sse_comment` refuse NULL data with
+  a length (-1, nothing written) without failing the stream.
+
 - **A compressed stream that fails, or cannot be used, fails the response's stream (HTTP/1.x and
   HTTP/2).** `kl_http_compress_stream_write` or `kl_http_compress_stream_end` whose codec fails,
   and `kl_http_compress_stream_end` on a compressed stream that failed earlier, now fail the
@@ -488,8 +502,8 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
     writer: a valid `kl_http_compress_stream_write` returns 0 and `kl_http_compress_stream_end`
     skips the codec's finish, releases the codec and ends the response. Nothing of the codec's
     output was ever sent on HEAD; a codec can no longer fail a HEAD stream, so a valid compressed
-    HEAD response completes and its HTTP/1.x connection is kept alive. Argument checks are
-    unchanged (`_write` with NULL data and a length is still refused, recording nothing), and a
+    HEAD response completes and its HTTP/1.x connection is kept alive. Argument checks still come
+    first (`_write` with NULL data and a length fails the stream, as described above), and a
     bounded call on a codec without `flush_bound` fails a HEAD stream as any other. On HTTP/2 a
     HEAD stream is not reset.
   - The producer's obligations after the failure are documented in `<keel/http_compress.h>` and

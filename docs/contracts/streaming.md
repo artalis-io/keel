@@ -109,6 +109,13 @@ response:
   and nothing changes. (Tests: `stream_legacy_invalid.*` in `test_http_response.c` and, live on
   every loop, `test_stream_fail.c`; `h2_stream_error.*legacy*` in `test_http2.c`; `/lwnull` in
   `integrations/http2/nghttp2/tests/e2e_h2_stream_error_notify.c`.)
+- *SSE* (`kl_http_sse_event`, `kl_http_sse_comment`) checks its own arguments before it writes
+  anything, and its invalid input is a plain refusal: NULL data (or comment text) with a length,
+  or an event name or id holding a line break, returns -1, writes nothing and does not fail the
+  stream, so a later valid event still goes out and `kl_http_sse_end` still ends it. Only a write
+  the legacy writer itself refuses or fails (a stream that failed or is over, its cap) reaches
+  SSE's caller as that writer's -1. (Test: `sse.null_data_with_a_length_is_refused_without_failing_the_stream`
+  in `test_http_sse.c`.)
 - *Mixing the two writers on one response.* The capacity bound holds only for a response written
   exclusively through the bounded API. Legacy writes count toward pending output but are not refused
   by the bound, so pending can exceed the capacity. Framing and order stay intact either way (both
@@ -124,8 +131,8 @@ response:
     output. Neither compressed writer runs the codec for a HEAD response (no body leaves it): a
     valid bounded or legacy write is taken and the finish ends the response, the codec never fed
     and released by the finish. The argument and capability checks still come first: NULL data
-    with a length (refused by both writers, as below) and, for the bounded calls, a codec without
-    `flush_bound`.
+    with a length (a failure through both writers, as below) and, for the bounded calls, a codec
+    without `flush_bound`.
   - *Failure: one terminal-error contract.* Every `ERROR` a bounded call answers for a stream
     that was still open is terminal for the compressed stream and the response's stream alike
     (sticky; on HTTP/1.x the connection ends without a terminating chunk, on HTTP/2 the stream is
@@ -154,7 +161,9 @@ response:
     `kl_http_compress_stream_end` whose codec fails (or whose output the response's stream refuses)
     returns -1 and fails the response's stream as well (`kl_http_response_stream_error`), as a
     bounded write's codec failure does: the codec may have advanced, so the body could only ever end
-    in a truncated member. `kl_http_compress_stream_end` on a compressed stream that failed earlier
+    in a truncated member. So does `kl_http_compress_stream_write` with NULL data and a length,
+    refused as invalid before the codec is fed (and before the HEAD shortcut), as
+    `kl_http_compress_stream_try_write` refuses it. `kl_http_compress_stream_end` on a compressed stream that failed earlier
     cannot finish either, and fails a response still open (a safeguard: every failure above has
     failed it already). The failing call writes nothing and runs nothing.
     HTTP/1.x then ends the connection with no terminating chunk ("Failing a stream on purpose",
@@ -162,8 +171,9 @@ response:
     (RST_STREAM `INTERNAL_ERROR`) and fires its close notification once with `completed` 0, both
     after the failing call returns, possibly in the same event, and whether or not the session waits
     for more body. Not failures, and leaving the response as it is: -1 for a NULL handle, a
-    released codec, NULL data with a length on `_write` (nothing fed, nothing recorded), or a
-    response whose stream is over (ended, reset or released; "Termination is final" below).
+    released codec, or a response whose stream is over (ended, reset or released; "Termination is
+    final" below), NULL data with a length included then. NULL data with no length is a valid
+    empty write.
   - *The producer after a failure* (-1 above, or `ERROR` from a bounded call). It must not write
     or end again: every write through the compressed stream or the response is refused, and so is
     the end, so the response can never complete; a retry is pointless. It releases the codec with
@@ -676,7 +686,7 @@ producer's to complete.
   runs the codec on HEAD, so a codec cannot fail one: a valid compressed HEAD stream completes and
   its HTTP/1.1 connection is kept alive. A failure Keel records on a HEAD stream still marks it
   failed, with no exception for HEAD: a write refused as invalid (by the response layer, or a
-  bounded compressed write with NULL data and a length) or a bounded call on a codec without
+  bounded or legacy compressed write with NULL data and a length) or a bounded call on a codec without
   `flush_bound`. On HTTP/1.1 the connection then closes at the handover and is never kept alive,
   although its head (the whole response) went out. On HTTP/2 nothing is reset (the sink is not
   told for a HEAD stream): its head is its whole response, and it closes with `completed` 1.

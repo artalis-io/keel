@@ -527,4 +527,39 @@ UTEST(sse, built_in_writer_rejects_write_after_stream_error) {
     ASSERT_EQ(body_len, (size_t)0);
 }
 
+/* NULL data (or comment text) with a length is a plain refusal: -1, nothing written, and unlike the
+ * legacy stream and compressed writers the stream is not failed: a later valid event still goes out
+ * and the stream ends with its terminator. */
+UTEST(sse, null_data_with_a_length_is_refused_without_failing_the_stream) {
+    KlAllocator alloc = kl_allocator_default();
+    KlHttpResponse res;
+    kl_http_response_init(&res, &alloc);
+    int pfd[2];
+    ASSERT_EQ(kl_test_socketpair(pfd), 0);
+    res.conn_fd = pfd[1];
+
+    KlHttpSse sse;
+    ASSERT_EQ(kl_http_sse_begin(&res, &sse), 0);
+    ASSERT_EQ(kl_http_sse_event(&sse, "tick", NULL, 4, "1"), -1);
+    ASSERT_EQ(res.stream_error, 0);
+    ASSERT_EQ(kl_http_sse_comment(&sse, NULL, 3), -1);
+    ASSERT_EQ(res.stream_error, 0);
+    ASSERT_EQ(kl_http_sse_event(&sse, NULL, NULL, 0, NULL), 0);    /* no length: valid */
+    ASSERT_EQ(kl_http_sse_event(&sse, "tick", "ok", 2, NULL), 0);
+    ASSERT_EQ(kl_http_sse_end(&sse), 0);
+    ASSERT_EQ(res.stream_error, 0);
+    kl_test_closesock(pfd[1]);
+
+    char wire[4096];
+    size_t wire_len = read_all_now(pfd[0], wire, sizeof(wire));
+    kl_test_closesock(pfd[0]);
+    kl_http_response_free(&res);
+
+    size_t body_len = 0;
+    const char *body = chunk_body(wire, wire_len, &body_len);
+    ASSERT_TRUE(body != NULL);
+    ASSERT_TRUE(decoded_body_matches(body, body_len, "data: \n\nevent: tick\ndata: ok\n\n"));
+    ASSERT_TRUE(wire_len >= 5 && memcmp(wire + wire_len - 5, "0\r\n\r\n", 5) == 0);
+}
+
 UTEST_MAIN();
