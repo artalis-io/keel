@@ -486,6 +486,14 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   unchanged and now documented: `kl_http_sse_event` and `kl_http_sse_comment` refuse NULL data with
   a length (-1, nothing written) without failing the stream.
 
+- **`kl_http_response_json` refuses NULL data with a length.** `kl_http_response_json(res, code,
+  NULL, n)` with `n > 0` returned 0 after setting the status and adding the Content-Type header,
+  while the body it was given was ignored and any body set before stayed in place. It now returns
+  -1 before anything changes, as `kl_http_response_body_copy` and `kl_http_response_body_compress`
+  already did for the same input. `kl_http_response_body_borrow`, which returns nothing, still
+  leaves the response as it is for that input; this is now documented for every buffered body
+  setter. NULL data with no length remains a valid empty body.
+
 - **A compressed stream that fails, or cannot be used, fails the response's stream (HTTP/1.x and
   HTTP/2).** `kl_http_compress_stream_write` or `kl_http_compress_stream_end` whose codec fails,
   and `kl_http_compress_stream_end` on a compressed stream that failed earlier, now fail the

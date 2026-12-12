@@ -131,6 +131,12 @@ int kl_http_response_header(KlHttpResponse *res, const char *name, const char *v
  * (kl_http_response_begin_stream() succeeded): they change nothing, and those that return a value
  * return -1. The stream is that response's body.
  *
+ * NULL data with a length is refused the same way by the setters that take a length (this one,
+ * kl_http_response_body_copy(), kl_http_response_json(), kl_http_response_body_compress()): nothing
+ * changes (status, headers and any body set before stay as they are), and those that return a
+ * value return -1. This one returns nothing, so a caller that may pass NULL checks it first. NULL
+ * data with no length is a valid empty body.
+ *
  * @param res  Response.
  * @param data Body bytes (must remain valid until send completes).
  * @param len  Length in bytes.
@@ -215,7 +221,12 @@ void kl_http_response_file(KlHttpResponse *res, int fd, uint64_t size);
 void kl_http_response_free(KlHttpResponse *res);
 
 /**
- * @brief Convenience: set status, Content-Type: application/json, and body.
+ * @brief Convenience: set status, Content-Type: application/json, and body (borrowed, as
+ *        kl_http_response_body_borrow()).
+ *
+ * Refused (-1) before the status or a header changes for NULL @p json with a length, and on a
+ * response whose stream has begun or that kl_http_response_free() released.
+ * @return 0 on success, -1 on failure (as above, or the header could not be added).
  */
 int kl_http_response_json(KlHttpResponse *res, int code, const char *json, size_t len);
 

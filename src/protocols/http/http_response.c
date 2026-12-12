@@ -375,6 +375,9 @@ void kl_http_response_file(KlHttpResponse *res, int fd, uint64_t size) {
 }
 
 int kl_http_response_json(KlHttpResponse *res, int code, const char *json, size_t len) {
+    /* NULL with a length is refused as kl_http_response_body_copy refuses it, before the status or
+     * a header changes: the borrow below would ignore it and leave the previous body in place. */
+    if (len > 0 && !json) return -1;
     if (kl_http_response_released(res) || kl_http_response_stream_begun(res))
         return -1;                                        /* refused before anything changes */
     kl_http_response_status(res, code);

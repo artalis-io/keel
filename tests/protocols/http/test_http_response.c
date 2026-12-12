@@ -597,6 +597,83 @@ UTEST(response, body_copy_empty_and_null_semantics) {
     kl_http_response_free(&res);
 }
 
+/* The buffered body setters with NULL data and a length: each is refused before anything changes
+ * (status, headers and the body already set stay as they are), kl_http_response_json included, as
+ * kl_http_response_body_copy and kl_http_response_body_compress already were.
+ * kl_http_response_body_borrow returns nothing: it leaves the response as it is. NULL data with
+ * no length is a valid empty body for every one of them. */
+static int bn_identity(KlCompress *self, const char *in, size_t n, char **out, size_t *ol,
+                       KlAllocator *a) {
+    (void)self;
+    *out = kl_malloc(a, n);
+    if (!*out) return -1;
+    memcpy(*out, in, n);
+    *ol = n;
+    return 0;
+}
+static int bn_feed(KlCompress *self, const char *d, size_t l, int f,
+                   int (*emit)(void *, const char *, size_t), void *c) {
+    (void)self; (void)f;
+    return l ? emit(c, d, l) : 0;
+}
+static const char *bn_enc(KlCompress *self) { (void)self; return "x-test"; }
+static int g_bn_made;
+static void bn_destroy(KlCompress *self) { (void)self; }
+static KlCompress g_bn_codec = { bn_identity, bn_feed, bn_enc, NULL, bn_destroy, NULL };
+static KlCompress *bn_factory(KlCompressCtx *ctx, KlAllocator *a) {
+    (void)ctx; (void)a;
+    g_bn_made++;
+    return &g_bn_codec;
+}
+
+enum { BN_BORROW, BN_COPY, BN_JSON, BN_COMPRESS, BN_N };
+static int bn_set(int site, KlHttpResponse *res, const char *data, size_t len) {
+    KlCompressConfig cc = { .factory = bn_factory };
+    switch (site) {
+    case BN_BORROW: kl_http_response_body_borrow(res, data, len); return 0;
+    case BN_COPY:   return kl_http_response_body_copy(res, data, len);
+    case BN_JSON:   return kl_http_response_json(res, 500, data, len);
+    default:        return kl_http_response_body_compress(res, &cc, data, len);
+    }
+}
+
+UTEST(response, body_setters_refuse_null_data_with_a_length_and_change_nothing) {
+    for (int site = 0; site < BN_N; site++) {
+        KlAllocator a = kl_allocator_default();
+        KlHttpResponse res;
+        ASSERT_EQ(0, kl_http_response_init(&res, &a));
+        ASSERT_EQ(0, kl_http_response_body_copy(&res, "OLD", 3));
+        size_t hdr = res.hdr_len;
+        g_bn_made = 0;
+        int rc = bn_set(site, &res, NULL, 3);
+        if (site != BN_BORROW) EXPECT_EQ(-1, rc);
+        EXPECT_EQ(200, res.status);                      /* the status is not changed */
+        EXPECT_EQ(hdr, res.hdr_len);                     /* nor a header added */
+        EXPECT_EQ(KL_HTTP_BODY_BUFFER, res.body_mode);
+        EXPECT_EQ((size_t)3, res.body_len);              /* the body set before stays */
+        EXPECT_TRUE(res.body != NULL && memcmp(res.body, "OLD", 3) == 0);
+        EXPECT_EQ(0, g_bn_made);                         /* no codec made */
+        kl_http_response_free(&res);
+    }
+}
+
+UTEST(response, body_setters_take_null_data_with_no_length_as_an_empty_body) {
+    for (int site = 0; site < BN_N; site++) {
+        KlAllocator a = kl_allocator_default();
+        KlHttpResponse res;
+        ASSERT_EQ(0, kl_http_response_init(&res, &a));
+        ASSERT_EQ(0, kl_http_response_body_copy(&res, "OLD", 3));
+        EXPECT_EQ(0, bn_set(site, &res, NULL, 0));
+        EXPECT_EQ(KL_HTTP_BODY_BUFFER, res.body_mode);
+        EXPECT_EQ((size_t)0, res.body_len);
+        if (site == BN_JSON) {
+            EXPECT_EQ(500, res.status);
+            EXPECT_TRUE(strstr(res.hdr_buf, "Content-Type: application/json\r\n") != NULL);
+        }
+        kl_http_response_free(&res);
+    }
+}
+
 UTEST(response, body_copy_returns_0_on_success) {
     KlAllocator a = kl_allocator_default();
     KlHttpResponse res;
