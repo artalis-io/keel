@@ -24,6 +24,8 @@
  *   /unbe:      the same, a bounded finish (ERROR, the codec released);
  *   /lwnull:    the writer from kl_http_response_begin_stream with NULL data and a length (-1,
  *               an invalid write, refused as the bounded writer refuses it);
+ *   /lcsnull:   the legacy compressed writer with NULL data and a length (-1, refused as invalid
+ *               as /csnull is, the codec never fed);
  *   /headlegacy: a HEAD request: a legacy compressed write and end in the handler (a HEAD stream
  *               is whole once its head is out), with a codec that fails if it is fed: on HEAD the
  *               codec is not fed, so the stream completes (END_STREAM, no
@@ -124,11 +126,11 @@ static size_t tc_bound(KlCompress *self, size_t len, int final) {
 }
 
 enum { R_IOV, R_IOVCNT, R_CODEC, R_ACTIVE, R_FAILCODEC, R_LWRITE, R_LEND, R_CSNULL, R_UNBW, R_UNBE,
-       R_LWNULL, R_HEADLEG, R_OKAY, R_LONE, R_LONE_LEGACY, R_LONE_UNB, R_N };
+       R_LWNULL, R_LCSNULL, R_HEADLEG, R_OKAY, R_LONE, R_LONE_LEGACY, R_LONE_UNB, R_N };
 static const char *const g_paths[R_N] = { "/iov", "/iovcnt", "/codec", "/active", "/failcodec",
                                           "/lwrite", "/lend", "/csnull", "/unbw", "/unbe",
-                                          "/lwnull", "/headlegacy", "/okay", "/lone", "/lonelegacy",
-                                          "/loneunb" };
+                                          "/lwnull", "/lcsnull", "/headlegacy", "/okay", "/lone",
+                                          "/lonelegacy", "/loneunb" };
 static const char *method_of(int route) { return route == R_HEADLEG ? "HEAD" : "GET"; }
 
 static TestCodec g_codecs[R_N];
@@ -223,6 +225,10 @@ static void producer_tick(void *ud) {
         break;
     case R_LWNULL:                              /* -1 from the legacy writer reads as ERROR */
         rc = p->w(p->wctx, NULL, 5) < 0 ? (int)KL_HTTP_STREAM_ERROR : 0;
+        break;
+    case R_LCSNULL:                             /* -1 reads as ERROR; a feed would fail too */
+        g_codecs[R_LCSNULL].fail_feed = 1;
+        rc = kl_http_compress_stream_write(&p->cs, NULL, 5) < 0 ? (int)KL_HTTP_STREAM_ERROR : 0;
         break;
     case R_HEADLEG:                             /* 0: both succeed without feeding the codec */
         g_codecs[R_HEADLEG].fail_feed = 1;
@@ -465,7 +471,7 @@ int main(void) {
         g_p[i].route = i;
         g_p[i].compressed = i == R_CODEC || i == R_FAILCODEC || i == R_LWRITE || i == R_LEND ||
                             i == R_CSNULL || i == R_LONE_LEGACY || i == R_UNBW || i == R_UNBE ||
-                            i == R_LONE_UNB || i == R_HEADLEG;
+                            i == R_LONE_UNB || i == R_HEADLEG || i == R_LCSNULL;
         g_codecs[i].unbounded = i == R_UNBW || i == R_UNBE || i == R_LONE_UNB;
         atomic_store(&g_p[i].write_rc, 99);
         atomic_store(&g_p[i].fail_rc, 99);

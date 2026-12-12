@@ -322,24 +322,50 @@ UTEST(compress_bounded, head_feeds_no_codec_on_either_writer) {
     }
 }
 
-/* HEAD argument checks are kept: the legacy write with NULL data and a length is refused as before
- * (-1, nothing recorded, the stream still finishes), and a bounded write with NULL data and a length
- * fails the stream as it always did (checked before the HEAD shortcut). */
+/* HEAD argument checks come first, the same in both writers: NULL data with a length fails the
+ * stream through the legacy write as through the bounded write (checked before the HEAD shortcut),
+ * the codec is never fed, and neither finish can end it. NULL data with no length is a valid empty
+ * write on HEAD too. */
 UTEST(compress_bounded, head_keeps_the_argument_checks) {
-    Gate t;
-    ASSERT_EQ(gate_begin_ex(&t, 4096, 1), 0);
-    EXPECT_EQ(kl_http_compress_stream_write(&t.cs, NULL, 3), -1);
-    EXPECT_FALSE(t.cs.error);
-    EXPECT_FALSE(t.res.stream_error);
-    EXPECT_EQ(kl_http_compress_stream_end(&t.cs), 0);
-    EXPECT_TRUE(t.res.stream_ended);
-    gate_free(&t);
+    for (int legacy = 0; legacy <= 1; legacy++) {
+        Gate t;
+        ASSERT_EQ(gate_begin_ex(&t, 4096, 1), 0);
+        if (legacy) {
+            EXPECT_EQ(kl_http_compress_stream_write(&t.cs, NULL, 0), 0);
+            EXPECT_FALSE(t.res.stream_error);
+            EXPECT_EQ(kl_http_compress_stream_write(&t.cs, NULL, 3), -1);
+        } else {
+            EXPECT_EQ(kl_http_compress_stream_try_write(&t.cs, NULL, 0), KL_HTTP_STREAM_ACCEPTED);
+            EXPECT_FALSE(t.res.stream_error);
+            EXPECT_EQ(kl_http_compress_stream_try_write(&t.cs, NULL, 3), KL_HTTP_STREAM_ERROR);
+        }
+        EXPECT_TRUE(t.cs.error);
+        EXPECT_TRUE(t.res.stream_error);
+        EXPECT_EQ(kl_http_compress_stream_write(&t.cs, "abc", 3), -1);   /* failed: refused */
+        if (legacy) EXPECT_EQ(kl_http_compress_stream_end(&t.cs), -1);
+        else EXPECT_EQ(kl_http_compress_stream_try_end(&t.cs), KL_HTTP_STREAM_ERROR);
+        EXPECT_FALSE(t.res.stream_ended);                      /* never ended cleanly */
+        EXPECT_EQ(g_m.feeds, 0);
+        gate_free(&t);
+    }
+}
 
-    ASSERT_EQ(gate_begin_ex(&t, 4096, 1), 0);
-    EXPECT_EQ(kl_http_compress_stream_try_write(&t.cs, NULL, 3), KL_HTTP_STREAM_ERROR);
+/* Not HEAD: the legacy write with NULL data and a length fails the open stream before the codec is
+ * touched, as the bounded write does; nothing reaches the wire and the end is refused. NULL data
+ * with no length stays a valid empty write. */
+UTEST(compress_bounded, legacy_null_write_fails_the_open_stream) {
+    Gate t;
+    ASSERT_EQ(gate_begin(&t, 4096), 0);
+    t.g.open = 1;
+    EXPECT_EQ(kl_http_compress_stream_write(&t.cs, NULL, 0), 0);
+    EXPECT_FALSE(t.res.stream_error);
+    EXPECT_EQ(kl_http_compress_stream_write(&t.cs, NULL, 3), -1);
+    EXPECT_TRUE(t.cs.error);
     EXPECT_TRUE(t.res.stream_error);
-    EXPECT_EQ(kl_http_compress_stream_write(&t.cs, "abc", 3), -1);   /* failed: refused */
     EXPECT_EQ(g_m.feeds, 0);
+    EXPECT_EQ(kl_http_compress_stream_write(&t.cs, "abc", 3), -1);
+    EXPECT_EQ(kl_http_response_end_stream(&t.res), -1);
+    EXPECT_FALSE(t.res.stream_ended);
     gate_free(&t);
 }
 

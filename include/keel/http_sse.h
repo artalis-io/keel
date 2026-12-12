@@ -40,6 +40,12 @@ int kl_http_sse_begin(KlHttpResponse *res, KlHttpSse *sse);
  * NULL event or id omits that field. Multiline data is auto-split
  * on '\n'; each line gets its own "data: " prefix.
  *
+ * Invalid input is a plain refusal: NULL data with a length, or an event or id holding a line
+ * break, returns -1 before anything is written, and the stream is not failed (unlike the legacy
+ * stream writer and kl_http_compress_stream_write(), which fail an open stream on NULL data with a
+ * length): a later valid event still goes out and kl_http_sse_end() still ends the stream. NULL
+ * data with no length is a valid event with one empty data line.
+ *
  * @param sse      SSE handle from kl_http_sse_begin.
  * @param event    Event type (NULL to omit).
  * @param data     Event data (may contain '\n' for multiline).
@@ -55,6 +61,9 @@ int kl_http_sse_event(KlHttpSse *sse, const char *event,
  *
  * Writes ": text\n". Comments are ignored by SSE clients but
  * keep the connection alive through proxies.
+ *
+ * NULL text with a length is a plain refusal, as for kl_http_sse_event(): -1, nothing written, the
+ * stream not failed.
  *
  * @param sse  SSE handle.
  * @param text Comment text.

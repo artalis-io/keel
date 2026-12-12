@@ -81,15 +81,20 @@ int kl_http_compress_stream_begin(KlHttpResponse *res, KlCompressConfig *cfg,
  * Feeds data through the compressor and emits compressed chunks
  * to the underlying chunked stream.
  *
- * Refused (-1, the codec not fed) once the response's stream has ended or was reset or released.
- * Refused (-1, nothing fed or recorded) for NULL data with a length.
+ * Refused (-1, the codec not fed, the response left as it is) once the response's stream has ended
+ * or was reset or released, whatever the arguments. On a stream still open, NULL data with a
+ * length is invalid, as for kl_http_compress_stream_try_write(): -1, the codec not fed, and a
+ * failure (below) of the compressed stream and the response's stream. NULL data with no length is
+ * a valid empty write.
  *
  * On a HEAD response (no body leaves it) a valid write returns 0 without feeding the codec, as
  * kl_http_compress_stream_try_write() does there (-1 when the response's stream already failed);
- * so a codec cannot fail a HEAD stream. The checks above still come first.
+ * so a codec cannot fail a HEAD stream. The checks above still come first: NULL data with a
+ * length fails a HEAD stream too, as the bounded write does.
  *
- * A failure (-1, sticky): the codec's feed failed, or the response's stream refused its output. The
- * codec may have advanced, so the stream can never finish: the response's stream fails with it
+ * A failure (-1, sticky): NULL data with a length, the codec's feed failed, or the response's
+ * stream refused its output. The codec may have advanced, or the body is not the one the producer
+ * meant to send, so the stream can never finish: the response's stream fails with it
  * (kl_http_response_stream_error), as for a bounded write. The call writes nothing more and runs
  * nothing. HTTP/1.x: no terminating chunk is ever written; the connection ends at the handover (the
  * handler returns, or the op holding the connection completes), or once its buffered output is

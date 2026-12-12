@@ -2139,10 +2139,11 @@ UTEST(stream_error, a_compressed_write_the_sink_refuses_tells_it_once) {
 }
 
 /* ── The legacy compressed writer: a codec failure fails the response's stream too ─────────────────
- * kl_http_compress_stream_write and kl_http_compress_stream_end whose codec fails, and a bounded
- * write refused as invalid (NULL data with a length), leave the compressed stream unable to finish:
- * the response's stream fails with it (kl_http_response_stream_error), so it can never be ended
- * cleanly around a truncated codec member. On a sink (HTTP/2) the sink is told once and nothing runs
+ * kl_http_compress_stream_write and kl_http_compress_stream_end whose codec fails, and a write
+ * refused as invalid (NULL data with a length, through the bounded or the legacy writer), leave the
+ * compressed stream unable to finish: the response's stream fails with it
+ * (kl_http_response_stream_error), so it can never be ended cleanly around a truncated codec member
+ * or a body missing what the producer meant to write. On a sink (HTTP/2) the sink is told once and nothing runs
  * from inside the call; on HTTP/1.x nothing is written and the driven send refuses to finish it. */
 static int g_lc_fail;                                /* 1: every feed fails */
 static int lc_feed(KlCompress *self, const char *data, size_t len, int flush,
@@ -2162,16 +2163,18 @@ static KlCompress *lc_factory(KlCompressCtx *ctx, KlAllocator *a) {
 static KlCompress g_lc_unbounded = { stage_codec_compress, lc_feed, stage_codec_enc, NULL,
                                      stage_codec_destroy, NULL };
 
-enum { LC_WRITE, LC_END, LC_NULL_TRY, LC_UNB_TRY_WRITE, LC_UNB_TRY_END, LC_N };
+enum { LC_WRITE, LC_END, LC_NULL_TRY, LC_UNB_TRY_WRITE, LC_UNB_TRY_END, LC_NULL_WRITE, LC_N };
 static int lc_trigger(int site, KlHttpCompressStream *cs) {
     switch (site) {
     case LC_WRITE: g_lc_fail = 1; return kl_http_compress_stream_write(cs, "cd", 2) == -1;
     case LC_END:   g_lc_fail = 1; return kl_http_compress_stream_end(cs) == -1;
     case LC_NULL_TRY: return kl_http_compress_stream_try_write(cs, NULL, 3) == KL_HTTP_STREAM_ERROR;
+    case LC_NULL_WRITE: return kl_http_compress_stream_write(cs, NULL, 3) == -1;   /* never fed */
     case LC_UNB_TRY_WRITE: cs->comp = &g_lc_unbounded;
                    return kl_http_compress_stream_try_write(cs, "cd", 2) == KL_HTTP_STREAM_ERROR;
-    default:       cs->comp = &g_lc_unbounded;
+    case LC_UNB_TRY_END: cs->comp = &g_lc_unbounded;
                    return kl_http_compress_stream_try_end(cs) == KL_HTTP_STREAM_ERROR;
+    default:       return 0;
     }
 }
 static int lc_released_by(int site) { return site == LC_END || site == LC_UNB_TRY_END; }
@@ -2307,6 +2310,9 @@ UTEST(stream_error, a_legacy_compressed_refusal_on_an_ended_stream_fails_nothing
         ASSERT_EQ(0, res.stream_error);
         cs.comp = &g_lc_codec;                        /* the legacy calls on the same response */
         cs.res = &res;
+        cs.error = 0;
+        ASSERT_EQ(-1, kl_http_compress_stream_write(&cs, NULL, 3));   /* invalid: refused only */
+        ASSERT_EQ(0, res.stream_error);
         cs.error = 0;
         ASSERT_EQ(-1, kl_http_compress_stream_write(&cs, "cd", 2));
         ASSERT_EQ(KL_HTTP_STREAM_ERROR, kl_http_compress_stream_try_write(&cs, NULL, 3));
