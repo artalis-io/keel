@@ -19,7 +19,10 @@
  *   /okay: a sibling stream on the same connection, ended from a timer: it arrives whole and its
  *          producer hears completed 1.
  *
- * Exits non-zero on any failure. Builds on POSIX and on Windows (MinGW, Winsock).
+ * Exits non-zero on any failure. Builds on POSIX and on Windows (MinGW, Winsock). CI runs it in the
+ * Integrations job (Linux, epoll: the e2e target, through `make test`) and in the Windows jobs
+ * "Windows (MinGW, full core)" over Winsock select() and "Windows (IOCP)" over IOCP (the
+ * e2e-stream-fail target).
  */
 #ifdef _WIN32
 #include <winsock2.h>

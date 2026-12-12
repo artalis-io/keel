@@ -18,7 +18,10 @@
  *      A completion loop used to read an HTTP/2 client only once its output queue was idle. Then the
  *      client reads again and /flood and /slow arrive whole.
  *
- * Exits non-zero on any failure. Builds on POSIX and on Windows (MinGW, Winsock).
+ * Exits non-zero on any failure. Builds on POSIX and on Windows (MinGW, Winsock). CI runs it in the
+ * Integrations job (Linux, epoll: the e2e target, through `make test`) and in the Windows jobs
+ * "Windows (MinGW, full core)" over Winsock select() and "Windows (IOCP)" over IOCP (the
+ * e2e-stream-control target).
  */
 #ifdef _WIN32
 #include <winsock2.h>

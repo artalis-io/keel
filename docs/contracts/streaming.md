@@ -523,7 +523,8 @@ a failed flush that closes the connection, against a mock session),
 exhausted window; resetting it cancels only its producer; a body past the completion queue bound)
 and `integrations/http2/nghttp2/tests/e2e_h2_stream_control.c` (aborting a window-stalled stream
 while its sibling streams; a WINDOW_UPDATE and a RST_STREAM read while another stream's output is
-held; portable, run on readiness and completion loops including IOCP and Windows select()).
+held). Both e2e tests are portable; CI runs them in the Integrations job (Linux, epoll) and in the
+Windows (MinGW, full core) and Windows (IOCP) jobs, over Winsock select() and IOCP.
 
 ## Read side (request-body streaming / inbound)
 
@@ -638,7 +639,8 @@ producer's to complete.
   `kl_async_conn` then failed through it), and
   `integrations/http2/nghttp2/tests/e2e_h2_stream_fail.c` (a real HTTP/2 client: the producer fails
   its stream from a timer, with output pending and idle, RST_STREAM `INTERNAL_ERROR`, the sibling
-  stream completes). Response-layer failures on a sink stream: `test_http_response.c`
+  stream completes; CI runs it in the Integrations job (Linux, epoll) and in the Windows (MinGW, full
+  core) and Windows (IOCP) jobs, over Winsock select() and IOCP). Response-layer failures on a sink stream: `test_http_response.c`
   (`stream_error.*`), `test_http2.c` (`h2_stream_error.*`: every site, deferred and pulled, two
   failures of one stream) and `integrations/http2/nghttp2/tests/e2e_h2_stream_error_notify.c`.
 

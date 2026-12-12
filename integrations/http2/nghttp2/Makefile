@@ -240,6 +240,23 @@ e2e-stream-error: $(LIB)
 	  -L. -lkeel_http2_nghttp2 -L$(KEEL_ROOT) -lkeel $(NGHTTP2_LIBS) -lpthread $(E2E_TLS_SYSLIBS)
 	./tests/e2e_h2_stream_error_notify
 
+# Two more HTTP/2 stream e2e tests alone, for the same Windows jobs (Winsock select, IOCP):
+# e2e_h2_stream_fail.c (kl_http_response_stream_fail from a producer's timer) and
+# e2e_h2_stream_control.c (a producer's abort of a window-stalled stream; a WINDOW_UPDATE and a
+# RST_STREAM read while another stream's output is held). Requires NGHTTP2_DIR; Windows links as
+# e2e-stream-error does.
+e2e-stream-fail: $(LIB)
+	@test -f $(KEEL_ROOT)/libkeel.a || { echo "build core first: (cd $(KEEL_ROOT) && make)"; exit 1; }
+	$(CC) $(CFLAGS) -o tests/e2e_h2_stream_fail tests/e2e_h2_stream_fail.c \
+	  -L. -lkeel_http2_nghttp2 -L$(KEEL_ROOT) -lkeel $(NGHTTP2_LIBS) -lpthread $(E2E_TLS_SYSLIBS)
+	./tests/e2e_h2_stream_fail
+
+e2e-stream-control: $(LIB)
+	@test -f $(KEEL_ROOT)/libkeel.a || { echo "build core first: (cd $(KEEL_ROOT) && make)"; exit 1; }
+	$(CC) $(CFLAGS) -o tests/e2e_h2_stream_control tests/e2e_h2_stream_control.c \
+	  -L. -lkeel_http2_nghttp2 -L$(KEEL_ROOT) -lkeel $(NGHTTP2_LIBS) -lpthread $(E2E_TLS_SYSLIBS)
+	./tests/e2e_h2_stream_control
+
 clean:
 	rm -f $(LIB) $(OBJ) http2_nghttp2_client.d http2_nghttp2_server.d \
 	      tests/test_roundtrip tests/test_destroy_open_streams tests/test_rst_after_response tests/test_h2_limits tests/e2e_socket tests/e2e_idle tests/e2e_h2c_upgrade tests/interop_server tests/client_probe \
@@ -248,7 +265,7 @@ clean:
 	      tests/e2e_h2_request_deadline tests/e2e_h2_timeout_holes tests/test_request_timeout
 	rm -rf tests/*.dSYM
 
-.PHONY: e2e-tls e2e-stream-error all test e2e interop-curl h2spec h2load interop-nghttpd alpn-interop clean
+.PHONY: e2e-tls e2e-stream-error e2e-stream-fail e2e-stream-control all test e2e interop-curl h2spec h2load interop-nghttpd alpn-interop clean
 
 # The adapter objects follow the archive's value: a rebuild of libkeel.a with another value rewrites
 # keel_alloc.mk, which rebuilds them.

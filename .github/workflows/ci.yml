@@ -272,13 +272,18 @@ jobs:
       # (never reads, never closes) ended by the linger deadline, the drain deadline and a second
       # stop. integrations/http2/nghttp2/tests/e2e_h2_drain_linger.c, the e2e-tls target. Then, on the
       # same loop, e2e_h2_stream_error_notify.c (the e2e-stream-error target): a response-layer
-      # failure on an HTTP/2 stream resets it once and closes it once, a stream alone included.
+      # failure on an HTTP/2 stream resets it once and closes it once, a stream alone included;
+      # e2e_h2_stream_fail.c (e2e-stream-fail): a producer fails its stream from a timer; and
+      # e2e_h2_stream_control.c (e2e-stream-control): a producer aborts a window-stalled stream, and
+      # a WINDOW_UPDATE and a RST_STREAM are read while another stream's output is held.
       - name: Real-TLS drain e2e (OpenSSL + nghttp2, Winsock select)
         timeout-minutes: 5
         run: |
           make OS=windows CC=gcc
           make -C integrations/http2/nghttp2 OS=windows CC=gcc NGHTTP2_DIR=/mingw64 OPENSSL_DIR=/mingw64 e2e-tls
           make -C integrations/http2/nghttp2 OS=windows CC=gcc NGHTTP2_DIR=/mingw64 e2e-stream-error
+          make -C integrations/http2/nghttp2 OS=windows CC=gcc NGHTTP2_DIR=/mingw64 e2e-stream-fail
+          make -C integrations/http2/nghttp2 OS=windows CC=gcc NGHTTP2_DIR=/mingw64 e2e-stream-control
 
   windows-msvc:
     name: Windows (native MSVC, cl.exe)
@@ -394,14 +399,17 @@ jobs:
 
       # The same real-TLS drain e2e as the Winsock job, over the IOCP loop (libkeel built with
       # BACKEND=iocp): every byte then a clean TLS shutdown, a peer shutdown over queued output, and
-      # bounded ends for a peer that stops cooperating. Then the stream-error e2e
-      # (e2e-stream-error) over the IOCP loop, as in the Winsock job.
+      # bounded ends for a peer that stops cooperating. Then the stream-error, stream-fail and
+      # stream-control e2e tests (e2e-stream-error, e2e-stream-fail, e2e-stream-control) over the
+      # IOCP loop, as in the Winsock job.
       - name: Real-TLS drain e2e (OpenSSL + nghttp2, IOCP)
         timeout-minutes: 5
         run: |
           make OS=windows BACKEND=iocp CC=gcc
           make -C integrations/http2/nghttp2 OS=windows CC=gcc NGHTTP2_DIR=/mingw64 OPENSSL_DIR=/mingw64 e2e-tls
           make -C integrations/http2/nghttp2 OS=windows CC=gcc NGHTTP2_DIR=/mingw64 e2e-stream-error
+          make -C integrations/http2/nghttp2 OS=windows CC=gcc NGHTTP2_DIR=/mingw64 e2e-stream-fail
+          make -C integrations/http2/nghttp2 OS=windows CC=gcc NGHTTP2_DIR=/mingw64 e2e-stream-control
 
       # The IOCP watcher relay (overlapped WSARecv on the thread-pool wakeup socket surfaces
       # KL_COMP_WATCHER); async/thread-pool handlers over the completion loop (8e-2c).
