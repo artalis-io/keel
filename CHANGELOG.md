@@ -5,6 +5,31 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ## [Unreleased]
 
+## [3.6.5]
+
+Patch release. Upgrade: rebuild against 3.6.5 (`libkeel.a` and the public headers). No public
+type, signature or layout change: ABI-compatible with 3.6.0-3.6.4. 2.x has been end-of-life since
+2026-12-11 and receives no fix; 2.x users should upgrade to 3.6.5.
+
+### Fixed (security)
+
+- **`kl_http_response_body_copy`: a use-after-free could send freed heap memory to the client or
+  crash the server** (GHSA-569v-2vrc-5xx2). When the response already had an owned body (from an
+  earlier `kl_http_response_body_copy` or a compressed `kl_http_response_body_compress`), the
+  function released that body before taking the new copy. Two paths read the released memory:
+  - the allocation of the new copy failed: the call returned -1 with the response still referring
+    to the released body, which a later send (HTTP/1.x or HTTP/2) then read;
+  - `data` pointed into the response's current owned body (for example `res->body + offset`): the
+    copy itself read the released memory, with no allocation failure, and the call returned 0.
+  Depending on the allocator and the size, the client received allocator metadata (including heap
+  pointer bits), the remainder of the old body, or another allocation's contents, or the process
+  crashed (for a large body with the default glibc allocator).
+  It now takes the copy before it releases the owned body. `http_response.h` states the contract:
+  on -1 the response is unchanged (body, length, body mode, owned body), and `data` may point into
+  the response's current body. Applications are affected if they call `body_copy` on a response
+  that already has an owned body and either let the response be sent after a -1, or pass a pointer
+  into the response's current body.
+
 ## [3.6.4]
 
 Patch release. Upgrade: applications that use the OpenSSL, LibreSSL or BoringSSL adapter
