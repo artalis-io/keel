@@ -21,8 +21,41 @@ successful replacement. Applications must not retain or close a descriptor after
 ownership to the response. A failed or refused replacement preserves the existing body and its
 descriptor.
 
+#### 4.0: Changing a response after it is committed
+
+A response is committed once its head is handed to an output: a handler's own
+`kl_http_response_send` (readiness), the server's send after the handler, a begun stream (HTTP/1.x
+and HTTP/2), or an HTTP/2 stream's submitted answer. From then on `kl_http_response_status`,
+`kl_http_response_header`, every body setter, `kl_http_response_enable_drain` and every begin are
+refused and change nothing. Code that set the status or a header after `kl_http_response_begin_stream`
+(or after its own send) must do so before it: those calls never reached the client, and the status
+only reached the access log, which now reports what was sent. Code that answered a failure after its
+head was out with `kl_http_response_error` should fail the stream (`kl_http_response_stream_fail`)
+instead. Check the return value of `kl_http_response_header` and the body setters where a late call
+is possible; `kl_http_response_status` returns nothing, so compare `res->status`.
+
 ### Breaking
 
+- **A committed response refuses every change (4.0).** Once a response's head is committed (any
+  byte of it written, its head assembled for a completion loop's send, a stream begun, or an
+  HTTP/2 stream's HEADERS or buffered answer submitted), `kl_http_response_status`,
+  `kl_http_response_header`, `kl_http_response_body_borrow`, `kl_http_response_body_copy`,
+  `kl_http_response_file`, `kl_http_response_json`, `kl_http_response_error`,
+  `kl_http_response_body_compress`, `kl_http_response_enable_drain` and every begin are refused:
+  -1 where they return a value, and the status, the header bytes, the body, the send progress and
+  the outbound buffer stay as they were. A refused setter never closes a file body's descriptor (a
+  send may still be reading it), and a refused `kl_http_response_file` leaves the offered
+  descriptor with the caller. Before, a status or header set after a begun stream changed the
+  status the access log reported (the client had received the committed one), and on a readiness
+  loop any of these calls after a handler's own `kl_http_response_send` re-laid the response, so
+  the server's resumed send wrote the tail of the new layout, or a replacing body, after the
+  response already sent; a body setter on a sent file response closed its descriptor. On HTTP/2 a
+  body reader's `on_error` after a request deadline's submitted 408 could still change the response.
+  The predicate is one internal test (`kl_http_response_committed`) shared by every refusal and the
+  begins; `KlHttpResponse` gains an internal field, `head_committed`, at its end (an ABI change of
+  the struct's size). HTTP/1.x has no trailers: a header after the commit is refused, not sent after
+  the body. See "Upgrade notes" above and `docs/contracts/streaming.md` ("A committed response
+  refuses every change").
 - **Beginning a stream on a response that already has a body is refused (4.0).**
   A response has one body: buffered or streamed. Once a body setter has set one
   (`kl_http_response_body_borrow`, `kl_http_response_body_copy`, `kl_http_response_json`,

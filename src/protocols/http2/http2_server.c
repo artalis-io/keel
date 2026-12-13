@@ -211,6 +211,10 @@ static int h2_submit_response(KlHttp2ServerConn *h2c, KlHttp2ServerStream *strea
     stream->response_submitted = 1;
 
     KlHttpResponse *res = &stream->res;
+    /* The answer is the session's from here on (a 500 in its place included): the response is
+     * committed, and a setter that runs before the stream is released (a body reader's on_error
+     * after a request deadline's 408) is refused rather than change what was submitted. */
+    res->head_committed = 1;
     const void *body = NULL;
     size_t body_len = 0;
     char *file_buf = NULL;

@@ -297,8 +297,18 @@ void kl_http_response_free(KlHttpResponse *res) {
 
 /* ── Public API ──────────────────────────────────────────────────── */
 
+/* The response's head is committed: any part of it was written (headers_sent, set by the first write
+ * of a head, a begun stream's included; send_offset, a buffered send's progress), or it was handed to
+ * an output driver that writes it later (head_committed: a completion loop's send assembled it in
+ * kl_http_response_build_iovec, an HTTP/2 stream's answer was submitted). From then on its layout and
+ * its body are fixed: every setter, the header, the status, enable_drain and every begin refuse it
+ * before they change anything. This is the one test they make. */
+int kl_http_response_committed(const KlHttpResponse *res) {
+    return res->headers_sent || res->send_offset > 0 || res->head_committed;
+}
+
 void kl_http_response_status(KlHttpResponse *res, int code) {
-    if (kl_http_response_released(res)) return;
+    if (kl_http_response_released(res) || kl_http_response_committed(res)) return;
     res->status = code;
 }
 
@@ -310,7 +320,8 @@ static int contains_crlf(const char *s, size_t len) {
 }
 
 int kl_http_response_header(KlHttpResponse *res, const char *name, const char *value) {
-    if (!name || !value || kl_http_response_released(res)) return -1;
+    if (!name || !value || kl_http_response_released(res) || kl_http_response_committed(res))
+        return -1;
     size_t name_len = strlen(name);
     size_t value_len = strlen(value);
     if (contains_crlf(name, name_len) || contains_crlf(value, value_len))
@@ -326,13 +337,6 @@ int kl_http_response_header(KlHttpResponse *res, const char *name, const char *v
     return 0;
 }
 
-/* A begun stream's body is the stream. A buffered or file body set afterwards would replace a
- * response whose head is already out: on HTTP/2 it turned the open stream into one that could
- * never end (its writes refused, END_STREAM never sent). */
-int kl_http_response_stream_begun(const KlHttpResponse *res) {
-    return res->body_mode == KL_HTTP_BODY_STREAM && res->headers_sent;
-}
-
 /* A file body's descriptor is the response's from kl_http_response_file until the body is
  * replaced, reset or freed. A setter that replaces it with any other body closes it here, once,
  * and only when the new body is in place: a refused or failed setter changes nothing. */
@@ -343,7 +347,7 @@ void kl_http_response_drop_file(KlHttpResponse *res) {
 
 void kl_http_response_body_borrow(KlHttpResponse *res, const char *data, size_t len) {
     if (len > 0 && !data) return;
-    if (kl_http_response_released(res) || kl_http_response_stream_begun(res)) return;
+    if (kl_http_response_released(res) || kl_http_response_committed(res)) return;
     kl_http_response_drop_file(res);
     res->body_mode = KL_HTTP_BODY_BUFFER;
     res->body = data;
@@ -352,7 +356,7 @@ void kl_http_response_body_borrow(KlHttpResponse *res, const char *data, size_t 
 
 int kl_http_response_body_copy(KlHttpResponse *res, const char *data, size_t len) {
     if (len > 0 && !data) return -1;
-    if (kl_http_response_released(res) || kl_http_response_stream_begun(res)) return -1;
+    if (kl_http_response_released(res) || kl_http_response_committed(res)) return -1;
 
     /* Contract (http_response.h): on -1 the response is unchanged, and data may point into the
      * response's current body. The new body is complete before the response's owned body is
@@ -377,7 +381,7 @@ int kl_http_response_body_copy(KlHttpResponse *res, const char *data, size_t len
 }
 
 void kl_http_response_file(KlHttpResponse *res, int fd, uint64_t size) {
-    if (kl_http_response_released(res) || kl_http_response_stream_begun(res)) return;
+    if (kl_http_response_released(res) || kl_http_response_committed(res)) return;
     if (res->file_fd != fd) kl_http_response_drop_file(res);   /* the same one again: kept */
     res->body_mode = KL_HTTP_BODY_FILE;
     res->file_fd = fd;
@@ -389,7 +393,7 @@ int kl_http_response_json(KlHttpResponse *res, int code, const char *json, size_
     /* NULL with a length is refused as kl_http_response_body_copy refuses it, before the status or
      * a header changes: the borrow below would ignore it and leave the previous body in place. */
     if (len > 0 && !json) return -1;
-    if (kl_http_response_released(res) || kl_http_response_stream_begun(res))
+    if (kl_http_response_released(res) || kl_http_response_committed(res))
         return -1;                                        /* refused before anything changes */
     /* The header first: it is the only step that can fail, and a failed append leaves hdr_len as it
      * was. Once it is in, the status and the borrow cannot fail (the refusals above are theirs), so
@@ -402,7 +406,7 @@ int kl_http_response_json(KlHttpResponse *res, int code, const char *json, size_
 }
 
 int kl_http_response_error(KlHttpResponse *res, int code, const char *message) {
-    if (kl_http_response_released(res) || kl_http_response_stream_begun(res))
+    if (kl_http_response_released(res) || kl_http_response_committed(res))
         return -1;                                        /* refused before anything changes */
     if (kl_http_response_header(res, "Content-Type", "text/plain") < 0)
         return -1;                                        /* as in json: nothing changed */
@@ -596,8 +600,8 @@ static int res_close_notice(const KlHttpResponse *res) {
  * which drops connection-specific fields).
  * Each head runs this once, before any of it is committed. The committed-head guard is defensive:
  * it keeps a later rebuild of a head that is already (partly) out (kl_http_response_build_iovec
- * measuring a committed response) from changing the layout or the reuse decision, should a header
- * have been added after the head went out. No current path reaches it with a changed header. */
+ * measuring a committed response) from changing the layout or the reuse decision. A committed
+ * response refuses a header (kl_http_response_committed), so no path reaches it with a changed one. */
 static void res_head_app_close(KlHttpResponse *res) {
     if (res->headers_sent || res->send_offset > 0) return;
     if (res_connection_header(res) & RES_CONN_CLOSE) {
@@ -622,6 +626,9 @@ int kl_http_response_build_iovec(KlHttpResponse *res, KlIoVec *iov, int cap,
     if (is_file && !res_file_size_ok(res))
         return -1;
     res_head_app_close(res);
+    /* Assembled for sending: the head is committed. A completion loop's driver posts these bytes
+     * (and a file body's descriptor) once this returns, so nothing may change them from here on. */
+    res->head_committed = 1;
 
     KlStatusLine sl = status_line_for(res->status);
     size_t clen = is_file ? (size_t)res->file_size : res->body_len;
@@ -913,6 +920,9 @@ int kl_http_response_enable_drain(KlHttpResponse *res, KlAllocator *alloc,
     /* The drain's writer flushes HTTP/1.1 bytes to the response's write target; with none, refuse
      * rather than install an emitter that cannot emit. */
     if (!res || !kl_allocator_ops_valid(alloc) || !res_has_wire(res)) return -1;
+    /* Before a begin only (it enables one itself): a committed response's drain, if any, holds its
+     * output, and a second init would drop it. */
+    if (kl_http_response_committed(res)) return -1;
     kl_drain_init(&res->drain, response_drain_writer, res, alloc);
     if (max_size > 0)
         kl_drain_set_max_size(&res->drain, max_size);
@@ -1250,7 +1260,8 @@ KlHttpStreamStatus kl_http_response_stream_admit(KlHttpResponse *res, size_t len
  * response is sent as it was built. This is the one gate of kl_http_response_begin_stream, SSE and
  * compressed streaming, so each refuses before it adds a header. */
 int kl_http_response_stream_can_begin(const KlHttpResponse *res) {
-    return res && !res->headers_sent && !res->stream_ended && res->body_mode == KL_HTTP_BODY_NONE;
+    return res && !kl_http_response_committed(res) && !res->stream_ended &&
+           res->body_mode == KL_HTTP_BODY_NONE;
 }
 
 int kl_http_response_begin_stream(KlHttpResponse *res, int status,

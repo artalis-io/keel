@@ -90,6 +90,12 @@ typedef struct KlHttpResponse {
     void  *stream_sink_ctx;           /**< its argument */
     void (*stream_close_fn)(void *ctx, int completed); /**< the close notification (a KlHttpStreamCloseFn) */
     void  *stream_close_ctx;          /**< its argument */
+
+    /* Appended for 4.0: the response commit. Set by the server and by these functions; do not touch. */
+    int head_committed;     /**< Internal: the head was handed to an output driver without a byte of it
+                                 written here (a completion loop's send assembled it; an HTTP/2
+                                 stream's answer was submitted). With headers_sent and send_offset it
+                                 makes the response committed (kl_http_response_send()). */
 } KlHttpResponse;
 
 /**
@@ -110,15 +116,21 @@ void kl_http_response_reset(KlHttpResponse *res);
 
 /**
  * @brief Set the HTTP status code (default 200).
- *        Only before the response head is committed (see kl_http_response_send()).
+ *
+ * Only before the response is committed (see kl_http_response_send(), "Committed"). On a committed
+ * response, and on one kl_http_response_free() released, the call is refused and changes nothing:
+ * the status stays the one the head was committed with, which is what the access log reports. The
+ * caller can tell by res->status.
  */
 void kl_http_response_status(KlHttpResponse *res, int code);
 
 /**
  * @brief Append a header. Both name and value must be null-terminated.
  *        Strings containing CR or LF are rejected (header injection guard).
- *        Only before the response head is committed (see kl_http_response_send()).
- * @return 0 on success, -1 on failure (CRLF injection, NULL args, alloc failure).
+ *        Only before the response is committed (see kl_http_response_send(), "Committed"): a
+ *        committed response refuses it and its headers stay as committed. There are no trailers.
+ * @return 0 on success, -1 on failure (CRLF injection, NULL args, alloc failure, a committed or
+ *         released response).
  */
 int kl_http_response_header(KlHttpResponse *res, const char *name, const char *value);
 
@@ -127,9 +139,10 @@ int kl_http_response_header(KlHttpResponse *res, const char *name, const char *v
  *
  * The body setters below (this one, kl_http_response_body_copy(), kl_http_response_file(),
  * kl_http_response_json(), kl_http_response_error()) and kl_http_response_body_compress()
- * (http_compress.h) refuse a response whose stream has begun
- * (kl_http_response_begin_stream() succeeded): they change nothing, and those that return a value
- * return -1. The stream is that response's body.
+ * (http_compress.h) refuse a committed response (kl_http_response_send(), "Committed"): one whose
+ * stream has begun (the stream is its body), or whose head was sent or handed to the server's send.
+ * They change nothing (a file body's descriptor stays the response's), and those that return a
+ * value return -1.
  *
  * NULL data with a length is refused the same way by the setters that take a length (this one,
  * kl_http_response_body_copy(), kl_http_response_json(), kl_http_response_body_compress()): nothing
@@ -178,7 +191,7 @@ void kl_http_response_body_borrow(KlHttpResponse *res, const char *data, size_t 
  * @param data Body bytes (copied). May be NULL when @p len is 0.
  * @param len  Length in bytes. 0 sets an empty body and allocates nothing.
  * @return 0 on success; -1 if the allocation fails, if @p data is NULL with a nonzero @p len, or on
- *         a response that is released or whose stream has begun. On -1 the response is unchanged.
+ *         a response that is released or committed. On -1 the response is unchanged.
  */
 int kl_http_response_body_copy(KlHttpResponse *res, const char *data, size_t len);
 
@@ -210,11 +223,13 @@ int kl_http_response_body_copy(KlHttpResponse *res, const char *data, size_t len
  * kl_http_response_error() or kl_http_response_body_compress(), each when it succeeds), or else
  * when the response is reset or freed. The caller does not close it. Setting the descriptor the
  * response already holds again (with the same or another size) keeps it open. A setter that is
- * refused or fails (it returns -1, or changes nothing) does not close it.
+ * refused or fails (it returns -1, or changes nothing) does not close it. In particular a committed
+ * file response refuses every body setter, so a descriptor a send is still reading (a sendfile, a
+ * completion loop's zero-copy file send) is closed only by the reset or free that ends the response.
  *
- * A call the response refuses (a begun stream, or a response kl_http_response_free() released)
- * changes nothing and does not take the descriptor: it stays the caller's to close. The caller can
- * tell by res->file_fd, which is then not @p fd.
+ * A call the response refuses (a committed response, a begun stream included, or a response
+ * kl_http_response_free() released) changes nothing and does not take the descriptor: it stays the
+ * caller's to close. The caller can tell by res->file_fd, which is then not @p fd.
  *
  * @param fd   Open file descriptor (on success, ownership transferred to the response: closed
  *             when another body replaces it, or by kl_http_response_reset() /
@@ -246,7 +261,7 @@ void kl_http_response_free(KlHttpResponse *res);
  *        kl_http_response_body_borrow()).
  *
  * Refused (-1) before the status or a header changes for NULL @p json with a length, and on a
- * response whose stream has begun or that kl_http_response_free() released.
+ * committed response (a begun stream included) or one kl_http_response_free() released.
  *
  * On -1 the response is unchanged: the status, the headers and the body are exactly as before
  * the call, whether it was refused or the Content-Type header could not be added (an allocation
@@ -259,7 +274,8 @@ int kl_http_response_json(KlHttpResponse *res, int code, const char *json, size_
  * @brief Convenience: set status, Content-Type: text/plain, and error message (borrowed, as
  *        kl_http_response_body_borrow(); NULL @p message is an empty body).
  *
- * Refused (-1) on a response whose stream has begun or that kl_http_response_free() released.
+ * Refused (-1) on a committed response (a begun stream included) or one kl_http_response_free()
+ * released.
  * On -1 the response is unchanged: the status, the headers and the body are exactly as before
  * the call, whether it was refused or the Content-Type header could not be added (an allocation
  * failure).
@@ -274,12 +290,14 @@ int kl_http_response_error(KlHttpResponse *res, int code, const char *message);
  * kl_stream_write() buffers data on would-block instead of spin-looping.
  *
  * The drain's writer flushes HTTP/1.1 bytes to the response's write target, so a response with no
- * HTTP/1.1 target refuses it: the buffered remainder could never be flushed.
+ * HTTP/1.1 target refuses it: the buffered remainder could never be flushed. A committed response
+ * (a begun stream included) refuses it too: its drain, if any, holds output a new one would drop.
  *
  * @param res      Response.
  * @param alloc    Allocator for drain buffer.
  * @param max_size Hard cap on buffered bytes (0 = unlimited).
- * @return 0 on success, -1 on error (including a response with no HTTP/1.1 write target).
+ * @return 0 on success, -1 on error (including a response with no HTTP/1.1 write target, and a
+ *         committed one).
  */
 int kl_http_response_enable_drain(KlHttpResponse *res, KlAllocator *alloc,
                               size_t max_size);
@@ -313,8 +331,9 @@ int kl_http_response_enable_drain(KlHttpResponse *res, KlAllocator *alloc,
  * argument is checked before a HEAD response takes the write. NULL data with no length is a valid
  * empty write: 0, nothing emitted.
  *
- * One stream per response: refused (-1, nothing written or changed) once the response's head was
- * sent or a stream was begun or ended on it, and on a server connection's response between requests.
+ * One stream per response: refused (-1, nothing written or changed) once the response is committed
+ * (its head sent or handed to the server's send, a stream begun) or a stream was ended on it, and
+ * on a server connection's response between requests.
  *
  * One body per response: refused the same way once a body has been set on it by any body setter
  * (kl_http_response_body_borrow(), kl_http_response_body_copy(), kl_http_response_json(),
@@ -590,8 +609,8 @@ int kl_http_response_stream_abort(KlHttpResponse *res);
  * own reasons, a hang-up for instance). It sends nothing, completes no op and does not change the
  * connection's state; the response stays the producer's. kl_http_response_stream_open() still
  * answers 1 (open is not writable). A compressed stream over it (http_compress.h) fails its next
- * write; its codec is released by the producer as usual. After this call the producer must not set
- * a body or a status on the response.
+ * write; its codec is released by the producer as usual. The response is committed, so a body
+ * setter, a header or a status set on it afterwards is refused.
  *
  * It is not an error response: a response whose head has not gone out is not failed (it can still
  * be answered, with kl_http_response_error() for instance) and the call refuses it.
@@ -651,18 +670,25 @@ int kl_http_response_stream_fail(KlHttpResponse *res);
  * A HEAD response carries no body, however often it is sent: its head is the whole response,
  * written once, whatever body (buffer, file or stream) the response was given.
  *
- * Once any byte of the response head has been sent (by this call or by the server), the response
- * is committed and its serialized layout is immutable. Do not call kl_http_response_status,
- * kl_http_response_header, the body setters, kl_http_response_file, kl_http_response_json,
- * kl_http_response_error or kl_http_response_body_compress on it afterwards. On a buffered, empty
- * or file response they are not refused, but a change to a committed response no longer matches
- * what is already on the wire, and the resumed send corrupts it. On a begun stream the body
- * setters (kl_http_response_body_borrow and the others listed there) are refused and change
- * nothing; kl_http_response_status and kl_http_response_header are not refused, but they cannot
- * change a head that has already been sent. Keel itself never alters a committed response: when
- * it must end the connection it clears only the request's keep-alive and closes after the response. A
- * response is valid for its producer only while its request is being handled (see
- * docs/contracts/streaming.md, "Lifetime").
+ * Committed. A response is committed once its head is handed to an output: any byte of it written
+ * (by this call or by the server's readiness send), its stream begun (kl_http_response_begin_stream(),
+ * kl_http_sse_begin(), kl_http_compress_stream_begin(); on HTTP/2 the stream's HEADERS submitted),
+ * its head assembled for a completion loop's send, or, on HTTP/2, the stream's buffered answer
+ * submitted. A HEAD response is committed at the same points (its head is all it sends). From then
+ * on its status, its headers and its body are what was committed, and every call that would change
+ * them is refused before it changes anything: kl_http_response_status, kl_http_response_header,
+ * the body setters (kl_http_response_body_borrow, kl_http_response_body_copy,
+ * kl_http_response_file, kl_http_response_json, kl_http_response_error,
+ * kl_http_response_body_compress), kl_http_response_enable_drain, and every begin. A refusal returns
+ * -1 where the call returns a value; a refused body setter never closes the descriptor a file body
+ * holds, and a refused kl_http_response_file never takes the one it is offered. What the access log
+ * reports (the status) is therefore what was sent. A committed response still takes the calls that
+ * carry it to its end: the stream writes, kl_http_response_end_stream, the stream control calls
+ * (on_writable, on_close, abort, fail), and on a readiness loop a further kl_http_response_send,
+ * which resumes it. Keel itself never alters a committed response: when it must end the connection
+ * it clears only the request's keep-alive and closes after the response. A response is valid for
+ * its producer only while its request is being handled (see docs/contracts/streaming.md,
+ * "Lifetime").
  *
  * @return 0 when done, positive if more to send, -1 on error (including no write target, and a
  *         response whose transmission the completion machinery owns).

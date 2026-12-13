@@ -2871,6 +2871,7 @@ typedef struct {
     /* Seen from inside on_error. */
     int submits_then, stream_submits_then, resets_then, live_then, path_ok;
     int begin_rc, write_rc, end_rc, send_rc, on_close_rc, build_rc;
+    int status_then;                                 /* the response's status after a late set */
     int closes;
 } DlReader;
 
@@ -2908,6 +2909,8 @@ static void dl_on_error(KlHttpBodyReader *self) {
     if (r->mode == DL_ON_ERROR_BUILD) {
         r->build_rc = kl_http_response_header(res, "x-leak", "1");
         if (kl_http_response_json(res, 200, "{}", 2) < 0) r->build_rc = -1;
+        kl_http_response_status(res, 299);
+        r->status_then = res->status;
         return;
     }
     KlHttpResponseWriteFn w = NULL;
@@ -3011,6 +3014,10 @@ UTEST(h2, request_deadline_commits_the_408_before_on_error) {
     ASSERT_EQ(sid, 1);
     ASSERT_EQ(ctypes, 1);                            /* was 2: on_error's JSON type joined the 408 */
     ASSERT_EQ(leaks, 0);                             /* was 1 */
+    /* The submitted 408 commits the response: on_error's header, JSON body and status are refused
+     * and the response still says what was submitted (were taken: 0, and status 299). */
+    ASSERT_EQ(r.build_rc, -1);
+    ASSERT_EQ(r.status_then, 408);
     ASSERT_EQ(resets, 0);
     ASSERT_EQ(live, 0);
 }
@@ -7596,6 +7603,105 @@ UTEST(h2, a_body_set_first_refuses_the_begin_and_is_the_answer_on_a_streaming_se
 }
 UTEST(h2, a_body_set_first_refuses_the_begin_and_is_the_answer_without_streaming_ops) {
     h2bb_case(utest_result, 0);
+}
+
+/* A committed response refuses every change on an HTTP/2 stream as on HTTP/1.x. A stream whose
+ * HEADERS were submitted by kl_http_response_begin_stream (GET and HEAD) refuses the status, a
+ * header, every body setter, a file (the descriptor stays the caller's), enable_drain and a second
+ * begin, and changes nothing: what was submitted is what the response says, and the stream's body
+ * goes on and ends. Was: the status and the header were taken (the response then said 500 and
+ * carried a header that never went out). */
+static struct {
+    int status_after, header_rc, json_rc, error_rc, copy_rc, compress_rc, drain_rc, begin_rc;
+    int borrow_kept, file_kept, offered_open, hdr_same, write_rc, end_rc;
+} g_h2rc;
+
+static void h2rc_handler(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)req; (void)ud;
+    KlHttpResponseWriteFn w = NULL;
+    void *wc = NULL;
+    if (kl_http_response_begin_stream(res, 200, &w, &wc) != 0) return;
+    size_t hdr_len = res->hdr_len;
+    int mode = (int)res->body_mode;
+    kl_http_response_status(res, 500);
+    g_h2rc.status_after = res->status;
+    g_h2rc.header_rc = kl_http_response_header(res, "x-late", "1");
+    g_h2rc.json_rc = kl_http_response_json(res, 502, "{}", 2);
+    g_h2rc.error_rc = kl_http_response_error(res, 503, "late");
+    g_h2rc.copy_rc = kl_http_response_body_copy(res, "late", 4);
+    g_h2rc.compress_rc = kl_http_response_body_compress(res, &g_h2bb_cfg, H2BB_BODY,
+                                                        sizeof H2BB_BODY - 1);
+    kl_http_response_body_borrow(res, "late", 4);
+    g_h2rc.borrow_kept = (int)res->body_mode == mode && res->body == NULL;
+    int fd = T_OPEN_RD(g_h2bb_path_name);
+    if (fd >= 0) kl_http_response_file(res, fd, sizeof H2BB_FILE_BODY - 1);
+    g_h2rc.file_kept = res->file_fd == -1 && (int)res->body_mode == mode;
+    g_h2rc.offered_open = h2bb_fd_is_body(fd);
+#if defined(_WIN32)
+    if (fd >= 0 && res->file_fd != fd) (void)_close(fd);
+#else
+    if (fd >= 0 && res->file_fd != fd) (void)close(fd);
+#endif
+    KlAllocator a = kl_allocator_default();
+    g_h2rc.drain_rc = kl_http_response_enable_drain(res, &a, 64);
+    KlHttpResponseWriteFn w2 = NULL;
+    void *wc2 = NULL;
+    g_h2rc.begin_rc = kl_http_response_begin_stream(res, 504, &w2, &wc2);
+    g_h2rc.hdr_same = res->hdr_len == hdr_len;
+    g_h2rc.write_rc = w(wc, "body", 4);
+    g_h2rc.end_rc = kl_http_response_end_stream(res);
+}
+
+UTEST(h2, a_begun_stream_refuses_every_change_to_its_response) {
+    snprintf(g_h2bb_path_name, sizeof g_h2bb_path_name, "keel_h2rc_%u.tmp", (unsigned)rand());
+    FILE *f = fopen(g_h2bb_path_name, "wb");
+    ASSERT_TRUE(f != NULL);
+    fwrite(H2BB_FILE_BODY, 1, sizeof H2BB_FILE_BODY - 1, f);
+    fclose(f);
+    int failures = 0;
+    for (int head = 0; head < 2; head++) {
+        test_setup();
+        MockH2Session mock;
+        mock_init(&mock);
+        mock.with_stream = 1;
+        g_mock_session = &mock;
+        int pfd[2];
+        ASSERT_EQ(kl_test_socketpair(pfd), 0);
+        KlHttpConn conn;
+        memset(&conn, 0, sizeof(conn));
+        conn.stream.fd = pfd[1];
+        conn.stream.alloc = &test_alloc;
+        kl_http_router_add(&test_router, head ? "HEAD" : "GET", "/rc", h2rc_handler, NULL, NULL);
+        kl_http2_server_upgrade(&conn, &test_router, &test_h2_cfg, NULL, 0);
+        memset(&g_h2rc, 0, sizeof g_h2rc);
+        g_h2rc.write_rc = g_h2rc.end_rc = -9;
+        mock.callbacks.on_request(mock.cb_user_data, 1, head ? "HEAD" : "GET", head ? 4 : 3,
+                                  "/rc", 3, NULL, 0, NULL, NULL, NULL, NULL, 0);
+        (void)mock.callbacks.on_stream_end(mock.cb_user_data, 1);
+        int submits = mock.submit_count + mock.stream_submit_count, status = mock.last_status;
+        kl_http2_server_cleanup(&conn);
+        kl_test_closesock(pfd[0]);
+        kl_test_closesock(pfd[1]);
+        test_teardown();
+        int ok = g_h2rc.status_after == 200 && g_h2rc.header_rc == -1 && g_h2rc.json_rc == -1 &&
+                 g_h2rc.error_rc == -1 && g_h2rc.copy_rc == -1 && g_h2rc.compress_rc == -1 &&
+                 g_h2rc.borrow_kept && g_h2rc.file_kept && g_h2rc.offered_open &&
+                 g_h2rc.drain_rc == -1 && g_h2rc.begin_rc == -1 && g_h2rc.hdr_same &&
+                 g_h2rc.write_rc == 0 && g_h2rc.end_rc == 0 && submits == 1 && status == 200;
+        if (!ok) {
+            failures++;
+            printf("  h2 %s: status after %d, header %d, json %d, error %d, copy %d, compress %d, "
+                   "borrow kept %d, file kept %d (offered open %d), drain %d, begin %d, "
+                   "hdr same %d, write %d, end %d, submits %d, submitted status %d\n",
+                   head ? "HEAD" : "GET",
+                   g_h2rc.status_after, g_h2rc.header_rc, g_h2rc.json_rc, g_h2rc.error_rc,
+                   g_h2rc.copy_rc, g_h2rc.compress_rc, g_h2rc.borrow_kept, g_h2rc.file_kept,
+                   g_h2rc.offered_open, g_h2rc.drain_rc, g_h2rc.begin_rc, g_h2rc.hdr_same,
+                   g_h2rc.write_rc, g_h2rc.end_rc, submits, status);
+        }
+    }
+    remove(g_h2bb_path_name);
+    ASSERT_EQ(0, failures);
 }
 
 UTEST_MAIN();
