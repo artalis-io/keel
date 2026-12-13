@@ -299,12 +299,16 @@ void kl_http_response_free(KlHttpResponse *res) {
 
 /* The response's head is committed: any part of it was written (headers_sent, set by the first write
  * of a head, a begun stream's included; send_offset, a buffered send's progress), or it was handed to
- * an output driver that writes it later (head_committed: a completion loop's send assembled it in
- * kl_http_response_build_iovec, an HTTP/2 stream's answer was submitted). From then on its layout and
- * its body are fixed: every setter, the header, the status, enable_drain and every begin refuse it
- * before they change anything. This is the one test they make. */
+ * an output driver that writes it later (head_committed: its head assembled for sending, in
+ * kl_http_response_build_iovec or the file head of kl_http_response_send_driven, or an HTTP/2 stream's
+ * answer submitted). From then on its layout and its body are fixed: every setter, the header, the
+ * status, enable_drain and every begin refuse it before they change anything. This is the one test
+ * they make (public: http_response.h). Monotonic: nothing but kl_http_response_reset,
+ * kl_http_response_free and kl_http_response_init clears the three fields.
+ * Duplicated, narrower: conn_head_committed (http_connection.c) tests headers_sent and send_offset
+ * only, for the connection's own keep-alive decisions; unifying the two is deferred. */
 int kl_http_response_committed(const KlHttpResponse *res) {
-    return res->headers_sent || res->send_offset > 0 || res->head_committed;
+    return res && (res->headers_sent || res->send_offset > 0 || res->head_committed);
 }
 
 int kl_http_response_status(KlHttpResponse *res, int code) {
@@ -735,6 +739,9 @@ int kl_http_response_send_driven(KlHttpResponse *res) {
         if (res->body_mode == KL_HTTP_BODY_FILE) {
             if (!res_file_size_ok(res)) return -1;   /* before any byte of the head */
             cl_len = format_content_length(cl_buf, (size_t)res->file_size);
+            /* Assembled for sending, as kl_http_response_build_iovec commits a buffered head: the
+             * same point on every loop, whether or not a byte of it then goes out. */
+            res->head_committed = 1;
         }
 
         KlIoVec iov[5];

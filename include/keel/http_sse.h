@@ -25,8 +25,8 @@ typedef struct {
  *
  * Sets Content-Type: text/event-stream, Cache-Control: no-cache,
  * and starts a chunked streaming response at status 200. Refused (-1) before either header is
- * added, changing nothing, on a response that is committed (kl_http_response_send()), already has
- * a stream (begun or ended) or a body set by any body setter (an empty one included), like
+ * added, changing nothing, on a response that is committed (kl_http_response_committed()), already
+ * has a stream (begun or ended) or a body set by any body setter (an empty one included), like
  * kl_http_response_begin_stream(): the response keeps its body, status and headers and is sent as
  * it was built, and @p sse is left untouched.
  *

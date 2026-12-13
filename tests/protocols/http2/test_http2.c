@@ -2872,6 +2872,7 @@ typedef struct {
     int submits_then, stream_submits_then, resets_then, live_then, path_ok;
     int begin_rc, write_rc, end_rc, send_rc, on_close_rc, build_rc;
     int status_then;                                 /* the response's status after a late set */
+    int committed_then;                              /* kl_http_response_committed in on_error */
     int closes;
 } DlReader;
 
@@ -2911,6 +2912,7 @@ static void dl_on_error(KlHttpBodyReader *self) {
         if (kl_http_response_json(res, 200, "{}", 2) < 0) r->build_rc = -1;
         if (kl_http_response_status(res, 299) == 0) r->build_rc = 0;   /* taken: was 0 */
         r->status_then = res->status;
+        r->committed_then = kl_http_response_committed(res);
         return;
     }
     KlHttpResponseWriteFn w = NULL;
@@ -3018,6 +3020,7 @@ UTEST(h2, request_deadline_commits_the_408_before_on_error) {
      * and the response still says what was submitted (were taken: 0, and status 299). */
     ASSERT_EQ(r.build_rc, -1);
     ASSERT_EQ(r.status_then, 408);
+    ASSERT_EQ(r.committed_then, 1);                  /* the submitted answer committed it */
     ASSERT_EQ(resets, 0);
     ASSERT_EQ(live, 0);
 }
@@ -7615,13 +7618,16 @@ static struct {
     int status_rc, status_after, header_rc, json_rc, error_rc, copy_rc, compress_rc, drain_rc;
     int begin_rc;
     int borrow_kept, file_kept, offered_open, hdr_same, write_rc, end_rc;
+    int committed_pre, committed_begun, committed_late;   /* kl_http_response_committed */
 } g_h2rc;
 
 static void h2rc_handler(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
     (void)req; (void)ud;
     KlHttpResponseWriteFn w = NULL;
     void *wc = NULL;
+    g_h2rc.committed_pre = kl_http_response_committed(res);
     if (kl_http_response_begin_stream(res, 200, &w, &wc) != 0) return;
+    g_h2rc.committed_begun = kl_http_response_committed(res);
     size_t hdr_len = res->hdr_len;
     int mode = (int)res->body_mode;
     g_h2rc.status_rc = kl_http_response_status(res, 500);
@@ -7649,6 +7655,7 @@ static void h2rc_handler(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
     void *wc2 = NULL;
     g_h2rc.begin_rc = kl_http_response_begin_stream(res, 504, &w2, &wc2);
     g_h2rc.hdr_same = res->hdr_len == hdr_len;
+    g_h2rc.committed_late = kl_http_response_committed(res);
     g_h2rc.write_rc = w(wc, "body", 4);
     g_h2rc.end_rc = kl_http_response_end_stream(res);
 }
@@ -7689,7 +7696,9 @@ UTEST(h2, a_begun_stream_refuses_every_change_to_its_response) {
                  g_h2rc.copy_rc == -1 && g_h2rc.compress_rc == -1 &&
                  g_h2rc.borrow_kept && g_h2rc.file_kept && g_h2rc.offered_open &&
                  g_h2rc.drain_rc == -1 && g_h2rc.begin_rc == -1 && g_h2rc.hdr_same &&
-                 g_h2rc.write_rc == 0 && g_h2rc.end_rc == 0 && submits == 1 && status == 200;
+                 g_h2rc.write_rc == 0 && g_h2rc.end_rc == 0 && submits == 1 && status == 200 &&
+                 g_h2rc.committed_pre == 0 && g_h2rc.committed_begun == 1 &&
+                 g_h2rc.committed_late == 1;
         if (!ok) {
             failures++;
             printf("  h2 %s: status %d (after: %d), header %d, json %d, error %d, copy %d, "

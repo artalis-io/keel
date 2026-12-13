@@ -44,14 +44,29 @@ buffered setter (`kl_http_response_body_borrow`, `kl_http_response_body_copy`,
   changes nothing: the stream is the body. A begun stream is committed (below), so
   `kl_http_response_status` and `kl_http_response_header` are refused there too.
 
-**A committed response refuses every change.** A response is committed once its head is handed to
-an output, on every protocol and loop:
+**A committed response refuses every change.** One response lifetime passes through three
+conceptual states. They describe the existing fields (the head markers `headers_sent`, `send_offset`
+and `head_committed`; `stream_ended`; `stream_error`; the released state): there is no separate
+state variable.
+
+- *MUTABLE*: the status, the headers and the body configuration (its framing, buffered, file or a
+  stream, and its body) may change, under the one-body rule above.
+- *COMMITTED*: the head was handed to an output. The configuration is immutable; transport progress
+  and the operations a begun stream permits (its writes, its end, its control calls) continue.
+- *TERMINAL*: production ended (the stream's end accepted, or a buffered or file response sent in
+  full) or failed (a stream or transport failure, `kl_http_response_stream_fail`,
+  `kl_http_response_stream_abort`). A committed response stays committed. Its resources are retired by
+  the object's lifecycle (`kl_http_response_reset`, `kl_http_response_free`).
+
+Commitment means the same on a readiness loop, a completion loop and an HTTP/2 stream; only the
+timing of the transmission differs. It does not mean delivered: the bytes may still be queued, or
+never arrive. A transport failure never makes a response mutable again.
 
 | Path | Committed when |
 |------|----------------|
-| HTTP/1.x buffered or empty, readiness | the first write of its head (a handler's `kl_http_response_send`, or the server's send after the handler) |
+| HTTP/1.x buffered or empty, readiness | its head is assembled for its first send (`kl_http_response_build_iovec`: a handler's `kl_http_response_send`, or the server's send after the handler), before any byte goes out |
 | HTTP/1.x buffered or empty, completion | the server assembles its head for the posted send (`kl_http_response_build_iovec`) |
-| HTTP/1.x file | as buffered: the first head write (readiness), or the assembly before the zero-copy file send (completion) |
+| HTTP/1.x file | its head is assembled for sending: the readiness send, or the completion loop's assembly before the zero-copy file send |
 | HTTP/1.x stream (`kl_http_response_begin_stream`, `kl_http_sse_begin`, `kl_http_compress_stream_begin`) | the begin succeeds (its head written or queued) |
 | HTTP/2 stream | the begin submits the stream's HEADERS |
 | HTTP/2 buffered or file answer | the server submits it (after the handler, or a request deadline's 408) |
@@ -60,23 +75,42 @@ an output, on every protocol and loop:
 A 100 Continue and a 101 (WebSocket, h2c) are written by the server's own paths, not through the
 response, and commit nothing: after an upgrade the connection's `KlHttpResponse` is never sent.
 
-From then on the status, the headers and the body are what was committed. Every call that would
-change them is refused before it changes anything: `kl_http_response_status`,
-`kl_http_response_header`, every body setter (`kl_http_response_body_borrow`,
-`kl_http_response_body_copy`, `kl_http_response_file`, `kl_http_response_json`,
-`kl_http_response_error`, `kl_http_response_body_compress`), `kl_http_response_enable_drain`, and
-every begin. A refusal returns -1 (`kl_http_response_body_borrow` and `kl_http_response_file`
-return nothing: they change nothing). It leaves the status, the header bytes, the body, the send
-progress and the outbound buffer as they were, and writes nothing. A
-refused body setter never closes the descriptor a file body holds, so a send still reading it (a
-sendfile, a completion loop's zero-copy file send) keeps it until the reset or free that ends the
-response; a refused `kl_http_response_file` does not take the descriptor it is offered. The access
-log therefore reports the status that was sent. The calls that carry a committed response to its
-end stay accepted: the stream writes, `kl_http_response_end_stream`, the stream control calls, and
-on a readiness loop a further `kl_http_response_send`, which resumes it. HTTP/1.x has no trailers:
-a header after the commit is refused, not sent after the body. The suite
-`tests/protocols/http/test_http_response_commit.c` holds the call-by-state matrix and the access
-log and wire checks over a server; `tests/protocols/http2/test_http2.c` the HTTP/2 cases.
+`kl_http_response_committed` (public) answers 1 from the commit on. It is monotonic within one
+response lifetime: nothing about the transmission (a failed send, a reset by the peer, a failed or
+aborted stream) makes it answer 0 again. A lifetime ends when the response is retired:
+`kl_http_response_reset` (a kept-alive connection's next request) or `kl_http_response_free` then
+`kl_http_response_init` (a server slot's next connection) start a fresh, mutable lifetime, and the
+predicate answers 0. A 0 does not make every setter eligible: a released response refuses every
+setter, and the one-body rule still applies.
+
+From the commit on, every call that would change the configuration is refused:
+`kl_http_response_status`, `kl_http_response_header`, every body setter
+(`kl_http_response_body_borrow`, `kl_http_response_body_copy`, `kl_http_response_file`,
+`kl_http_response_json`, `kl_http_response_error`, `kl_http_response_body_compress`),
+`kl_http_response_enable_drain`, and every begin. A refusal returns -1 (`kl_http_response_body_borrow`
+and `kl_http_response_file` return nothing: they change nothing), and it:
+
+1. mutates no state of the response (status, header bytes, body, framing, send progress, outbound
+   buffer, sink);
+2. transfers no ownership (a descriptor offered to `kl_http_response_file` stays the caller's; nothing
+   borrowed is kept);
+3. releases no resource (a file body's descriptor stays the response's, so a send still reading it, a
+   sendfile or a completion loop's zero-copy file send, keeps it until the lifecycle retires the
+   response; an owned body stays allocated);
+4. does not disturb output already accepted (nothing is written, dropped or reordered).
+
+The access log therefore reports the status that was sent. The calls that carry a committed response
+to its end stay accepted: the stream writes, `kl_http_response_end_stream`, the stream control calls,
+and on a readiness loop a further `kl_http_response_send`, which resumes it. HTTP/1.x has no
+trailers: a header after the commit is refused, not sent after the body. `kl_http_response_reset` and
+`kl_http_response_free` are object lifecycle, not configuration: the contract does not refuse them,
+and their ownership preconditions still apply (a server connection's response is reset and freed by
+the server). The connection's own keep-alive guard (`conn_head_committed`, `http_connection.c`) is a
+narrower duplicate of the predicate (the head markers without `head_committed`); unifying them is
+deferred. The suite `tests/protocols/http/test_http_response_commit.c` holds the call-by-state matrix
+(the four refusal properties for every refused call, monotonicity, a fresh lifetime after a reset)
+and the access log and wire checks over a server; `tests/protocols/http2/test_http2.c` the HTTP/2
+cases.
 
 **Backpressure: four outcomes** (via the drain, `KlDrain.max_size` bound):
 - *accepted*: buffered (and, on readiness, opportunistically sent inline);

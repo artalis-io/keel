@@ -33,15 +33,21 @@ only reached the access log, which now reports what was sent. Code that answered
 head was out with `kl_http_response_error` should fail the stream (`kl_http_response_stream_fail`)
 instead. Check the return value of `kl_http_response_header` and the body setters where a late call
 is possible, `kl_http_response_status` included: it now returns `int` (0, or -1 when refused).
-A call that ignores the result compiles unchanged; a function pointer declared with the old `void`
-type needs the new type.
+A call that ignores the result compiles unchanged; a function pointer declared with the old type
+`void (*)(KlHttpResponse *, int)` is incompatible and must become `int (*)(KlHttpResponse *, int)`.
+`kl_http_response_committed` tells whether a response is committed (monotonic within one response
+lifetime; a reset for the next request starts a fresh one), and a 0 does not make every setter
+eligible: a released response, and the one-body rule, still refuse.
 
 ### Breaking
 
 - **A committed response refuses every change (4.0).** Once a response's head is committed (any
-  byte of it written, its head assembled for a completion loop's send, a stream begun, or an
+  byte of it written, its head assembled for a send on any loop, a stream begun, or an
   HTTP/2 stream's HEADERS or buffered answer submitted), `kl_http_response_status` (which now
-  returns `int`: 0, or -1 when refused; it returned nothing before),
+  returns `int`: 0, or -1 when refused; it returned nothing before, so a call that ignores the
+  result compiles unchanged, but a function pointer declared with the old type,
+  `void (*)(KlHttpResponse *, int)`, no longer matches and must be declared
+  `int (*)(KlHttpResponse *, int)`),
   `kl_http_response_header`, `kl_http_response_body_borrow`, `kl_http_response_body_copy`,
   `kl_http_response_file`, `kl_http_response_json`, `kl_http_response_error`,
   `kl_http_response_body_compress`, `kl_http_response_enable_drain` and every begin are refused:
@@ -54,8 +60,9 @@ type needs the new type.
   the server's resumed send wrote the tail of the new layout, or a replacing body, after the
   response already sent; a body setter on a sent file response closed its descriptor. On HTTP/2 a
   body reader's `on_error` after a request deadline's submitted 408 could still change the response.
-  The predicate is one internal test (`kl_http_response_committed`) shared by every refusal and the
-  begins; `KlHttpResponse` gains an internal field, `head_committed`, at its end (an ABI change of
+  The predicate is one test, public as `kl_http_response_committed` (see "Added"), shared by every
+  refusal and the begins; a refusal mutates no state, transfers no ownership, releases no resource
+  and does not disturb output already accepted. `KlHttpResponse` gains an internal field, `head_committed`, at its end (an ABI change of
   the struct's size). HTTP/1.x has no trailers: a header after the commit is refused, not sent after
   the body. See "Upgrade notes" above and `docs/contracts/streaming.md` ("A committed response
   refuses every change").
@@ -353,6 +360,14 @@ type needs the new type.
     from the application's own table, which the application owns and synchronizes.
 
 ### Added
+
+- **`kl_http_response_committed` (4.0).** Public: 1 once the response's configuration (status,
+  headers, framing, body configuration) is immutable, the same point on readiness, completion and
+  HTTP/2: its head written, assembled for a send, begun as a stream or submitted. Monotonic within one
+  response lifetime (a failed transmission never makes it 0 again); `kl_http_response_reset` and
+  `kl_http_response_free` plus `kl_http_response_init` start a fresh, mutable lifetime. It does not
+  mean delivered, and 0 does not mean every setter is accepted. `http_response.h` documents the three
+  conceptual states (mutable, committed, terminal) and the refusal contract.
 
 - **`kl_http_router_seal()` / `kl_http_router_is_sealed()` fix a router's tables.** A sealed router
   refuses every `kl_http_router_add*` / `kl_http_router_use*` (-1, nothing registered), so its tables

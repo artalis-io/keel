@@ -478,6 +478,9 @@ static int conn_server_draining(const KlHttpConn *c) {
  * head is assembled), and the response's representation follows it only while nothing of the head is out. headers_sent is set
  * by the first write of any part of a head (a partial buffered send included); send_offset covers a
  * buffered send by itself. */
+/* Duplicated, narrower: the response's own commit test, kl_http_response_committed (http_response.c),
+ * also counts head_committed (a head assembled for a send, an HTTP/2 answer submitted). This one keeps
+ * headers_sent and send_offset only, for the keep-alive decisions above; unifying the two is deferred. */
 static int conn_head_committed(const KlHttpConn *c) {
     return c->res.headers_sent || c->res.send_offset > 0;
 }

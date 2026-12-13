@@ -50,14 +50,6 @@ int kl_http_response_stream_open(const KlHttpResponse *res);
  * written). Tests lower it to exercise the 32-bit bound on a 64-bit host; nothing else writes it. */
 extern uint64_t kl_http_response_file_max;
 
-/* 1 once the response's head is committed: any part of it written (headers_sent, a begun stream
- * included; send_offset), or the head handed to an output driver that writes it later
- * (head_committed: assembled here for a completion loop's send, or an HTTP/2 stream's answer
- * submitted). Every setter (status, header, each body setter, kl_http_response_body_compress),
- * kl_http_response_enable_drain and every begin refuse a committed response before they change
- * anything; a file body's descriptor stays the response's. The one commit test. */
-int kl_http_response_committed(const KlHttpResponse *res);
-
 /* Close the response's file body descriptor, if it holds one, and forget it: a body setter that
  * replaces a file body with another body calls it once its new body is in place. */
 void kl_http_response_drop_file(KlHttpResponse *res);

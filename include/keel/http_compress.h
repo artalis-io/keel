@@ -46,9 +46,9 @@ typedef struct {
  * and Vary: Accept-Encoding headers. If compression expands the data,
  * falls back to uncompressed (no Content-Encoding header).
  * Refused (-1, nothing changed) on a committed response (a begun stream included; see
- * kl_http_response_send()), like the other body setters (kl_http_response_body_borrow()). Like them it sets the response's body: a stream can no
- * longer begin on the response afterwards, and the Content-Encoding and Vary headers it adds stay
- * if a later setter replaces the body.
+ * kl_http_response_committed()), like the other body setters (kl_http_response_body_borrow()). Like
+ * them it sets the response's body: a stream can no longer begin on the response afterwards, and
+ * the Content-Encoding and Vary headers it adds stay if a later setter replaces the body.
  *
  * @param res  Response to set body on.
  * @param cfg  Compression config (factory + context).
@@ -68,7 +68,7 @@ int kl_http_response_body_compress(KlHttpResponse *res, KlCompressConfig *cfg,
  * @param res    Response.
  * @param cfg    Compression config.
  * Refused before the codec is created or a header added (-1) on a response that is committed
- * (kl_http_response_send()), already has a stream (begun or ended) or a body set by any body
+ * (kl_http_response_committed()), already has a stream (begun or ended) or a body set by any body
  * setter (an empty one included), like kl_http_response_begin_stream(): the response keeps its
  * body, status and headers and is sent as it was built, and @p cs is left untouched.
  *

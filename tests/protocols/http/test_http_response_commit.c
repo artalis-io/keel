@@ -1,31 +1,38 @@
 /*
  * test_http_response_commit.c: a committed response refuses every call that would change it.
  *
- * A response is committed once its head has been handed to an output driver: written (any part of
- * it) by kl_http_response_send() or the readiness driver, assembled for a completion loop's send
- * (kl_http_response_build_iovec), begun as a stream (HTTP/1.x chunked head written or queued, an
- * HTTP/2 stream's HEADERS submitted), or submitted as an HTTP/2 stream's buffered answer. From then
- * on kl_http_response_status, kl_http_response_header, every body setter
+ * A response is committed (kl_http_response_committed) once its head has been handed to an output:
+ * any part of it written, its head assembled for a send (kl_http_response_build_iovec, the file head
+ * of a send), a stream begun (HTTP/1.x chunked head written or queued, an HTTP/2 stream's HEADERS
+ * submitted), or an HTTP/2 stream's buffered answer submitted. From then on
+ * kl_http_response_status, kl_http_response_header, every body setter
  * (kl_http_response_body_borrow, _body_copy, _file, _json, _error, kl_http_response_body_compress),
  * kl_http_response_enable_drain and every begin (kl_http_response_begin_stream, kl_http_sse_begin,
- * kl_http_compress_stream_begin) are refused and change nothing: the status, the header bytes, the
- * body, a file body's descriptor (never closed by a refusal), the send progress and the drain stay
- * as they were, and nothing reaches the wire.
+ * kl_http_compress_stream_begin) are refused, and a refusal (1) mutates no state, (2) transfers no
+ * ownership, (3) releases no resource and (4) does not disturb output already accepted.
  *
  * Covered:
  *   - unit: every committed state (a buffered, empty or file response sent, GET and HEAD; a begun,
- *     a HEAD and an ended stream; a stream over a sink, as HTTP/2's; a buffered, an empty and a
- *     file response assembled for a completion send) against every mutating call, with "nothing
- *     changed" checked field by field, the descriptor a refused kl_http_response_file is offered
- *     left the caller's, a file body's own descriptor left open, and, for a sent response, a later
- *     send that writes nothing (before: a status or header change re-laid the head and the resumed
- *     send put the tail of the new layout on the wire);
- *   - unit: an uncommitted response still takes every call, and setters still replace one another;
+ *     a HEAD, an ended and a failed stream; a stream over a sink, as HTTP/2's; a buffered, an empty
+ *     and a file response assembled for a completion send; a buffered response whose send failed)
+ *     against every mutating call. Each refusal property on its own: (1) the response byte for byte
+ *     (the struct, its header, drain and owned-body bytes) and the predicate; (2) the descriptor a
+ *     refused kl_http_response_file is offered stays the caller's, also after the response is
+ *     freed, and no allocation is taken; (3) the response's own descriptor stays open, nothing is
+ *     freed (a counting allocator), no codec is made; (4) the outbound buffer, the pending count and
+ *     the sink are unchanged, and once the response is carried to its end the peer (and the sink)
+ *     receive exactly what they receive without the call (a sent response's later send writes
+ *     nothing; a completion send's bytes assemble again unchanged);
+ *   - unit: the predicate is monotonic within one lifetime (after the end, a failed stream, a failed
+ *     send), and a reset starts a fresh, mutable lifetime (0, and the setters are taken);
+ *   - unit: an uncommitted response takes every call (0 until a begin commits it), and setters still
+ *     replace one another;
  *   - server (every loop): the access log reports the status that went out on a begun stream, in
  *     frame and through the suspension's token, GET and HEAD; a readiness loop's handler that sent
  *     its buffered or file response itself, then tried to change it, puts exactly one response on
  *     the wire and logs its status, and the file body's descriptor is not closed by the refused
- *     setters. A completion loop refuses the direct send, so nothing is committed in the frame.
+ *     setters (a completion loop refuses the direct send, so nothing is committed in the frame); the
+ *     next request on a kept-alive connection gets a fresh, mutable response.
  */
 #include "utest.h"
 #include <keel/keel.h>
@@ -119,12 +126,32 @@ static KlCompress *rc_factory(KlCompressCtx *ctx, KlAllocator *a) {
 }
 static KlCompressConfig g_rc_ccfg = { NULL, rc_factory, NULL };
 
-/* ── A stream sink standing in for an HTTP/2 stream's (no wire of its own) ─────────────────────── */
+/* ── A counting allocator: every allocation and release a call makes is seen ──────────────────── */
+static long g_ca_mallocs, g_ca_reallocs, g_ca_frees;
+static void *ca_malloc(void *ctx, size_t n) { (void)ctx; g_ca_mallocs++; return malloc(n); }
+static void *ca_realloc(void *ctx, void *p, size_t o, size_t n) {
+    (void)ctx; (void)o;
+    g_ca_reallocs++;
+    return realloc(p, n);
+}
+static void ca_free(void *ctx, void *p, size_t n) {
+    (void)ctx; (void)n;
+    if (p) g_ca_frees++;
+    free(p);
+}
+static KlAllocator g_ca = { ca_malloc, ca_realloc, ca_free, NULL };
+
+/* ── A stream sink standing in for an HTTP/2 stream's (no wire of its own); it keeps the bytes ─── */
 static int g_sink_begins, g_sink_writes, g_sink_ends;
+static char g_sink_buf[512];
+static size_t g_sink_len;
 static int sk_begin(void *ctx) { (void)ctx; g_sink_begins++; return 0; }
 static int sk_write(void *ctx, const KlIoVec *iov, int n, size_t len, int bounded) {
-    (void)ctx; (void)iov; (void)n; (void)len; (void)bounded;
+    (void)ctx; (void)len; (void)bounded;
     g_sink_writes++;
+    for (int i = 0; i < n; i++)
+        for (size_t k = 0; k < iov[i].len && g_sink_len < sizeof g_sink_buf; k++)
+            g_sink_buf[g_sink_len++] = ((const char *)iov[i].base)[k];
     return 0;
 }
 static int sk_end(void *ctx) { (void)ctx; g_sink_ends++; return 0; }
@@ -141,10 +168,9 @@ static const char *const g_call_names[C_CALLS] = {
 static const char RC_BODY[] = "a buffered body, long enough to halve";
 
 /* Make call `call` on res. Returns its result; for a call that returns nothing (borrow, file), 0
- * when it took effect and -1 when it changed nothing. *offered
- * receives the descriptor offered to kl_http_response_file (C_FILE), else -1. */
+ * when it took effect and -1 when it changed nothing. *offered receives the descriptor offered to
+ * kl_http_response_file (C_FILE), else -1. */
 static int rc_call(KlHttpResponse *res, int call, int *offered) {
-    KlAllocator a = kl_allocator_default();
     *offered = -1;
     switch (call) {
     case C_STATUS: {
@@ -171,7 +197,7 @@ static int rc_call(KlHttpResponse *res, int call, int *offered) {
     case C_ERROR: return kl_http_response_error(res, 597, "late");
     case C_COMPRESS:
         return kl_http_response_body_compress(res, &g_rc_ccfg, RC_BODY, sizeof RC_BODY - 1);
-    case C_DRAIN: return kl_http_response_enable_drain(res, &a, 4096);
+    case C_DRAIN: return kl_http_response_enable_drain(res, &g_ca, 4096);
     case C_BEGIN: {
         KlHttpResponseWriteFn w = NULL;
         void *wc = NULL;
@@ -193,111 +219,117 @@ static int rc_call(KlHttpResponse *res, int call, int *offered) {
     }
 }
 
-/* Everything a call could change on a response. */
+/* Everything a call could change: the whole response, the bytes its pointers reach, and what the
+ * allocator, the codec factory and the sink saw. */
 typedef struct {
-    int status, headers_sent, body_mode, file_fd, drain_enabled, stream_ended, stream_error;
-    int keep_alive, close_notice;
-    size_t hdr_len, body_len, body_owned_size, send_offset, drain_len, pending;
-    const char *body;
-    const char *drain_buf;
-    char *body_owned;
-    uint64_t file_size, file_offset;
-    const struct KlHttpStreamSink *sink;
-    char hdr[1024];
+    KlHttpResponse res;
+    char hdr[1024], drain[4096], owned[256];
+    size_t hdr_n, drain_n, owned_n, pending, sink_len;
+    long mallocs, reallocs, frees;
+    int made, sink_begins, sink_writes, sink_ends, committed;
 } Snap;
 
 static void snap_take(const KlHttpResponse *r, Snap *s) {
     memset(s, 0, sizeof *s);
-    s->status = r->status;
-    s->headers_sent = r->headers_sent;
-    s->body_mode = (int)r->body_mode;
-    s->file_fd = r->file_fd;
-    s->drain_enabled = r->drain_enabled;
-    s->stream_ended = r->stream_ended;
-    s->stream_error = r->stream_error;
-    s->keep_alive = r->keep_alive;
-    s->close_notice = r->close_notice;
-    s->hdr_len = r->hdr_len;
-    s->body_len = r->body_len;
-    s->body_owned_size = r->body_owned_size;
-    s->send_offset = r->send_offset;
-    s->drain_len = r->drain_enabled ? r->drain.buf_len : 0;
-    s->drain_buf = r->drain_enabled ? r->drain.buf : NULL;
+    memcpy(&s->res, r, sizeof *r);
+    s->hdr_n = r->hdr_buf && r->hdr_len <= sizeof s->hdr ? r->hdr_len : 0;
+    if (s->hdr_n) memcpy(s->hdr, r->hdr_buf, s->hdr_n);
+    s->drain_n = r->drain_enabled && r->drain.buf && r->drain.buf_len <= sizeof s->drain ?
+                 r->drain.buf_len : 0;
+    if (s->drain_n) memcpy(s->drain, r->drain.buf, s->drain_n);
+    s->owned_n = r->body_owned && r->body_owned_size <= sizeof s->owned ? r->body_owned_size : 0;
+    if (s->owned_n) memcpy(s->owned, r->body_owned, s->owned_n);
     s->pending = kl_http_response_stream_pending(r);
-    s->body = r->body;
-    s->body_owned = r->body_owned;
-    s->file_size = r->file_size;
-    s->file_offset = r->file_offset;
-    s->sink = r->stream_sink;
-    if (r->hdr_buf)
-        memcpy(s->hdr, r->hdr_buf, r->hdr_len < sizeof s->hdr ? r->hdr_len : sizeof s->hdr);
+    s->sink_len = g_sink_len;
+    s->mallocs = g_ca_mallocs;
+    s->reallocs = g_ca_reallocs;
+    s->frees = g_ca_frees;
+    s->made = g_rc_made;
+    s->sink_begins = g_sink_begins;
+    s->sink_writes = g_sink_writes;
+    s->sink_ends = g_sink_ends;
+    s->committed = kl_http_response_committed(r);
 }
 
-/* The first field that differs, or NULL. */
-static const char *snap_diff(const Snap *a, const Snap *b) {
-    if (a->status != b->status) return "status";
-    if (a->headers_sent != b->headers_sent) return "headers_sent";
-    if (a->body_mode != b->body_mode) return "body_mode";
-    if (a->file_fd != b->file_fd) return "file_fd";
-    if (a->drain_enabled != b->drain_enabled) return "drain_enabled";
-    if (a->stream_ended != b->stream_ended) return "stream_ended";
-    if (a->stream_error != b->stream_error) return "stream_error";
-    if (a->keep_alive != b->keep_alive) return "keep_alive";
-    if (a->close_notice != b->close_notice) return "close_notice";
-    if (a->hdr_len != b->hdr_len) return "hdr_len";
-    if (memcmp(a->hdr, b->hdr, a->hdr_len < sizeof a->hdr ? a->hdr_len : sizeof a->hdr) != 0)
-        return "header bytes";
-    if (a->body != b->body || a->body_len != b->body_len) return "body";
-    if (a->body_owned != b->body_owned || a->body_owned_size != b->body_owned_size)
-        return "body_owned";
-    if (a->send_offset != b->send_offset) return "send_offset";
-    if (a->drain_len != b->drain_len || a->drain_buf != b->drain_buf) return "drain";
+/* Refusal property 1: no state of the response changed (every field, every byte it points at). */
+static const char *snap_state_diff(const Snap *a, const Snap *b) {
+    if (a->res.status != b->res.status) return "status";
+    if (a->res.hdr_len != b->res.hdr_len || a->hdr_n != b->hdr_n ||
+        memcmp(a->hdr, b->hdr, a->hdr_n) != 0) return "header bytes";
+    if (a->res.body_mode != b->res.body_mode) return "body_mode";
+    if (a->res.body != b->res.body || a->res.body_len != b->res.body_len) return "body";
+    if (a->res.file_fd != b->res.file_fd) return "file_fd";
+    if (a->owned_n != b->owned_n || memcmp(a->owned, b->owned, a->owned_n) != 0) return "owned bytes";
+    if (memcmp(&a->res, &b->res, sizeof a->res) != 0) return "another field";
+    if (a->committed != b->committed) return "commitment";
+    return NULL;
+}
+/* Property 2: no ownership transferred (the offered descriptor, an allocation taken for a copy). */
+/* Property 3: no resource released (the response's descriptor, an owned body, the header buffer). */
+/* Property 4: accepted output not disturbed (the outbound buffer, the sink, the wire: checked by the
+ * caller against a run without the call). */
+static const char *snap_output_diff(const Snap *a, const Snap *b) {
+    if (a->drain_n != b->drain_n || memcmp(a->drain, b->drain, a->drain_n) != 0) return "drain";
     if (a->pending != b->pending) return "pending";
-    if (a->file_size != b->file_size || a->file_offset != b->file_offset) return "file size/offset";
-    if (a->sink != b->sink) return "sink";
+    if (a->sink_len != b->sink_len || a->sink_begins != b->sink_begins ||
+        a->sink_writes != b->sink_writes || a->sink_ends != b->sink_ends) return "sink";
     return NULL;
 }
 
 /* ── The committed states ─────────────────────────────────────────────────────────────────────── */
 enum { ST_BUF_SENT, ST_BUF_HEAD_SENT, ST_EMPTY_SENT, ST_FILE_SENT, ST_FILE_HEAD_SENT, ST_STREAM,
-       ST_STREAM_HEAD, ST_STREAM_ENDED, ST_SINK_STREAM, ST_BUILT_BUF, ST_BUILT_EMPTY, ST_BUILT_FILE,
-       ST_STATES };
+       ST_STREAM_HEAD, ST_STREAM_ENDED, ST_STREAM_FAILED, ST_SINK_STREAM, ST_BUILT_BUF,
+       ST_BUILT_EMPTY, ST_BUILT_FILE, ST_SEND_FAILED, ST_STATES };
 static const char *const g_state_names[ST_STATES] = {
     "buffered, sent", "buffered HEAD, sent", "empty, sent", "file, sent", "file HEAD, sent",
-    "stream begun", "HEAD stream begun", "stream ended", "stream over a sink",
+    "stream begun", "HEAD stream begun", "stream ended", "stream failed", "stream over a sink",
     "buffered, assembled for a completion send", "empty, assembled for a completion send",
-    "file, assembled for a completion send" };
+    "file, assembled for a completion send", "buffered, its send failed" };
 
 typedef struct {
-    KlAllocator a;
     KlHttpResponse res;
     int sv[2];
     int own_fd;          /* the response's own file body, or -1 */
-    int sent;            /* a send wrote the whole response (a later send must write nothing) */
+    int aux_fd;          /* a non-socket descriptor standing in for a failing transport, or -1 */
+    int sent;            /* a send wrote the whole response: the continuation is a send */
+    char built[512];     /* a completion send's bytes, as assembled at the commit */
+    size_t built_n;
 } Rc;
 
-/* Drain what the peer received so far; the byte count. */
-static size_t rc_peer_drain(Rc *t) {
+/* Everything the peer received so far. */
+static size_t rc_peer_read(Rc *t, char *out, size_t cap) {
     size_t total = 0;
-    char buf[4096];
-    while (kl_test_poll1(t->sv[0], 0, 0) > 0) {
-        long n = kl_test_sockread(t->sv[0], buf, sizeof buf);
+    while (total < cap && kl_test_poll1(t->sv[0], 0, 20) > 0) {
+        long n = kl_test_sockread(t->sv[0], out + total, cap - total);
         if (n <= 0) break;
         total += (size_t)n;
     }
     return total;
 }
 
+/* The assembled bytes of a buffered head (and body), as a completion send would post them. */
+static size_t rc_assemble(KlHttpResponse *r, char *out, size_t cap) {
+    char cl[48];
+    KlIoVec iov[7];
+    size_t total = 0, n = 0;
+    int cnt = kl_http_response_build_iovec(r, iov, 7, cl, sizeof cl, &total);
+    if (cnt < 0) return 0;
+    for (int i = 0; i < cnt; i++)
+        for (size_t k = 0; k < iov[i].len && n < cap; k++) out[n++] = ((const char *)iov[i].base)[k];
+    return n;
+}
+
 /* Build state `st` on a fresh response bound to one end of a socket pair. 0, or -1. */
 static int rc_setup(Rc *t, int st) {
     memset(t, 0, sizeof *t);
-    t->own_fd = -1;
-    t->a = kl_allocator_default();
+    t->own_fd = t->aux_fd = -1;
+    g_sink_len = 0;
     if (kl_test_socketpair(t->sv) != 0) return -1;
-    if (kl_http_response_init(&t->res, &t->a) != 0) return -1;
+    if (kl_http_response_init(&t->res, &g_ca) != 0) return -1;
     KlHttpResponse *r = &t->res;
     r->conn_fd = t->sv[1];
     if (kl_http_response_header(r, "X-Pre", "1") != 0) return -1;
+    if (kl_http_response_committed(r)) return -1;            /* a fresh lifetime is mutable */
     KlHttpResponseWriteFn w = NULL;
     void *wc = NULL;
     switch (st) {
@@ -326,12 +358,12 @@ static int rc_setup(Rc *t, int st) {
         break;
     case ST_STREAM_HEAD: r->head_request = 1; /* fall through */
     case ST_STREAM:
+    case ST_STREAM_ENDED:
+    case ST_STREAM_FAILED:
         if (kl_http_response_begin_stream(r, 201, &w, &wc) != 0) return -1;
         if (w(wc, "abc", 3) != 0) return -1;
-        break;
-    case ST_STREAM_ENDED:
-        if (kl_http_response_begin_stream(r, 201, &w, &wc) != 0) return -1;
-        if (w(wc, "abc", 3) != 0 || kl_http_response_end_stream(r) != 0) return -1;
+        if (st == ST_STREAM_ENDED && kl_http_response_end_stream(r) != 0) return -1;
+        if (st == ST_STREAM_FAILED && kl_http_response_stream_fail(r) != 0) return -1;
         break;
     case ST_SINK_STREAM:
         r->conn_fd = KL_INVALID_SOCKET;     /* as an HTTP/2 stream's: no HTTP/1.1 write target */
@@ -346,31 +378,88 @@ static int rc_setup(Rc *t, int st) {
         kl_http_response_file(r, t->own_fd, sizeof RC_FILE_BODY - 1);
         /* fall through */
     case ST_BUILT_BUF:
-    case ST_BUILT_EMPTY: {
+    case ST_BUILT_EMPTY:
         if (st == ST_BUILT_BUF) kl_http_response_body_borrow(r, "hello", 5);
         /* What a completion loop's driver does before it posts the send (comp_send_response, the
          * TLS variant): assemble the head. Nothing is written here; the driver owns the bytes. */
-        char cl[48];
-        KlIoVec iov[7];
-        size_t total = 0;
-        if (kl_http_response_build_iovec(r, iov, 7, cl, sizeof cl, &total) < 0) return -1;
+        t->built_n = rc_assemble(r, t->built, sizeof t->built);
+        if (t->built_n == 0) return -1;
         break;
-    }
+    case ST_SEND_FAILED:
+        /* A transport that fails the first send: a descriptor that is not a socket. The head was
+         * assembled for that send, so the response is committed, and stays so. */
+        t->aux_fd = RC_OPEN(g_rc_file);
+        if (t->aux_fd < 0) return -1;
+        r->conn_fd = (KlSocketHandle)t->aux_fd;
+        kl_http_response_body_borrow(r, "hello", 5);
+        if (kl_http_response_send(r) != -1) return -1;
+        break;
     default: return -1;
     }
-    return 0;
+    return kl_http_response_committed(r) ? 0 : -1;
+}
+
+/* Carry the response on to its end, as its driver would, and return 1 if that worked: a stream is
+ * written and ended (the sink's likewise), a sent response is sent again (nothing is left), and a
+ * completion send's bytes are assembled again and match those assembled at the commit. */
+static int rc_continue(Rc *t, int st) {
+    KlHttpResponse *r = &t->res;
+    switch (st) {
+    case ST_STREAM: case ST_STREAM_HEAD: case ST_SINK_STREAM:
+        return kl_http_response_stream_try_write(r, "xyz", 3) == KL_HTTP_STREAM_ACCEPTED &&
+               kl_http_response_end_stream(r) == 0;
+    case ST_STREAM_ENDED: return kl_http_response_end_stream(r) == 0;      /* already ended */
+    case ST_STREAM_FAILED: return kl_http_response_end_stream(r) == -1;    /* failed for good */
+    case ST_BUILT_BUF: case ST_BUILT_EMPTY: case ST_BUILT_FILE: {
+        char again[512];
+        size_t n = rc_assemble(r, again, sizeof again);
+        return n == t->built_n && memcmp(again, t->built, n) == 0;
+    }
+    case ST_SEND_FAILED: return 1;
+    default: return !t->sent || kl_http_response_send(r) == 0;
+    }
 }
 
 static void rc_teardown(Rc *t) {
     kl_http_response_free(&t->res);         /* closes the response's own file body, once */
+    if (t->aux_fd >= 0) (void)RC_CLOSE(t->aux_fd);
     kl_test_closesock(t->sv[0]);
     kl_test_closesock(t->sv[1]);
 }
 
+/* The reference: what the peer and the sink receive for state `st` with no call made. */
+static int rc_reference(int st, char *wire, size_t cap, size_t *wire_n, char *sink, size_t *sink_n) {
+    Rc t;
+    int ok = rc_setup(&t, st) == 0 && rc_continue(&t, st);
+    *wire_n = rc_peer_read(&t, wire, cap);
+    *sink_n = g_sink_len;
+    memcpy(sink, g_sink_buf, g_sink_len);
+    rc_teardown(&t);
+    return ok ? 0 : -1;
+}
+
+/* Every committed state against every mutating call: refused (-1, or nothing changed for a call that
+ * returns nothing), with each refusal property checked on its own:
+ *   1. no state mutation (the response, byte for byte, and the predicate);
+ *   2. no ownership transfer (the offered descriptor stays the caller's, also after the response is
+ *      freed; no allocation taken);
+ *   3. no resource release (the response's descriptor stays open; no free; no codec made);
+ *   4. accepted output undisturbed (the outbound buffer and the sink as they were, and the peer
+ *      receives exactly what it receives without the call once the response is carried to its end).
+ * The predicate answers 1 from the commit, after the call and after the end (a failed send and a
+ * failed stream included); a reset then starts a fresh, mutable lifetime. */
 UTEST(response_commit, every_mutating_call_is_refused_on_every_committed_state) {
     ASSERT_EQ(0, rc_files());
     int failures = 0;
     for (int st = 0; st < ST_STATES; st++) {
+        static char ref[8192], wire[8192];
+        char ref_sink[512];
+        size_t ref_n = 0, ref_sink_n = 0;
+        if (rc_reference(st, ref, sizeof ref, &ref_n, ref_sink, &ref_sink_n) != 0) {
+            printf("  reference failed: %s\n", g_state_names[st]);
+            failures++;
+            continue;
+        }
         for (int call = 0; call < C_CALLS; call++) {
             Rc t;
             if (rc_setup(&t, st) != 0) {
@@ -379,66 +468,102 @@ UTEST(response_commit, every_mutating_call_is_refused_on_every_committed_state) 
                 rc_teardown(&t);
                 continue;
             }
-            (void)rc_peer_drain(&t);
             Snap before, after;
             snap_take(&t.res, &before);
-            int made = g_rc_made, begins = g_sink_begins;
             int offered = -1;
             int rc = rc_call(&t.res, call, &offered);
             snap_take(&t.res, &after);
-            const char *diff = snap_diff(&before, &after);
+            const char *p1 = snap_state_diff(&before, &after);
             int offered_kept = offered < 0 || (t.res.file_fd != offered &&
                                                rc_fd_is(offered, sizeof RC_OFFER_BODY - 1));
+            int p2 = offered_kept && after.mallocs == before.mallocs &&
+                     after.reallocs == before.reallocs;
             int own_open = t.own_fd < 0 || rc_fd_is(t.own_fd, sizeof RC_FILE_BODY - 1);
-            size_t wrote = rc_peer_drain(&t);
-            /* A sent response: a later send has nothing left to write. Before, a status or header
-             * changed after the send re-laid the head, and the send wrote the new layout's tail. */
-            int resend = 0;
-            size_t rewrote = 0;
-            if (t.sent) {
-                resend = kl_http_response_send(&t.res);
-                kl_test_sleep_ms(1);
-                rewrote = rc_peer_drain(&t);
-            }
-            int ok = rc == -1 && !diff && offered_kept && own_open && wrote == 0 &&
-                     made == g_rc_made && begins == g_sink_begins &&
-                     (!t.sent || (resend == 0 && rewrote == 0));
+            int p3 = own_open && after.frees == before.frees && after.made == before.made;
+            const char *p4 = snap_output_diff(&before, &after);
+            int cont = rc_continue(&t, st);
+            size_t wire_n = rc_peer_read(&t, wire, sizeof wire);
+            int p4_wire = cont && wire_n == ref_n && memcmp(wire, ref, ref_n) == 0 &&
+                          g_sink_len == ref_sink_n && memcmp(g_sink_buf, ref_sink, ref_sink_n) == 0;
+            int still = kl_http_response_committed(&t.res);
+            rc_teardown(&t);
+            if (offered >= 0 && !rc_fd_is(offered, sizeof RC_OFFER_BODY - 1)) p2 = 0;  /* freed with it */
+            int ok = rc == -1 && !p1 && p2 && p3 && !p4 && p4_wire && still;
             if (!ok) {
-                printf("  NOT REFUSED: %-42s %-22s rc %d, changed %s, offered fd kept %d, own fd "
-                       "open %d, wrote %zu, codec %d, resend %d (+%zu bytes)\n",
-                       g_state_names[st], g_call_names[call], rc, diff ? diff : "nothing",
-                       offered_kept, own_open, wrote, g_rc_made - made, resend, rewrote);
+                printf("  NOT REFUSED: %-42s %-22s rc %d; state %s; ownership %s; release %s; "
+                       "output %s%s; committed after %d\n", g_state_names[st], g_call_names[call],
+                       rc, p1 ? p1 : "ok", p2 ? "ok" : "TRANSFERRED", p3 ? "ok" : "RELEASED",
+                       p4 ? p4 : "ok", p4_wire ? "" : " (wire differs)", still);
                 failures++;
             }
-            if (offered >= 0 && t.res.file_fd != offered) (void)RC_CLOSE(offered);
-            rc_teardown(&t);
+            if (offered >= 0 && rc_fd_is(offered, sizeof RC_OFFER_BODY - 1)) (void)RC_CLOSE(offered);
         }
     }
     rc_files_remove();
     ASSERT_EQ(0, failures);
 }
 
-/* The control: before the head is committed every call is taken, and setters still replace one
- * another (the last body set is the one sent; headers accumulate). */
+/* Monotonic within one lifetime, and a fresh lifetime after a reset: the predicate answers 1 from
+ * the commit, after a further failure of the transmission (the stream failed, the head of a send
+ * that failed), and 0 again only once kl_http_response_reset starts the next request's response,
+ * which then takes the status, a header and a body (and a stream) as a new one does. */
+UTEST(response_commit, a_reset_starts_a_fresh_mutable_lifetime) {
+    ASSERT_EQ(0, rc_files());
+    int failures = 0;
+    for (int st = 0; st < ST_STATES; st++) {
+        Rc t;
+        int ok = rc_setup(&t, st) == 0;
+        int committed = kl_http_response_committed(&t.res);
+        (void)rc_continue(&t, st);
+        if (st == ST_STREAM || st == ST_STREAM_HEAD) (void)kl_http_response_stream_fail(&t.res);
+        int after_end = kl_http_response_committed(&t.res);
+        (void)rc_peer_read(&t, (char[4096]){0}, 4096);
+        kl_http_response_reset(&t.res);                  /* the next request on the connection */
+        t.own_fd = -1;                                   /* the reset closed it */
+        t.res.stream_sink = NULL;
+        int fresh = kl_http_response_committed(&t.res);
+        int status_rc = kl_http_response_status(&t.res, 201);
+        int header_rc = kl_http_response_header(&t.res, "X-Next", "1");
+        kl_http_response_body_borrow(&t.res, "next", 4);
+        int body_ok = t.res.body_len == 4 && t.res.body_mode == KL_HTTP_BODY_BUFFER;
+        int still_fresh = kl_http_response_committed(&t.res);
+        rc_teardown(&t);
+        if (!(ok && committed == 1 && after_end == 1 && fresh == 0 && status_rc == 0 &&
+              header_rc == 0 && body_ok && still_fresh == 0)) {
+            printf("  %s: setup %d, committed %d, after the end %d, after reset %d, status %d, "
+                   "header %d, body %d, before its send %d\n", g_state_names[st], ok, committed,
+                   after_end, fresh, status_rc, header_rc, body_ok, still_fresh);
+            failures++;
+        }
+    }
+    rc_files_remove();
+    ASSERT_EQ(0, failures);
+}
+
+/* The control: before the head is committed every call is taken (the predicate stays 0 until a
+ * begin commits the response), and setters still replace one another (the last body set is the one
+ * sent; headers accumulate). */
 UTEST(response_commit, an_uncommitted_response_takes_every_call) {
     ASSERT_EQ(0, rc_files());
     int failures = 0;
+    ASSERT_EQ(0, kl_http_response_committed(NULL));
     for (int call = 0; call < C_CALLS; call++) {
         Rc t;
         memset(&t, 0, sizeof t);
-        t.a = kl_allocator_default();
         ASSERT_EQ(0, kl_test_socketpair(t.sv));
-        ASSERT_EQ(0, kl_http_response_init(&t.res, &t.a));
+        ASSERT_EQ(0, kl_http_response_init(&t.res, &g_ca));
         t.res.conn_fd = t.sv[1];
-        t.own_fd = -1;
+        t.own_fd = t.aux_fd = -1;
         int offered = -1;
         int rc = rc_call(&t.res, call, &offered);
-        if (rc != 0) {
-            printf("  refused before commitment: %s (rc %d)\n", g_call_names[call], rc);
+        int begin = call == C_BEGIN || call == C_SSE || call == C_CBEGIN;
+        if (rc != 0 || kl_http_response_committed(&t.res) != begin) {
+            printf("  before commitment: %s rc %d, committed %d\n", g_call_names[call], rc,
+                   kl_http_response_committed(&t.res));
             failures++;
         }
         /* A replacement after it, before commitment, is taken too (except after a begin). */
-        if (call != C_BEGIN && call != C_SSE && call != C_CBEGIN && call != C_DRAIN) {
+        if (!begin && call != C_DRAIN) {
             kl_http_response_body_borrow(&t.res, "second", 6);
             if (t.res.body_len != 6 || t.res.body_mode != KL_HTTP_BODY_BUFFER) {
                 printf("  no replacement after %s\n", g_call_names[call]);
@@ -495,11 +620,13 @@ typedef struct {
     int own_fd_open;       /* a file body's descriptor survived every refused setter */
     int offered_fd;        /* the descriptor offered to the late kl_http_response_file */
     size_t hdr_len_before, hdr_len_after;
+    int committed_before, committed_after;   /* kl_http_response_committed around the late calls */
 } Late;
 static Late g_late;
 
 static void late_calls(KlHttpResponse *res, int own_fd) {
     Late *l = &g_late;
+    l->committed_before = kl_http_response_committed(res);
     l->hdr_len_before = res->hdr_len;
     const char *body = res->body;
     size_t body_len = res->body_len;
@@ -528,6 +655,7 @@ static void late_calls(KlHttpResponse *res, int own_fd) {
     l->begin_rc = kl_http_response_begin_stream(res, 504, &w, &wc);
     l->own_fd_open = own_fd < 0 || rc_fd_is(own_fd, sizeof RC_FILE_BODY - 1);
     l->hdr_len_after = res->hdr_len;
+    l->committed_after = kl_http_response_committed(res);
 }
 
 /* A stream begun in the frame, then the late calls, then the body and the end. */
@@ -593,7 +721,18 @@ static void h_suspend(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
         (void)kl_timer_add(kl_http_server_event_ctx(&g_srv), 5, sus_tick, NULL);
 }
 
+/* The next request on a kept-alive connection: its response is a fresh lifetime. */
+static int g_fresh_committed = -1, g_fresh_status_rc = -9, g_fresh_header_rc = -9;
+static void h_fresh(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)req; (void)ud;
+    g_fresh_committed = kl_http_response_committed(res);
+    g_fresh_status_rc = kl_http_response_status(res, 201);
+    g_fresh_header_rc = kl_http_response_header(res, "X-Fresh", "1");
+    kl_http_response_body_borrow(res, "fresh", 5);
+}
+
 static void routes(KlHttpServer *s) {
+    kl_http_server_route(s, "GET", "/fresh", h_fresh, NULL, NULL);
     kl_http_server_route(s, "GET", "/stream", h_stream, NULL, NULL);
     kl_http_server_route(s, "HEAD", "/stream", h_stream, NULL, NULL);
     kl_http_server_route(s, "GET", "/send", h_send, NULL, NULL);
@@ -650,7 +789,8 @@ static int late_refused(const Late *l, int stream) {
            l->json_rc == -1 && l->error_rc == -1 &&
            l->copy_rc == -1 && l->compress_rc == -1 && l->borrow_kept && l->file_kept &&
            l->offered_fd == -1 && l->begin_rc == -1 && (!stream || l->drain_rc == -1) &&
-           l->own_fd_open && l->hdr_len_after == l->hdr_len_before;
+           l->own_fd_open && l->hdr_len_after == l->hdr_len_before && l->committed_before == 1 &&
+           l->committed_after == 1;
 }
 
 static void late_print(const char *what, const Late *l, int logged, const char *wire) {
@@ -702,9 +842,30 @@ static void send_case(int *utest_result, const char *path, const char *body) {
     int port = srv_start(routes);
     ASSERT_GT(port, 0);
     static char wire[8192];
-    size_t n = exchange(port, "GET", path, wire, sizeof wire, 300);
+    /* Read until the server's own close: on macOS a file body sent with sendfile under TCP_NOPUSH
+     * can stay in the socket after its head until something else pushes it (clearing the option
+     * does not). What matters here is everything the connection carried, and nothing after it. */
+    size_t n = 0;
+    wire[0] = '\0';
+    KlSocketHandle fd = cl_connect(port);
+    ASSERT_TRUE(fd != KL_INVALID_SOCKET);
+    char rq[128];
+    snprintf(rq, sizeof rq, "GET %s HTTP/1.1\r\nHost: x\r\n\r\n", path);
+    (void)kl_test_sockwrite(fd, rq, strlen(rq));
     int logged = wait_log();
-    srv_stop();
+    for (int phase = 0; phase < 2; phase++) {
+        uint64_t last = kl_monotonic_ms();
+        while (n + 1 < sizeof wire && kl_monotonic_ms() - last < (phase ? 2000u : 300u)) {
+            if (kl_test_poll1(fd, 0, 20) <= 0) continue;
+            long r = kl_test_sockread(fd, wire + n, sizeof wire - 1 - n);
+            if (r <= 0) break;
+            n += (size_t)r;
+            wire[n] = '\0';
+            last = kl_monotonic_ms();
+        }
+        if (phase == 0) srv_stop();                   /* the server closes the connection */
+    }
+    kl_test_closesock(fd);
     rc_files_remove();
     late_print(path, &g_late, logged, wire);
     const char *he = strstr(wire, "\r\n\r\n");
@@ -734,6 +895,53 @@ UTEST(response_commit, a_buffered_response_sent_by_its_handler_stays_as_sent) {
 }
 UTEST(response_commit, a_file_response_sent_by_its_handler_keeps_its_descriptor) {
     send_case(utest_result, "/send-file", RC_FILE_BODY);
+}
+
+/* A committed, ended stream, then the next request on the same connection: the response is reset
+ * for it (a fresh lifetime), so the predicate answers 0 and the status, a header and a body are
+ * taken; the second response says 201 with its header. */
+UTEST(response_commit, the_next_request_on_a_kept_alive_connection_gets_a_fresh_response) {
+    ASSERT_EQ(0, rc_files());
+    memset(&g_late, 0, sizeof g_late);
+    g_fresh_committed = -1;
+    g_fresh_status_rc = g_fresh_header_rc = -9;
+    int port = srv_start(routes);
+    ASSERT_GT(port, 0);
+    static char wire[8192];
+    size_t len = 0;
+    KlSocketHandle fd = cl_connect(port);
+    ASSERT_TRUE(fd != KL_INVALID_SOCKET);
+    /* One request at a time: Keel does not pipeline (a request sent with another ends the
+     * connection after the first). */
+    const char *rqs[2] = { "GET /stream HTTP/1.1\r\nHost: x\r\n\r\n",
+                           "GET /fresh HTTP/1.1\r\nHost: x\r\n\r\n" };
+    const char *ends[2] = { "0\r\n\r\n", "\r\n\r\nfresh" };
+    for (int i = 0; i < 2; i++) {
+        (void)kl_test_sockwrite(fd, rqs[i], strlen(rqs[i]));
+        uint64_t start = kl_monotonic_ms();
+        while (len + 1 < sizeof wire && kl_monotonic_ms() - start < 3000 &&
+               !strstr(i ? (strstr(wire, "HTTP/1.1 201 ") ? strstr(wire, "HTTP/1.1 201 ") : "") : wire,
+                       ends[i])) {
+            if (kl_test_poll1(fd, 0, 20) <= 0) continue;
+            long n = kl_test_sockread(fd, wire + len, sizeof wire - 1 - len);
+            if (n <= 0) break;
+            len += (size_t)n;
+            wire[len] = '\0';
+        }
+    }
+    kl_test_closesock(fd);
+    srv_stop();
+    rc_files_remove();
+    printf("  fresh: committed %d, status %d, header %d; wire %zu bytes\n", g_fresh_committed,
+           g_fresh_status_rc, g_fresh_header_rc, len);
+    ASSERT_TRUE(late_refused(&g_late, 1));            /* the first response: committed, refused */
+    ASSERT_EQ(0, g_fresh_committed);
+    ASSERT_EQ(0, g_fresh_status_rc);
+    ASSERT_EQ(0, g_fresh_header_rc);
+    const char *second = strstr(wire, "HTTP/1.1 201 ");
+    ASSERT_TRUE(second != NULL);
+    ASSERT_TRUE(strstr(second, "\r\nX-Fresh: 1\r\n") != NULL);
+    ASSERT_TRUE(strstr(second, "\r\n\r\nfresh") != NULL);
 }
 
 UTEST_MAIN();
