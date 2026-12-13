@@ -186,11 +186,13 @@ u32_t sys_now(void) {
  * A free slot has pcb == NULL and !dead. A `dead` slot's pcb was freed (->pcb is NULL); it stays
  * reserved until the backend closes its handle, so its outstanding ops can complete against it.
  *
- * An ACCEPTED connection is known to the backend by a slot handle (index + generation, see
+ * Every connection is known to the backend by a slot handle (index + generation, see
  * lwr_handle_of), never by its pcb pointer: lwIP's memp pools are LIFO, so a freed pcb's address
- * is the next accept's pcb, and a pointer-keyed close or cancel of a dead connection would reach
- * the new one. The generation is bumped each time the slot is taken, so a stale handle matches
- * nothing. CLIENT slots (outbound connects) are still keyed by their pcb pointer. */
+ * is the next tcp_new's or accept's pcb, and a pointer-keyed close, cancel or send of a dead
+ * connection would reach the new one. The generation is bumped each time the slot is taken, so a
+ * stale handle matches nothing. An accepted connection gets its slot at accept; a socket the
+ * provider creates (kl_lwr_tcp_new: an outbound client, or a listener until kl_lwr_tcp_listen)
+ * gets its slot there, so its handle is fixed before any connect. */
 typedef struct {
     struct tcp_pcb *pcb;        /* NULL = free or dead slot */
     void           *owner;      /* KlHttpConn* the backend associated (tcp_arg) */
@@ -209,10 +211,8 @@ typedef struct {
     void           *recv_buf;   /* armed recv: caller-chosen destination buffer (raw bytes) */
     size_t          recv_cap;   /* armed recv: destination capacity */
     int             closed;     /* peer closed / errored: an armed recv fails after rx drains */
-    int             dead;       /* pcb freed (tcp_err / abort): ->pcb is NULL */
-    void           *dead_fd;    /* CLIENT slots: the (freed) pcb pointer the client still holds as
-                                 * its fd, for its close / EOF correlation only. NOT used to reach
-                                 * lwIP. ->pcb is NULL, so lwr_conn_find never aliases it. */
+    int             dead;       /* pcb freed (tcp_err / abort): ->pcb is NULL; the slot stays
+                                 * reserved, so its handle still names it, until its close */
 
     /* ── per-slot pending completions (fix #4, replaces the global ring) ──────────
      * Each is at most 1 pending; the drain scans slots and emits one completion per set flag,
@@ -228,10 +228,11 @@ typedef struct {
     size_t          pend_write_bytes; /* bytes acked for the pending WRITE */
 
     /* ── outbound client state ─────────────────────────────────────────────
-     * A client slot is created by kl_lwr_connect for a client pcb (tcp_connect). It reuses the
-     * SAME retained-recv queue (rx_head/rx_queued) for the RESPONSE (lwr_srv_recv is direction-
-     * agnostic). But its completions do NOT flow through the server-side KL_COMP_ACCEPT/READ/WRITE/
-     * terminal path (those need a KlHttpConn target the driver owns). Instead:
+     * A client slot is reserved by kl_lwr_tcp_new (the socket's handle) and used by kl_lwr_connect
+     * (tcp_connect). It reuses the SAME retained-recv queue (rx_head/rx_queued) for the RESPONSE
+     * (lwr_srv_recv is direction-agnostic). But its completions do NOT flow through the
+     * server-side KL_COMP_ACCEPT/READ/WRITE/terminal path (those need a KlHttpConn target the
+     * driver owns). Instead:
      *   - the connect result surfaces as KL_LWR_CONNECT (pend_connect + connect_ok), routed to the
      *     client's tagged watcher as KL_COMP_CONNECT;
      *   - the data plane rides the client's readiness watcher: the backend records the armed watcher
@@ -240,7 +241,8 @@ typedef struct {
      *     The client's kl_sock_send/kl_sock_recv on the pcb are real (kl_lwr_client_send/_recv).
      * No KlHttpConn, no server-side completion path; the seam holds. The request send does NOT use the
      * send-pump (that surfaces a server KL_COMP_WRITE); the client writes via kl_lwr_client_send. */
-    int             is_client;        /* 1 = an outbound client pcb (kl_lwr_connect) */
+    int             is_client;        /* 1 = a socket the provider created (kl_lwr_tcp_new): an
+                                       * outbound client once kl_lwr_connect ran; 0 = accepted */
     int             connected;        /* client: TCP connected (connected_cb fired ERR_OK) */
     int             pend_connect;     /* client: a connect completion is waiting to be surfaced */
     int             connect_ok;       /* client: 1 = connected, 0 = failed (with pend_connect) */
@@ -389,24 +391,9 @@ static KlLwrConn *lwr_conn_find(KlLwrCtx *ctx, const struct tcp_pcb *pcb) {
     return NULL;
 }
 
-/* Find a CLIENT slot by the client's fd (its pcb pointer): a LIVE client slot whose ->pcb
- * matches, OR a DEAD one whose ->dead_fd matches (the freed pointer the client still holds).
- * Server connections never match: they are addressed by slot handle (lwr_srv_slot), so a pointer
- * that an accept reused can never resolve to one. A live match is preferred. */
-static KlLwrConn *lwr_client_by_fd(KlLwrCtx *ctx, const void *fd) {
-    if (!ctx || fd == NULL) return NULL;
-    KlLwrConn *dead = NULL;
-    for (int i = 0; i < ctx->conn_cap; i++) {
-        KlLwrConn *c = &ctx->conns[i];
-        if (!c->is_client) continue;
-        if (c->pcb == (const struct tcp_pcb *)fd) return c;        /* live */
-        if (c->dead && c->dead_fd == fd) dead = c;
-    }
-    return dead;
-}
-
-/* ── server connection handles ────────────────────────────────────────────────────
- * The KlSocketHandle of an accepted connection, crossing the seam as an opaque void *:
+/* ── connection handles ───────────────────────────────────────────────────────────
+ * The KlSocketHandle of a connection (accepted, or a socket the provider created), crossing the
+ * seam as an opaque void *:
  *   bit 0       1 (a pcb pointer is always aligned, so an odd value is never one)
  *   bits 1..16  slot index (conn_cap <= KL_LWR_MAX_CONNS keeps it below 0xffff, so the handle is
  *               never all ones, i.e. never KL_INVALID_SOCKET, even where intptr_t is 32 bits)
@@ -434,23 +421,48 @@ static void *lwr_handle_of(KlLwrCtx *ctx, KlLwrConn *c) {
                     (idx << KL_LWR_H_IDX_SHIFT));
 }
 
-/* The SERVER slot a handle names: in range, taken (live or dead), not a client, and of the
- * handle's generation. NULL for anything else (a pcb pointer, a stale or foreign handle). */
-static KlLwrConn *lwr_srv_slot(KlLwrCtx *ctx, const void *h) {
+/* The slot a handle names: in range, taken (live or dead), and of the handle's generation. NULL
+ * for anything else (a pcb pointer, a stale or foreign handle). The one identity check every
+ * connection entry point and the client err callback go through. */
+static KlLwrConn *lwr_slot_of(KlLwrCtx *ctx, const void *h) {
     if (!ctx || !lwr_is_handle(h)) return NULL;
     uintptr_t v = (uintptr_t)h;
     uintptr_t idx = (v >> KL_LWR_H_IDX_SHIFT) & KL_LWR_H_IDX_MASK;
     if (idx >= (uintptr_t)ctx->conn_cap) return NULL;
     KlLwrConn *c = &ctx->conns[idx];
-    if ((c->pcb == NULL && !c->dead) || c->is_client) return NULL;
+    if (c->pcb == NULL && !c->dead) return NULL;
     if ((c->gen & KL_LWR_H_GEN_MASK) != ((v >> KL_LWR_H_GEN_SHIFT) & KL_LWR_H_GEN_MASK)) return NULL;
     return c;
 }
 
-/* The LIVE server slot a handle names (its pcb is still lwIP's), else NULL. */
-static KlLwrConn *lwr_srv_live(KlLwrCtx *ctx, const void *h) {
-    KlLwrConn *c = lwr_srv_slot(ctx, h);
+/* The LIVE slot a handle names (its pcb is still lwIP's), else NULL. */
+static KlLwrConn *lwr_slot_live(KlLwrCtx *ctx, const void *h) {
+    KlLwrConn *c = lwr_slot_of(ctx, h);
     return (c && !c->dead && c->pcb) ? c : NULL;
+}
+
+/* The SERVER (accepted) slot a handle names, live or dead, else NULL. */
+static KlLwrConn *lwr_srv_slot(KlLwrCtx *ctx, const void *h) {
+    KlLwrConn *c = lwr_slot_of(ctx, h);
+    return (c && !c->is_client) ? c : NULL;
+}
+
+/* The LIVE server slot a handle names, else NULL. */
+static KlLwrConn *lwr_srv_live(KlLwrCtx *ctx, const void *h) {
+    KlLwrConn *c = lwr_slot_live(ctx, h);
+    return (c && !c->is_client) ? c : NULL;
+}
+
+/* The CLIENT (provider-created) slot a handle names, live or dead, else NULL. */
+static KlLwrConn *lwr_cli_slot(KlLwrCtx *ctx, const void *h) {
+    KlLwrConn *c = lwr_slot_of(ctx, h);
+    return (c && c->is_client) ? c : NULL;
+}
+
+/* The LIVE client slot a handle names, else NULL. */
+static KlLwrConn *lwr_cli_live(KlLwrCtx *ctx, const void *h) {
+    KlLwrConn *c = lwr_slot_live(ctx, h);
+    return (c && c->is_client) ? c : NULL;
 }
 
 /* Free the whole retained rx pbuf chain (cancellation / close / destroy, no leak). */
@@ -519,15 +531,14 @@ static void lwr_mark_dead(KlLwrConn *c) {
     lwr_rx_free(c);
     lwr_fail_send(c);
     lwr_send_reset(c);
-    c->dead_fd = c->pcb;
     c->pcb = NULL;
     c->dead = 1;
     c->closed = 1;
 }
 
-/* Abort a LIVE server connection: mark the slot dead first, detach the callbacks (so lwIP's err
- * callback does not re-enter it), then tcp_abort, which frees the pcb and sends an RST. Inside
- * an lwIP callback for this pcb the caller must then return ERR_ABRT. */
+/* Abort a LIVE connection (accepted or client): mark the slot dead first, detach the callbacks
+ * (so lwIP's err callback does not re-enter it), then tcp_abort, which frees the pcb and sends an
+ * RST. Inside an lwIP callback for this pcb the caller must then return ERR_ABRT. */
 static void lwr_srv_kill(KlLwrConn *c) {
     struct tcp_pcb *p = c->pcb;
     lwr_mark_dead(c);
@@ -633,8 +644,9 @@ int kl_lwr_ctx_ensure_cap(void *lwrctx, int conn_cap) {
     if ((size_t)conn_cap > SIZE_MAX / sizeof(KlLwrConn)) return -1;
     if ((size_t)conn_cap > SIZE_MAX / KL_LWR_TX_STRIDE) return -1;   /* TX-block overflow guard */
 
-    /* Grow the TX block FIRST (before any accept, no live slots to relocate) so that if it
-     * fails the slot array is untouched and the ctx stays consistent. */
+    /* Grow the TX block FIRST so that if it fails the slot array is untouched and the ctx stays
+     * consistent. Called before any accept, so no send is in flight; the block is index-derived
+     * and the realloc keeps its contents. */
     size_t ntx = (size_t)conn_cap * KL_LWR_TX_STRIDE;
     unsigned char *ntxb = kl_realloc(ctx->alloc, ctx->tx_block, ctx->tx_block_size, ntx);
     if (!ntxb) return -1;
@@ -643,7 +655,9 @@ int kl_lwr_ctx_ensure_cap(void *lwrctx, int conn_cap) {
 
     size_t nbytes = (size_t)conn_cap * sizeof(KlLwrConn);
     size_t obytes = (size_t)ctx->conn_cap * sizeof(KlLwrConn);
-    /* Grow before any accept: no live slots to relocate; a fresh array is simplest + correct. */
+    /* Called before any accept, but sockets (kl_lwr_tcp_new: a listener before listen, outbound
+     * clients) may already hold slots. The realloc keeps every slot's index, generation and state,
+     * so their handles stay valid; only the new tail is zeroed (free slots). */
     KlLwrConn *nc = kl_realloc(ctx->alloc, ctx->conns, obytes, nbytes);
     if (!nc) return -1;   /* TX block already grown: harmless (larger than needed); ctx usable */
     memset((char *)nc + obytes, 0, nbytes - obytes);   /* zero the new tail */
@@ -942,33 +956,20 @@ static err_t lwr_srv_accept(void *arg, struct tcp_pcb *newpcb, err_t err) {
  * is a direct real kl_lwr_client_send (NOT the send-pump) and its completions surface via the
  * client's tagged watcher (KL_LWR_CONNECT for connect; KL_COMP_WATCHER relay for the data plane);
  * never the server-side KL_LWR_WRITE/terminal path (which needs a KlHttpConn the driver owns). So the
- * client uses its OWN err callback (lwr_cli_err), keyed by tcp_arg == the watcher udata. */
+ * client uses its OWN err callback (lwr_cli_err), keyed by tcp_arg == the client's slot handle. */
 
-/* Find a client slot by its tagged-watcher udata (the err callback's arg after the pcb is freed). */
-static KlLwrConn *lwr_client_by_watcher(KlLwrCtx *ctx, const void *watcher) {
-    if (!ctx || watcher == NULL) return NULL;
-    for (int i = 0; i < ctx->conn_cap; i++)
-        if (ctx->conns[i].is_client && ctx->conns[i].watcher_udata == watcher &&
-            (ctx->conns[i].pcb != NULL || ctx->conns[i].dead))
-            return &ctx->conns[i];
-    return NULL;
-}
-
-/* client err callback: lwIP has already freed the pcb. Key the slot by the watcher udata (tcp_arg).
- * If the connect had not yet completed, this is a CONNECT FAILURE → surface a failed connect
- * completion (pend_connect, connect_ok=0). If already connected, it is a mid-stream RST → mark the
- * slot closed+dead so the client's next readable relay + kl_lwr_client_recv return EOF (0). Frees
- * the rx chain by owner; clears the live handle so find() can't alias a reused address. */
+/* client err callback: lwIP has already freed the pcb. `arg` is the client's slot handle (tcp_arg,
+ * set in kl_lwr_connect), so the slot is resolved by identity, whatever watcher the client records
+ * meanwhile: a stale handle (its slot closed, or reused since) matches nothing. If the connect had
+ * not yet completed, this is a CONNECT FAILURE: surface a failed connect completion (pend_connect,
+ * connect_ok=0). If already connected, it is a mid-stream RST: mark the slot closed+dead so the
+ * client's next readable relay + kl_lwr_client_recv return EOF (0). The slot stays reserved for the
+ * client's close; its pcb is cleared, so lwr_conn_find can't alias a reused address. */
 static void lwr_cli_err(void *arg, err_t err) {
     (void)err;
-    KlLwrCtx *ctx = lwr_ctx();
-    KlLwrConn *c = lwr_client_by_watcher(ctx, arg);
-    if (!c) return;
-    lwr_rx_free(c);
-    c->dead_fd = c->pcb;
-    c->pcb = NULL;
-    c->dead = 1;
-    c->closed = 1;
+    KlLwrConn *c = lwr_cli_slot(lwr_ctx(), arg);
+    if (!c || c->dead || c->pcb == NULL) return;
+    lwr_mark_dead(c);
     if (!c->connected && !c->pend_connect) {   /* connect failed before connected_cb succeeded */
         c->pend_connect = 1;
         c->connect_ok = 0;
@@ -996,33 +997,27 @@ static err_t lwr_cli_connected(void *arg, struct tcp_pcb *tpcb, err_t err) {
     return ERR_OK;
 }
 
-int kl_lwr_connect(void *lwrctx, void *pcb, const uint8_t ip4[4], uint16_t port,
+int kl_lwr_connect(void *lwrctx, void *conn, const uint8_t ip4[4], uint16_t port,
                    void *owner_watcher) {
     KlLwrCtx *ctx = lwrctx;
-    struct tcp_pcb *p = (struct tcp_pcb *)pcb;
-    if (!ctx || p == NULL || !ip4) return -1;
-
-    /* Reserve a slot for the client pcb (reuse the accepted-pcb slot machinery). */
-    KlLwrConn *c = lwr_conn_alloc(ctx, p);
-    if (!c) return -1;                 /* table full: caller closes the pcb */
-    c->is_client     = 1;
+    if (!ctx || !ip4) return -1;
+    KlLwrConn *c = lwr_cli_live(ctx, conn);   /* the slot kl_lwr_tcp_new reserved */
+    if (!c) return -1;
+    struct tcp_pcb *p = c->pcb;
     c->watcher_udata = owner_watcher;  /* tagged KlWatcher udata: connect + data-plane relay */
     c->owner         = NULL;           /* client slots never carry a KlHttpConn owner */
 
-    tcp_arg(p, owner_watcher);         /* lwr_cli_err receives this (owner-keyed teardown) */
+    tcp_arg(p, conn);                  /* lwr_cli_err receives the slot handle (identity-keyed) */
     tcp_err(p, lwr_cli_err);
 
     ip_addr_t dst;
     IP_ADDR4(&dst, ip4[0], ip4[1], ip4[2], ip4[3]);
     err_t rc = tcp_connect(p, &dst, port, lwr_cli_connected);
     if (rc != ERR_OK) {
-        /* Local failure (out of memory / bad args): detach + abort, free the slot. The caller owns
-         * closing on -1, but the pcb is already unusable; abort here and clear the slot so no
-         * dangling completion is surfaced. */
-        tcp_arg(p, NULL);
-        tcp_err(p, NULL);
-        lwr_slot_clear(c);
-        tcp_abort(p);
+        /* Local failure (out of memory / bad args): detach + abort; the slot stays reserved, dead,
+         * for the caller's close on -1 (which then only clears it), so no dangling completion is
+         * surfaced and the handle never names another connection. */
+        lwr_srv_kill(c);
         return -1;
     }
     return 0;
@@ -1030,18 +1025,17 @@ int kl_lwr_connect(void *lwrctx, void *pcb, const uint8_t ip4[4], uint16_t port,
 
 /* ── client data-plane: watcher recording + readiness relay + real send/recv ──────── */
 
-void kl_lwr_client_watch(void *lwrctx, void *pcb, unsigned mask, void *watcher_udata) {
-    KlLwrCtx *ctx = lwrctx;
-    KlLwrConn *c = lwr_conn_find(ctx, (struct tcp_pcb *)pcb);
-    if (!c || !c->is_client) return;
+/* Recorded on a live OR dead client slot: a watcher re-added after a reset still sees the EOF. */
+void kl_lwr_client_watch(void *lwrctx, void *conn, unsigned mask, void *watcher_udata) {
+    KlLwrConn *c = lwr_cli_slot(lwrctx, conn);
+    if (!c) return;
     c->watcher_mask  = mask;
     c->watcher_udata = watcher_udata;
 }
 
-void kl_lwr_client_unwatch(void *lwrctx, void *pcb) {
-    KlLwrCtx *ctx = lwrctx;
-    KlLwrConn *c = lwr_conn_find(ctx, (struct tcp_pcb *)pcb);
-    if (c && c->is_client) c->watcher_mask = 0;
+void kl_lwr_client_unwatch(void *lwrctx, void *conn) {
+    KlLwrConn *c = lwr_cli_slot(lwrctx, conn);
+    if (c) c->watcher_mask = 0;
 }
 
 int kl_lwr_next_client_ready(void *lwrctx, int *cursor, void **watcher_udata, unsigned *mask) {
@@ -1069,12 +1063,11 @@ int kl_lwr_next_client_ready(void *lwrctx, int *cursor, void **watcher_udata, un
     return 0;
 }
 
-long kl_lwr_client_send(void *lwrctx, void *pcb, const void *buf, size_t len, int *would_block) {
-    KlLwrCtx *ctx = lwrctx;
-    struct tcp_pcb *p = (struct tcp_pcb *)pcb;
-    KlLwrConn *c = lwr_conn_find(ctx, p);
+long kl_lwr_client_send(void *lwrctx, void *conn, const void *buf, size_t len, int *would_block) {
+    KlLwrConn *c = lwr_cli_live(lwrctx, conn);
     if (would_block) *would_block = 0;
-    if (!c || !c->is_client || !c->connected || c->dead || p == NULL) return -1;
+    if (!c || !c->connected) return -1;
+    struct tcp_pcb *p = c->pcb;
     if (len == 0) return 0;
 
     u16_t sndbuf = tcp_sndbuf(p);
@@ -1090,24 +1083,15 @@ long kl_lwr_client_send(void *lwrctx, void *pcb, const void *buf, size_t len, in
     return (long)chunk;
 }
 
-long kl_lwr_client_recv(void *lwrctx, void *pcb, void *dst, size_t cap, int *would_block) {
-    KlLwrCtx *ctx = lwrctx;
-    struct tcp_pcb *p = (struct tcp_pcb *)pcb;
-    KlLwrConn *c = lwr_conn_find(ctx, p);
+/* A dead slot has nothing queued (lwr_mark_dead freed its rx chain): its recv is EOF. */
+long kl_lwr_client_recv(void *lwrctx, void *conn, void *dst, size_t cap, int *would_block) {
+    KlLwrConn *c = lwr_cli_slot(lwrctx, conn);
     if (would_block) *would_block = 0;
-    /* A dead/closed slot with no queued data = EOF (0). find() returns NULL for a dead slot (pcb
-     * cleared), so look it up by the fd handle too so a post-RST recv reports EOF, not an error. */
-    if (!c) {
-        KlLwrConn *d = lwr_client_by_fd(ctx, pcb);
-        if (d && d->is_client && (d->closed || d->dead)) return 0;   /* EOF */
-        return -1;
-    }
-    if (!c->is_client) return -1;
+    if (!c) return -1;
     if (c->rx_queued > 0)
-        return (long)kl_lwr_take_staged(ctx, p, dst, cap);
+        return (long)kl_lwr_take_staged(lwrctx, conn, dst, cap);
     if (c->closed || c->dead) return 0;                              /* peer closed: EOF */
-    if (c->connected) { if (would_block) *would_block = 1; return -1; }  /* no data yet: EAGAIN */
-    if (would_block) *would_block = 1;
+    if (would_block) *would_block = 1;                               /* no data yet: EAGAIN */
     return -1;
 }
 
@@ -1405,24 +1389,38 @@ int kl_lwr_udp_drain(void *lwrctx, KlLwrUdpRecord *out, int max) {
 
 /* ── socket-provider primitives on tcp_pcb ─────────────────────────────────── */
 
+/* A new socket's slot is reserved here, so the handle the caller keeps (an outbound client's, or a
+ * listener's until kl_lwr_tcp_listen) names this connection alone for its whole life. */
 void *kl_lwr_tcp_new(void) {
-    return tcp_new();
+    KlLwrCtx *ctx = lwr_ctx();
+    if (!ctx) return NULL;
+    struct tcp_pcb *p = tcp_new();
+    if (!p) return NULL;
+    KlLwrConn *c = lwr_conn_alloc(ctx, p);
+    if (!c) { tcp_abort(p); return NULL; }   /* table full: a CLOSED pcb, freed by the abort */
+    c->is_client = 1;
+    return lwr_handle_of(ctx, c);
 }
 
-int kl_lwr_tcp_bind(void *pcb, const uint8_t ip4[4], uint16_t port) {
+int kl_lwr_tcp_bind(void *conn, const uint8_t ip4[4], uint16_t port) {
+    KlLwrConn *c = lwr_cli_live(lwr_ctx(), conn);
+    if (!c) return -1;
     ip_addr_t addr;
     if (!ip4 || (ip4[0] | ip4[1] | ip4[2] | ip4[3]) == 0) {
         addr = *IP_ADDR_ANY;
     } else {
         IP_ADDR4(&addr, ip4[0], ip4[1], ip4[2], ip4[3]);
     }
-    return tcp_bind((struct tcp_pcb *)pcb, &addr, port) == ERR_OK ? 0 : -1;
+    return tcp_bind(c->pcb, &addr, port) == ERR_OK ? 0 : -1;
 }
 
-void *kl_lwr_tcp_listen(void *lwrctx, void *pcb) {
+void *kl_lwr_tcp_listen(void *lwrctx, void *conn) {
     KlLwrCtx *ctx = lwrctx;
-    struct tcp_pcb *lp = tcp_listen((struct tcp_pcb *)pcb);
-    if (!lp) return NULL;
+    KlLwrConn *c = lwr_cli_live(ctx, conn);
+    if (!c) return NULL;
+    struct tcp_pcb *lp = tcp_listen(c->pcb);   /* refuses a pcb that is not CLOSED */
+    if (!lp) return NULL;             /* the socket's pcb and slot are untouched */
+    lwr_slot_clear(c);                /* tcp_listen freed that pcb: the socket handle is stale */
     tcp_arg(lp, ctx);                 /* the accept callback receives the ctx as arg */
     tcp_accept(lp, lwr_srv_accept);
     if (ctx) ctx->listen_pcb = lp;    /* the original `pcb` is now freed by lwIP */
@@ -1434,24 +1432,27 @@ void *kl_lwr_listen_pcb(void *lwrctx) {
     return ctx ? ctx->listen_pcb : NULL;
 }
 
-uint16_t kl_lwr_tcp_local_port(void *pcb) {
-    if (lwr_is_handle(pcb)) {                 /* an accepted connection: its live slot's pcb */
-        KlLwrConn *c = lwr_srv_live(lwr_ctx(), pcb);
+uint16_t kl_lwr_tcp_local_port(void *sock) {
+    KlLwrCtx *ctx = lwr_ctx();
+    if (lwr_is_handle(sock)) {                /* a connection or socket: its live slot's pcb */
+        KlLwrConn *c = lwr_slot_live(ctx, sock);
         return c ? c->pcb->local_port : 0;
     }
-    return ((struct tcp_pcb *)pcb)->local_port;
+    /* Otherwise only the listener is a pcb pointer; anything else is not dereferenced. */
+    return (ctx && sock != NULL && sock == ctx->listen_pcb) ? ctx->listen_pcb->local_port : 0;
 }
 
-void kl_lwr_tcp_close(void *lwrctx, void *pcb) {
+void kl_lwr_tcp_close(void *lwrctx, void *sock) {
     KlLwrCtx *ctx = lwrctx;
-    struct tcp_pcb *p = (struct tcp_pcb *)pcb;
+    struct tcp_pcb *p = (struct tcp_pcb *)sock;
     if (p == NULL) return;
 
-    /* An accepted connection, by slot handle. A dead slot (its pcb already freed) is only
-     * cleared, never dereferenced; a live one is closed. A stale handle (its slot cleared, or
-     * taken by a later accept since) matches nothing: a no-op, never another connection. */
-    if (lwr_is_handle(pcb)) {
-        KlLwrConn *c = lwr_srv_slot(ctx, pcb);
+    /* A connection or socket, by slot handle (accepted or client alike). A dead slot (its pcb
+     * already freed) is only cleared, never dereferenced; a live one is closed. A stale handle
+     * (its slot cleared, or taken by a later accept or socket since) matches nothing: a no-op,
+     * never another connection. */
+    if (lwr_is_handle(sock)) {
+        KlLwrConn *c = lwr_slot_of(ctx, sock);
         if (!c) return;
         if (c->dead) { lwr_slot_clear(c); return; }
         p = c->pcb;
@@ -1465,69 +1466,25 @@ void kl_lwr_tcp_close(void *lwrctx, void *pcb) {
         return;
     }
 
-    /* A client pcb by pointer: a LIVE client slot (->pcb == p) is preferred; otherwise a DEAD one
-     * whose ->dead_fd == p (tcp_err already freed the pcb; the client still holds the old pointer).
-     * For a dead slot we ONLY clear the slot, never dereference the freed pcb. */
-    KlLwrConn *slot = lwr_client_by_fd(ctx, p);
-    if (slot && slot->dead) {
-        lwr_slot_clear(slot);
-        return;
-    }
-
-    /* The listener: close it directly (it is not tracked in the conn slots). */
+    /* The listener: close it directly (it is not tracked in the conn slots). Any other pointer
+     * (the pcb tcp_listen relocated away from, say) is not a live pcb of ours: a no-op. */
     if (ctx && p == ctx->listen_pcb) {
         ctx->listen_pcb = NULL;
         tcp_arg(p, NULL);
         tcp_accept(p, NULL);
         if (tcp_close(p) != ERR_OK) tcp_abort(p);
-        return;
     }
-
-    /* A connection pcb: close it ONLY if we still track it via a LIVE slot. If there is no slot,
-     * this fd was already torn down (its slot cleared); closing again would re-enter tcp_close on
-     * an already-closed/TIME-WAIT pcb and corrupt lwIP's TCP lists (the "TIME-WAIT pcb->state"
-     * assertion). So an untracked close is an idempotent no-op; the exactly-once close discipline
-     * lives in the slot lifetime, not in repeated tcp_close calls. */
-    if (!slot) return;
-
-    lwr_slot_clear(slot);             /* frees rx chain + owned send buffer, clears the slot */
-    tcp_arg(p, NULL);
-    if (p->state != LISTEN) {         /* connection pcb: detach the conn callbacks */
-        tcp_recv(p, NULL);
-        tcp_sent(p, NULL);
-        tcp_err(p, NULL);
-    }
-    /* tcp_close may fail (data still queued); lwIP REQUIRES a tcp_abort fallback then. */
-    if (tcp_close(p) != ERR_OK)
-        tcp_abort(p);
 }
 
 void kl_lwr_tcp_abort(void *lwrctx, void *pcb) {
     KlLwrCtx *ctx = lwrctx;
-    struct tcp_pcb *p = (struct tcp_pcb *)pcb;
-    if (p == NULL || (ctx && p == ctx->listen_pcb)) return;
-
-    /* An accepted connection, by slot handle: abort it if still live. Its outstanding ops then
-     * complete as failures (the posted send's WRITE, an armed recv's READ). A dead slot needs
-     * nothing more: its ops already have their failed completions owed, and an armed recv's READ
-     * surfaces through kl_lwr_next_readable however often this is called. Stale: a no-op. */
-    if (lwr_is_handle(pcb)) {
-        KlLwrConn *c = lwr_srv_live(ctx, pcb);
-        if (c) lwr_srv_kill(c);
-        return;
-    }
-
-    /* A client pcb by pointer. */
-    KlLwrConn *slot = lwr_conn_find(ctx, p);
-    /* Already gone: an idempotent no-op. A stale client pointer can name an accepted server pcb
-     * that reused the address (lwIP's pools are LIFO): only a client slot is aborted here. */
-    if (!slot || slot->dead || !slot->is_client) return;
-    lwr_mark_dead(slot);               /* keeps a dead_fd copy for the client's close / EOF */
-    tcp_arg(p, NULL);
-    tcp_recv(p, NULL);
-    tcp_sent(p, NULL);
-    tcp_err(p, NULL);
-    tcp_abort(p);                      /* frees the pcb + RST */
+    /* A connection, by slot handle: abort it if still live. Its outstanding ops then complete as
+     * failures (a server's posted send WRITE and armed recv READ; a client's watcher sees EOF). A
+     * dead slot needs nothing more: its ops already have their failed completions owed, and an
+     * armed recv's READ surfaces through kl_lwr_next_readable however often this is called.
+     * Stale, NULL, or the listener (a pcb pointer): a no-op. */
+    KlLwrConn *c = lwr_slot_live(ctx, pcb);
+    if (c) lwr_srv_kill(c);
 }
 
 void kl_lwr_set_owner(void *lwrctx, void *conn, void *owner) {
@@ -1596,9 +1553,8 @@ int kl_lwr_next_readable(void *lwrctx, int *cursor, void **owner, void **conn,
  * `cap` is the free room in read_buf (<= read_cap <= header window), which fits u16_t. */
 size_t kl_lwr_take_staged(void *lwrctx, void *conn, void *dst, size_t cap) {
     KlLwrCtx *ctx = lwrctx;
-    /* A server conn by handle, or a client by its pcb (kl_lwr_client_recv). */
-    KlLwrConn *cs = lwr_is_handle(conn) ? lwr_srv_live(ctx, conn)
-                                        : lwr_conn_find(ctx, (struct tcp_pcb *)conn);
+    /* A server conn or a client (kl_lwr_client_recv), by handle. */
+    KlLwrConn *cs = lwr_slot_live(ctx, conn);
     struct tcp_pcb *p = cs ? cs->pcb : NULL;
     if (!cs || cs->dead || cs->rx_head == NULL || cs->rx_queued == 0 || cap == 0) return 0;
 
@@ -1727,7 +1683,7 @@ int kl_lwr_drain(void *lwrctx, KlLwrRecord *out, int max) {
                 KlLwrRecord *r = &out[n++];
                 memset(r, 0, sizeof(*r));
                 r->kind  = KL_LWR_CONNECT;
-                r->pcb   = c->pcb;              /* may be NULL if a pre-connect err freed it */
+                r->pcb   = lwr_handle_of(ctx, c);   /* the client's handle, never the pcb */
                 r->owner = c->watcher_udata;    /* the tagged KlWatcher udata → KL_COMP_CONNECT */
                 r->ok    = c->connect_ok;
                 c->pend_connect = 0;
