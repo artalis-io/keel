@@ -116,6 +116,44 @@ static void client_drop_connect_fd(KlHttpClient *c, KlSocketHandle fd)
     kl_sock_close(c->sockets, fd);
 }
 
+/* Release the request's own connection (c->fd and c->tls): the one teardown every path that ends
+ * the request takes (success, error, cancel). While the request is CONNECTING on a completion loop,
+ * its connect may still be posted on c->fd, so it is cancelled before the watcher and the socket go
+ * away, as client_drop_connect_fd does for a racing attempt: no connect operation may outlive the
+ * descriptor it names, whose number the next socket can take. (A racing attempt is never c->fd;
+ * KlConnectOp drops those through cli_co_cancel_attempt.) A pooled connection is offered back to
+ * its pool only when `reuse` is set (a complete response on a reusable connection) and is
+ * discarded otherwise. Leaves c->fd invalid and c->tls NULL; a no-op when there is nothing held. */
+static void client_release_transport(KlHttpClient *c, int reuse)
+{
+    if (kl_handle_valid(c->fd)) {
+        if (c->state == KL_HTTP_CLIENT_CONNECTING && client_loop_is_completion(c))
+            kl_comp_cancel(c->ev_ctx, c->fd);
+        kl_watcher_del(c->ev_ctx, c->fd);
+    }
+
+    if (c->pool) {
+        c->pool_conn.fd = c->fd;
+        c->pool_conn.tls = c->tls;
+        if (reuse)
+            kl_http_client_pool_release_sp(c->pool, c->sockets, &c->pool_conn,
+                                           c->host_buf, c->pool_port,
+                                           c->pool_is_tls ? c->tls_cfg : NULL, NULL, 0);
+        else
+            kl_http_client_pool_discard_sp(c->sockets, &c->pool_conn);
+    } else {
+        if (c->tls) {
+            if (kl_handle_valid(c->fd))
+                c->tls->shutdown(c->tls, c->fd);
+            c->tls->destroy(c->tls);
+        }
+        if (kl_handle_valid(c->fd))
+            kl_sock_close(c->sockets, c->fd);
+    }
+    c->tls = NULL;
+    c->fd = KL_INVALID_SOCKET;
+}
+
 static int start_connect(KlHttpClient *c, const KlSockAddr *addr)
 {
     int family = (kl_sockaddr_family(addr) == KL_AF_INET6) ? AF_INET6 :
@@ -1274,32 +1312,11 @@ static void async_complete_success(KlHttpClient *c)
     he_cancel_timers(c);
     cli_cancel_done_timer(c);
     cli_cancel_resume_timer(c);
-    kl_watcher_del(c->ev_ctx, c->fd);
 
-    if (c->pool) {
-        /* Pool-aware: release or discard based on Connection header */
-        c->pool_conn.fd = c->fd;
-        c->pool_conn.tls = c->tls;
-        /* Not reusable: bytes followed the response, or it ended at end of stream (the server
-         * closed, so the connection is dead whatever its headers said). */
-        if (!c->conn_reusable || kl_http_client_server_wants_close(&c->resp)) {
-            kl_http_client_pool_discard_sp(c->sockets, &c->pool_conn);
-        } else {
-            kl_http_client_pool_release_sp(c->pool, c->sockets, &c->pool_conn,
-                                           c->host_buf, c->pool_port,
-                                           c->pool_is_tls ? c->tls_cfg : NULL, NULL, 0);
-        }
-        c->tls = NULL;
-        c->fd = KL_INVALID_SOCKET;
-    } else {
-        if (c->tls) {
-            c->tls->shutdown(c->tls, c->fd);
-            c->tls->destroy(c->tls);
-            c->tls = NULL;
-        }
-        kl_sock_close(c->sockets, c->fd);
-        c->fd = KL_INVALID_SOCKET;
-    }
+    /* A pooled connection goes back to its pool unless it is not reusable: bytes followed the
+     * response, or it ended at end of stream (the server closed, so the connection is dead whatever
+     * its headers said), or the server asked to close it. */
+    client_release_transport(c, c->conn_reusable && !kl_http_client_server_wants_close(&c->resp));
 
     if (c->request_buf) {
         kl_free(c->alloc, c->request_buf, c->request_len);
@@ -1358,29 +1375,9 @@ static void async_complete_error(KlHttpClient *c)
     he_cancel_timers(c);
     cli_cancel_done_timer(c);
     cli_cancel_resume_timer(c);
-    if (kl_handle_valid(c->fd))
-        kl_watcher_del(c->ev_ctx, c->fd);
-
-    if (c->pool) {
-        /* Pool-aware: discard the connection on error */
-        c->pool_conn.fd = c->fd;
-        c->pool_conn.tls = c->tls;
-        kl_http_client_pool_discard_sp(c->sockets, &c->pool_conn);
-        c->tls = NULL;
-        c->fd = KL_INVALID_SOCKET;
-    } else {
-        if (c->tls) {
-            if (kl_handle_valid(c->fd))
-                c->tls->shutdown(c->tls, c->fd);
-            c->tls->destroy(c->tls);
-            c->tls = NULL;
-        }
-
-        if (kl_handle_valid(c->fd)) {
-            kl_sock_close(c->sockets, c->fd);
-            c->fd = KL_INVALID_SOCKET;
-        }
-    }
+    /* A failed request never returns its connection to a pool. A request that fails while
+     * connecting (its deadline, say) releases its pending connect operation here. */
+    client_release_transport(c, 0);
 
     if (c->request_buf) {
         kl_free(c->alloc, c->request_buf, c->request_len);
@@ -1825,30 +1822,9 @@ void kl_http_client_cancel(KlHttpClient *client)
     cli_cancel_done_timer(client);
     cli_cancel_resume_timer(client);
 
-    if (kl_handle_valid(client->fd)) {
-        /* Single-fd completion connect still in flight: drop its pending connect op before the
-         * watcher/fd go away (HE attempts were already dropped by he_close_attempts above). */
-        if (client->state == KL_HTTP_CLIENT_CONNECTING && client_loop_is_completion(client))
-            kl_comp_cancel(client->ev_ctx, client->fd);
-        kl_watcher_del(client->ev_ctx, client->fd);
-
-        if (client->pool) {
-            client->pool_conn.fd = client->fd;
-            client->pool_conn.tls = client->tls;
-            kl_http_client_pool_discard_sp(client->sockets, &client->pool_conn);
-            client->tls = NULL;
-            client->fd = KL_INVALID_SOCKET;
-        } else {
-            if (client->tls) {
-                client->tls->shutdown(client->tls, client->fd);
-                client->tls->destroy(client->tls);
-                client->tls = NULL;
-            }
-
-            kl_sock_close(client->sockets, client->fd);
-            client->fd = KL_INVALID_SOCKET;
-        }
-    }
+    /* The request's own connection, including a single-fd completion connect still in flight (the
+     * racing attempts were already dropped by kl_connect_op_cancel above). */
+    client_release_transport(client, 0);
 
     client->state = KL_HTTP_CLIENT_DONE;
     if (client->error == KL_ERR_NONE)

@@ -499,6 +499,12 @@ descriptor.
   rather than at connect, so `socket()` fails when the slot table is full, and a connect that fails
   locally leaves the socket's slot reserved until its close.
 
+- **A request that fails while connecting releases its pending connect operation.** An async
+  `KlHttpClient` request to an `http+unix://` socket that ends with an error while its connect is
+  still pending on a completion event loop, its request deadline for example, now cancels that
+  connect operation before it closes the socket and before `on_done` runs, as
+  `kl_http_client_cancel` already did. The success, error and cancel paths now release the
+  request's connection through one shared step. Readiness event loops are unchanged.
 - **A file body replaced by another body closes its descriptor.** `kl_http_response_file` hands the
   descriptor to the response, but a second `kl_http_response_file` on the same response overwrote
   it without closing it, so the first descriptor stayed open after the response was sent, reset
