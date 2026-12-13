@@ -294,6 +294,7 @@ int kl_http_response_header(KlHttpResponse *res, const char *name, const char *v
 
 void kl_http_response_body_borrow(KlHttpResponse *res, const char *data, size_t len) {
     if (len > 0 && !data) return;
+    kl_http_response_drop_file(res);
     res->body_mode = KL_HTTP_BODY_BUFFER;
     res->body = data;
     res->body_len = len;
@@ -317,6 +318,7 @@ int kl_http_response_body_copy(KlHttpResponse *res, const char *data, size_t len
     res->body_owned = owned;
     res->body_owned_size = len;
 
+    kl_http_response_drop_file(res);
     res->body_mode = KL_HTTP_BODY_BUFFER;
     res->body = owned ? owned : "";
     res->body_len = len;
@@ -324,6 +326,7 @@ int kl_http_response_body_copy(KlHttpResponse *res, const char *data, size_t len
 }
 
 void kl_http_response_file(KlHttpResponse *res, int fd, uint64_t size) {
+    if (res->file_fd != fd) kl_http_response_drop_file(res);   /* the same one again: kept */
     res->body_mode = KL_HTTP_BODY_FILE;
     res->file_fd = fd;
     res->file_size = size;

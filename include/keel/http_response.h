@@ -160,7 +160,16 @@ int kl_http_response_body_copy(KlHttpResponse *res, const char *data, size_t len
  * On Windows open it in binary mode (`_O_BINARY`): a text-mode descriptor translates CRLF and stops
  * at 0x1A, so it reads fewer bytes than `size`, and the response fails (HTTP/2 answers 500).
  *
- * @param fd   Open file descriptor (ownership transferred to response; closed by kl_http_response_free).
+ * Ownership: the descriptor is the response's from this call, and the response closes it exactly
+ * once: when another body replaces this one (another descriptor given to this function,
+ * kl_http_response_body_borrow(), kl_http_response_body_copy(), kl_http_response_json(),
+ * kl_http_response_error() or kl_http_response_body_compress(), each when it replaces the body),
+ * or else when the response is reset or freed. The caller does not close it. Setting the
+ * descriptor the response already holds again (with the same or another size) keeps it open. A
+ * setter that leaves the file body in place does not close its descriptor.
+ *
+ * @param fd   Open file descriptor (ownership transferred to the response: closed when another
+ *             body replaces it, or by kl_http_response_reset() / kl_http_response_free()).
  * @param size File size in bytes.
  */
 void kl_http_response_file(KlHttpResponse *res, int fd, uint64_t size);

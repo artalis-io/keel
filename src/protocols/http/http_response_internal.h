@@ -13,6 +13,7 @@
 
 #include <keel/http_response.h>
 #include <keel/socket.h>   /* KlIoVec */
+#include "platform.h"      /* kl_plat_file_close: kl_http_response_drop_file */
 #include <stddef.h>
 
 /* Assemble the full wire bytes of a buffered response (KL_HTTP_BODY_BUFFER/KL_HTTP_BODY_NONE)
@@ -97,5 +98,14 @@ KlHttpStreamStatus kl_http_response_stream_admit(KlHttpResponse *res, size_t len
  * it is armed and the pending bytes are below the capacity. The caller re-validates the connection
  * afterwards: the callback may write, end the stream, complete or cancel the op. */
 void kl_http_response_stream_progress(KlHttpResponse *res);
+
+/* Close the response's file body descriptor, if it holds one, and forget it. A file body's
+ * descriptor is the response's from kl_http_response_file until the body is replaced, reset or
+ * freed: a body setter that replaces a file body with another body calls this once its new body
+ * is in place, so a failed setter changes nothing. Inline, so it adds no library symbol. */
+static inline void kl_http_response_drop_file(KlHttpResponse *res) {
+    if (res->file_fd >= 0) kl_plat_file_close(res->file_fd);
+    res->file_fd = -1;
+}
 
 #endif /* KEEL_SRC_HTTP_RESPONSE_INTERNAL_H */

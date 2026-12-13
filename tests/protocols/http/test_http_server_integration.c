@@ -228,6 +228,219 @@ UTEST(server_integration, a_failed_body_copy_sends_the_previous_body) {
     kl_http_server_free(&srv);
 }
 
+/* ── A replaced file body's descriptor is closed once, on the wire ── */
+
+/* kl_http_response_file hands the descriptor to the response. When another body replaces the file
+ * body (another file, borrowed, empty, copied, JSON, error, compressed), the replaced descriptor is
+ * closed at the replacement, once, and nothing is left open after kl_http_server_free. The same
+ * descriptor set twice is kept and sent. "Once": as soon as a descriptor is seen closed, a sentinel
+ * file of another size is put on that very number, so any later close of the number (the
+ * response's reset, the server's free) would close the sentinel instead. One server per case, so
+ * no number is shared between cases. */
+#if defined(_WIN32)
+#include <io.h>
+#define FR_OPEN(p) _open((p), _O_RDONLY | _O_BINARY)
+#define FR_CLOSE(fd) _close(fd)
+#define FR_DUP2(a, b) _dup2((a), (b))
+typedef struct _stat FrStat;
+#define FR_FSTAT(fd, st) _fstat((fd), (st))
+#else
+#include <unistd.h>
+#define FR_OPEN(p) open((p), O_RDONLY | O_CLOEXEC)
+#define FR_CLOSE(fd) close(fd)
+#define FR_DUP2(a, b) dup2((a), (b))
+typedef struct stat FrStat;
+#define FR_FSTAT(fd, st) fstat((fd), (st))
+#endif
+
+#define FR_FIRST_BODY "FIRST-FILE-REPLACED"
+#define FR_FILE_BODY "the-replacing-file-body"
+#define FR_SENTINEL_BODY "sentinel-on-a-closed-number-of-another-size"
+#define FR_BUF_BODY "a buffered body, long enough to halve"
+static char g_fr_first[64], g_fr_file[64], g_fr_sentinel[64];
+
+static int fr_write(const char *path, const char *data) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    size_t n = strlen(data);
+    int ok = fwrite(data, 1, n, f) == n;
+    return fclose(f) == 0 && ok ? 0 : -1;
+}
+/* 1 while fd is open on a file of exactly `size` bytes. */
+static int fr_is(int fd, size_t size) {
+    FrStat st;
+    return fd >= 0 && FR_FSTAT(fd, &st) == 0 && (size_t)st.st_size == size;
+}
+#define FR_IS_FIRST(fd) fr_is((fd), sizeof FR_FIRST_BODY - 1)
+#define FR_IS_FILE(fd) fr_is((fd), sizeof FR_FILE_BODY - 1)
+#define FR_IS_SENTINEL(fd) fr_is((fd), sizeof FR_SENTINEL_BODY - 1)
+/* Put the sentinel on descriptor number `fd`, which is closed now. 1 when it holds the number. */
+static int fr_plant(int fd) {
+    int s = FR_OPEN(g_fr_sentinel);
+    if (s < 0) return 0;
+    if (s == fd) return 1;
+    int ok = FR_DUP2(s, fd) == fd;
+    (void)FR_CLOSE(s);
+    return ok;
+}
+
+/* A codec whose output is the first half of its input: the compressed body is kept. */
+static int fr_half(KlCompress *self, const char *in, size_t n, char **out, size_t *ol,
+                   KlAllocator *a) {
+    (void)self;
+    size_t m = n / 2 ? n / 2 : 1;
+    *out = kl_malloc(a, m);
+    if (!*out) return -1;
+    memcpy(*out, in, m);
+    *ol = m;
+    return 0;
+}
+static int fr_feed(KlCompress *self, const char *d, size_t l, int f,
+                   int (*emit)(void *, const char *, size_t), void *c) {
+    (void)self; (void)f;
+    return l ? emit(c, d, l) : 0;
+}
+static const char *fr_enc(KlCompress *self) { (void)self; return "x-test"; }
+static void fr_destroy(KlCompress *self) { (void)self; }
+static KlCompress g_fr_codec = { fr_half, fr_feed, fr_enc, NULL, fr_destroy, NULL };
+static KlCompress *fr_factory(KlCompressCtx *ctx, KlAllocator *a) {
+    (void)ctx; (void)a;
+    return &g_fr_codec;
+}
+
+enum { FR_BORROW, FR_EMPTY, FR_COPY, FR_JSON, FR_ERROR, FR_COMPRESS, FR_FILE, FR_SAME, FR_COUNT };
+static const char *const g_fr_names[FR_COUNT] = { "borrow", "empty", "copy", "json", "error",
+                                                  "compress", "file", "same fd twice" };
+/* What the handler saw (server thread; read after the server thread is joined). */
+typedef struct { int ran, fd1, fd2, set_rc, taken, closed_at_replace, planted, kept; } FrRec;
+static FrRec g_fr;
+static int g_fr_case;
+
+static void handle_file_replace(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
+    (void)req; (void)ctx;
+    FrRec *r = &g_fr;
+    r->ran = 1;
+    r->fd1 = r->fd2 = -1;
+    if (g_fr_case == FR_SAME) {
+        int fd = FR_OPEN(g_fr_file);
+        r->fd2 = fd;
+        kl_http_response_file(res, fd, sizeof FR_FILE_BODY - 1);
+        kl_http_response_file(res, fd, sizeof FR_FILE_BODY - 1);
+        r->kept = fd >= 0 && res->file_fd == fd && FR_IS_FILE(fd);
+        return;
+    }
+    int fd1 = FR_OPEN(g_fr_first);
+    r->fd1 = fd1;
+    kl_http_response_file(res, fd1, sizeof FR_FIRST_BODY - 1);
+    r->taken = fd1 >= 0 && res->file_fd == fd1;
+    KlCompressConfig half = { .factory = fr_factory };
+    switch (g_fr_case) {
+    case FR_BORROW: kl_http_response_body_borrow(res, FR_BUF_BODY, sizeof FR_BUF_BODY - 1); break;
+    case FR_EMPTY: kl_http_response_body_borrow(res, "", 0); break;
+    case FR_COPY: r->set_rc = kl_http_response_body_copy(res, FR_BUF_BODY, sizeof FR_BUF_BODY - 1); break;
+    case FR_JSON: r->set_rc = kl_http_response_json(res, 202, "{\"a\":1}", 7); break;
+    case FR_ERROR: r->set_rc = kl_http_response_error(res, 404, "Not Found Body"); break;
+    case FR_COMPRESS:
+        r->set_rc = kl_http_response_body_compress(res, &half, FR_BUF_BODY, sizeof FR_BUF_BODY - 1);
+        break;
+    case FR_FILE: {
+        int fd2 = FR_OPEN(g_fr_file);
+        r->fd2 = fd2;
+        kl_http_response_file(res, fd2, sizeof FR_FILE_BODY - 1);
+        r->set_rc = fd2 >= 0 && res->file_fd == fd2 ? 0 : -1;
+        break;
+    }
+    default: r->set_rc = -1; break;
+    }
+    r->closed_at_replace = !FR_IS_FIRST(fd1);
+    r->planted = r->closed_at_replace && fr_plant(fd1);
+}
+
+/* The status and body the client must receive. */
+static void fr_expected(int c, const char **status, const char **body, size_t *len) {
+    *status = "HTTP/1.1 200 ";
+    *body = FR_BUF_BODY;
+    *len = sizeof FR_BUF_BODY - 1;
+    switch (c) {
+    case FR_EMPTY: *body = ""; *len = 0; break;
+    case FR_JSON: *status = "HTTP/1.1 202 "; *body = "{\"a\":1}"; *len = 7; break;
+    case FR_ERROR: *status = "HTTP/1.1 404 "; *body = "Not Found Body"; *len = 14; break;
+    case FR_COMPRESS: *len = (sizeof FR_BUF_BODY - 1) / 2; break;
+    case FR_FILE: case FR_SAME: *body = FR_FILE_BODY; *len = sizeof FR_FILE_BODY - 1; break;
+    default: break;
+    }
+}
+
+static int fr_run_case(int c) {
+    memset(&g_fr, 0, sizeof g_fr);
+    g_fr_case = c;
+    KlHttpServer srv;
+    KlHttpServerConfig cfg = { .port = 0 };
+    if (kl_http_server_init(&srv, &cfg) != 0) return 0;
+    kl_http_server_route(&srv, "GET", "/fr", handle_file_replace, NULL, NULL);
+    KlPlatThread tid;
+    kl_plat_thread_create(&tid, server_thread_fn, &srv);
+    wait_for_bind(&srv);
+    int port = kl_http_server_bound_port(&srv);
+
+    char buf[2048];
+    kl_ssize_t n = -1;
+    int fd = port > 0 ? connect_to(port) : -1;
+    if (fd >= 0) {
+        const char *rq = "GET /fr HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        /* A generous read deadline: a small file body can take about 5 s on macOS. */
+        if (kl_test_sockwrite(fd, rq, strlen(rq)) > 0) n = read_one_response(fd, buf, sizeof buf, 10000);
+        kl_test_closesock(fd);
+    }
+    kl_http_server_stop(&srv);
+    kl_plat_thread_join(&tid);
+    kl_http_server_free(&srv);
+
+    /* After the server's free: nothing the response held is open, and no number closed twice. */
+    FrRec r = g_fr;
+    int leaked = r.fd1 >= 0 && FR_IS_FIRST(r.fd1);
+    int kept_closed = r.fd2 < 0 || !FR_IS_FILE(r.fd2);
+    int kept_planted = r.fd2 >= 0 && kept_closed && fr_plant(r.fd2);
+    int intact = !r.planted || FR_IS_SENTINEL(r.fd1);
+    if (r.planted || leaked) (void)FR_CLOSE(r.fd1);
+    if (kept_planted) (void)FR_CLOSE(r.fd2);
+    else if (r.fd2 >= 0 && !kept_closed) (void)FR_CLOSE(r.fd2);
+
+    const char *want_status, *want_body;
+    size_t want_len;
+    fr_expected(c, &want_status, &want_body, &want_len);
+    int wire_ok = 0;
+    if (n > 0) {
+        const char *body = strstr(buf, "\r\n\r\n");
+        wire_ok = strncmp(buf, want_status, strlen(want_status)) == 0 && body &&
+                  (size_t)(n - (body + 4 - buf)) == want_len &&
+                  memcmp(body + 4, want_body, want_len) == 0;
+    }
+    printf("  %-14s: set %d wire %d | closed at replacement %d, leaked after free %d, "
+           "kept closed %d, closed once %d\n", g_fr_names[c], r.set_rc, wire_ok,
+           r.closed_at_replace, leaked, kept_closed, intact);
+    int ok = r.ran && r.set_rc == 0 && wire_ok && !leaked && kept_closed && intact;
+    if (c == FR_SAME) ok = ok && r.kept;
+    else ok = ok && r.taken && r.closed_at_replace && r.planted && (c != FR_FILE || kept_planted);
+    return ok;
+}
+
+UTEST(server_integration, a_replaced_file_body_is_closed_once_at_replacement) {
+    unsigned r = (unsigned)rand();
+    snprintf(g_fr_first, sizeof g_fr_first, "keel_h1fr_first_%u.tmp", r);
+    snprintf(g_fr_file, sizeof g_fr_file, "keel_h1fr_file_%u.tmp", r);
+    snprintf(g_fr_sentinel, sizeof g_fr_sentinel, "keel_h1fr_sent_%u.tmp", r);
+    ASSERT_EQ(0, fr_write(g_fr_first, FR_FIRST_BODY));
+    ASSERT_EQ(0, fr_write(g_fr_file, FR_FILE_BODY));
+    ASSERT_EQ(0, fr_write(g_fr_sentinel, FR_SENTINEL_BODY));
+    int fails = 0;
+    for (int c = 0; c < FR_COUNT; c++) fails += !fr_run_case(c);
+    remove(g_fr_first);
+    remove(g_fr_file);
+    remove(g_fr_sentinel);
+    ASSERT_EQ(fails, 0);
+}
+
 /* ── Pool exhaustion ────────────────────────────────────────────────── */
 
 UTEST(server_integration, pool_exhaustion_rejects) {

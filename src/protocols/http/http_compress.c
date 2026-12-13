@@ -34,6 +34,7 @@ int kl_http_response_body_compress(KlHttpResponse *res, KlCompressConfig *cfg,
 
     /* Empty body: just set empty buffer body */
     if (len == 0) {
+        kl_http_response_drop_file(res);
         res->body_mode = KL_HTTP_BODY_BUFFER;
         res->body = "";
         res->body_len = 0;
@@ -79,6 +80,7 @@ int kl_http_response_body_compress(KlHttpResponse *res, KlCompressConfig *cfg,
     }
     res->body_owned = out;
     res->body_owned_size = out_len;
+    kl_http_response_drop_file(res);
     res->body_mode = KL_HTTP_BODY_BUFFER;
     res->body = res->body_owned;
     res->body_len = out_len;
