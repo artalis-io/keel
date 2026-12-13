@@ -63,6 +63,7 @@ completion_retire	MC_Buggy_ChildNoGuard	subset	invariant ChildNoInterference	CR_
 completion_retire	MC_Buggy_ChildPostsShared	subset	invariant ChildNoInterference	CR_IoUring!Spec	Module=CR_IoUring	ChildNoInterference	-	ForkChild ChildHook ChildCallbackPost
 completion_retire	MC_Buggy_ChildRetiresAsOwner	subset	invariant ChildNoInterference	CR_IoUring!Spec	Module=CR_IoUring	ChildNoInterference	-	ForkChild ChildClose
 completion_retire	MC_Buggy_CloseAbandons	subset	invariant ClosedOutcome	CR_IoUring!Spec	Module=CR_IoUring	ClosedOutcome	-	Tick CloseAbandon
+completion_retire	MC_Buggy_CloseUncancelledConnect	subset	invariant NoStaleOwnerClose	CR_IoUring!Spec	Module=CR_IoUring	NoStaleOwnerClose	-	Post FdInvalidate Submit
 completion_retire	MC_Buggy_ConnAbortDispatched	subset	invariant NoDispatchToDetached	CR_IoUring!Spec	Module=CR_IoUring	NoDispatchToDetached	-	Cancel ReapRun
 completion_retire	MC_Buggy_DispatchToReleasedSlot	subset	invariant NoStaleDispatch	CR_IoUring!Spec	Module=CR_IoUring	NoStaleDispatch	-	Post SweepRelease ReapRun
 completion_retire	MC_Buggy_DrainInClose	subset	invariant NoDispatchAfterClose	CR_IoUring!Spec	Module=CR_IoUring	NoDispatchAfterClose	-	CloseBegin ReapRun

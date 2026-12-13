@@ -27,6 +27,7 @@ subset MC_Buggy_ChildNoGuard 2 control: the child's accept shutdown, drain and c
 subset MC_Buggy_ChildPostsShared 2 control: iou_sqe has no st->forked check (#561): a child's teardown callback posts into the shared ring
 subset MC_Buggy_ChildRetiresAsOwner 2 control: the child's close runs the owner's retirement on the shared ring
 subset MC_Buggy_CloseAbandons 2 control: past the bound the close returns with a stream receive still tracked, neither retired nor retained
+subset MC_Buggy_CloseUncancelledConnect 1 control: the client's error path before 297b8c1a: a connecting descriptor closed with no cancel (NoStaleOwnerClose)
 subset MC_Buggy_ConnAbortDispatched 2 control: an aborted connect's completion is dispatched to the watcher its client freed
 subset MC_Buggy_DispatchToReleasedSlot 2 control: the mutation of MC_Buggy_SweepReleasePosted, against S4: the receive's completion is dispatched to t ...
 subset MC_Buggy_DrainInClose 2 control: a drain runs (and dispatches) inside the close
@@ -231,7 +232,7 @@ subset MC_Witness_WaitAfterDrop 1 witness: the close past its bound still waitin
 #     fails  subset: Buggy_ShutdownNoNeuter | full tier only: -
 #   NoStaleOwnerClose
 #     holds  subset: IOU_AccShutdown IOU_Dgram IOU_QueuedAfterOwnerClose IOU_Recv IOU_Send IOU_Stall | full tier only: IOU_AccDgram IOU_Conn IOU_Drops IOU_Fork IOU_RecvSend IOU_ReuseSlot IOU_ReuseToken
-#     fails  subset: Buggy_NoCancelNeuterStaleOwnerClose | full tier only: -
+#     fails  subset: Buggy_CloseUncancelledConnect Buggy_NoCancelNeuterStaleOwnerClose | full tier only: -
 #   NoUseAfterReclaim
 #     holds  subset: Core_One IOCP_Acc IOCP_AccSend IOCP_Conn IOCP_DgramProbe IOCP_Pipe IOCP_RecvSend IOCP_Stall IOU_AccShutdown IOU_Dgram IOU_QueuedAfterOwnerClose IOU_Recv IOU_Send IOU_Stall PC PC_Acc PC_Stall | full tier only: Core_Two IOCP_ReuseSlot IOCP_ReuseToken IOU_AccDgram IOU_Conn IOU_Drops IOU_Fork IOU_RecvSend IOU_ReuseSlot IOU_ReuseToken PC_ReuseSlot PC_ReuseToken
 #     fails  subset: Buggy_PcSweepReleasePosted Buggy_PreFixCloseAccess | full tier only: -

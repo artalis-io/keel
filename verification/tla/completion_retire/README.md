@@ -100,7 +100,7 @@ Each is a state invariant of the core, implied by its transitions (checked on th
 | S7 | `CancelNoRenewal` | once its cancellation is requested, no request of the op starts in the provider again | `MC_Buggy_RepostAfterAbort`, `MC_Buggy_IocpNoSendCancelledRenewal`, `MC_Buggy_NoCancelNeuter` (io_uring, the cancel before #565) | |
 | S7 (io_uring parts) | `NoCancelBehindLiveSqe`, `NoSameBatchMiss` | no cancel is queued behind a live SQE of its own op (`\A o : csq[o] # "sqb"`), and no cancel is answered by the same-batch miss (`\A o : cans[o] # "miss"`): the cancel's neuter (#565). Backend-level invariants of `CR_IoUring`, checked in every `MC_IOU_*` safety config | `MC_Buggy_NoCancelNeuterSqb`, `MC_Buggy_NoCancelNeuterMiss` (the cancel before #565) | `MC_Witness_SameBatchMiss` (before #565) |
 | S8 | `NoDispatchAfterClose` | no event is dispatched once the close began | `MC_Buggy_DrainInClose`, `MC_Buggy_RetireDispatches` | |
-| S8 | `QueuedStayInert` | a request queued before its descriptor was closed never runs (io_uring parts: `NoStaleExec`, `NoStaleListenAccept`, `NoStaleFlush`, `NoStaleOwnerClose`) | `MC_Buggy_NoCancelNeuterOwnerClose` (the obligation; io_uring, the cancel before #565); the parts: `MC_Buggy_NoNeuter`, `MC_Buggy_ShutdownNoNeuter`, `MC_Buggy_NoTeardownFence`, `MC_Buggy_NoCancelNeuterStaleOwnerClose` | `MC_Witness_QueuedAtTeardown`, `MC_Witness_NeuterNop` |
+| S8 | `QueuedStayInert` | a request queued before its descriptor was closed never runs (io_uring parts: `NoStaleExec`, `NoStaleListenAccept`, `NoStaleFlush`, `NoStaleOwnerClose`) | `MC_Buggy_NoCancelNeuterOwnerClose` (the obligation; io_uring, the cancel before #565); the parts: `MC_Buggy_NoNeuter`, `MC_Buggy_ShutdownNoNeuter`, `MC_Buggy_NoTeardownFence`, `MC_Buggy_NoCancelNeuterStaleOwnerClose`, `MC_Buggy_CloseUncancelledConnect` (the client's close of a connecting descriptor with no cancel, before 297b8c1a) | `MC_Witness_QueuedAtTeardown`, `MC_Witness_NeuterNop` |
 | S8 | `ChildNoInterference` | a fork()ed child's teardown neither cancels a parent request nor takes a parent completion | `MC_Buggy_ChildNoGuard`, `MC_Buggy_ChildRetiresAsOwner`, `MC_Buggy_ChildPostsShared` | `MC_Witness_ChildPostRefused`, `MC_Witness_ChildFreeParentLive` |
 | | `ClosedOutcome` | a returned close left every posted op retired or retained, never freed unretired and never left behind | `MC_Buggy_CloseAbandons` (past the bound the close returns with a stream receive still tracked, neither retired nor retained) | `MC_Witness_ProbeLeaked` |
 
@@ -212,7 +212,7 @@ Limit configs show the waits and the retention instead.
 
 ## Configs
 
-All configs state `\* module:` (the root module), the io_uring ones `\* variant:`. Counts: 136.
+All configs state `\* module:` (the root module), the io_uring ones `\* variant:`. Counts: 137.
 
 | Class | Configs | Expected |
 | --- | --- | --- |
@@ -312,7 +312,7 @@ on. Lines are at `1ea68028`.
 | `ReapRun` | an aborted connect is dropped, not dispatched | event_iouring.c:1684-1688; event_iocp.c (`watcher_removed`); pollcomp frees it at the cancel |
 | `ReapRun` (IOCP) | the quiescing drop set | event_iocp.c:1229, :1672, :1712, :1809, :1880 |
 | `Submit` (neutered) | a NOP's request ends at once and reads as cancelled | event_iouring.c:1367 |
-| `FdInvalidate` | an owner after the hook (only the free follows), or an owner that closes a cancelled op's descriptor with the loop running on | K12 (first branch); the second branch is `http_client_async.c` closing a cancelled connect's descriptor, after the cancel neutered the connect's queued SQE (:1347, #565). Its guard `abort[o]` is enforced by `client_release_transport` (http_client_async.c:127, the request's own connect: `kl_comp_cancel` :131 before `kl_sock_close` :151, on success, error and cancel) and `client_drop_connect_fd` (:111, a racing attempt: `kl_comp_cancel` :114 before `kl_sock_close` :116) |
+| `FdInvalidate` | an owner after the hook (only the free follows), or an owner that closes a cancelled op's descriptor with the loop running on | K12 (first branch); the second branch is `http_client_async.c` closing a cancelled connect's descriptor, after the cancel neutered the connect's queued SQE (:1347, #565). Its guard `abort[o]` is enforced by `client_release_transport` (http_client_async.c:127, the request's own connect: `kl_comp_cancel` :131 before `kl_sock_close` :151, on success, error and cancel) and `client_drop_connect_fd` (:111, a racing attempt: `kl_comp_cancel` :114 before `kl_sock_close` :116). Without the guard (`Bug = "CloseUncancelledConnect"`: a connecting descriptor closed with no cancel, the client's error path before 297b8c1a) the connect's queued SQE runs on the closed descriptor: `MC_Buggy_CloseUncancelledConnect` (`NoStaleOwnerClose`, trace Post, FdInvalidate, Submit) |
 | `ShutdownAccepts` (io_uring) | neuters queued accepts before the flush | event_iouring.c:1733 before :1750 |
 | `Prep`, `CloseMark`, `CloseReap` | after the neuter / cancel-all; reap of a tracked op's own completion | event_iouring.c:789-800, :710-755; event_iocp.c:1943-1953, :1983-1997 |
 | `CloseReap` of an accept | closes a descriptor only on its own normal result | event_iouring.c:748 |
@@ -471,6 +471,11 @@ The cancellation guarantee's fixes carry their own tests:
 - #563 (`ca15963f`): the `iocp_cancel.*` suite in `tests/test_iocp_engine.c`, for
   `MC_Buggy_IocpNoSendCancelled` and `MC_Buggy_IocpNoSendCancelledRenewal`.
 
+`CloseUncancelledConnect` (the client's error path before 297b8c1a, `MC_Buggy_CloseUncancelledConnect`)
+has `unix_socket.request_failing_while_connecting_leaves_next_request_its_own_server` in
+`tests/test_unix_socket.c` (the io_uring lane): a request whose deadline passes while it connects, then
+a second request that must reach its own server, not the first request's connect.
+
 `RepostAfterAbort`, `NeuterAll` and `NeuterLosesUserData` have no dedicated test.
 
 Mutations tried in review that survive, and why: CR2 (the sweep releases only the receive's
@@ -483,6 +488,15 @@ quiescing drain then drops its completion undispatched like any send's (`dropKin
 record. Nothing the properties track distinguishes a dropped re-posted send from a dropped first part,
 so the `~quiescing` guard (event_iocp.c:1672, `if (st->quiescing) { iocp_op_free(op); continue; }`
 before the re-post) is defensive in the model.
+The client mutation that moves `client_release_transport`'s `kl_comp_cancel` after its
+`kl_sock_close` (with the descriptor saved) is equivalent in this model: with
+`Bug = "CloseUncancelledConnect"` a `Cancel` that follows `FdInvalidate` before the next `Submit`
+still neuters the queued SQE, so `NoStaleOwnerClose` holds on that ordering (the control's trace
+takes `Submit` before any cancel). An implementation note, not model evidence: on io_uring
+`iou_comp_cancel` neuters the connect's queued SQE before the next submit whichever order the
+client uses. The cancel-before-close order is the contract stated in `client_release_transport`'s
+comment (no connect operation may outlive the descriptor it names); the reordering is not known to
+be observable on any shipped provider today.
 `ReleaseOnDrop`, `RetainReleasesLife`, `FreeQueuedCqe`, `RetireNoUnlink` (pollcomp), `NoLifeNull`,
 `RetireDispatches`, `DrainInClose`, `ConnAbortDispatched` and `IocpGiveUpAny` have no dedicated
 test. A real -EBADR cannot be provoked from a test, so the drop case rests on this model, on review

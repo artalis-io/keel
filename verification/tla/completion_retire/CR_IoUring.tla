@@ -28,7 +28,7 @@
 \*                   on (http_client_async.c: client_release_transport :127 for the request's own
 \*                   connect, client_drop_connect_fd :111 for a racing attempt; each calls
 \*                   kl_comp_cancel (:131, :114) before kl_sock_close, and the cancel has already
-\*                   neutered the SQE)
+\*                   neutered the SQE; CloseUncancelledConnect: the close with no cancel)
 \*   ShutdownAccepts iou_shutdown_accepts :1726; QuiesceEnd kl_http_comp_quiesce_accepts returning
 \*   CloseBegin      kl_event_ctx_free -> kl_event_close_builtin -> iou_retire_quiet / iou_retire_all :789
 \*   Prep            the unarmed watches freed + iou_neuter_unconsumed(st, NULL, 0) :790-797
@@ -248,12 +248,13 @@ ReapCancelCqe(o) ==
    places that close a connecting descriptor: client_release_transport (the request's own connect,
    on success, error and cancel) and client_drop_connect_fd (a racing attempt); each cancels the
    connect before it closes the descriptor. Since #565 the cancel has neutered that op's queued SQE
-   (NoStaleOwnerClose); NoCancelNeuter shows the step without it. *)
+   (NoStaleOwnerClose); NoCancelNeuter shows the step without it. CloseUncancelledConnect drops the
+   guard: a connecting descriptor closed with no cancel, the client's error path before 297b8c1a. *)
 FdInvalidate(o) ==
   /\ lp \in {"run", "prefree"} /\ trk[o] = "yes" /\ ~inval[o] /\ kst[o] = "sq"
   /\ inval' = [inval EXCEPT ![o] = TRUE]
   /\ \/ /\ tdown /\ lp' = "prefree" /\ UNCHANGED ccl
-     \/ /\ K(o) = "conn" /\ abort[o]
+     \/ /\ K(o) = "conn" /\ (abort[o] \/ Bug = "CloseUncancelledConnect")
         /\ ccl' = ccl \cup {o} /\ UNCHANGED lp
   /\ UNCHANGED <<kst, neut, abort, kill, csq, ccq>> /\ UNCHANGED <<uv, lv>>
   /\ UNCHANGED <<prep, past, quiescing, squiesce, pool>> /\ UNCHANGED gv
@@ -557,7 +558,8 @@ ClosedOutcome            == C!ClosedOutcome
 NoStaleExec         == ~stale                         \* the close's neuter (NoNeuter)
 NoStaleListenAccept == "staleListen" \notin ev        \* the accept shutdown's neuter (ShutdownNoNeuter)
 NoStaleFlush        == "staleFlush" \notin ev         \* st->teardown fences iou_sqe (NoTeardownFence)
-NoStaleOwnerClose   == "staleOwnerClose" \notin ev    \* the cancel's neuter, #565 (NoCancelNeuter)
+NoStaleOwnerClose   == "staleOwnerClose" \notin ev    \* the cancel's neuter, #565 (NoCancelNeuter), and
+                                                      \* the owner's cancel (CloseUncancelledConnect)
 \* An accept's retirement closes only a descriptor the accept produced.
 NoBogusFdClose == "bogusFdClose" \notin ev
 \* The cancel's neuter (#565): no cancel is queued behind a live SQE of its own op, and so no
