@@ -14,7 +14,8 @@
  * Covered:
  *   - unit: every committed state (a buffered, empty or file response sent, GET and HEAD; a begun,
  *     a HEAD, an ended and a failed stream; a stream over a sink, as HTTP/2's; a buffered, an empty
- *     and a file response assembled for a completion send; a buffered response whose send failed)
+ *     and a file response assembled for a completion send; a buffered and a file response whose
+ *     send failed)
  *     against every mutating call. Each refusal property on its own: (1) the response byte for byte
  *     (the struct, its header, drain and owned-body bytes) and the predicate; (2) the descriptor a
  *     refused kl_http_response_file is offered stays the caller's, also after the response is
@@ -279,12 +280,13 @@ static const char *snap_output_diff(const Snap *a, const Snap *b) {
 /* ── The committed states ─────────────────────────────────────────────────────────────────────── */
 enum { ST_BUF_SENT, ST_BUF_HEAD_SENT, ST_EMPTY_SENT, ST_FILE_SENT, ST_FILE_HEAD_SENT, ST_STREAM,
        ST_STREAM_HEAD, ST_STREAM_ENDED, ST_STREAM_FAILED, ST_SINK_STREAM, ST_BUILT_BUF,
-       ST_BUILT_EMPTY, ST_BUILT_FILE, ST_SEND_FAILED, ST_STATES };
+       ST_BUILT_EMPTY, ST_BUILT_FILE, ST_SEND_FAILED, ST_FILE_SEND_FAILED, ST_STATES };
 static const char *const g_state_names[ST_STATES] = {
     "buffered, sent", "buffered HEAD, sent", "empty, sent", "file, sent", "file HEAD, sent",
     "stream begun", "HEAD stream begun", "stream ended", "stream failed", "stream over a sink",
     "buffered, assembled for a completion send", "empty, assembled for a completion send",
-    "file, assembled for a completion send", "buffered, its send failed" };
+    "file, assembled for a completion send", "buffered, its send failed",
+    "file, its send failed" };
 
 typedef struct {
     KlHttpResponse res;
@@ -386,12 +388,20 @@ static int rc_setup(Rc *t, int st) {
         if (t->built_n == 0) return -1;
         break;
     case ST_SEND_FAILED:
+    case ST_FILE_SEND_FAILED:
         /* A transport that fails the first send: a descriptor that is not a socket. The head was
-         * assembled for that send, so the response is committed, and stays so. */
+         * assembled for that send (a buffered one in kl_http_response_build_iovec, a file one in
+         * the send's file head), so the response is committed, and stays so. */
         t->aux_fd = RC_OPEN(g_rc_file);
         if (t->aux_fd < 0) return -1;
         r->conn_fd = (KlSocketHandle)t->aux_fd;
-        kl_http_response_body_borrow(r, "hello", 5);
+        if (st == ST_FILE_SEND_FAILED) {
+            t->own_fd = RC_OPEN(g_rc_file);
+            if (t->own_fd < 0) return -1;
+            kl_http_response_file(r, t->own_fd, sizeof RC_FILE_BODY - 1);
+        } else {
+            kl_http_response_body_borrow(r, "hello", 5);
+        }
         if (kl_http_response_send(r) != -1) return -1;
         break;
     default: return -1;
@@ -415,7 +425,7 @@ static int rc_continue(Rc *t, int st) {
         size_t n = rc_assemble(r, again, sizeof again);
         return n == t->built_n && memcmp(again, t->built, n) == 0;
     }
-    case ST_SEND_FAILED: return 1;
+    case ST_SEND_FAILED: case ST_FILE_SEND_FAILED: return 1;
     default: return !t->sent || kl_http_response_send(r) == 0;
     }
 }
