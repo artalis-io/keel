@@ -9,7 +9,8 @@
 \*   src/protocols/http/async.c: kl_async_suspend kl_async_complete async_lookup async_retire async_cancel_close kl_async_cancel_all kl_async_sweep_deadlines kl_async_drive_readiness
 \*   src/protocols/http/http_server_core.c: request_handling_conn kl_http_request_await_body kl_http_request_send_response kl_http_request_pause_body kl_http_request_resume_body kl_http_server_sweep_conn_timeouts kl_http_server_free kl_http_server_conn_release kl_http_server_run_completion_loop kl_http_server_carry kl_http_conn_carry_mark kl_http_conn_carry_mark_held kl_http_conn_carry_drivable
 \*   src/protocols/http/http_server.c: server_run server_conn_transition server_carry_drive kl_http_conn_on_readable kl_http_conn_on_writable
-\*   src/protocols/http/http_response.c: kl_http_response_reset kl_http_response_begin_stream kl_http_response_end_stream kl_http_response_stream_open stream_ended
+\*   src/protocols/http/http_response.c: kl_http_response_reset kl_http_response_begin_stream kl_http_response_end_stream kl_http_response_stream_open stream_ended kl_http_response_committed head_committed kl_http_response_build_iovec kl_http_response_send_driven kl_http_response_status kl_http_response_header kl_http_response_file kl_http_response_free kl_http_response_init
+\*   include/keel/http_response.h: kl_http_response_committed head_committed
 \*   src/protocols/http/http1_chunked.c: kl_http1_chunked_decode_used KL_HTTP1_CHUNK_DONE KL_HTTP1_CHUNKED_STOPPED
 \*   src/protocols/http/http1_parser_llhttp.c: on_headers_complete on_message_complete llhttp_parse kl_http_request_body_complete
 \*   include/keel/http_request.h: kl_http_request_conn _server_ctx keep_alive kl_http_request_end_keepalive
@@ -113,12 +114,18 @@ LateAwait,     \* awaiting the body is refused outside a frame once the answer i
   \* Regressions (never in a design; each makes one property fail).
   EarlyReuse,    \* completion: the answer's end is taken before its send completed
   TokenBySlot,   \* a token is accepted for whatever suspension is pending
+  Commit,        \* the response commit (kl_http_response_committed): "off" (not modelled: no setter step),
+                 \* "main" (a committed response refuses every setter), and one regression per property:
+                 \* "nogate" (a setter ignores the commit), "release" (a refused file setter closes the
+                 \* response's descriptor), "transfer" (a refused file setter takes the offered one),
+                 \* "unmark" (the connection's end clears the commit)
   Owe            \* the end of a body reached by the on_data that stopped delivery: "defer" (main: on_complete
                  \* owed, delivered by the resume), "now" (on_complete at once), "drop" (owed, never delivered),
                  \* "selfnomark" (as defer, but an on_data that completes its own suspension leaves the owed
                  \* on_complete without the carry mark)
 
 ASSUME Owe \in {"defer", "now", "drop", "selfnomark"}
+ASSUME Commit \in {"off", "main", "nogate", "release", "transfer", "unmark"}
 
 Predicates == {"framing", "parsed", "flag", "count", "noover", "kept", "nodisc", "op", "frame", "recv",
                "recvp", "send", "eng", "live", "livefree", "never"}
@@ -142,7 +149,8 @@ Chunked(x) == msg.k[x.cm] = "chunked"
 Tag(x, t)      == [x EXCEPT !.e = @ \cup {t}]
 TagIf(x, p, t) == IF p THEN Tag(x, t) ELSE x
 Closed0(x) == [x EXCEPT !.st = "CLOSED", !.op = 0, !.keep = FALSE, !.fr = "none",
-                        !.closing = x.rq # <<>> \/ x.sg # 0]
+                        !.closing = x.rq # <<>> \/ x.sg # 0,
+                        !.com = x.com /\ Commit # "unmark"]   \* the end of a connection keeps the commit
 
 EndKeep(x)     == IF Flags THEN [x EXCEPT !.keep = FALSE] ELSE x
 (* kl_http_request_end_keepalive accepted for the request in progress: keep-alive ends (monotone). *)
@@ -166,7 +174,15 @@ Init ==
           disp |-> <<0, 0, 0, 0>>, ans |-> <<0, 0, 0, 0>>, org |-> "none", g2 |-> 0,
           want |-> FALSE, died |-> FALSE, hn |-> FALSE, pd |-> FALSE, nt |-> 0, nest |-> 0, drn |-> FALSE, lr |-> "none", e |-> {},
           carry |-> FALSE, fh |-> 0, cf |-> FALSE, ch |-> 0,
-          eg |-> {}]   \* eg: the requests whose kl_http_request_end_keepalive returned 0
+          eg |-> {},   \* eg: the requests whose kl_http_request_end_keepalive returned 0
+          \* The response commit of the request in progress (constant when Commit = "off"): com
+          \* (kl_http_response_committed), wasc (it answered 1 in this lifetime), cv (the configuration:
+          \* status, headers, framing, body; a bounded version), fo (a file body's descriptor is the
+          \* response's), rel (descriptors the response closed), tk (descriptors it took from the
+          \* caller), cs and os (cv and <<fo, rel, tk>> when it committed), rf (a setter was refused),
+          \* pc (the previous lifetime ended committed).
+          com |-> FALSE, wasc |-> FALSE, cv |-> 0, cs |-> 0, fo |-> 0, rel |-> 0, tk |-> 0,
+          os |-> <<0, 0, 0>>, rf |-> FALSE, pc |-> FALSE]
 
 (* ---------------- the guard of the one transition into the next request ---------------- *)
 GuardOK(x) ==
@@ -190,6 +206,25 @@ GuardOK(x) ==
 
 GuardNever(x) == "never" \in Guard                   \* a design that never reuses (a trivially safe Buggy)
 
+(* ---------------- the response commit ---------------- *)
+(* The head is handed to an output: the answer is driven (SENDING: the readiness send assembles the
+ * head, kl_http_response_build_iovec / the file head of kl_http_response_send_driven; a completion
+ * loop posts what it assembled), or a stream is begun (Resp). kl_http_response_committed answers 1
+ * from here on; the configuration and its ownership are recorded as they were. *)
+Mark(x) == IF Commit = "off" \/ x.com THEN x
+           ELSE [x EXCEPT !.com = TRUE, !.wasc = TRUE, !.cs = x.cv, !.os = <<x.fo, x.rel, x.tk>>]
+Cap(n) == IF n < 2 THEN n + 1 ELSE n
+(* A setter on a mutable response: "cfg" (kl_http_response_status, _header, a buffered body setter,
+ * enable_drain, a begin's configuration) changes the configuration; "file" (kl_http_response_file)
+ * takes the caller's descriptor and closes the one it replaces. *)
+Accept(x, k) == IF k = "cfg" THEN [x EXCEPT !.cv = Cap(@)]
+                ELSE [x EXCEPT !.rel = IF x.fo = 1 THEN Cap(@) ELSE @, !.fo = 1, !.tk = Cap(@)]
+(* The same setter on a committed response: refused, nothing changes (main). *)
+Refuse(x, k) == CASE Commit = "nogate" -> Accept(x, k)
+                  [] Commit = "release" /\ k = "file" /\ x.fo = 1 -> [x EXCEPT !.rel = Cap(@), !.rf = TRUE]
+                  [] Commit = "transfer" /\ k = "file" -> [x EXCEPT !.tk = Cap(@), !.rf = TRUE]
+                  [] OTHER -> [x EXCEPT !.rf = TRUE]
+
 (* ---------------- leaving a request ---------------- *)
 Reuse(x) ==
   LET pos == x.cur + x.kept + x.raw
@@ -202,7 +237,10 @@ Reuse(x) ==
       y  == [t6 EXCEPT !.st = "READING", !.gen = @ + 1, !.rem = 0, !.keep = FALSE, !.cur = pos,
                        !.kept = 0, !.raw = 0, !.rbc = FALSE, !.rbr = 0, !.ovr = FALSE, !.disc = FALSE,
                        !.paused = FALSE, !.ow = FALSE, !.resp = "none", !.org = "none",
-                       !.lr = x.resp, !.pd = FALSE, !.hn = Tls /\ x.eng > 0]
+                       !.lr = x.resp, !.pd = FALSE, !.hn = Tls /\ x.eng > 0,
+                       \* conn_keepalive_reset -> kl_http_response_reset: a fresh response lifetime
+                       !.pc = x.com, !.com = FALSE, !.wasc = FALSE, !.cv = 0, !.cs = 0, !.fo = 0,
+                       !.rel = 0, !.tk = 0, !.os = <<0, 0, 0>>]
   IN \* The next request may be held in the TLS engine: marked for the carry pass (readiness: pending(),
      \* completion: after every kept-alive TLS answer), never read on in this frame.
      IF CarryPass /\ Tls /\ (y.eng > 0 \/ Model = "C") THEN [y EXCEPT !.carry = TRUE, !.fr = "none"]
@@ -213,7 +251,8 @@ Reuse(x) ==
 
 (* The connection ends. What is posted stays posted until it retires; the slot is released after. *)
 Closed(x) == [x EXCEPT !.st = "CLOSED", !.op = 0, !.keep = FALSE, !.fr = "none",
-                       !.closing = x.rq # <<>> \/ x.sg # 0]
+                       !.closing = x.rq # <<>> \/ x.sg # 0,
+                       !.com = x.com /\ Commit # "unmark"]    \* a transport failure keeps the commit
 EndConn(x) ==
   LET y == [x EXCEPT !.keep = FALSE, !.cur = @ + x.kept + x.raw, !.kept = 0, !.raw = 0, !.fr = "none"]
   IN IF x.rem > 0 \/ x.ovr \/ x.kept + x.raw > 0
@@ -227,7 +266,7 @@ Finish(x) ==
 
 (* The connection is SENDING and a frame drives it. *)
 Drive(x0) ==
-  LET x == [x0 EXCEPT !.st = "SENDING", !.fr = "none"] IN
+  LET x == Mark([x0 EXCEPT !.st = "SENDING", !.fr = "none"]) IN
   IF Model = "R" THEN {Finish(x), x}
   ELSE IF EarlyReuse THEN {[Finish(x) EXCEPT !.sg = x.gen, !.sf = TRUE]}
   ELSE IF x.resp # "none" /\ x.sg = 0 THEN {Finish(x)}     \* a stream already out (comp_tls_send_stream)
@@ -235,7 +274,7 @@ Drive(x0) ==
                   !.rq = IF x.disc /\ @ = <<>> THEN <<x.gen>> ELSE @]}
 
 StreamSend(x) == IF Model = "C" /\ x.sg = 0 THEN [x EXCEPT !.sg = x.gen, !.sf = FALSE] ELSE x
-Resp(x, r) == IF r = x.resp THEN x ELSE StreamSend([x EXCEPT !.resp = r])
+Resp(x, r) == IF r = x.resp THEN x ELSE StreamSend(Mark([x EXCEPT !.resp = r]))   \* a begin commits
 (* The answers a callback can leave: buffered, or streamed (its stream ended, or not). *)
 Answers(x) == {Resp(x, r) : r \in IF x.resp = "none" THEN {"none", "open", "ended"}
                                   ELSE IF x.resp = "open" THEN {"open", "ended"} ELSE {"ended"}}
@@ -551,7 +590,7 @@ Frameless == OutOfFrame /\ ~WriteFrame
 
 ExtSend(g) ==
   /\ Callable /\ May(g) /\ Frameless /\ c.st = "BODY"
-  /\ Step({Wrt(g, [c EXCEPT !.st = "SENDING", !.org = IF c.rem > 0 THEN "ext_send" ELSE @])})
+  /\ Step({Wrt(g, Mark([c EXCEPT !.st = "SENDING", !.org = IF c.rem > 0 THEN "ext_send" ELSE @]))})
 ExtAwait(g) ==
   /\ Callable /\ May(g) /\ Frameless /\ ~LateAwait /\ PastEnd /\ (Stream(c) \/ PlainAwait) /\ c.st = "SENDING"
   /\ Step({Wrt(g, [c EXCEPT !.st = "BODY"])})
@@ -597,12 +636,23 @@ Die ==
   /\ (Model = "C" /\ c.st = "SENDING") => (c.rq # <<>> \/ c.sg # 0 \/ Backstop)
   /\ Step({[Closed(c) EXCEPT !.died = TRUE]})
 
+(* An application setter on the response the slot holds, from wherever a pointer to it may be held
+ * (a frame, a suspension's token, a kept pointer): any time before the free ends, an
+ * over-approximation the refusal has to hold against. *)
+AppSet(k) ==
+  /\ Commit # "off" /\ c.ph # "done" /\ ~Frozen
+  /\ c' = IF c.com THEN Refuse(c, k) ELSE Accept(c, k)
+  /\ UNCHANGED msg
+
 Release ==
   /\ SlotReuse /\ Running /\ c.st = "CLOSED" /\ c.rq = <<>> /\ c.sg = 0 /\ c.cid = 1
   /\ Step({[c EXCEPT !.st = "READING", !.cid = 2, !.gen = @ + 1, !.g2 = c.gen + 1, !.closing = FALSE, !.cm = 3, !.rem = 0,
                      !.cur = Len1, !.kept = 0, !.raw = 0, !.eng = 0, !.keep = FALSE, !.rbc = FALSE, !.rbr = 0,
                      !.ovr = FALSE, !.disc = FALSE, !.paused = FALSE, !.ow = FALSE, !.resp = "none", !.org = "none",
                      !.carry = FALSE,
+                     \* kl_http_response_free, then kl_http_response_init: a fresh response lifetime
+                     !.pc = c.com, !.com = FALSE, !.wasc = FALSE, !.cv = 0, !.cs = 0, !.fo = 0,
+                     !.rel = 0, !.tk = 0, !.os = <<0, 0, 0>>,
                      !.rq = IF Model = "C" THEN <<c.gen + 1>> ELSE <<>>]})
 DrainBegin == Drain /\ Running /\ ~c.drn /\ Step({[c EXCEPT !.drn = TRUE]})
 StopRun   == Teardown /\ Running /\ Step({[c EXCEPT !.ph = "stopped"]})
@@ -617,6 +667,7 @@ Next ==
   \/ CancelOp \/ FrameEnd \/ DrainBegin
   \/ \E g \in Gens : ExtSend(g) \/ ExtAwait(g) \/ ExtSuspend(g) \/ ExtResume(g) \/ ExtStream(g) \/ ExtEnd(g)
   \/ BodyTimeout \/ BodyError \/ Die \/ Release \/ StopRun \/ FreeBegin \/ FreeEnd
+  \/ \E k \in {"cfg", "file"} : AppSet(k)
 Spec == Init /\ [][Next]_vars
 
 (* The sweep bounds READING_BODY (body deadline) and SENDING (idle timeout); both end the wait. A
@@ -703,6 +754,13 @@ BodyEnds == (c.st = "BODY" /\ c.ph = "run") ~> (c.st # "BODY" \/ c.ph # "run" \/
 SendEnds == (c.st = "SENDING" /\ c.ph = "run") ~> (c.st # "SENDING" \/ c.ph # "run" \/ Frozen)
 
 (* Reachability witnesses: each is EXPECTED to be violated (the state exists). *)
+(* The response commit, within one response lifetime (the boundaries: Reuse, kl_http_response_reset;
+ * Release, kl_http_response_free then kl_http_response_init). *)
+ConfigFrozen    == c.com => c.cv = c.cs                        \* (a) immutable once committed
+CommitMonotone  == c.wasc => c.com                             \* (b) never uncommitted in a lifetime
+OwnershipKept   == c.com => <<c.fo, c.rel, c.tk>> = c.os       \* (c) a refusal moves no descriptor
+W_CommitRefused == ~c.rf                                       \* a setter is refused
+W_FreshAfterCommit == ~(c.pc /\ ~c.com /\ c.cv > 0)          \* the next lifetime takes a setter
 W_Reuse         == c.gen < 2
 W_ReuseBody     == ~(c.gen = 2 /\ msg.b[1] = 2)
 W_ReuseChunked  == ~(c.gen = 2 /\ msg.k[1] = "chunked")

@@ -110,7 +110,9 @@ narrower duplicate of the predicate (the head markers without `head_committed`);
 deferred. The suite `tests/protocols/http/test_http_response_commit.c` holds the call-by-state matrix
 (the four refusal properties for every refused call, monotonicity, a fresh lifetime after a reset)
 and the access log and wire checks over a server; `tests/protocols/http2/test_http2.c` the HTTP/2
-cases.
+cases; `verification/tla/http1_reuse/README.md` ("Response commit") states what the TLA+ models
+check of it (immutability, monotonicity within a lifetime and ownership on refusal, for HTTP/1.x
+readiness and completion) and what is left to the tests.
 
 **Backpressure: four outcomes** (via the drain, `KlDrain.max_size` bound):
 - *accepted*: buffered (and, on readiness, opportunistically sent inline);

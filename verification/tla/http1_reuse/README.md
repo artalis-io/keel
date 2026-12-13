@@ -433,3 +433,80 @@ callbacks running in an output frame (`comp_tls_on_write`, `async_stream_progres
 request and return into it: the code checks the release generation or the suspension there
 (`completion_http_server.c:1424`, `1433`, `async.c:227`, `236`). Review found no order in which the request could
 also be reused before they return, because what the callback wrote is still queued: source-inferred.
+
+## Response commit
+
+The response-commit contract (`kl_http_response_committed`, `docs/contracts/streaming.md`, "A
+committed response refuses every change") asks three things of every response lifetime. This is
+what the TLA+ models check of them, and what is left to the tests.
+
+**What is modelled here.** `Commit = "main"` adds the response commit of the request in progress to
+this model; `Commit = "off"` (every other config) leaves it out, with every field constant and no
+setter step, so those configs' state spaces and verdicts are unchanged.
+
+- *The commit* (`Mark`): the answer is driven (`Drive`, entering SENDING: the readiness send
+  assembles the head, in `kl_http_response_build_iovec` or the file head of
+  `kl_http_response_send_driven`, and a completion loop posts what it assembled), a stream is begun
+  (`Resp`: `kl_http_response_begin_stream` and the wrappers), or `ExtSend`
+  (`kl_http_request_send_response`) hands the answer over. `com` is `kl_http_response_committed`.
+- *The setters* (`AppSet`): `"cfg"` stands for the status, a header, a buffered body setter,
+  `kl_http_response_enable_drain` and a begin's configuration (a bounded version `cv`); `"file"` for
+  `kl_http_response_file` (`fo`: the response holds a file body; `rel`: descriptors it closed; `tk`:
+  descriptors it took from the caller). The step is enabled whenever the slot holds the response and
+  the free has not ended, from any caller: a frame, a token, a kept pointer. That over-approximates
+  where an application can reach the response, which only strengthens the check.
+- *The lifetime boundaries*: `Reuse` (`conn_keepalive_reset`, which resets the response with
+  `kl_http_response_reset`) and `Release` (the slot's next connection: `kl_http_response_free`, then
+  `kl_http_response_init` in `conn_init_response`) start a fresh lifetime: every commit field is
+  cleared, and `pc` records that the previous one ended committed.
+- *Transport failure*: `Closed` and `Closed0` (a peer's end, a timeout, a body error, a cancel: `Die`,
+  `EndConn`, `CancelOp`, `BodyTimeout`, `BodyError`) keep the commit.
+
+| Property | Invariant | Holds in | Non-vacuity (expected violated) |
+|---|---|---|---|
+| (a) the configuration is immutable once committed | `ConfigFrozen` (`com => cv = cs`) | `MC_Main_Commit_RP` (subset), `MC_Main_Commit_CP` (full) | `MC_Buggy_CommitNoGate_ConfigFrozen`: a setter that ignores the commit |
+| (b) commitment is monotonic within one lifetime | `CommitMonotone` (`wasc => com`; `wasc` is cleared only at a lifetime boundary) | the same | `MC_Buggy_CommitUnmark_CommitMonotone`: the connection's end clears the commit |
+| (c) a refusal transfers and releases no ownership | `OwnershipKept` (`com => <<fo, rel, tk>> = os`) | the same | `MC_Buggy_CommitRelease_OwnershipKept` (a refused file setter closes the response's descriptor), `MC_Buggy_CommitTransfer_OwnershipKept` (it takes the offered one) |
+
+Witnesses: `MC_Witness_CommitRefused` (a setter is refused: the refusal is reachable, so the
+invariants are not vacuous for want of a late setter) and `MC_Witness_FreshAfterCommit` (after a
+committed lifetime, the next one takes a setter: the lifetime boundary is reachable and resets the
+commit). The commit configs use `MaxBody = 1` and `SlotReuse = TRUE`, so both boundaries occur.
+
+Enforcing code for each transition the spec forbids: a setter on a committed response is refused by
+`kl_http_response_committed` at the top of `kl_http_response_status`, `kl_http_response_header`,
+`kl_http_response_body_borrow`, `kl_http_response_body_copy`, `kl_http_response_file`,
+`kl_http_response_json`, `kl_http_response_error`, `kl_http_response_body_compress`
+(`http_compress.c`), `kl_http_response_enable_drain` and `kl_http_response_stream_can_begin` (every
+begin), each before it changes anything; nothing clears `headers_sent`, `send_offset` or
+`head_committed` but `kl_http_response_reset`, `kl_http_response_free` and `kl_http_response_init`.
+
+**What the other models cover.** None of them models the response's configuration:
+
+- `server_teardown` models an HTTP/2 stream's close notification (`streaming`, `stream_ended`,
+  `kl_http_response_stream_closed`), not its configuration or its commit;
+- `h2_linger` is connection-level (the session's end and the linger);
+- `slot_pool` models the slot's `conn_init_response` (the boundary `Release` stands for here) and
+  the pool's credits, not a commit;
+- `comp_conn` and `completion_retire` model a completion connection's posted operations (one send,
+  a sendfile or splice, in flight) and the retirement of their buffers; the descriptor a zero-copy
+  file send reads is the response's, and that a refused setter never closes it is property (c);
+- `async_op` and `dispatch_carry` model suspensions and the carry pass.
+
+**What is left to the tests** (`tests/protocols/http/test_http_response_commit.c`,
+`tests/protocols/http2/test_http2.c`):
+
+- *HTTP/2.* An HTTP/2 stream's response is committed by the same predicate (its sink's begin sets
+  `headers_sent`; `h2_submit_response` sets `head_committed`), so (a) to (c) are the same code, but
+  no model checks it on a stream. Proposed, not done: extend `server_teardown` with a per-stream
+  `com`, `cv` and ownership tuple, marked at `h2_sink_begin` and `h2_submit_response`, a per-stream
+  setter step, the same three invariants and the same four controls. Estimate: about a day of spec
+  and config work, and a full `server_teardown` tier run (its state space grows by the setter step
+  per stream; the bounds of its HTTP/2 configs would likely have to drop to one stream with a setter).
+- *Accepted output is not disturbed* (the fourth refusal property): the model has no bytes; the tests
+  check the outbound buffer, the sink and the exact wire bytes.
+- *Field-level immutability* (status, header bytes, body pointer and owned bytes, the whole struct):
+  the model abstracts the configuration to a version; the tests compare the response byte for byte.
+- The narrower duplicate `conn_head_committed` (`http_connection.c`, headers_sent and send_offset
+  only, for keep-alive decisions) is not modelled as a commit; unifying it with the predicate is
+  deferred.
