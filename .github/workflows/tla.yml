@@ -195,7 +195,7 @@ jobs:
     needs: gates
     if: needs.gates.outputs.tier == 'full'
     runs-on: ubuntu-latest
-    timeout-minutes: 80
+    timeout-minutes: 110
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Run directory (this run's own temporary directory) and the exact tree
@@ -204,6 +204,8 @@ jobs:
           mkdir -p "$run/tmp"
           { echo "TLA_RUN=$run"; echo "TMPDIR=$run/tmp"; echo "KEEL_TLA_LOGS=$run/failed"; echo "KEEL_TLA_DONE=$run/complete"; } >> "$GITHUB_ENV"
           echo "commit $(git rev-parse HEAD) tree $(git rev-parse 'HEAD^{tree}')" | tee "$run/tree"
+          # The runner's CPU model: the hosted runners differ in speed (see the TLC step's timeout).
+          { grep -m1 '^model name' /proc/cpuinfo || echo 'model name: unknown'; } | tee "$run/cpu"
       # One job, the configs spread over the runner's CPUs: TLC_JOBS defaults to one TLC process per
       # CPU, each with a heap sized so the processes fit in the RAM (verification/tla/README.md,
       # "Running TLC in parallel"). The opening lines of the step's output show the tier, the job
@@ -211,10 +213,15 @@ jobs:
       # Makefile edit cannot narrow what CI runs.
       - name: TLC full tier (every config; pinned tla2tools v1.7.4, SHA-256 verified)
         id: tlc
-        # PR #589's full tier took 2140 s with the two NoNested configs cut off at 600 s; run to the
-        # end (about 1280 s each on the runner) the same schedule takes about 2540 s, 2760 s if they
-        # take 1500. 70 minutes leaves room above that.
-        timeout-minutes: 70
+        # The hosted 4-CPU runners come in three speed classes. Over 31 runs of the 523-config tier
+        # (2026-12-11 to 12-13) the summed per-config time was about 9.5k, 12.6k or 16.1k CPU-seconds,
+        # every config slowed alike, and the step took about 40, 54 or 69 minutes (at most 4183 s on
+        # the slowest class, at 97% scheduling efficiency): one run in three ended within four
+        # minutes of the old 70-minute bound, and one timed out at 501 of 523. 100 minutes is 43%
+        # above the slowest class's longest run: room for about three more models the size of
+        # slot_pool before the tier must be split across jobs. The job's timeout stays above the
+        # step's, so the verdict step still runs and reports an overrun INCOMPLETE.
+        timeout-minutes: 100
         shell: bash
         run: sh tools/check_tla.sh --tier full 2>&1 | tee "$TLA_RUN/tlc.out"
       - name: Verdict (COMPLETE-PASS / FAILED / INCOMPLETE)
