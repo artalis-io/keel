@@ -7,7 +7,7 @@ turn: the posts of its receive and its send (a send, a sendfile or splice, or a 
 queue: one op to this model), their completions, the dispatch carry (`carry_due`, the resume, the
 carry pass's deferred drive), suspension and resume, keep-alive reuse, the close, drain and linger
 paths, the cancels, and the slot's return to its pool. Its `Models:` block and action map tie each
-action to its source symbol; every line number below is at `d15a0b23`.
+action to its source symbol; every line number below is at `1ea68028` unless its section names another tree.
 
 It builds on [`completion_retire`](../completion_retire/README.md) (M1): the backends are **not**
 modelled again. Each op of the slot is an abstract record that does what completion_retire proves of
@@ -29,7 +29,7 @@ Loop actions are one step of the loop thread each, atomic because the loop owns 
 `Accept` (`comp_setup_accepted`), `CarryPass` (`kl_http_server_carry` + `kl_http_comp_carry_drive`),
 `ReapRecv` / `ReapSend` (`comp_on_read` / `comp_on_write`), `Resume` (`kl_async_complete` ->
 `kl_http_comp_resume`), `EndRun` (the batch is drained), and the slot's part of
-`kl_http_server_sweep_conn_timeouts`, split into `SweepSite1` (:964), `SweepSite2` (:1028-1032) and
+`kl_http_server_sweep_conn_timeouts`, split into `SweepSite1` (:977), `SweepSite2` (:1041-1045) and
 `SweepRest`. Environment actions interleave anywhere: the provider's completions (`CompleteLive`,
 `CompleteCancelled`), the client (`ClientSend`, `ClientFin`), time (`Tick`), the drain (`Stop`), a
 suspension's cancel (`Hangup`: the hang-up watch, its deadline, `kl_async_cancel`), and a producer that
@@ -46,8 +46,8 @@ writes to a connection being released (`AppWrite`).
 | `NoReleaseWithOp` | invariant | the slot returns to the pool only once no op of its connection can complete | `MC_Buggy_Site2FreesSlot` | `MC_Witness_ClosingWaits` |
 | `NoStaleDispatch` | invariant | no completion is dispatched to a slot on the free list | `MC_Buggy_ReleaseIgnoresOps` | `MC_Witness_SlotReused` |
 | `NoPostWhileClosing` | invariant | nothing is posted for a closing connection (`comp_closing`). A released slot is not covered: `conn_comp_tlsq_reset` clears `comp_closing` at the release, so no code check refuses a stale producer there; see A2 below | `MC_Buggy_PostIgnoresClosing` | |
-| `NoOrphanRead` | invariant | a driven connection waiting for input (a head or a body), not closing, has a receive posted or the carry mark. A paused body read (not modelled) has neither by design: its resume posts it (`kl_http_comp_post_read`), and the sweep releases it at its timeout (http_server_core.c:1067-1080) | `MC_Buggy_DeferNoMark` | `MC_Witness_Site2Deferred` |
-| `CancelOnlyHasOp` | invariant | no cancel-only site (:964, :1032) runs on a connection with no op outstanding | `MC_Buggy_NoCarryGuard` (site 2), `MC_Buggy_UndrivenWsNoRecv` (site 1) | `MC_Witness_Site2Op` |
+| `NoOrphanRead` | invariant | a driven connection waiting for input (a head or a body), not closing, has a receive posted or the carry mark. A paused body read (not modelled) has neither by design: its resume posts it (`kl_http_comp_post_read`), and the sweep releases it at its timeout (http_server_core.c:1080-1093) | `MC_Buggy_DeferNoMark` | `MC_Witness_Site2Deferred` |
+| `CancelOnlyHasOp` | invariant | no cancel-only site (:977, :1045) runs on a connection with no op outstanding | `MC_Buggy_NoCarryGuard` (site 2), `MC_Buggy_UndrivenWsNoRecv` (site 1) | `MC_Witness_Site2Op` |
 | `QuietCloseHoldsNothing` | invariant | the drain's quiet keep-alive close never cancels (and so ends) a connection whose TLS engine holds a request | `MC_Buggy_TlsKeepAliveNoMark` | `MC_Witness_HeldCarried` |
 | `DrivenOnCompletion` | invariant | every connection a completion loop holds is driven by it (`comp_driven`) | `MC_Buggy_UndrivenAccept` | |
 | `WsHasOp` | invariant | a WebSocket connection that is not closing always has an op posted | `MC_Buggy_WsNoThenRecv` | |
@@ -63,8 +63,8 @@ says what it shows.
 completion_retire's open question: `kl_comp_post_recv` returns 0 both when a receive was posted and
 when it was deferred to the carry pass with nothing posted (completion_http_server.c:105-109), and two
 sweep sites call `kl_comp_cancel` without a release and without checking `comp_ops`
-(http_server_core.c:964, the WebSocket close timeout of a connection the completion driver does not
-drive; :1032, the drain's keep-alive close). Can such a cancel leave a connection waiting for a
+(http_server_core.c:977, the WebSocket close timeout of a connection the completion driver does not
+drive; :1045, the drain's keep-alive close). Can such a cancel leave a connection waiting for a
 completion that never comes (liveness), or release a slot under an outstanding op (safety, against
 completion_retire)?
 
@@ -72,9 +72,9 @@ completion_retire)?
 
 | Site | Case | Reachable at `d15a0b23` | What it relies on | Witness | Control (the guard removed) |
 | --- | --- | --- | --- | --- | --- |
-| 2 (:1032) | a: an op outstanding | yes | the cancel retires nothing and the site releases nothing (`NoReleaseWithOp`); the cancelled receive completes (completion_retire L2, `CancelledRetires`: this model's `CancelFair`), and `comp_on_read` ends the connection on the failed read (:1321-1334), or, when the cancel lost the race, dispatches the bytes as the next request (`DrainEndsIdle`) | `MC_Witness_Site2Op` (trace `Stop SweepSite2`) | `MC_Buggy_Site2FreesSlot` (the cancel taken as the op's end: `NoReleaseWithOp`); `MC_Limit_CancelNeverRetires` (L2 dropped: `DrainEndsIdle`) |
-| 2 | b: deferred, no op | the deferral reaches the sweep, the site does not run | the deferral is visible to the closer: `kl_comp_post_recv` marks it (:107) and site 2 requires `!tc->carry_due` (:1029), so the site is skipped (`CancelOnlyHasOp`); the carry pass then posts the receive (`kl_http_comp_carry_drive`, :1752) and a later sweep cancels it as in case a (`NoOrphanRead`, `DrainEndsIdle`) | `MC_Witness_Site2Deferred` (trace `Resume ReapSend Stop SweepRest`) | `MC_Buggy_NoCarryGuard` (no `!carry_due`: the cancel finds no op, `CancelOnlyHasOp`); `MC_Buggy_DeferNoMark` / `MC_Buggy_DeferNoMarkDrain` (a deferral without the mark: `NoOrphanRead`, and in a drain the connection is never ended, `DrainEndsIdle`) |
-| 1 (:964) | a: an op outstanding | **no** | every connection on a completion loop is driven (`DrivenOnCompletion`): `comp_setup_accepted` sets `comp_driven` (completion_http_server.c:1097) before any post, both for the counted listener and the autonomous accept path, and the readiness accept (`server_accept_on_accept`, which does not) is started only when `!completion_loop` (http_server.c:669). The branch above the site (`completion_loop && tc->comp_driven`, :957) takes every WebSocket connection | `MC_Witness_Site1OpUndriven`, in the hypothetical variant only (trace `Tick SweepSite1`) | `MC_Buggy_UndrivenAccept` (`DrivenOnCompletion`) |
+| 2 (:1045) | a: an op outstanding | yes | the cancel retires nothing and the site releases nothing (`NoReleaseWithOp`); the cancelled receive completes (completion_retire L2, `CancelledRetires`: this model's `CancelFair`), and `comp_on_read` ends the connection on the failed read (:1321-1334), or, when the cancel lost the race, dispatches the bytes as the next request (`DrainEndsIdle`) | `MC_Witness_Site2Op` (trace `Stop SweepSite2`) | `MC_Buggy_Site2FreesSlot` (the cancel taken as the op's end: `NoReleaseWithOp`); `MC_Limit_CancelNeverRetires` (L2 dropped: `DrainEndsIdle`) |
+| 2 | b: deferred, no op | the deferral reaches the sweep, the site does not run | the deferral is visible to the closer: `kl_comp_post_recv` marks it (:107) and site 2 requires `!tc->carry_due` (:1042), so the site is skipped (`CancelOnlyHasOp`); the carry pass then posts the receive (`kl_http_comp_carry_drive`, :1752) and a later sweep cancels it as in case a (`NoOrphanRead`, `DrainEndsIdle`) | `MC_Witness_Site2Deferred` (trace `Resume ReapSend Stop SweepRest`) | `MC_Buggy_NoCarryGuard` (no `!carry_due`: the cancel finds no op, `CancelOnlyHasOp`); `MC_Buggy_DeferNoMark` / `MC_Buggy_DeferNoMarkDrain` (a deferral without the mark: `NoOrphanRead`, and in a drain the connection is never ended, `DrainEndsIdle`) |
+| 1 (:977) | a: an op outstanding | **no** | every connection on a completion loop is driven (`DrivenOnCompletion`): `comp_setup_accepted` sets `comp_driven` (completion_http_server.c:1097) before any post, both for the counted listener and the autonomous accept path, and the readiness accept (`server_accept_on_accept`, which does not) is started only when `!completion_loop` (http_server.c:670). The branch above the site (`completion_loop && tc->comp_driven`, http_server_core.c:970) takes every WebSocket connection | `MC_Witness_Site1OpUndriven`, in the hypothetical variant only (trace `Tick SweepSite1`) | `MC_Buggy_UndrivenAccept` (`DrivenOnCompletion`) |
 | 1 | b: deferred, no op | **no**, not even in the variant | no deferral in WEBSOCKET (`kl_comp_post_recv` defers only READING and READING_BODY, :105), and a WebSocket connection always has an op posted (`WsHasOp`: the 101's send, then the receive the queue asks for once it is out, `kl_comp_recv_after_output` :604, then the receive each frame's drive posts). `MC_Hyp_UndrivenWs` (ok) runs site 1 and holds `CancelOnlyHasOp`, `NoReleaseWithOp` and `Ends` | none: unreachable | `MC_Buggy_UndrivenWsNoRecv` (site 1 reachable and a WebSocket left with no op: `CancelOnlyHasOp`); `MC_Buggy_WsNoThenRecv` (`WsHasOp`) |
 
 The two traces that decide F4:
@@ -249,8 +249,8 @@ and that `kl_http_conn_acquire` hands out only a slot on the free list.
 - A handler that completes its own suspension inside its frame, or one run by the carry pass, is a
   suspension resumed in the same iteration: the same mark.
 - **Over-approximation:** `Accept` is not gated on the drain. The code refuses a connection whose
-  accept completes during a drain (completion_http_server.c:1224-1228 on the counted listener,
-  :1245-1248 on the autonomous path), so the model has more behaviours than the code: a connection
+  accept completes during a drain (completion_http_server.c:1236-1240 on the counted listener,
+  :1248-1251 on the autonomous path), so the model has more behaviours than the code: a connection
   taken while draining. Every property still holds over them.
 - **The TLS 408 into DRAINING with no receive posted.** A body whose receive was deferred (marked) and
   that times out is answered 408 into DRAINING through `kl_http_comp_tls_finish(s, tc, 1)`, which
@@ -277,9 +277,9 @@ and that `kl_http_conn_acquire` hands out only a slot on the free list.
   SUSPENDED branch). Here a suspension holds no op; only a closing connection's producer writes
   (`AppWrite`, refused).
 - A stale producer writing to a released or re-acquired slot (a caller obligation; see A2).
-- The drain's own progress (`kl_http_server_drain_progress`, http_server_core.c:1192-1210): the
+- The drain's own progress (`kl_http_server_drain_progress`, http_server_core.c:1205-1223): the
   WebSocket `drain_close`, the listener's close, and the run's stop once no connection is active
-  (`active == 0`, :1205-1209) or at the drain deadline. `draining` here is only the flag the sweep and
+  (`active == 0`, :1218-1222) or at the drain deadline. `draining` here is only the flag the sweep and
   `conn_send_complete` read; the run never stops.
 - The rejected request's discarding receive while its answer is sent (`reject_discard`), and with it a
   receive posted while SENDING (see A3).

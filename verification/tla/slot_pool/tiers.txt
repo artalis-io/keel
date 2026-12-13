@@ -20,7 +20,7 @@
 axes Model
 
 subset MC_A_Safety 5 ok: the autonomous completion accept (EFI, lwIP raw): no listener, a full pool drops the connection; every safety property that applies
-subset MC_Buggy_KeepAliveKeepsCtx 1 control: conn_keepalive_reset without its req clear (http_connection.c:1674): between two requests a _server_ctx-guarded call through a kept pointer is accepted
+subset MC_Buggy_KeepAliveKeepsCtx 1 control: conn_keepalive_reset without its req clear (http_connection.c:1681): between two requests a _server_ctx-guarded call through a kept pointer is accepted
 subset MC_Buggy_NoCtxClear 1 control: kl_http_conn_release leaves req._server_ctx set (no http_connection.c:366): a free slot still names a request
 subset MC_Buggy_NoCtxClearUse 1 control: the same mutation with a pointer kept past its request: a _server_ctx-guarded call (kl_http_request_pause_body) acts on a free slot
 subset MC_Buggy_NoEventGen 1 control: the readiness dispatch without its event_gen check (http_server.c:891): with three slots, an event captured before its slot was released and taken again in the same batch is dispatched to the slot's next tenant
@@ -30,7 +30,7 @@ subset MC_Buggy_ReleaseNoNotify 1 control: the lease's release returns the credi
 subset MC_Buggy_ReleaseNoNotifyAcq 4 control: the same mutation: a released slot is never offered to a client
 subset MC_Buggy_ReleaseNoNotifyLive 3 control: the same mutation against liveness: on readiness nothing else resumes the listener
 subset MC_Buggy_ReserveIgnoresCredit 1 control: kl_http_conn_pool_reserve ignores free_credits (http_connection.c:118): an accept is armed with the pool full, and its connection finds no free slot
-subset MC_Buggy_RetryKeepsCredit 1 control: l_pump keeps the credit of a post that failed with ARM_RETRY (no l_release_credit, listener.c:155): a credit leaks and the pool's cap shrinks
+subset MC_Buggy_RetryKeepsCredit 1 control: l_pump keeps the credit of a post that failed with ARM_RETRY (no l_release_credit, listener.c:157): a credit leaks and the pool's cap shrinks
 subset MC_Buggy_SweepDoubleTenant 1 control: the same mutation: the slot pushed twice is then handed to a second tenant while the first holds it
 subset MC_Buggy_SweepNoClosedSkip 1 control: the sweep without its CLOSED skip (http_server_core.c:925): a released slot is released again and pushed on the free list twice
 subset MC_Buggy_TokenCompGen 1 control: the token's generation taken from the slot (comp_gen) instead of async_gen_last: a copy of the token of a resumed suspension resolves the suspension its on_resume started

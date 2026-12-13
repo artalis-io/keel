@@ -11,7 +11,7 @@
 \*   src/protocols/http/http_client_async.c: kl_comp_cancel kl_sock_close client_release_transport client_drop_connect_fd
 \* End of models.
 \*
-\* Action map (src/event_iouring.c at 26a31684 unless named):
+\* Action map (src/event_iouring.c at 1ea68028 unless named):
 \*   Post            iou_comp_post_recv :959, _send :1048 (_sendfile :1118), _accept :1155,
 \*                   _dgram_recv :1173, _connect :1301, iou_arm_watch: an SQE queued (kst "sq")
 \*   Submit          the kernel consuming one SQE at an io_uring_enter (the drain's submit, iou_sqe's

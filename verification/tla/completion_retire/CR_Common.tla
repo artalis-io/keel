@@ -217,10 +217,10 @@ PoolFree ==
   /\ UNCHANGED <<lp, prep, past, quiescing, squiesce>> /\ UNCHANGED <<gv, tv, xv>>
 
 (* The HTTP sweep's release of a timed-out connection without a cancel
-   (kl_http_server_sweep_conn_timeouts, http_server_core.c:1077-1081 at 26a31684): a body read with
+   (kl_http_server_sweep_conn_timeouts, http_server_core.c:1090-1094 at 1ea68028): a body read with
    no receive posted, not marked for the carry pass and not owed a 408, goes to
-   kl_http_server_conn_release (:818), which returns the slot to the pool only with comp_ops == 0
-   (:833-837; otherwise it cancels and the last completion releases). The slot, and the read_buf its
+   kl_http_server_conn_release (:831), which returns the slot to the pool only with comp_ops == 0
+   (:846-850; otherwise it cancels and the last completion releases). The slot, and the read_buf its
    stream receive lands in, go to the next tenant. comp_ops counts every op the tenant posted
    (comp_conn's OpsAccounted: an input), so the guard is "no op of the tenant is tracked".
    A receive the carry deferred (kl_comp_post_recv returning 0 without posting,
@@ -234,8 +234,8 @@ SweepRelease ==
   /\ UNCHANGED <<kv, uv, lref, owner, finals, tgen, otok, pv, gv, xv>>
   /\ UNCHANGED <<tdown, cqd, freeing, ctd, ccl, cans>>
 
-(* kl_event_ctx_teardown_begin: kl_http_server_free calls it first (http_server_core.c:481 at
-   26a31684), an embedder tearing objects down calls it before the first of them, kl_event_ctx_free
+(* kl_event_ctx_teardown_begin: kl_http_server_free calls it first (http_server_core.c:483 at
+   1ea68028), an embedder tearing objects down calls it before the first of them, kl_event_ctx_free
    calls it again. *)
 TeardownBegin ==
   /\ lp = "run" /\ ~tdown /\ ~Server

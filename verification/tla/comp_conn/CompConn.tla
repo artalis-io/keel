@@ -33,13 +33,13 @@
 \*   src/completion_dispatch.c: kl_comp_cancel kl_comp_post_recv_raw kl_comp_post_send_raw
 \* End of models.
 \*
-\* Action map (one line each; the symbols above; lines at d15a0b23):
+\* Action map (one line each; the symbols above; lines at 1ea68028):
 \*   Accept          comp_setup_accepted (completion_http_server.c:1084): kl_http_conn_acquire, the
 \*                   carry mark cleared (:1096), comp_driven = 1 (:1097), the first kl_comp_post_recv
 \*                   (:1137). The readiness accept (server_accept_on_accept) never runs on a
 \*                   completion loop (http_server.c: server_accept_listener_start only when
 \*                   !completion_loop)
-\*   CarryPass       kl_http_server_carry (http_server_core.c:720): carry_iter++ (a new iteration:
+\*   CarryPass       kl_http_server_carry (http_server_core.c:722): carry_iter++ (a new iteration:
 \*                   resumed_this_iteration ends), then kl_http_comp_carry_drive of a marked,
 \*                   drivable slot (completion_http_server.c:1747), the mark cleared first
 \*   ReapRecv        comp_on_read (:1306) via comp_server_conn_dispatch, inside kl_comp_run's batch
@@ -48,12 +48,12 @@
 \*                   then kl_http_comp_resume (completion_http_server.c:1636)
 \*   EndRun          the end of kl_http_comp_run's batch (the drain returned every completion queued)
 \*   SweepSite1      kl_http_server_sweep_conn_timeouts, the WebSocket close timeout of a connection
-\*                   the completion driver does not drive: kl_comp_cancel only (http_server_core.c:964)
-\*   SweepSite2      the same sweep, the drain's keep-alive close: kl_comp_cancel only (:1028-1032)
-\*   SweepRest       the rest of the sweep for this slot (:897-1138): close-after-output's idle
-\*                   timeout (:907), DRAINING's deadline (:930-933), the driven WebSocket's close
-\*                   timeout (:957-962), the 408 (:1083-1117), the paused/parked body release
-\*                   (:1077-1080), the guarded cancel (:1130-1133)
+\*                   the completion driver does not drive: kl_comp_cancel only (http_server_core.c:977)
+\*   SweepSite2      the same sweep, the drain's keep-alive close: kl_comp_cancel only (:1041-1045)
+\*   SweepRest       the rest of the sweep for this slot (:910-1151): close-after-output's idle
+\*                   timeout (:920), DRAINING's deadline (:943-946), the driven WebSocket's close
+\*                   timeout (:970-975), the 408 (:1096-1130), the paused/parked body release
+\*                   (:1090-1093), the guarded cancel (:1143-1146)
 \*   Hangup          a suspension ended by a cancel (async_on_hangup, the deadline sweep,
 \*                   kl_async_cancel): async_cancel_close (async.c:646), on_cancel, CLOSED, then
 \*                   kl_http_server_conn_release
@@ -74,9 +74,9 @@
 \*   QueueSend       kl_comp_post_send / kl_comp_post_sendfile / kl_comp_queue_write + comp_tlsq_kick:
 \*                   one send in flight per connection (a send, a sendfile or splice, a queued
 \*                   TLS record run: one op to this model), refused when comp_closing
-\*   Release         kl_http_server_conn_release: the mark cleared (:821); comp_closing returns
-\*                   (:825); a suspension cancelled (:831); comp_ops > 0 sets comp_closing and
-\*                   cancels (:833-836); else kl_http_conn_release (the slot back to the pool)
+\*   Release         kl_http_server_conn_release: the mark cleared (:834); comp_closing returns
+\*                   (:838); a suspension cancelled (:844); comp_ops > 0 sets comp_closing and
+\*                   cancels (:846-849); else kl_http_conn_release (the slot back to the pool)
 \*   CloseAfterOutput kl_comp_close_after_output (:573)
 \*   AfterSendComplete kl_http_conn_send_complete + comp_after_send_complete (:225)
 \*   Dispatch        kl_http_conn_dispatch_request + comp_after_state (:761)
@@ -289,7 +289,7 @@ Site2(x) ==
   LET y == [x EXCEPT !.gEmpty = @ \/ NoOp(x), !.gHeld = @ \/ (x.held /\ ~NoOp(x)), !.w2a = @ \/ ~NoOp(x)] IN
   IF "Site2FreesSlot" \in Bugs THEN FreeSlot(Cancel(y)) ELSE Cancel(y)
 
-\* The 408 (http_server_core.c:1083-1117): reject_head / reject_final writes it, then the drive.
+\* The 408 (http_server_core.c:1096-1130): reject_head / reject_final writes it, then the drive.
 Timeout408(x) ==
   LET y == QueueSend([x EXCEPT !.carry = FALSE]) IN
   IF x.state = "READING" THEN CloseAfterOutput([y EXCEPT !.state = "CLOSED"])
@@ -491,7 +491,7 @@ NoPostWhileClosing == ~c.gPost
 NoOrphanRead ==
   (c.state \in {"READING", "BODY"} /\ ~c.closing /\ c.driven) => (c.rposted \/ c.carry)
 
-\* F4: no cancel-only site (http_server_core.c:964, :1032) runs on a connection with no op outstanding.
+\* F4: no cancel-only site (http_server_core.c:977, :1045) runs on a connection with no op outstanding.
 CancelOnlyHasOp == ~c.gEmpty
 
 \* The drain's keep-alive close is quiet only over nothing received: its cancel (which ends the
