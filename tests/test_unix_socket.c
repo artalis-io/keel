@@ -2,6 +2,9 @@
 #include <keel/keel.h>
 #include "mock_tls.h"   /* shared completion-capable identity TLS mock */
 #include "server_stats_probe.h"   /* loop-owned state (the listen fd), read on the loop */
+#include "completion.h"      /* KlCompletionOps, kl_comp_ops_builtin: the recording provider */
+#include "event_builtin.h"   /* the compiled-in backend's ops, forwarded by that provider */
+#include "event_caps.h"      /* kl_event_caps: whether the compiled-in backend is a completion one */
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1185,6 +1188,198 @@ UTEST(unix_socket, request_failing_while_connecting_leaves_next_request_its_own_
     ASSERT_EQ(0, sa.requests);                       /* nothing was sent to A's server */
     ASSERT_EQ(1, sb.requests);
     ASSERT_STREQ("GET /b HTTP/1.1", sb.first_line[0]);
+}
+
+/* The order of a connecting request's release: client_release_transport cancels the connect still
+ * posted on the request's descriptor BEFORE it closes that descriptor, the contract its comment
+ * states (no connect operation may outlive the descriptor it names). The opposite order is not known
+ * to be observable on any shipped provider today (on io_uring the cancel neuters the queued SQE
+ * before the next submit either way); this pins the contract. The loop here is the compiled-in
+ * completion backend behind a forwarding event provider whose completion table records, at each
+ * cancel of the connect's descriptor, whether that descriptor still names the socket the connect
+ * was posted on. Readiness backends post no connect and skip. */
+static struct {
+    int   connects;      /* connects posted */
+    int   fd;            /* the descriptor of the last one */
+    dev_t dev;
+    ino_t ino;
+    int   cancels;       /* cancels of that descriptor */
+    int   cancel_live;   /* ... while it still named the connect's socket */
+    int   cancel_gone;   /* ... after it was closed (or named another file) */
+} g_ord;
+
+static KlEventOps      g_ord_ops;
+static KlCompletionOps g_ord_comp;
+
+static int ord_post_connect(struct KlEventCtx *ctx, KlSocketHandle fd, const KlSockAddr *addr,
+                            void *watcher_udata) {
+    struct stat st;
+    g_ord.connects++;
+    g_ord.fd = (int)fd;
+    g_ord.dev = 0;
+    g_ord.ino = 0;
+    if (fstat((int)fd, &st) == 0) {
+        g_ord.dev = st.st_dev;
+        g_ord.ino = st.st_ino;
+    }
+    return kl_comp_ops_builtin()->post_connect(ctx, fd, addr, watcher_udata);
+}
+
+static void ord_cancel(struct KlEventCtx *ctx, KlSocketHandle fd) {
+    if (g_ord.connects > 0 && (int)fd == g_ord.fd) {
+        struct stat st;
+        g_ord.cancels++;
+        if (fstat((int)fd, &st) == 0 && st.st_dev == g_ord.dev && st.st_ino == g_ord.ino)
+            g_ord.cancel_live++;
+        else
+            g_ord.cancel_gone++;
+    }
+    kl_comp_ops_builtin()->cancel(ctx, fd);
+}
+
+/* Initialise `ev` on the compiled-in backend behind the recording provider. Returns 1 when that
+ * backend is a completion one, 0 (nothing left initialised) when it is a readiness one, -1 on error. */
+static int ord_ctx_init(KlEventCtx *ev, KlAllocator *a) {
+    KlEventCtx probe;
+    if (kl_event_ctx_init(&probe, a) != 0)
+        return -1;
+    int completion = (kl_event_caps(&probe.loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    kl_event_ctx_free(&probe);
+    if (!completion)
+        return 0;
+
+    memset(&g_ord, 0, sizeof(g_ord));
+    g_ord.fd = -1;
+    g_ord_comp = *kl_comp_ops_builtin();
+    g_ord_comp.post_connect = ord_post_connect;
+    g_ord_comp.cancel = ord_cancel;
+    memset(&g_ord_ops, 0, sizeof(g_ord_ops));
+    g_ord_ops.init = kl_event_init_builtin;
+    g_ord_ops.add = kl_event_add_builtin;
+    g_ord_ops.mod = kl_event_mod_builtin;
+    g_ord_ops.del = kl_event_del_builtin;
+    g_ord_ops.wait = kl_event_wait_builtin;
+    g_ord_ops.close = kl_event_close_builtin;
+    g_ord_ops.caps = kl_event_caps_builtin;
+    g_ord_ops.native_provider = kl_event_native_provider_builtin;
+    g_ord_ops.completion = &g_ord_comp;
+    static KlEventProvider prov;
+    prov.ops = &g_ord_ops;
+    prov.name = "ordering-recorder";
+    return kl_event_ctx_init_ex(ev, a, &prov) == 0 ? 1 : -1;
+}
+
+/* kl_http_client_cancel while the request connects. */
+UTEST(unix_socket, cancelled_connecting_request_cancels_its_connect_before_closing_the_descriptor) {
+    char pa[108], enc[220], url[300];
+    test_sock_path(pa, sizeof(pa), "ordC");
+    int lfd = rel_listen(pa);
+    ASSERT_TRUE(lfd >= 0);
+    pct_encode_path(pa, enc, sizeof(enc));
+    snprintf(url, sizeof(url), "http+unix://%s/c", enc);
+
+    KlAllocator a = kl_allocator_default();
+    KlEventCtx ev;
+    int r = ord_ctx_init(&ev, &a);
+    if (r != 1) {
+        close(lfd);
+        unlink(pa);
+        ASSERT_EQ(0, r);
+        UTEST_SKIP("a readiness backend posts no connect");
+    }
+
+    KlHttpClientConfig cfg = { .timeout_ms = 3000 };
+    KlHttpClient *c = kl_http_client_start(&ev, &a, &cfg, "GET", url, NULL, 0, NULL, 0, NULL, NULL);
+    int started = (c != NULL);
+    int posted = g_ord.connects;
+    kl_http_client_cancel(c);
+    int cancels = g_ord.cancels, live = g_ord.cancel_live, gone = g_ord.cancel_gone;
+    kl_http_client_free(c);
+    for (int i = 0; i < 3; i++)
+        kl_event_ctx_run(&ev, 16, 5);
+    kl_event_ctx_free(&ev);
+    close(lfd);
+    unlink(pa);
+
+    ASSERT_EQ(1, started);
+    ASSERT_EQ(1, posted);    /* the connect was posted and had not completed */
+    ASSERT_EQ(1, cancels);   /* the release cancelled it once */
+    ASSERT_EQ(1, live);      /* on the open descriptor */
+    ASSERT_EQ(0, gone);      /* never on a closed one */
+}
+
+static struct {
+    KlEventCtx  *ev;
+    KlAllocator *a;
+    KlWakeup     wk;
+    char         url[300];
+    int          started, done, err;
+    int          posted;     /* connects posted when the deadline passed */
+} g_ordd;
+
+static void ordd_done(KlHttpClient *c, void *ud) {
+    (void)ud;
+    g_ordd.done++;
+    g_ordd.err = (int)kl_http_client_last_error(c);
+    kl_http_client_free(c);
+}
+
+static void ordd_start(KlSocketHandle fd, KlEventMask m, void *ud) {
+    (void)fd; (void)m; (void)ud;
+    kl_wakeup_drain(&g_ordd.wk);
+    kl_watcher_del(g_ordd.ev, g_ordd.wk.rd);
+    KlHttpClientConfig cfg = { .timeout_ms = 1 };
+    KlHttpClient *c = kl_http_client_start(g_ordd.ev, g_ordd.a, &cfg, "GET", g_ordd.url,
+                                           NULL, 0, NULL, 0, ordd_done, NULL);
+    g_ordd.started = (c != NULL);
+    g_ordd.posted = g_ord.connects;
+    /* The rest of this dispatch outlasts the deadline, so it passes while the request connects. */
+    uint64_t t0 = rel_now_ms();
+    while (rel_now_ms() - t0 < 20) { }
+}
+
+/* The request's deadline passes while it connects (the error path). */
+UTEST(unix_socket, request_failing_while_connecting_cancels_its_connect_before_closing_the_descriptor) {
+    char pa[108], enc[220];
+    test_sock_path(pa, sizeof(pa), "ordD");
+    int lfd = rel_listen(pa);
+    ASSERT_TRUE(lfd >= 0);
+    memset(&g_ordd, 0, sizeof(g_ordd));
+    pct_encode_path(pa, enc, sizeof(enc));
+    snprintf(g_ordd.url, sizeof(g_ordd.url), "http+unix://%s/d", enc);
+
+    KlAllocator a = kl_allocator_default();
+    KlEventCtx ev;
+    int r = ord_ctx_init(&ev, &a);
+    if (r != 1) {
+        close(lfd);
+        unlink(pa);
+        ASSERT_EQ(0, r);
+        UTEST_SKIP("a readiness backend posts no connect");
+    }
+    g_ordd.ev = &ev;
+    g_ordd.a = &a;
+    ASSERT_EQ(0, kl_wakeup_open(&g_ordd.wk));
+    ASSERT_EQ(0, kl_watcher_add(&ev, g_ordd.wk.rd, KL_EVENT_READ, ordd_start, NULL));
+    kl_wakeup_signal(&g_ordd.wk);
+
+    uint64_t t0 = rel_now_ms();
+    while (!g_ordd.done && rel_now_ms() - t0 < 3000)
+        kl_event_ctx_run(&ev, 16, 5);
+    for (int i = 0; i < 3; i++)
+        kl_event_ctx_run(&ev, 16, 5);
+    kl_wakeup_close(&g_ordd.wk);
+    kl_event_ctx_free(&ev);
+    close(lfd);
+    unlink(pa);
+
+    ASSERT_EQ(1, g_ordd.started);
+    ASSERT_EQ(1, g_ordd.posted);
+    ASSERT_EQ(1, g_ordd.done);
+    ASSERT_EQ((int)KL_ERR_TIMEOUT, g_ordd.err);
+    ASSERT_EQ(1, g_ord.cancels);
+    ASSERT_EQ(1, g_ord.cancel_live);
+    ASSERT_EQ(0, g_ord.cancel_gone);
 }
 
 UTEST(unix_socket, redirect_follows_over_http_unix) {
