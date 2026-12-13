@@ -28,8 +28,9 @@ buffered setter (`kl_http_response_body_borrow`, `kl_http_response_body_copy`,
   earlier one set; the last body set is the one sent. Headers accumulate rather than being
   replaced: a header a setter added (Content-Type from `kl_http_response_json` /
   `kl_http_response_error`, Content-Encoding and Vary from `kl_http_response_body_compress`) stays
-  when a later setter replaces its body. A file body replaced by another file body does not close
-  the first descriptor; that is a known issue, tracked separately.
+  when a later setter replaces its body. A file body's descriptor is closed once, by the setter that
+  replaces it (another file included; the same descriptor set again is kept), or else when the
+  response is reset or freed.
 - *A body refuses a begin.* Once any setter has set a body, an explicitly empty one (`len` 0)
   included, every begin is refused (-1): in a frame of the request or out of frame through the
   suspension's token, over HTTP/1.x and HTTP/2, and for SSE and compressed streaming before they add

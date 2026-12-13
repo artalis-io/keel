@@ -52,6 +52,10 @@ extern uint64_t kl_http_response_file_max;
  * setter, compressed or not, refuses it. */
 int kl_http_response_stream_begun(const KlHttpResponse *res);
 
+/* Close the response's file body descriptor, if it holds one, and forget it: a body setter that
+ * replaces a file body with another body calls it once its new body is in place. */
+void kl_http_response_drop_file(KlHttpResponse *res);
+
 /* 1 when the response has no header buffer: kl_http_response_free() released it and neither
  * kl_http_response_init() nor kl_http_response_reset() has allocated it again. Every setter and body
  * helper refuses such a response before it changes anything (the send paths refuse it because it

@@ -3139,4 +3139,282 @@ UTEST(response_released, the_default_allocator_survives_the_misuse_and_a_reuse) 
     REL_UNBOUND();
 }
 
+/* ── A file body's descriptor ─────────────────────────────────────────────────────────────────
+ * kl_http_response_file hands the descriptor to the response. When another body replaces the file
+ * body (another file, borrow, copy, json, error, compress), the response closes it there, once; a
+ * re-set of the descriptor it already holds keeps it. A setter that is refused or fails takes
+ * nothing and closes nothing. "Once" is checked with a sentinel: as soon as the descriptor is seen
+ * closed, a file of another size is put on that very number, so any later close of the number
+ * (by the reset or the free) would close the sentinel instead. */
+#if defined(_WIN32)
+#include <io.h>
+#include <sys/stat.h>
+#define FO_OPEN(p) _open((p), _O_RDONLY | _O_BINARY)
+#define FO_CLOSE(fd) _close(fd)
+#define FO_DUP2(a, b) _dup2((a), (b))
+typedef struct _stat FoStat;
+#define FO_FSTAT(fd, st) _fstat((fd), (st))
+#else
+#include <unistd.h>
+#include <sys/stat.h>
+#define FO_OPEN(p) open((p), O_RDONLY | O_CLOEXEC)
+#define FO_CLOSE(fd) close(fd)
+#define FO_DUP2(a, b) dup2((a), (b))
+typedef struct stat FoStat;
+#define FO_FSTAT(fd, st) fstat((fd), (st))
+#endif
+
+#define FO_A_BODY "file-A-body"              /* the replaced file */
+#define FO_B_BODY "file-B-body-longer"       /* the replacing file */
+#define FO_S_BODY "sentinel-on-a-closed-number" /* put on a number the response closed */
+static char g_fo_a[64], g_fo_b[64], g_fo_s[64];
+
+static int fo_write(const char *path, const char *data) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    size_t n = strlen(data);
+    int ok = fwrite(data, 1, n, f) == n;
+    return fclose(f) == 0 && ok ? 0 : -1;
+}
+static int fo_files(void) {
+    unsigned r = (unsigned)rand();
+    snprintf(g_fo_a, sizeof g_fo_a, "keel_fo_a_%u.tmp", r);
+    snprintf(g_fo_b, sizeof g_fo_b, "keel_fo_b_%u.tmp", r);
+    snprintf(g_fo_s, sizeof g_fo_s, "keel_fo_s_%u.tmp", r);
+    return fo_write(g_fo_a, FO_A_BODY) == 0 && fo_write(g_fo_b, FO_B_BODY) == 0 &&
+           fo_write(g_fo_s, FO_S_BODY) == 0 ? 0 : -1;
+}
+static void fo_files_remove(void) {
+    remove(g_fo_a);
+    remove(g_fo_b);
+    remove(g_fo_s);
+}
+/* 1 while fd is open on a file of exactly `size` bytes. */
+static int fo_is(int fd, size_t size) {
+    FoStat st;
+    return fd >= 0 && FO_FSTAT(fd, &st) == 0 && (size_t)st.st_size == size;
+}
+#define FO_IS_A(fd) fo_is((fd), sizeof FO_A_BODY - 1)
+#define FO_IS_B(fd) fo_is((fd), sizeof FO_B_BODY - 1)
+#define FO_IS_S(fd) fo_is((fd), sizeof FO_S_BODY - 1)
+/* Put the sentinel on descriptor number `fd`, which is closed now. 1 when it holds the number. */
+static int fo_plant(int fd) {
+    int s = FO_OPEN(g_fo_s);
+    if (s < 0) return 0;
+    if (s == fd) return 1;
+    int ok = FO_DUP2(s, fd) == fd;
+    (void)FO_CLOSE(s);
+    return ok;
+}
+
+/* A codec whose output is half its input: the compressed body is kept (Content-Encoding set). */
+static int fo_half(KlCompress *self, const char *in, size_t n, char **out, size_t *ol,
+                   KlAllocator *a) {
+    (void)self;
+    size_t m = n / 2 ? n / 2 : 1;
+    *out = kl_malloc(a, m);
+    if (!*out) return -1;
+    memcpy(*out, in, m);
+    *ol = m;
+    return 0;
+}
+static KlCompress g_fo_codec = { fo_half, bn_feed, bn_enc, NULL, bn_destroy, NULL };
+static KlCompress *fo_factory(KlCompressCtx *ctx, KlAllocator *a) {
+    (void)ctx; (void)a;
+    return &g_fo_codec;
+}
+static KlCompress *fo_no_factory(KlCompressCtx *ctx, KlAllocator *a) {
+    (void)ctx; (void)a;
+    return NULL;
+}
+
+enum { RK_FILE, RK_BORROW, RK_EMPTY, RK_COPY, RK_JSON, RK_ERROR, RK_COMPRESS, RK_COMPRESS_PLAIN,
+       RK_COMPRESS_EMPTY, RK_KINDS };
+static const char *const g_fo_names[RK_KINDS] = {
+    "file", "borrow", "empty", "copy", "json", "error", "compress", "compress (kept plain)",
+    "compress (empty)" };
+
+/* Replace the response's body with one of each kind. *fd2 receives the replacing file's
+ * descriptor (RK_FILE only). */
+static int fo_replace(KlHttpResponse *res, int kind, int *fd2) {
+    static const char body[] = "a buffered body, long enough to halve";
+    KlCompressConfig half = { .factory = fo_factory };
+    KlCompressConfig same = { .factory = bn_factory };   /* not smaller: sent as it is */
+    *fd2 = -1;
+    switch (kind) {
+    case RK_FILE:
+        *fd2 = FO_OPEN(g_fo_b);
+        if (*fd2 < 0) return -1;
+        kl_http_response_file(res, *fd2, sizeof FO_B_BODY - 1);
+        return res->file_fd == *fd2 ? 0 : -1;
+    case RK_BORROW: kl_http_response_body_borrow(res, body, sizeof body - 1); return 0;
+    case RK_EMPTY: kl_http_response_body_borrow(res, NULL, 0); return 0;
+    case RK_COPY: return kl_http_response_body_copy(res, body, sizeof body - 1);
+    case RK_JSON: return kl_http_response_json(res, 201, "{}", 2);
+    case RK_ERROR: return kl_http_response_error(res, 404, "nope");
+    case RK_COMPRESS: return kl_http_response_body_compress(res, &half, body, sizeof body - 1);
+    case RK_COMPRESS_PLAIN: return kl_http_response_body_compress(res, &same, body, sizeof body - 1);
+    case RK_COMPRESS_EMPTY: return kl_http_response_body_compress(res, &half, NULL, 0);
+    default: return -1;
+    }
+}
+
+UTEST(response_file_owner, a_replaced_file_body_is_closed_once_at_replacement) {
+    ASSERT_EQ(fo_files(), 0);
+    int fails = 0;
+    for (int kind = 0; kind < RK_KINDS; kind++) {
+        KlAllocator a = kl_allocator_default();
+        KlHttpResponse res;
+        int fd1 = FO_OPEN(g_fo_a);
+        int ok_init = kl_http_response_init(&res, &a) == 0 && fd1 >= 0;
+        kl_http_response_file(&res, fd1, sizeof FO_A_BODY - 1);
+        int taken = res.file_fd == fd1;
+        int fd2 = -1;
+        int rc = fo_replace(&res, kind, &fd2);
+        int closed = !FO_IS_A(fd1);                          /* closed at the replacement */
+        int planted = closed && fo_plant(fd1);
+        int fd_after = res.file_fd;
+        int mode_ok = res.body_mode == (kind == RK_FILE ? KL_HTTP_BODY_FILE : KL_HTTP_BODY_BUFFER);
+        kl_http_response_free(&res);
+        int open_after_free = FO_IS_A(fd1);                  /* the replaced file, leaked */
+        int sentinel_intact = planted && FO_IS_S(fd1);       /* the free closed nothing twice */
+        int fd2_closed = kind != RK_FILE || !FO_IS_B(fd2);   /* the kept file: closed by the free */
+        if (planted || open_after_free) (void)FO_CLOSE(fd1);
+        if (kind == RK_FILE && !fd2_closed) (void)FO_CLOSE(fd2);
+        printf("  file -> %-21s: rc %d, closed at replacement %d, file_fd %s, open after free %d, "
+               "closed once %d\n", g_fo_names[kind], rc, closed,
+               fd_after == -1 ? "-1" : fd_after == fd2 ? "new fd" : "OLD fd", open_after_free,
+               sentinel_intact);
+        int ok = ok_init && taken && rc == 0 && closed && planted && sentinel_intact &&
+                 !open_after_free && fd2_closed && mode_ok &&
+                 fd_after == (kind == RK_FILE ? fd2 : -1);
+        fails += !ok;
+    }
+    fo_files_remove();
+    ASSERT_EQ(fails, 0);
+}
+
+/* The descriptor the response already holds, set again (the same size or another): kept, not
+ * closed, and closed once by the free. */
+UTEST(response_file_owner, the_same_descriptor_set_again_is_kept) {
+    ASSERT_EQ(fo_files(), 0);
+    KlAllocator a = kl_allocator_default();
+    KlHttpResponse res;
+    ASSERT_EQ(kl_http_response_init(&res, &a), 0);
+    int fd = FO_OPEN(g_fo_a);
+    ASSERT_GE(fd, 0);
+    kl_http_response_file(&res, fd, sizeof FO_A_BODY - 1);
+    kl_http_response_file(&res, fd, sizeof FO_A_BODY - 1);
+    int kept1 = FO_IS_A(fd) && res.file_fd == fd;
+    kl_http_response_file(&res, fd, 3);                     /* another size: still the same file */
+    int kept2 = FO_IS_A(fd) && res.file_fd == fd && res.file_size == 3 &&
+                res.body_mode == KL_HTTP_BODY_FILE;
+    kl_http_response_free(&res);
+    int closed = !FO_IS_A(fd);
+    if (!closed) (void)FO_CLOSE(fd);
+    fo_files_remove();
+    EXPECT_TRUE(kept1);
+    EXPECT_TRUE(kept2);
+    EXPECT_TRUE(closed);
+}
+
+/* A setter that is refused or fails on a response with a file body changes nothing: the
+ * descriptor stays open and the response's, and the free closes it. */
+UTEST(response_file_owner, a_failed_or_refused_setter_closes_nothing) {
+    ASSERT_EQ(fo_files(), 0);
+    SwitchAlloc sa;
+    KlAllocator a = switch_alloc(&sa);
+    KlHttpResponse res;
+    ASSERT_EQ(kl_http_response_init(&res, &a), 0);
+    int fd = FO_OPEN(g_fo_a);
+    ASSERT_GE(fd, 0);
+    kl_http_response_file(&res, fd, sizeof FO_A_BODY - 1);
+    /* No room left in the header block: the json/error header append must grow it. */
+    char pad[512];
+    size_t want = res.hdr_cap - res.hdr_len - 9;           /* "X-Pad: " and "\r\n" */
+    ASSERT_LT(want, sizeof pad);
+    memset(pad, 'p', want);
+    pad[want] = '\0';
+    ASSERT_EQ(kl_http_response_header(&res, "X-Pad", pad), 0);
+    ASSERT_EQ(res.hdr_cap, res.hdr_len);
+
+    KlCompressConfig half = { .factory = fo_factory };
+    KlCompressConfig none = { .factory = fo_no_factory };
+    int rcs[8];
+    kl_http_response_body_borrow(&res, NULL, 5);           /* NULL with a length: refused */
+    rcs[0] = kl_http_response_body_copy(&res, NULL, 5);
+    rcs[1] = kl_http_response_json(&res, 200, NULL, 5);
+    rcs[2] = kl_http_response_body_compress(&res, &half, NULL, 5);
+    rcs[3] = kl_http_response_body_compress(&res, &none, "abcdef", 6);   /* no codec */
+    sa.fail = 1;                                            /* allocation failures */
+    rcs[4] = kl_http_response_body_copy(&res, "abcdef", 6);
+    rcs[5] = kl_http_response_json(&res, 200, "{}", 2);
+    rcs[6] = kl_http_response_error(&res, 500, "x");
+    rcs[7] = kl_http_response_body_compress(&res, &half, "abcdefgh", 8);
+    sa.fail = 0;
+    int kept = FO_IS_A(fd) && res.file_fd == fd && res.body_mode == KL_HTTP_BODY_FILE &&
+               res.file_size == sizeof FO_A_BODY - 1;
+    kl_http_response_free(&res);
+    int closed = !FO_IS_A(fd);
+    if (!closed) (void)FO_CLOSE(fd);
+    for (int i = 0; i < 8; i++) EXPECT_EQ(rcs[i], -1);
+    EXPECT_TRUE(kept);
+    EXPECT_TRUE(closed);
+
+    /* A begun stream refuses every setter: a file offered to it stays the caller's, and nothing
+     * else is closed. */
+    ASSERT_EQ(kl_http_response_init(&res, &a), 0);
+    res.body_mode = KL_HTTP_BODY_STREAM;                   /* begun: the head is out */
+    res.headers_sent = 1;
+    int fd2 = FO_OPEN(g_fo_b);
+    ASSERT_GE(fd2, 0);
+    kl_http_response_file(&res, fd2, sizeof FO_B_BODY - 1);
+    int refused = res.file_fd != fd2;
+    kl_http_response_body_borrow(&res, "x", 1);
+    int brc = kl_http_response_body_copy(&res, "x", 1);
+    kl_http_response_free(&res);
+    int callers = FO_IS_B(fd2);                             /* still open: never the response's */
+
+    /* A released response refuses it the same way. */
+    kl_http_response_file(&res, fd2, sizeof FO_B_BODY - 1);
+    int refused2 = res.file_fd != fd2;
+    kl_http_response_free(&res);
+    int callers2 = FO_IS_B(fd2);
+    if (callers2) (void)FO_CLOSE(fd2);
+    fo_files_remove();
+    EXPECT_TRUE(refused);
+    EXPECT_EQ(brc, -1);
+    EXPECT_TRUE(callers);
+    EXPECT_TRUE(refused2);
+    EXPECT_TRUE(callers2);
+}
+
+/* kl_http_response_reset closes a kept file body once, and a reused response's next file body is
+ * its own: a replacement after the reset closes only that one. */
+UTEST(response_file_owner, a_reset_closes_the_kept_file_once) {
+    ASSERT_EQ(fo_files(), 0);
+    KlAllocator a = kl_allocator_default();
+    KlHttpResponse res;
+    ASSERT_EQ(kl_http_response_init(&res, &a), 0);
+    int fd1 = FO_OPEN(g_fo_a);
+    ASSERT_GE(fd1, 0);
+    kl_http_response_file(&res, fd1, sizeof FO_A_BODY - 1);
+    kl_http_response_reset(&res);
+    int closed1 = !FO_IS_A(fd1);
+    int planted = closed1 && fo_plant(fd1);
+    int fd2 = FO_OPEN(g_fo_b);
+    ASSERT_GE(fd2, 0);
+    kl_http_response_file(&res, fd2, sizeof FO_B_BODY - 1);
+    kl_http_response_body_borrow(&res, "x", 1);
+    int closed2 = !FO_IS_B(fd2);
+    kl_http_response_free(&res);
+    int intact = planted && FO_IS_S(fd1);
+    if (planted) (void)FO_CLOSE(fd1);
+    if (!closed2) (void)FO_CLOSE(fd2);
+    fo_files_remove();
+    EXPECT_TRUE(closed1);
+    EXPECT_TRUE(intact);
+    EXPECT_TRUE(closed2);
+}
+
 UTEST_MAIN();

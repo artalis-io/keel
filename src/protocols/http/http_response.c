@@ -333,9 +333,18 @@ int kl_http_response_stream_begun(const KlHttpResponse *res) {
     return res->body_mode == KL_HTTP_BODY_STREAM && res->headers_sent;
 }
 
+/* A file body's descriptor is the response's from kl_http_response_file until the body is
+ * replaced, reset or freed. A setter that replaces it with any other body closes it here, once,
+ * and only when the new body is in place: a refused or failed setter changes nothing. */
+void kl_http_response_drop_file(KlHttpResponse *res) {
+    if (res->file_fd >= 0) kl_plat_file_close(res->file_fd);
+    res->file_fd = -1;
+}
+
 void kl_http_response_body_borrow(KlHttpResponse *res, const char *data, size_t len) {
     if (len > 0 && !data) return;
     if (kl_http_response_released(res) || kl_http_response_stream_begun(res)) return;
+    kl_http_response_drop_file(res);
     res->body_mode = KL_HTTP_BODY_BUFFER;
     res->body = data;
     res->body_len = len;
@@ -360,6 +369,7 @@ int kl_http_response_body_copy(KlHttpResponse *res, const char *data, size_t len
     res->body_owned = owned;
     res->body_owned_size = len;
 
+    kl_http_response_drop_file(res);
     res->body_mode = KL_HTTP_BODY_BUFFER;
     res->body = owned ? owned : "";
     res->body_len = len;
@@ -368,6 +378,7 @@ int kl_http_response_body_copy(KlHttpResponse *res, const char *data, size_t len
 
 void kl_http_response_file(KlHttpResponse *res, int fd, uint64_t size) {
     if (kl_http_response_released(res) || kl_http_response_stream_begun(res)) return;
+    if (res->file_fd != fd) kl_http_response_drop_file(res);   /* the same one again: kept */
     res->body_mode = KL_HTTP_BODY_FILE;
     res->file_fd = fd;
     res->file_size = size;

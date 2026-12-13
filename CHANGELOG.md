@@ -473,6 +473,19 @@ only if beginning the stream fails.
 
 ### Fixed
 
+- **A file body replaced by another body closes its descriptor.** `kl_http_response_file` hands the
+  descriptor to the response, but a second `kl_http_response_file` on the same response overwrote
+  it without closing it, so the first descriptor stayed open after the response was sent, reset
+  and freed (HTTP/1.x and HTTP/2, every event backend); repeated per request, that exhausts the
+  process's descriptors. Now a setter that replaces a file body with any other body (another file,
+  `kl_http_response_body_borrow`, `_body_copy`, `_json`, `_error`, `kl_http_response_body_compress`)
+  closes the replaced descriptor once, when it succeeds. Before, those buffered setters kept it open
+  until the response was reset or freed. Setting the descriptor the response already holds again
+  keeps it open, and a setter that is refused or fails closes nothing. An application that closed
+  the replaced descriptor itself (to work around the leak) must stop: the replacement now closes
+  it, and a second close could close an unrelated descriptor that reused the number.
+  `http_response.h` states the ownership rule.
+
 - **`kl_http_response_json` and `kl_http_response_error`: on -1 the response is unchanged.** Both
   set the status before they added the Content-Type header, so a header append that failed (an
   allocation failure) returned -1 with the new status already set and the previous body still in

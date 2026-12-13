@@ -39,6 +39,7 @@ integrations/http2/nghttp2/tests/e2e_h2_drain_linger_tls
 integrations/http2/nghttp2/tests/e2e_h2_request_deadline
 integrations/http2/nghttp2/tests/e2e_h2_timeout_holes
 integrations/http2/nghttp2/tests/e2e_h2_body_copy
+integrations/http2/nghttp2/tests/e2e_h2_file_replace
 integrations/http2/nghttp2/tests/test_request_timeout
 integrations/http2/nghttp2/tests/*.exe
 integrations/tls/openssl/tests/tls_e2e

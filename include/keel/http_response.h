@@ -142,8 +142,8 @@ int kl_http_response_header(KlHttpResponse *res, const char *name, const char *v
  * one sent. Headers are not replaced with it: they accumulate, so a header a setter added
  * (kl_http_response_json() and kl_http_response_error() add Content-Type,
  * kl_http_response_body_compress() Content-Encoding and Vary) stays when a later setter replaces
- * its body. (A file body replaced by another file body does not close the first descriptor: a
- * known issue, tracked separately; do not rely on the replacement to release it.) Once a body has
+ * its body. A file body that another body replaces (another file, or any of these setters) has
+ * its descriptor closed by the replacement (kl_http_response_file()). Once a body has
  * been set by any of these setters, an explicitly empty one (`len` 0) included, a stream can no
  * longer begin on the response: kl_http_response_begin_stream(), kl_http_sse_begin() and
  * kl_http_compress_stream_begin() refuse it and leave the body, the status and the headers as they
@@ -204,12 +204,21 @@ int kl_http_response_body_copy(KlHttpResponse *res, const char *data, size_t len
  * build) is refused when the response is sent: nothing is written and the send fails (the server
  * closes the connection), rather than a truncated Content-Length and body.
  *
+ * Ownership: once the call is accepted the descriptor is the response's, and the response closes
+ * it exactly once: when another body replaces this one (another descriptor given to this function,
+ * kl_http_response_body_borrow(), kl_http_response_body_copy(), kl_http_response_json(),
+ * kl_http_response_error() or kl_http_response_body_compress(), each when it succeeds), or else
+ * when the response is reset or freed. The caller does not close it. Setting the descriptor the
+ * response already holds again (with the same or another size) keeps it open. A setter that is
+ * refused or fails (it returns -1, or changes nothing) does not close it.
+ *
  * A call the response refuses (a begun stream, or a response kl_http_response_free() released)
  * changes nothing and does not take the descriptor: it stays the caller's to close. The caller can
  * tell by res->file_fd, which is then not @p fd.
  *
- * @param fd   Open file descriptor (on success, ownership transferred to response; closed by
- *             kl_http_response_free).
+ * @param fd   Open file descriptor (on success, ownership transferred to the response: closed
+ *             when another body replaces it, or by kl_http_response_reset() /
+ *             kl_http_response_free()).
  * @param size File size in bytes.
  */
 void kl_http_response_file(KlHttpResponse *res, int fd, uint64_t size);

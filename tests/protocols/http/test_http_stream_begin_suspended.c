@@ -26,6 +26,9 @@
  *     through the token, GET and HEAD: the begin is refused, the response (status, header bytes,
  *     body) and the out parameters are unchanged, the buffered response is what reaches the client,
  *     and a file body's descriptor is closed exactly once;
+ *   - a file body replaced by any other body: the replaced descriptor is closed at the
+ *     replacement, once, none left open after the server's free; the same descriptor set twice is
+ *     kept; a file offered after a begin is refused and stays the caller's;
  *   - after the suspension ends, kl_async_conn returns NULL and no terminal call is accepted;
  *   - a client that hangs up after the begin: on_cancel once, the slot released.
  * Plaintext on every loop; the begin and comparison cases also over the identity TLS mock.
@@ -1410,8 +1413,137 @@ UTEST(stream_begin_suspended, body_setters_replace_each_other_and_headers_accumu
         ASSERT_EQ(-1, rcs[c][2]);
         ASSERT_TRUE(ok[c]);
     }
-    /* The file body a copy replaced is still the response's: closed with it, not leaked. */
+    /* The file body a copy replaced is closed (by the copy), not leaked. */
     ASSERT_FALSE(bb_fd_is(fds[C_FILE_THEN_COPY], sizeof BB_FILE_BODY - 1));
+}
+
+/* A file body replaced by another body (another file, borrowed, copied, JSON, error, compressed):
+ * the replaced descriptor is closed at the replacement, once, and nothing is left open after the
+ * server's free. The same descriptor set twice is kept (and sent). A file offered after a begin is
+ * refused and stays the caller's. A sentinel goes on each number as soon as it is seen closed: a
+ * second close of that number (the reset, the free) would close the sentinel. One server per case,
+ * so no descriptor number is shared between cases. */
+enum { FRC_SAME = K_COUNT, FRC_REFUSED, FRC_COUNT };
+static const char FRC_FIRST_BODY[] = "FIRST-FILE-REPLACED";
+static char g_fr_first[96];
+typedef struct {
+    int fd1, set_rc, taken, closed_at_replace, planted, kept, refused, callers, end_rc;
+} FrRec;
+static FrRec g_fr;
+static int g_fr_case;
+static int fr_plant(int fd) {
+    int s = BB_OPEN_RD(g_bb_sentinel_file);
+    if (s < 0) return 0;
+    if (s == fd) return 1;
+    int ok = BB_DUP2(s, fd) == fd;
+    (void)BB_CLOSE(s);
+    return ok;
+}
+#define FRC_IS_FIRST(fd) bb_fd_is((fd), sizeof FRC_FIRST_BODY - 1)
+#define FRC_IS_SENTINEL(fd) bb_fd_is((fd), sizeof BB_SENTINEL_BODY - 1)
+static void handle_fr(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)req; (void)ud;
+    memset(&g_fr, 0, sizeof g_fr);
+    memset(&g_bb, 0, sizeof g_bb);
+    g_bb.file_fd = -1;
+    (void)kl_http_response_header(res, "X-Pre", "1");
+    if (g_fr_case == FRC_REFUSED) {
+        KlHttpResponseWriteFn w = NULL;
+        void *wc = NULL;
+        g_fr.set_rc = kl_http_response_begin_stream(res, 200, &w, &wc);
+        int fd = BB_OPEN_RD(g_fr_first);
+        g_fr.fd1 = fd;
+        kl_http_response_file(res, fd, sizeof FRC_FIRST_BODY - 1);
+        g_fr.refused = fd >= 0 && res->file_fd != fd;
+        g_fr.callers = FRC_IS_FIRST(fd);                     /* not closed: the caller's */
+        if (fd >= 0) (void)BB_CLOSE(fd);
+        g_fr.end_rc = kl_http_response_end_stream(res);
+    } else if (g_fr_case == FRC_SAME) {
+        g_fr.set_rc = bb_set(res, K_FILE);
+        int fd = g_bb.file_fd;
+        kl_http_response_file(res, fd, sizeof BB_FILE_BODY - 1);
+        g_fr.kept = res->file_fd == fd && bb_fd_is(fd, sizeof BB_FILE_BODY - 1);
+    } else {
+        int fd1 = BB_OPEN_RD(g_fr_first);
+        g_fr.fd1 = fd1;
+        kl_http_response_file(res, fd1, sizeof FRC_FIRST_BODY - 1);
+        g_fr.taken = fd1 >= 0 && res->file_fd == fd1;
+        g_fr.set_rc = bb_set(res, g_fr_case);
+        g_fr.closed_at_replace = !FRC_IS_FIRST(fd1);
+        g_fr.planted = g_fr.closed_at_replace && fr_plant(fd1);
+    }
+    T_STORE(g_done, 1);
+}
+static void routes_fr(KlHttpServer *s) { kl_http_server_route(s, "GET", "/fr", handle_fr, NULL, NULL); }
+
+UTEST(stream_begin_suspended, a_replaced_file_body_is_closed_once_at_replacement) {
+    static const char *names[FRC_COUNT] = { "borrow", "empty", "copy", "json", "error", "compress",
+                                           "file", "same fd twice", "file after a begin" };
+    unsigned r = (unsigned)rand();
+    snprintf(g_bb_file, sizeof g_bb_file, "keel_fr_file_%u.tmp", r);
+    snprintf(g_fr_first, sizeof g_fr_first, "keel_fr_first_%u.tmp", r);
+    snprintf(g_bb_sentinel_file, sizeof g_bb_sentinel_file, "keel_fr_sent_%u.tmp", r);
+    ASSERT_EQ(0, bb_write_file(g_bb_file, BB_FILE_BODY));
+    ASSERT_EQ(0, bb_write_file(g_fr_first, FRC_FIRST_BODY));
+    ASSERT_EQ(0, bb_write_file(g_bb_sentinel_file, BB_SENTINEL_BODY));
+    int fails = 0;
+    for (int c = 0; c < FRC_COUNT; c++) {
+        g_fr_case = c;
+        int port = srv_start(0, 0, routes_fr);
+        ASSERT_GT(port, 0);
+        T_STORE(g_done, 0);
+        int refused_case = c == FRC_REFUSED;
+        g_bb_want = bb_expected(c == FRC_SAME ? K_FILE : c, 0, g_bb_want_buf, sizeof g_bb_want_buf);
+        Wire w, hello;
+        wire_init(&w, 4096);
+        wire_init(&hello, 4096);
+        int wire_ok = 0, hello_ok = 0;
+        KlSocketHandle fd = cl_connect(port, 0);
+        if (fd != KL_INVALID_SOCKET && w.buf && hello.buf) {
+            const char *rq = "GET /fr HTTP/1.1\r\nHost: x\r\n\r\n";
+            (void)kl_test_sockwrite(fd, rq, strlen(rq));
+            wire_read_until(fd, &w, refused_case ? done_chunked : done_bb, 10000);
+            wire_ok = refused_case ? done_chunked(&w) && strncmp(w.buf, "HTTP/1.1 200 OK\r\n", 17) == 0
+                                   : w.len == g_bb_want && memcmp(w.buf, g_bb_want_buf, g_bb_want) == 0;
+            if (!wire_ok) printf("    got %zu bytes: %s\n", w.len, w.buf);
+            /* The next request resets the response: a kept file body is closed there. */
+            const char *h = "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n";
+            (void)kl_test_sockwrite(fd, h, strlen(h));
+            wire_read_until(fd, &hello, done_hello, 3000);
+            hello_ok = done_hello(&hello);
+        }
+        if (fd != KL_INVALID_SOCKET) kl_test_closesock(fd);
+        free(w.buf);
+        free(hello.buf);
+        int done = wait_done();
+        FrRec rec = g_fr;
+        int kept_fd = (c == K_FILE || c == FRC_SAME) ? g_bb.file_fd : -1;
+        int kept_closed = kept_fd < 0 || !bb_fd_is(kept_fd, sizeof BB_FILE_BODY - 1);
+        int kept_planted = kept_fd >= 0 && kept_closed && fr_plant(kept_fd);
+        srv_stop();
+        /* After the server's free: the replaced file is not open, and no number was closed twice. */
+        int leaked = rec.fd1 >= 0 && !refused_case && FRC_IS_FIRST(rec.fd1);
+        int intact = (!rec.planted || FRC_IS_SENTINEL(rec.fd1)) &&
+                     (!kept_planted || FRC_IS_SENTINEL(kept_fd));
+        if (rec.planted || leaked) (void)BB_CLOSE(rec.fd1);
+        if (kept_planted) (void)BB_CLOSE(kept_fd);
+        else if (kept_fd >= 0 && !kept_closed) (void)BB_CLOSE(kept_fd);
+        printf("  %-18s: set %d wire %d hello %d | closed at replacement %d, leaked after free %d, "
+               "kept closed at reset %d, closed once %d%s\n", names[c], rec.set_rc, wire_ok, hello_ok,
+               rec.closed_at_replace, leaked, kept_closed, intact,
+               refused_case ? (rec.refused && rec.callers ? ", refused file stays the caller's"
+                                                          : ", REFUSED FILE TAKEN OR CLOSED") : "");
+        int ok = done && rec.set_rc == 0 && wire_ok && hello_ok && intact && !leaked && kept_closed;
+        if (c == FRC_REFUSED) ok = ok && rec.refused && rec.callers && rec.end_rc == 0;
+        else if (c == FRC_SAME) ok = ok && rec.kept && kept_planted;
+        else ok = ok && rec.taken && rec.closed_at_replace && rec.planted &&
+                  (c != K_FILE || kept_planted);
+        fails += !ok;
+    }
+    remove(g_bb_file);
+    remove(g_fr_first);
+    remove(g_bb_sentinel_file);
+    ASSERT_EQ(fails, 0);
 }
 
 /* ── f: the client hangs up after a begin out of frame ───────────────────────────────────────── */
