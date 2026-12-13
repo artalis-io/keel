@@ -8,7 +8,7 @@
 \*   src/event_iouring.c: kl_event_close_builtin iou_retire_quiet iou_retire_all iou_neuter_unconsumed neutered iou_teardown_begin teardown forked cq_dropped iou_retire_mark_all iou_retire_queue_cancels iou_retire_cancel_flags iou_retire_record iou_retire_reap iou_has_caller_storage_op iou_retained_push iou_release_copies iou_forked_copy owner_pid retire_cancel KL_IOU_RETIRE_BOUND_MS KL_IOU_RETIRE_REPOST_MS IOSQE_CQE_SKIP_SUCCESS io_uring_wait_cqe_timeout ETIME KL_IOU_RETIRE_SLICE_MS iou_comp_cancel iou_comp_cancel_dgram iou_shutdown_accepts iou_comp_drain iou_complete iou_op_free iou_post_unsent_cancels cancel_unsent aborted iou_comp_post_recv iou_comp_post_send iou_prep_send_tail iou_comp_post_dgram_recv iou_comp_post_accept iou_comp_post_connect iou_arm_watch iou_sqe kl_event_add_builtin kl_event_mod_builtin kl_event_del_builtin iou_comp_retire_dgram
 \*   src/completion_dispatch.c: kl_comp_teardown_begin_raw kl_comp_drain kl_comp_cancel kl_comp_cancel_dgram kl_comp_retire_dgram kl_comp_shutdown_accepts_raw
 \*   src/completion.h: teardown_begin kl_comp_teardown_begin_raw
-\*   src/protocols/http/http_client_async.c: kl_comp_cancel kl_sock_close
+\*   src/protocols/http/http_client_async.c: kl_comp_cancel kl_sock_close client_release_transport client_drop_connect_fd
 \* End of models.
 \*
 \* Action map (src/event_iouring.c at 26a31684 unless named):
@@ -25,7 +25,10 @@
 \*                   -EALREADY, -ENOENT), lost, its CQE skipped (:1644)
 \*   FdInvalidate    a descriptor closed with its op's SQE still queued: an owner after the hook,
 \*                   or an owner that closes a cancelled op's descriptor with the loop running
-\*                   on (http_client_async.c; the cancel has already neutered the SQE)
+\*                   on (http_client_async.c: client_release_transport :127 for the request's own
+\*                   connect, client_drop_connect_fd :111 for a racing attempt; each calls
+\*                   kl_comp_cancel (:131, :114) before kl_sock_close, and the cancel has already
+\*                   neutered the SQE)
 \*   ShutdownAccepts iou_shutdown_accepts :1726; QuiesceEnd kl_http_comp_quiesce_accepts returning
 \*   CloseBegin      kl_event_ctx_free -> kl_event_close_builtin -> iou_retire_quiet / iou_retire_all :789
 \*   Prep            the unarmed watches freed + iou_neuter_unconsumed(st, NULL, 0) :790-797
@@ -241,7 +244,10 @@ ReapCancelCqe(o) ==
 (* A descriptor closed while its op's SQE is still queued: an owner tearing objects down after the
    teardown hook (K12, only the free follows), or an owner that closes a cancelled op's descriptor
    right after the cancel with the loop running on (the second branch: http_client_async.c closes a
-   cancelled connect's descriptor so). Since #565 the cancel has neutered that op's queued SQE
+   cancelled connect's descriptor so). The second branch's guard abort[o] is enforced by the two
+   places that close a connecting descriptor: client_release_transport (the request's own connect,
+   on success, error and cancel) and client_drop_connect_fd (a racing attempt); each cancels the
+   connect before it closes the descriptor. Since #565 the cancel has neutered that op's queued SQE
    (NoStaleOwnerClose); NoCancelNeuter shows the step without it. *)
 FdInvalidate(o) ==
   /\ lp \in {"run", "prefree"} /\ trk[o] = "yes" /\ ~inval[o] /\ kst[o] = "sq"
