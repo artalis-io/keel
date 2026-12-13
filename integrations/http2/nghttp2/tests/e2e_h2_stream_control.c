@@ -14,9 +14,11 @@
  *      /flood's producer is refused. With that output still held, the client sends a WINDOW_UPDATE
  *      for /slow (window-stalled) and then resets /victim (window-stalled, endless). The server must
  *      read both while /flood is still blocked: the session's input count grows by the
- *      WINDOW_UPDATE, and /victim's producer hears its cancel while /flood still has queued output.
- *      A completion loop used to read an HTTP/2 client only once its output queue was idle. Then the
- *      client reads again and /flood and /slow arrive whole.
+ *      WINDOW_UPDATE, and /victim's producer hears its cancel while /flood is still held: unfinished,
+ *      its producer still refused, the client still not reading. (Not "/flood's buffer non-empty":
+ *      with the capacity one frame, a single frame the transport still takes can empty it for an
+ *      instant before its producer refills it.) A completion loop used to read an HTTP/2 client only
+ *      once its output queue was idle. Then the client reads again and /flood and /slow arrive whole.
  *
  * Exits non-zero on any failure. Builds on POSIX and on Windows (MinGW, Winsock). CI runs it in the
  * Integrations job (Linux, epoll: the e2e target, through `make test`) and in the Windows jobs
@@ -110,7 +112,8 @@ typedef struct {
 } Producer;
 
 static Producer g_events, g_stuck, g_flood, g_victim, g_slow;
-static atomic_int g_victim_saw_flood_held;      /* at /victim's close: /flood blocked, output held */
+static atomic_int g_victim_saw_flood_held;      /* at /victim's close: /flood unfinished, refused */
+static atomic_size_t g_victim_saw_flood_pending; /* at /victim's close: /flood's pending bytes */
 
 static KlEventCtx *ev(void) { return kl_http_server_event_ctx(&g_srv); }
 
@@ -131,8 +134,15 @@ static void producer_writable(void *ud) {
 static void producer_closed(void *ud, int completed) {
     Producer *p = ud;
     if (p == &g_victim) {
+        /* /flood is held while it is unfinished and its producer's last write was refused with no
+         * write accepted since. Its pending count alone is not the test: the transport may still
+         * take one more frame, which empties a one-frame buffer until the producer's next tick
+         * refills it (and is refused again). Output that drained for real would have let the
+         * producer write on, or finished /flood. */
         int held = !atomic_load(&g_flood.closed) && atomic_load(&g_flood.stalled) &&
-                   g_flood.res && kl_http_response_stream_pending(g_flood.res) > 0;
+                   g_flood.res && g_flood.written < g_flood.total;
+        atomic_store(&g_victim_saw_flood_pending,
+                     g_flood.res ? kl_http_response_stream_pending(g_flood.res) : 0);
         atomic_store(&g_victim_saw_flood_held, held);
     }
     atomic_store(&p->completed, completed);
@@ -405,6 +415,7 @@ static int run_client(void) {
     if (!wait_flag(&g_flood.stalled, 1, 10000)) return fail("/flood never blocked (test premise)");
     nap(200);
     if (!atomic_load(&g_flood.stalled)) return fail("/flood resumed with the client not reading");
+    size_t flood_at_stop = c.flood_bytes;       /* the client reads nothing until the drain below */
     /* A receive the server may have posted before the stall takes this PING; the frames that count
      * come after it. */
     nghttp2_submit_ping(c.ng, NGHTTP2_FLAG_NONE, NULL);
@@ -431,12 +442,14 @@ static int run_client(void) {
     cli_pump(0, NULL, 0);
     int victim_cancelled = wait_flag(&g_victim.closed, 1, 3000);
     printf("input while output held: /victim's producer closed %d (completed %d), /flood held at "
-           "that moment %d\n", atomic_load(&g_victim.closed), atomic_load(&g_victim.completed),
-           atomic_load(&g_victim_saw_flood_held));
+           "that moment %d (%zu bytes pending)\n", atomic_load(&g_victim.closed),
+           atomic_load(&g_victim.completed), atomic_load(&g_victim_saw_flood_held),
+           (size_t)atomic_load(&g_victim_saw_flood_pending));
     if (!victim_cancelled) return fail("RST_STREAM not read while output was held");
     if (atomic_load(&g_victim.completed) != 0) return fail("/victim's producer told completed");
     if (!atomic_load(&g_victim_saw_flood_held))
         return fail("/victim cancelled only once /flood's output drained");
+    if (c.flood_bytes != flood_at_stop) return fail("the client read while output was held");
 
     /* Read again: everything held arrives. */
     for (int i = 0; i < 6000 && !(c.flood_ended && c.slow_ended); i++)
