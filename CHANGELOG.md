@@ -926,7 +926,6 @@ descriptor.
   already taken is cancelled as before. Server connections, the accept listener and datagrams close their
   descriptor only after the cancelled op completes, so they were not exposed; for them a cancelled
   request that was still queued now never runs instead of running once before its cancel.
-
 - **A slow reader now gets the whole tail of a finished HTTP/2 session on a completion loop.** On
   io_uring, IOCP and pollcomp a session can be done while up to about 1 MiB of its last output
   (plus the send in flight) is still on the connection's output queue. The lingering half-close's

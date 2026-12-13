@@ -228,10 +228,11 @@ typedef struct {
     size_t          pend_write_bytes; /* bytes acked for the pending WRITE */
 
     /* ── outbound client state ─────────────────────────────────────────────
-     * A client slot is created by kl_lwr_connect for a client pcb (tcp_connect). It reuses the
-     * SAME retained-recv queue (rx_head/rx_queued) for the RESPONSE (lwr_srv_recv is direction-
-     * agnostic). But its completions do NOT flow through the server-side KL_COMP_ACCEPT/READ/WRITE/
-     * terminal path (those need a KlHttpConn target the driver owns). Instead:
+     * A client slot is reserved by kl_lwr_tcp_new (the socket's handle) and used by kl_lwr_connect
+     * (tcp_connect). It reuses the SAME retained-recv queue (rx_head/rx_queued) for the RESPONSE
+     * (lwr_srv_recv is direction-agnostic). But its completions do NOT flow through the
+     * server-side KL_COMP_ACCEPT/READ/WRITE/terminal path (those need a KlHttpConn target the
+     * driver owns). Instead:
      *   - the connect result surfaces as KL_LWR_CONNECT (pend_connect + connect_ok), routed to the
      *     client's tagged watcher as KL_COMP_CONNECT;
      *   - the data plane rides the client's readiness watcher: the backend records the armed watcher
@@ -643,8 +644,9 @@ int kl_lwr_ctx_ensure_cap(void *lwrctx, int conn_cap) {
     if ((size_t)conn_cap > SIZE_MAX / sizeof(KlLwrConn)) return -1;
     if ((size_t)conn_cap > SIZE_MAX / KL_LWR_TX_STRIDE) return -1;   /* TX-block overflow guard */
 
-    /* Grow the TX block FIRST (before any accept, no live slots to relocate) so that if it
-     * fails the slot array is untouched and the ctx stays consistent. */
+    /* Grow the TX block FIRST so that if it fails the slot array is untouched and the ctx stays
+     * consistent. Called before any accept, so no send is in flight; the block is index-derived
+     * and the realloc keeps its contents. */
     size_t ntx = (size_t)conn_cap * KL_LWR_TX_STRIDE;
     unsigned char *ntxb = kl_realloc(ctx->alloc, ctx->tx_block, ctx->tx_block_size, ntx);
     if (!ntxb) return -1;
@@ -653,7 +655,9 @@ int kl_lwr_ctx_ensure_cap(void *lwrctx, int conn_cap) {
 
     size_t nbytes = (size_t)conn_cap * sizeof(KlLwrConn);
     size_t obytes = (size_t)ctx->conn_cap * sizeof(KlLwrConn);
-    /* Grow before any accept: no live slots to relocate; a fresh array is simplest + correct. */
+    /* Called before any accept, but sockets (kl_lwr_tcp_new: a listener before listen, outbound
+     * clients) may already hold slots. The realloc keeps every slot's index, generation and state,
+     * so their handles stay valid; only the new tail is zeroed (free slots). */
     KlLwrConn *nc = kl_realloc(ctx->alloc, ctx->conns, obytes, nbytes);
     if (!nc) return -1;   /* TX block already grown: harmless (larger than needed); ctx usable */
     memset((char *)nc + obytes, 0, nbytes - obytes);   /* zero the new tail */
@@ -1442,27 +1446,27 @@ void *kl_lwr_listen_pcb(void *lwrctx) {
     return ctx ? ctx->listen_pcb : NULL;
 }
 
-uint16_t kl_lwr_tcp_local_port(void *pcb) {
+uint16_t kl_lwr_tcp_local_port(void *sock) {
     KlLwrCtx *ctx = lwr_ctx();
-    if (lwr_is_handle(pcb)) {                 /* a connection or socket: its live slot's pcb */
-        KlLwrConn *c = lwr_slot_live(ctx, pcb);
+    if (lwr_is_handle(sock)) {                /* a connection or socket: its live slot's pcb */
+        KlLwrConn *c = lwr_slot_live(ctx, sock);
         return c ? c->pcb->local_port : 0;
     }
     /* Otherwise only the listener is a pcb pointer; anything else is not dereferenced. */
-    return (ctx && pcb != NULL && pcb == ctx->listen_pcb) ? ctx->listen_pcb->local_port : 0;
+    return (ctx && sock != NULL && sock == ctx->listen_pcb) ? ctx->listen_pcb->local_port : 0;
 }
 
-void kl_lwr_tcp_close(void *lwrctx, void *pcb) {
+void kl_lwr_tcp_close(void *lwrctx, void *sock) {
     KlLwrCtx *ctx = lwrctx;
-    struct tcp_pcb *p = (struct tcp_pcb *)pcb;
+    struct tcp_pcb *p = (struct tcp_pcb *)sock;
     if (p == NULL) return;
 
     /* A connection or socket, by slot handle (accepted or client alike). A dead slot (its pcb
      * already freed) is only cleared, never dereferenced; a live one is closed. A stale handle
      * (its slot cleared, or taken by a later accept or socket since) matches nothing: a no-op,
      * never another connection. */
-    if (lwr_is_handle(pcb)) {
-        KlLwrConn *c = lwr_slot_of(ctx, pcb);
+    if (lwr_is_handle(sock)) {
+        KlLwrConn *c = lwr_slot_of(ctx, sock);
         if (!c) return;
         if (c->dead) { lwr_slot_clear(c); return; }
         p = c->pcb;

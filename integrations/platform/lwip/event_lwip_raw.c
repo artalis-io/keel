@@ -362,18 +362,19 @@ static kl_ssize_t lwr_io_fail(void) {
 }
 
 /* CLIENT send: route to the glue's real client send. Server conns never call this (server
- * I/O rides the completion post path), so a non-client pcb falls through to a hard error. `would_
- * block` (no tcp_sndbuf headroom / ERR_MEM) maps to EAGAIN so the client re-arms the WRITE watcher.
- * A short write (chunk < n) is a normal partial send; the client loops. */
+ * I/O rides the completion post path), so a non-client handle falls through to a hard error.
+ * `would_block` (no tcp_sndbuf headroom / ERR_MEM) maps to EAGAIN so the client re-arms the WRITE
+ * watcher. A short write (chunk < n) is a normal partial send; the client loops. */
 static kl_ssize_t lwr_sock_send(void *c, KlSocketHandle fd, const void *b, size_t n) {
     (void)c;
     if (!kl_handle_valid(fd)) return lwr_io_fail();
     void *lctx = kl_lwr_active_ctx();
     int wb = 0;
     long r = kl_lwr_client_send(lctx, (void *)fd, b, n, &wb);
-    /* r<0 = not a connected CLIENT pcb. The completion-TLS handshake flush (comp_tls_flush) sends
-     * server ciphertext through this same socket send op on a SERVER-accepted pcb; route that to
-     * the server sync-send. If neither claims the pcb it is a genuine hard error. */
+    /* r<0 = not a connected CLIENT handle. The completion-TLS handshake flush (comp_tls_flush)
+     * sends server ciphertext through this same socket send op on a SERVER-accepted connection's
+     * handle; route that to the server sync-send. If neither claims the handle it is a genuine
+     * hard error. */
     if (r < 0) {
         r = kl_lwr_srv_sync_send(lctx, (void *)fd, b, n, &wb);
         if (r < 0) return lwr_io_fail();
@@ -393,12 +394,11 @@ static kl_ssize_t lwr_sock_recv(void *c, KlSocketHandle fd, void *b, size_t n) {
     return (kl_ssize_t)r;   /* 0 = EOF, >0 = bytes */
 }
 
-/* recv_peek is unused by the async client (io_read uses .recv). Keep it a hard error. */
-/* recv_peek: an honest, non-consuming peek for a CLIENT pcb (the pooled client's test-on-borrow):
- * the bytes at the front of its retained rx queue, 0 once the peer closed with nothing queued, or
- * would-block (EAGAIN) while it is open and idle. A server-accepted connection has no peek here
- * (its reads ride the completion post path): a failure (EIO), which the suspended-op sweep reads as
- * indeterminate. */
+/* recv_peek: an honest, non-consuming peek for a CLIENT handle (the pooled client's
+ * test-on-borrow): the bytes at the front of its retained rx queue, 0 once the peer closed with
+ * nothing queued, or would-block (EAGAIN) while it is open and idle. A server-accepted connection
+ * has no peek here (its reads ride the completion post path): a failure (EIO), which the
+ * suspended-op sweep reads as indeterminate. */
 static kl_ssize_t lwr_sock_io(void *c, KlSocketHandle fd, void *b, size_t n) {
     (void)c;
     if (!kl_handle_valid(fd)) return lwr_io_fail();
@@ -740,10 +740,10 @@ static int lwr_comp_drain(struct KlEventCtx *ctx, KlCompletionEvent *out, int ma
     }
 
     /* (c) CLIENT data-plane readiness relay: the async KlHttpClient armed a KL_EVENT_WRITE/READ
-     * watcher on its connect pcb (recorded via lwr_ev_add/mod). Surface KL_COMP_WATCHER for each
-     * client pcb whose armed condition is met (writable = sndbuf headroom; readable = rx queued or
-     * peer-closed). The driver routes it via kl_event_dispatch to the client's watcher (async_on_
-     * event → send/recv over the real client send/recv ops). Bounded by conn_cap. */
+     * watcher on its socket handle (recorded via lwr_ev_add/mod). Surface KL_COMP_WATCHER for each
+     * client connection whose armed condition is met (writable = sndbuf headroom; readable = rx
+     * queued or peer-closed). The driver routes it via kl_event_dispatch to the client's watcher
+     * (async_on_event → send/recv over the real client send/recv ops). Bounded by conn_cap. */
     int ccursor = 0;
     void *cwatcher = NULL;
     unsigned cmask = 0;

@@ -267,7 +267,7 @@ int   kl_lwr_tcp_bind(void *conn, const uint8_t ip4[4], uint16_t port);
 void *kl_lwr_tcp_listen(void *lwrctx, void *conn);
 /* local_port (host order) of a live connection or socket handle, or of the listen pcb (0 if the
  * connection is gone, or for any other pointer): bound-port readback. */
-uint16_t kl_lwr_tcp_local_port(void *pcb);
+uint16_t kl_lwr_tcp_local_port(void *sock);
 
 /* The ctx's current LISTEN pcb (the relocated handle from kl_lwr_tcp_listen), or NULL.
  * Lets the backend adopt the relocated listen handle after tcp_listen freed the original. */
@@ -277,7 +277,7 @@ void *kl_lwr_listen_pcb(void *lwrctx);
  * the slot's rx queue and detaches the callbacks first. A dead connection (its pcb already freed
  * by lwIP) only has its slot cleared, the freed pcb is never touched. A stale handle (its
  * connection closed already, its slot possibly reused since) is a no-op. Safe on NULL. */
-void  kl_lwr_tcp_close(void *lwrctx, void *pcb);
+void  kl_lwr_tcp_close(void *lwrctx, void *sock);
 
 /* Forcibly abort a live connection (idle timeout / kl_comp_cancel) on `lwrctx`: an accepted
  * or client connection's handle. Marks the slot dead and detaches the callbacks first (so
