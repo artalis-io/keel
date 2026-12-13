@@ -5,6 +5,80 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ## [Unreleased]
 
+## [3.6.6]
+
+Patch release. Upgrade: rebuild against 3.6.6 (`libkeel.a` and the public headers; an application
+that uses the lwIP raw integration also rebuilds its sources from 3.6.6). No public type, signature
+or layout change: ABI-compatible with 3.6.0-3.6.5. 2.x has been end-of-life since 2026-12-11 and
+receives no fix; 2.x users should upgrade to 3.6.6.
+
+### Upgrade notes
+
+#### File response bodies: replacement closes the owned descriptor
+
+Replacing a file response body now closes its previously owned file descriptor immediately upon
+successful replacement. Applications must not retain or close a descriptor after transferring
+ownership to the response. A setter that fails or is ignored preserves the existing body and its
+descriptor.
+
+### Fixed (security)
+
+- **lwIP raw integration: an outbound connection's handle could reach another connection**
+  (GHSA-g626-jg25-xq3c). On the lwIP raw provider a client socket was its `tcp_pcb` pointer, and
+  lwIP's error callback was keyed by the watcher the client registered at connect. Two
+  consequences:
+  - After the async client re-added its watcher (a pool hit, a body pause or resume), a peer reset
+    found no connection: the request waited for its deadline, and its close then called
+    `tcp_close` on the pcb lwIP had already freed. When the allocator reused the old watcher's
+    address for another client's watcher, the reset instead marked that other, live connection
+    dead: a spurious end of stream, and its pcb was never closed.
+  - lwIP hands a freed pcb's address to the next `tcp_new`, so a dead client's close, abort or send acted
+    on whichever connection came next.
+
+  A TCP socket on the raw provider is now a slot handle (index plus generation) from creation, as
+  accepted connections already were, and the error callback is keyed by that handle. A reset
+  reaches its own connection whatever watcher it records, a watcher added after the reset still
+  sees the end of stream, and a stale handle matches nothing. A listener's handle is released by
+  `listen`; the relocated listen pcb is adopted as before. The slot is now taken at `socket()`
+  rather than at connect, so `socket()` fails when the slot table is full, and a connect that fails
+  locally leaves the socket's slot reserved until its close. Only applications built with the lwIP
+  raw integration (`integrations/platform/lwip`, the raw API provider) that make outbound
+  connections through it are affected; the lwIP BSD-socket integration and the other socket
+  providers are not.
+- **io_uring backend: an `http+unix://` request that timed out while connecting could connect a
+  later request to its UNIX socket** (GHSA-7hxr-xwhx-pfhc). On the io_uring backend the async HTTP
+  client starts the connect of an `http+unix://` request by queuing a connect submission that names
+  the request's socket by its descriptor number; the kernel receives it at the event loop's next
+  submit. A request that failed before that submit (in practice, its `timeout_ms` deadline expiring
+  in the loop iteration that started it) closed its socket but left the queued connect in place.
+  A UNIX stream socket created before that submit with the same descriptor number (for example a
+  follow-up `http+unix://` request started from the failed request's `on_done`) was then connected
+  to the failed request's UNIX socket: that request, headers and body included, went to the other
+  service, and a plaintext request could accept that service's response as its own; depending on
+  timing it failed with a connect error instead. A request that fails while its connect is still
+  pending now withdraws that connect before it closes its socket and before `on_done` runs, as
+  `kl_http_client_cancel` already did; the success, error and cancel paths release the request's
+  connection through one shared step. Only io_uring builds (`BACKEND=iouring`, never the default)
+  are affected; the readiness backends, IOCP, TCP requests, the WebSocket client and the HTTP/2
+  client are not. On the lwIP raw provider, a request that fails in setup after its connect
+  completed (no TLS session, a proxy request that cannot be built) now closes its connection
+  abortively, as `kl_http_client_cancel` in that window already did.
+
+### Fixed
+
+- **A file body replaced by another body closes its descriptor.** `kl_http_response_file` hands the
+  descriptor to the response, but a second `kl_http_response_file` on the same response overwrote
+  it without closing it, so the first descriptor stayed open after the response was sent, reset
+  and freed (HTTP/1.x and HTTP/2, every event backend); repeated per request, that exhausts the
+  process's descriptors. Now a setter that replaces a file body with any other body (another file,
+  `kl_http_response_body_borrow`, `_body_copy`, `_json`, `_error`, `kl_http_response_body_compress`)
+  closes the replaced descriptor once, when it replaces the body. Before, those buffered setters kept it open
+  until the response was reset or freed. Setting the descriptor the response already holds again
+  keeps it open, and a setter that fails or is ignored closes nothing. Which setters a response accepts is
+  unchanged. An application that closed the replaced descriptor itself (to work around the leak)
+  must stop: the replacement now closes it, and a second close could close an unrelated descriptor
+  that reused the number. `http_response.h` states the ownership rule (see "Upgrade notes" above).
+
 ## [3.6.5]
 
 Patch release. Upgrade: rebuild against 3.6.5 (`libkeel.a` and the public headers). No public
