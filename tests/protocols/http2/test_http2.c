@@ -2909,7 +2909,7 @@ static void dl_on_error(KlHttpBodyReader *self) {
     if (r->mode == DL_ON_ERROR_BUILD) {
         r->build_rc = kl_http_response_header(res, "x-leak", "1");
         if (kl_http_response_json(res, 200, "{}", 2) < 0) r->build_rc = -1;
-        kl_http_response_status(res, 299);
+        if (kl_http_response_status(res, 299) == 0) r->build_rc = 0;   /* taken: was 0 */
         r->status_then = res->status;
         return;
     }
@@ -7612,7 +7612,8 @@ UTEST(h2, a_body_set_first_refuses_the_begin_and_is_the_answer_without_streaming
  * goes on and ends. Was: the status and the header were taken (the response then said 500 and
  * carried a header that never went out). */
 static struct {
-    int status_after, header_rc, json_rc, error_rc, copy_rc, compress_rc, drain_rc, begin_rc;
+    int status_rc, status_after, header_rc, json_rc, error_rc, copy_rc, compress_rc, drain_rc;
+    int begin_rc;
     int borrow_kept, file_kept, offered_open, hdr_same, write_rc, end_rc;
 } g_h2rc;
 
@@ -7623,7 +7624,7 @@ static void h2rc_handler(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
     if (kl_http_response_begin_stream(res, 200, &w, &wc) != 0) return;
     size_t hdr_len = res->hdr_len;
     int mode = (int)res->body_mode;
-    kl_http_response_status(res, 500);
+    g_h2rc.status_rc = kl_http_response_status(res, 500);
     g_h2rc.status_after = res->status;
     g_h2rc.header_rc = kl_http_response_header(res, "x-late", "1");
     g_h2rc.json_rc = kl_http_response_json(res, 502, "{}", 2);
@@ -7683,21 +7684,22 @@ UTEST(h2, a_begun_stream_refuses_every_change_to_its_response) {
         kl_test_closesock(pfd[0]);
         kl_test_closesock(pfd[1]);
         test_teardown();
-        int ok = g_h2rc.status_after == 200 && g_h2rc.header_rc == -1 && g_h2rc.json_rc == -1 &&
-                 g_h2rc.error_rc == -1 && g_h2rc.copy_rc == -1 && g_h2rc.compress_rc == -1 &&
+        int ok = g_h2rc.status_rc == -1 && g_h2rc.status_after == 200 &&
+                 g_h2rc.header_rc == -1 && g_h2rc.json_rc == -1 && g_h2rc.error_rc == -1 &&
+                 g_h2rc.copy_rc == -1 && g_h2rc.compress_rc == -1 &&
                  g_h2rc.borrow_kept && g_h2rc.file_kept && g_h2rc.offered_open &&
                  g_h2rc.drain_rc == -1 && g_h2rc.begin_rc == -1 && g_h2rc.hdr_same &&
                  g_h2rc.write_rc == 0 && g_h2rc.end_rc == 0 && submits == 1 && status == 200;
         if (!ok) {
             failures++;
-            printf("  h2 %s: status after %d, header %d, json %d, error %d, copy %d, compress %d, "
-                   "borrow kept %d, file kept %d (offered open %d), drain %d, begin %d, "
-                   "hdr same %d, write %d, end %d, submits %d, submitted status %d\n",
-                   head ? "HEAD" : "GET",
-                   g_h2rc.status_after, g_h2rc.header_rc, g_h2rc.json_rc, g_h2rc.error_rc,
-                   g_h2rc.copy_rc, g_h2rc.compress_rc, g_h2rc.borrow_kept, g_h2rc.file_kept,
-                   g_h2rc.offered_open, g_h2rc.drain_rc, g_h2rc.begin_rc, g_h2rc.hdr_same,
-                   g_h2rc.write_rc, g_h2rc.end_rc, submits, status);
+            printf("  h2 %s: status %d (after: %d), header %d, json %d, error %d, copy %d, "
+                   "compress %d, borrow kept %d, file kept %d (offered open %d), drain %d, "
+                   "begin %d, hdr same %d, write %d, end %d, submits %d, submitted status %d\n",
+                   head ? "HEAD" : "GET", g_h2rc.status_rc, g_h2rc.status_after, g_h2rc.header_rc,
+                   g_h2rc.json_rc, g_h2rc.error_rc, g_h2rc.copy_rc, g_h2rc.compress_rc,
+                   g_h2rc.borrow_kept, g_h2rc.file_kept, g_h2rc.offered_open, g_h2rc.drain_rc,
+                   g_h2rc.begin_rc, g_h2rc.hdr_same, g_h2rc.write_rc, g_h2rc.end_rc, submits,
+                   status);
         }
     }
     remove(g_h2bb_path_name);

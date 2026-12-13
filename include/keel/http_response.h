@@ -119,10 +119,15 @@ void kl_http_response_reset(KlHttpResponse *res);
  *
  * Only before the response is committed (see kl_http_response_send(), "Committed"). On a committed
  * response, and on one kl_http_response_free() released, the call is refused and changes nothing:
- * the status stays the one the head was committed with, which is what the access log reports. The
- * caller can tell by res->status.
+ * the status stays the one the head was committed with, which is what the access log reports.
+ *
+ * It returned nothing through 3.x. A caller that ignores the result compiles and behaves as before;
+ * only a function pointer of the old type needs its type updated.
+ *
+ * @return 0 when the status was set, -1 when the call was refused (a committed or released
+ *         response).
  */
-void kl_http_response_status(KlHttpResponse *res, int code);
+int kl_http_response_status(KlHttpResponse *res, int code);
 
 /**
  * @brief Append a header. Both name and value must be null-terminated.
@@ -671,24 +676,25 @@ int kl_http_response_stream_fail(KlHttpResponse *res);
  * written once, whatever body (buffer, file or stream) the response was given.
  *
  * Committed. A response is committed once its head is handed to an output: any byte of it written
- * (by this call or by the server's readiness send), its stream begun (kl_http_response_begin_stream(),
- * kl_http_sse_begin(), kl_http_compress_stream_begin(); on HTTP/2 the stream's HEADERS submitted),
- * its head assembled for a completion loop's send, or, on HTTP/2, the stream's buffered answer
- * submitted. A HEAD response is committed at the same points (its head is all it sends). From then
- * on its status, its headers and its body are what was committed, and every call that would change
- * them is refused before it changes anything: kl_http_response_status, kl_http_response_header,
- * the body setters (kl_http_response_body_borrow, kl_http_response_body_copy,
- * kl_http_response_file, kl_http_response_json, kl_http_response_error,
- * kl_http_response_body_compress), kl_http_response_enable_drain, and every begin. A refusal returns
- * -1 where the call returns a value; a refused body setter never closes the descriptor a file body
- * holds, and a refused kl_http_response_file never takes the one it is offered. What the access log
- * reports (the status) is therefore what was sent. A committed response still takes the calls that
- * carry it to its end: the stream writes, kl_http_response_end_stream, the stream control calls
- * (on_writable, on_close, abort, fail), and on a readiness loop a further kl_http_response_send,
- * which resumes it. Keel itself never alters a committed response: when it must end the connection
- * it clears only the request's keep-alive and closes after the response. A response is valid for
- * its producer only while its request is being handled (see docs/contracts/streaming.md,
- * "Lifetime").
+ * (by this call or by the server's readiness send), its stream begun
+ * (kl_http_response_begin_stream(), kl_http_sse_begin(), kl_http_compress_stream_begin(); on HTTP/2
+ * the stream's HEADERS submitted), its head assembled for a completion loop's send, or, on HTTP/2,
+ * the stream's buffered answer submitted. A HEAD response is committed at the same points (its head
+ * is all it sends). From then on its status, its headers and its body are what was committed, and
+ * every call that would change them is refused before it changes anything: kl_http_response_status,
+ * kl_http_response_header, the body setters (kl_http_response_body_borrow,
+ * kl_http_response_body_copy, kl_http_response_file, kl_http_response_json, kl_http_response_error,
+ * kl_http_response_body_compress), kl_http_response_enable_drain, and every begin. A refusal
+ * returns -1 (kl_http_response_body_borrow and kl_http_response_file return nothing: they change
+ * nothing, which the caller can see in res->body and res->file_fd); a refused body setter never
+ * closes the descriptor a file body holds, and a refused kl_http_response_file never takes the one
+ * it is offered. What the access log reports (the status) is therefore what was sent. A committed
+ * response still takes the calls that carry it to its end: the stream writes,
+ * kl_http_response_end_stream, the stream control calls (on_writable, on_close, abort, fail), and
+ * on a readiness loop a further kl_http_response_send, which resumes it. Keel itself never alters a
+ * committed response: when it must end the connection it clears only the request's keep-alive and
+ * closes after the response. A response is valid for its producer only while its request is being
+ * handled (see docs/contracts/streaming.md, "Lifetime").
  *
  * @return 0 when done, positive if more to send, -1 on error (including no write target, and a
  *         response whose transmission the completion machinery owns).

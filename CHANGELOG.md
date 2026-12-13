@@ -32,13 +32,16 @@ refused and change nothing. Code that set the status or a header after `kl_http_
 only reached the access log, which now reports what was sent. Code that answered a failure after its
 head was out with `kl_http_response_error` should fail the stream (`kl_http_response_stream_fail`)
 instead. Check the return value of `kl_http_response_header` and the body setters where a late call
-is possible; `kl_http_response_status` returns nothing, so compare `res->status`.
+is possible, `kl_http_response_status` included: it now returns `int` (0, or -1 when refused).
+A call that ignores the result compiles unchanged; a function pointer declared with the old `void`
+type needs the new type.
 
 ### Breaking
 
 - **A committed response refuses every change (4.0).** Once a response's head is committed (any
   byte of it written, its head assembled for a completion loop's send, a stream begun, or an
-  HTTP/2 stream's HEADERS or buffered answer submitted), `kl_http_response_status`,
+  HTTP/2 stream's HEADERS or buffered answer submitted), `kl_http_response_status` (which now
+  returns `int`: 0, or -1 when refused; it returned nothing before),
   `kl_http_response_header`, `kl_http_response_body_borrow`, `kl_http_response_body_copy`,
   `kl_http_response_file`, `kl_http_response_json`, `kl_http_response_error`,
   `kl_http_response_body_compress`, `kl_http_response_enable_drain` and every begin are refused:

@@ -140,13 +140,18 @@ static const char *const g_call_names[C_CALLS] = {
 
 static const char RC_BODY[] = "a buffered body, long enough to halve";
 
-/* Make call `call` on res. Returns its result (0 for a void call that it cannot tell). *offered
+/* Make call `call` on res. Returns its result; for a call that returns nothing (borrow, file), 0
+ * when it took effect and -1 when it changed nothing. *offered
  * receives the descriptor offered to kl_http_response_file (C_FILE), else -1. */
 static int rc_call(KlHttpResponse *res, int call, int *offered) {
     KlAllocator a = kl_allocator_default();
     *offered = -1;
     switch (call) {
-    case C_STATUS: kl_http_response_status(res, 599); return res->status == 599 ? 0 : -1;
+    case C_STATUS: {
+        int rc = kl_http_response_status(res, 599);
+        /* The result and the field agree: 0 set it, -1 left it. */
+        return (rc == 0) == (res->status == 599) ? rc : -3;
+    }
     case C_HEADER: return kl_http_response_header(res, "X-Late", "1");
     case C_BORROW:
         kl_http_response_body_borrow(res, RC_BODY, sizeof RC_BODY - 1);
@@ -395,7 +400,7 @@ UTEST(response_commit, every_mutating_call_is_refused_on_every_committed_state) 
                 kl_test_sleep_ms(1);
                 rewrote = rc_peer_drain(&t);
             }
-            int ok = rc != 0 && !diff && offered_kept && own_open && wrote == 0 &&
+            int ok = rc == -1 && !diff && offered_kept && own_open && wrote == 0 &&
                      made == g_rc_made && begins == g_sink_begins &&
                      (!t.sent || (resend == 0 && rewrote == 0));
             if (!ok) {
@@ -483,7 +488,8 @@ static void srv_stop(void) {
 typedef struct {
     int done;
     int send_rc;           /* the handler's own send (readiness: 0; completion: refused, -1) */
-    int status_after;      /* res->status after the late kl_http_response_status */
+    int status_rc;         /* the late kl_http_response_status */
+    int status_after;      /* res->status after it */
     int header_rc, json_rc, error_rc, copy_rc, compress_rc, drain_rc, begin_rc;
     int borrow_kept, file_kept;   /* the late borrow / file changed nothing */
     int own_fd_open;       /* a file body's descriptor survived every refused setter */
@@ -498,7 +504,7 @@ static void late_calls(KlHttpResponse *res, int own_fd) {
     const char *body = res->body;
     size_t body_len = res->body_len;
     int mode = (int)res->body_mode, fd = res->file_fd;
-    kl_http_response_status(res, 500);
+    l->status_rc = kl_http_response_status(res, 500);
     l->status_after = res->status;
     l->header_rc = kl_http_response_header(res, "X-Late", "1");
     l->json_rc = kl_http_response_json(res, 502, "{}", 2);
@@ -640,19 +646,20 @@ static int wait_log(void) {
 
 /* The late calls on a committed response were all refused. */
 static int late_refused(const Late *l, int stream) {
-    return l->status_after == 200 && l->header_rc == -1 && l->json_rc == -1 && l->error_rc == -1 &&
+    return l->status_rc == -1 && l->status_after == 200 && l->header_rc == -1 &&
+           l->json_rc == -1 && l->error_rc == -1 &&
            l->copy_rc == -1 && l->compress_rc == -1 && l->borrow_kept && l->file_kept &&
            l->offered_fd == -1 && l->begin_rc == -1 && (!stream || l->drain_rc == -1) &&
            l->own_fd_open && l->hdr_len_after == l->hdr_len_before;
 }
 
 static void late_print(const char *what, const Late *l, int logged, const char *wire) {
-    printf("  %s: status after %d, header %d, json %d, error %d, copy %d, compress %d, borrow kept "
-           "%d, file kept %d, drain %d, begin %d, own fd open %d, hdr %zu->%zu; logged %d status "
-           "%d; wire starts \"%.12s\"\n", what, l->status_after, l->header_rc, l->json_rc,
-           l->error_rc, l->copy_rc, l->compress_rc, l->borrow_kept, l->file_kept, l->drain_rc,
-           l->begin_rc, l->own_fd_open, l->hdr_len_before, l->hdr_len_after, logged,
-           T_LOAD(g_log_status), wire);
+    printf("  %s: status %d (after: %d), header %d, json %d, error %d, copy %d, compress %d, "
+           "borrow kept %d, file kept %d, drain %d, begin %d, own fd open %d, hdr %zu->%zu; logged "
+           "%d status %d; wire starts \"%.12s\"\n", what, l->status_rc, l->status_after,
+           l->header_rc, l->json_rc, l->error_rc, l->copy_rc, l->compress_rc, l->borrow_kept,
+           l->file_kept, l->drain_rc, l->begin_rc, l->own_fd_open, l->hdr_len_before,
+           l->hdr_len_after, logged, T_LOAD(g_log_status), wire);
 }
 
 static void stream_case(int *utest_result, const char *method, const char *path) {

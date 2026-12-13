@@ -307,9 +307,10 @@ int kl_http_response_committed(const KlHttpResponse *res) {
     return res->headers_sent || res->send_offset > 0 || res->head_committed;
 }
 
-void kl_http_response_status(KlHttpResponse *res, int code) {
-    if (kl_http_response_released(res) || kl_http_response_committed(res)) return;
+int kl_http_response_status(KlHttpResponse *res, int code) {
+    if (kl_http_response_released(res) || kl_http_response_committed(res)) return -1;
     res->status = code;
+    return 0;
 }
 
 /* Reject strings containing \r or \n to prevent header injection */

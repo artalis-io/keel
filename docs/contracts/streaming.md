@@ -65,8 +65,9 @@ change them is refused before it changes anything: `kl_http_response_status`,
 `kl_http_response_header`, every body setter (`kl_http_response_body_borrow`,
 `kl_http_response_body_copy`, `kl_http_response_file`, `kl_http_response_json`,
 `kl_http_response_error`, `kl_http_response_body_compress`), `kl_http_response_enable_drain`, and
-every begin. A refusal returns -1 where the call returns a value. It leaves the status, the header
-bytes, the body, the send progress and the outbound buffer as they were, and writes nothing. A
+every begin. A refusal returns -1 (`kl_http_response_body_borrow` and `kl_http_response_file`
+return nothing: they change nothing). It leaves the status, the header bytes, the body, the send
+progress and the outbound buffer as they were, and writes nothing. A
 refused body setter never closes the descriptor a file body holds, so a send still reading it (a
 sendfile, a completion loop's zero-copy file send) keeps it until the reset or free that ends the
 response; a refused `kl_http_response_file` does not take the descriptor it is offered. The access
