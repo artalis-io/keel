@@ -615,9 +615,9 @@ int kl_http_response_stream_fail(KlHttpResponse *res);
  * or file response they are not refused, but a change to a committed response no longer matches
  * what is already on the wire, and the resumed send corrupts it. On a begun stream the body
  * setters (kl_http_response_body_borrow and the others listed there) are refused and change
- * nothing; kl_http_response_status and kl_http_response_header are not refused, and change only a
- * head that is already out. Keel itself never alters a committed response: when it must
- * end the connection it clears only the request's keep-alive and closes after the response. A
+ * nothing; kl_http_response_status and kl_http_response_header are not refused, but they cannot
+ * change a head that has already been sent. Keel itself never alters a committed response: when
+ * it must end the connection it clears only the request's keep-alive and closes after the response. A
  * response is valid for its producer only while its request is being handled (see
  * docs/contracts/streaming.md, "Lifetime").
  *

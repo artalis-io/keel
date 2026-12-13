@@ -16,6 +16,20 @@ only if beginning the stream fails.
 
 ### Breaking
 
+- **Beginning a stream on a response that already has a body is refused (4.0).**
+  A response has one body: buffered or streamed. Once a body setter has set one
+  (`kl_http_response_body_borrow`, `kl_http_response_body_copy`, `kl_http_response_json`,
+  `kl_http_response_error`, `kl_http_response_body_compress`, `kl_http_response_file`), an
+  explicitly empty body included, `kl_http_response_begin_stream` (in a frame of the request or out
+  of frame through the suspension's token), `kl_http_sse_begin` and `kl_http_compress_stream_begin`
+  now return -1 (a begin that used to succeed is refused) and change nothing: SSE and compressed
+  streaming refuse before they add a header, the out-parameters are left untouched, and the body, status and headers stay as they were, so the
+  buffered response is what is sent, on HTTP/1.x and HTTP/2 alike. Before, the begin discarded the
+  body and streamed instead; on HTTP/2 with a session that has no streaming ops the body was lost
+  and the stream answered 500. The reverse rule is unchanged: once a stream has begun,
+  the body setters are refused. Setters still replace one another before the response is
+  committed, while the headers they add accumulate. There is no call that clears a body. See
+  "Upgrade notes" above and `docs/contracts/streaming.md` ("One body per response").
 - **Allocation alignment is part of the allocator contract, fixed once per build (4.0).** Every
   block a `KlAllocator` returns to Keel (`malloc`, and `realloc` whether it moves, grows or shrinks
   the block) must be aligned to `KL_ALLOC_ALIGNMENT`, a new public constant in
@@ -397,20 +411,6 @@ only if beginning the stream fails.
 
 ### Changed
 
-- **Beginning a stream on a response that already has a body is refused (behaviour change, 4.0).**
-  A response has one body: buffered or streamed. Once a body setter has set one
-  (`kl_http_response_body_borrow`, `kl_http_response_body_copy`, `kl_http_response_json`,
-  `kl_http_response_error`, `kl_http_response_body_compress`, `kl_http_response_file`), an
-  explicitly empty body included, `kl_http_response_begin_stream` (in a frame of the request or out
-  of frame through the suspension's token), `kl_http_sse_begin` and `kl_http_compress_stream_begin`
-  return -1 and change nothing: SSE and compressed streaming refuse before they add a header, the
-  out-parameters are left untouched, and the body, status and headers stay as they were, so the
-  buffered response is what is sent, on HTTP/1.x and HTTP/2 alike. Before, the begin discarded the
-  body and streamed instead; on HTTP/2 with a session that has no streaming ops the body was lost
-  and the stream answered 500. The reverse rule is unchanged: once a stream has begun,
-  the body setters are refused. Setters still replace one another before the response is
-  committed, while the headers they add accumulate. There is no call that clears a body. See
-  "Upgrade notes" above and `docs/contracts/streaming.md` ("One body per response").
 - **Execution order: `kl_async_complete` may still invoke the resume callback within the call, but
   further request dispatch and processing of body input awaiting the resumed request are deferred
   to a subsequent server-loop iteration.** `kl_http_request_resume_body` never runs the body's
