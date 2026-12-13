@@ -14,6 +14,13 @@ body or a file body. The existing response is preserved. Applications that previ
 fallback body before attempting to stream should attempt streaming first and install the fallback
 only if beginning the stream fails.
 
+#### File response bodies: replacement closes the owned descriptor
+
+Replacing a file response body now closes its previously owned file descriptor immediately upon
+successful replacement. Applications must not retain or close a descriptor after transferring
+ownership to the response. A failed or refused replacement preserves the existing body and its
+descriptor.
+
 ### Breaking
 
 - **Beginning a stream on a response that already has a body is refused (4.0).**
