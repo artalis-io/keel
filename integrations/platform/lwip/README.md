@@ -165,9 +165,14 @@ For **IPv6** or the BSD-socket lwIP model, use the readiness integration above
 `conn_cap = KlHttpServerConfig.max_connections` is the **one authoritative capacity**, the same value
 sizes the `KlHttpConn` pool and the backend's raw slot table (`kl_lwr_ctx_ensure_cap` at prime).
 Over-capacity accepts are rejected (`tcp_abort`), never queued. The raw backend takes at most 65535
-connections: an accepted connection's `KlSocketHandle` is a slot handle (slot index + generation),
-not its `tcp_pcb *`, because lwIP hands a freed pcb's address straight to the next accept and a
-pointer-keyed close or cancel of a dead connection would reach the new one.
+connections: a TCP connection's `KlSocketHandle` is a slot handle (slot index + generation), not
+its `tcp_pcb *`, because lwIP hands a freed pcb's address straight to the next `tcp_new` or accept,
+and a pointer-keyed close, cancel, send or peek of a dead connection would reach the new one. That
+holds for an accepted connection and for a socket the provider creates (an outbound client, or a
+listener until `listen`), so an outbound client takes its slot at `socket()` (which fails when the
+table is full) and keeps it, live or dead, until its close; lwIP's error callback reaches it by that
+handle. `listen` releases the listener socket's slot: the handle is stale afterwards and the
+backend adopts the relocated listen pcb.
 
 Per-connection backend memory is fixed and independent of response/request size:
 

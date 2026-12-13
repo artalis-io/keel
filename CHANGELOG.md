@@ -495,7 +495,9 @@ descriptor.
   accepted connections already were, and the error callback is keyed by that handle. A reset
   reaches its own connection whatever watcher it records, a watcher added after the reset still
   sees the end of stream, and a stale handle matches nothing. A listener's handle is released by
-  `listen`; the relocated listen pcb is adopted as before.
+  `listen`; the relocated listen pcb is adopted as before. The slot is now taken at `socket()`
+  rather than at connect, so `socket()` fails when the slot table is full, and a connect that fails
+  locally leaves the socket's slot reserved until its close.
 
 - **A file body replaced by another body closes its descriptor.** `kl_http_response_file` hands the
   descriptor to the response, but a second `kl_http_response_file` on the same response overwrote

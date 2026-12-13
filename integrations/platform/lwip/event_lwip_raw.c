@@ -301,9 +301,10 @@ static int lwr_sock_connect(void *c, KlSocketHandle fd, const KlSockAddr *a) {
 }
 
 /* listen: tcp_listen relocates the pcb (frees the passed-in one, returns a smaller LISTEN
- * pcb) and the glue arms the accept callback + tracks the relocated handle. http_server.c still
- * holds the freed handle in s->listen_fd; kl_comp_prime_accepts adopts the relocated one
- * (kl_lwr_listen_pcb) so close() later targets a live pcb, not the dangling original. */
+ * pcb) and the glue arms the accept callback + tracks the relocated pcb, releasing the socket's
+ * slot. http_server.c still holds the socket's now-stale handle in s->listen_fd;
+ * kl_comp_prime_accepts adopts the relocated pcb (kl_lwr_listen_pcb) so close() later targets the
+ * live listener (a close through the stale handle would be a no-op). */
 static int lwr_sock_listen(void *c, KlSocketHandle fd, int backlog) {
     (void)c; (void)backlog;
     return kl_lwr_tcp_listen(kl_lwr_active_ctx(), (void *)fd) ? 0 : -1;
