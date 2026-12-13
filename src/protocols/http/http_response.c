@@ -380,9 +380,12 @@ int kl_http_response_json(KlHttpResponse *res, int code, const char *json, size_
     if (len > 0 && !json) return -1;
     if (kl_http_response_released(res) || kl_http_response_stream_begun(res))
         return -1;                                        /* refused before anything changes */
-    kl_http_response_status(res, code);
+    /* The header first: it is the only step that can fail, and a failed append leaves hdr_len as it
+     * was. Once it is in, the status and the borrow cannot fail (the refusals above are theirs), so
+     * on -1 the status, the headers and the body are unchanged. */
     if (kl_http_response_header(res, "Content-Type", "application/json") < 0)
         return -1;
+    kl_http_response_status(res, code);
     kl_http_response_body_borrow(res, json, len);
     return 0;
 }
@@ -390,9 +393,9 @@ int kl_http_response_json(KlHttpResponse *res, int code, const char *json, size_
 int kl_http_response_error(KlHttpResponse *res, int code, const char *message) {
     if (kl_http_response_released(res) || kl_http_response_stream_begun(res))
         return -1;                                        /* refused before anything changes */
-    kl_http_response_status(res, code);
     if (kl_http_response_header(res, "Content-Type", "text/plain") < 0)
-        return -1;
+        return -1;                                        /* as in json: nothing changed */
+    kl_http_response_status(res, code);
     if (!message) message = "";
     kl_http_response_body_borrow(res, message, strlen(message));
     return 0;

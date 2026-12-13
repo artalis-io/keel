@@ -473,6 +473,12 @@ only if beginning the stream fails.
 
 ### Fixed
 
+- **`kl_http_response_json` and `kl_http_response_error`: on -1 the response is unchanged.** Both
+  set the status before they added the Content-Type header, so a header append that failed (an
+  allocation failure) returned -1 with the new status already set and the previous body still in
+  place. They now add the header first: on -1 the status, the headers and the body are exactly as
+  before the call. Success is unchanged. `http_response.h` states this contract.
+
 - **`kl_http_response_body_copy`: on -1 the response is unchanged, and `data` may point into the
   response's current body.** A call that returns -1 (the allocation fails, NULL `data` with a
   length, or a released response or one whose stream has begun) leaves the body, length, body mode

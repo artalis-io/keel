@@ -552,6 +552,152 @@ UTEST(response, body_copy_failure_keeps_a_borrowed_body) {
     kl_http_response_free(&res);
 }
 
+/* kl_http_response_json and kl_http_response_error: on -1 the response is unchanged. A snapshot of
+ * everything they could touch: the status, the header block byte for byte, and the body. */
+typedef struct {
+    int status;
+    size_t hdr_len;
+    char hdr[1024];
+    KlHttpBodyMode body_mode;
+    const char *body;
+    size_t body_len;
+    char *body_owned;
+    size_t body_owned_size;
+} RespSnap;
+
+static void resp_snap(const KlHttpResponse *r, RespSnap *s) {
+    s->status = r->status;
+    s->hdr_len = r->hdr_len;
+    memcpy(s->hdr, r->hdr_buf, r->hdr_len < sizeof s->hdr ? r->hdr_len : sizeof s->hdr);
+    s->body_mode = r->body_mode;
+    s->body = r->body;
+    s->body_len = r->body_len;
+    s->body_owned = r->body_owned;
+    s->body_owned_size = r->body_owned_size;
+}
+
+static int resp_same(const KlHttpResponse *r, const RespSnap *s) {
+    return r->status == s->status && r->hdr_len == s->hdr_len && s->hdr_len <= sizeof s->hdr &&
+           memcmp(r->hdr_buf, s->hdr, s->hdr_len) == 0 && r->body_mode == s->body_mode &&
+           r->body == s->body && r->body_len == s->body_len && r->body_owned == s->body_owned &&
+           r->body_owned_size == s->body_owned_size;
+}
+
+/* A response with a status, a header and a body set, padded with one more header so that exactly
+ * `room` bytes are left before the header buffer must grow. */
+static int resp_prepared(KlHttpResponse *r, KlAllocator *a, size_t room) {
+    static const char prev[] = "previous body";
+    char pad[512];
+    if (kl_http_response_init(r, a) != 0) return -1;
+    kl_http_response_status(r, 201);
+    if (kl_http_response_header(r, "X-Keep", "1") != 0) return -1;
+    if (kl_http_response_body_copy(r, prev, sizeof prev - 1) != 0) return -1;
+    size_t want = r->hdr_cap - r->hdr_len - room - 9;   /* "X-Pad: " and "\r\n" */
+    if (want >= sizeof pad) return -1;
+    memset(pad, 'p', want);
+    pad[want] = '\0';
+    if (kl_http_response_header(r, "X-Pad", pad) != 0) return -1;
+    return r->hdr_cap - r->hdr_len == room ? 0 : -1;
+}
+
+/* 0: json, 1: error, 2: error with a NULL message. */
+static int resp_convenience(KlHttpResponse *r, int which) {
+    if (which == 0) return kl_http_response_json(r, 404, "{\"e\":1}", 7);
+    return kl_http_response_error(r, 503, which == 1 ? "busy" : NULL);
+}
+
+/* The Content-Type append fails on allocation: with no room at all, and with room for the header
+ * name only (written past the header block's end and rolled back). Both setters return -1 and the
+ * status, the header bytes and the body are exactly as before. */
+UTEST(response, json_error_alloc_failure_changes_nothing) {
+    static const size_t rooms[] = { 0, 12 };   /* 12: "Content-Type" fits, ": " does not */
+    for (int which = 0; which < 3; which++) {
+        for (size_t i = 0; i < sizeof rooms / sizeof rooms[0]; i++) {
+            SwitchAlloc sa;
+            KlAllocator a = switch_alloc(&sa);
+            KlHttpResponse res;
+            ASSERT_EQ(resp_prepared(&res, &a, rooms[i]), 0);
+            size_t cap = res.hdr_cap;
+            RespSnap before;
+            resp_snap(&res, &before);
+
+            sa.fail = 1;
+            EXPECT_EQ(resp_convenience(&res, which), -1);
+            sa.fail = 0;
+            EXPECT_TRUE(resp_same(&res, &before));
+            EXPECT_EQ(res.status, 201);
+            EXPECT_EQ(res.hdr_cap, cap);
+
+            /* The response stays usable: the same call now succeeds. */
+            EXPECT_EQ(resp_convenience(&res, which), 0);
+            EXPECT_EQ(res.status, which == 0 ? 404 : 503);
+            kl_http_response_free(&res);
+        }
+    }
+}
+
+/* The header block refuses to grow past what a size_t can count (the append's own bound, reached
+ * here by forging hdr_len, no allocation involved): the same, nothing changes. */
+UTEST(response, json_error_header_bound_changes_nothing) {
+    for (int which = 0; which < 3; which++) {
+        KlAllocator a = kl_allocator_default();
+        KlHttpResponse res;
+        ASSERT_EQ(resp_prepared(&res, &a, 40), 0);
+        size_t real_len = res.hdr_len;
+        res.hdr_len = SIZE_MAX - 4;           /* no room for "Content-Type" */
+        int status = res.status;
+        const char *body = res.body;
+        size_t body_len = res.body_len;
+        KlHttpBodyMode mode = res.body_mode;
+
+        EXPECT_EQ(resp_convenience(&res, which), -1);
+        EXPECT_EQ(res.hdr_len, SIZE_MAX - 4);
+        res.hdr_len = real_len;
+        EXPECT_EQ(res.status, status);
+        EXPECT_TRUE(res.body == body);
+        EXPECT_EQ(res.body_len, body_len);
+        EXPECT_EQ(res.body_mode, mode);
+        kl_http_response_free(&res);
+    }
+}
+
+/* Success is unchanged: the status, exactly one Content-Type line appended after the headers
+ * already there (growing the block when it is full), and the borrowed body. */
+UTEST(response, json_error_success_unchanged) {
+    static const size_t rooms[] = { 0, 12, 100 };
+    for (int which = 0; which < 3; which++) {
+        for (size_t i = 0; i < sizeof rooms / sizeof rooms[0]; i++) {
+            KlAllocator a = kl_allocator_default();
+            KlHttpResponse res;
+            ASSERT_EQ(resp_prepared(&res, &a, rooms[i]), 0);
+            RespSnap before;
+            resp_snap(&res, &before);
+            ASSERT_EQ(resp_convenience(&res, which), 0);
+
+            const char *line = which == 0 ? "Content-Type: application/json\r\n"
+                                          : "Content-Type: text/plain\r\n";
+            size_t ll = strlen(line);
+            EXPECT_EQ(res.hdr_len, before.hdr_len + ll);
+            EXPECT_EQ(memcmp(res.hdr_buf, before.hdr, before.hdr_len), 0);
+            EXPECT_EQ(memcmp(res.hdr_buf + before.hdr_len, line, ll), 0);
+            EXPECT_EQ(res.status, which == 0 ? 404 : 503);
+            EXPECT_EQ(res.body_mode, KL_HTTP_BODY_BUFFER);
+            if (which == 0) {
+                EXPECT_EQ(res.body_len, (size_t)7);
+                EXPECT_EQ(memcmp(res.body, "{\"e\":1}", 7), 0);
+            } else if (which == 1) {
+                EXPECT_EQ(res.body_len, (size_t)4);
+                EXPECT_EQ(memcmp(res.body, "busy", 4), 0);
+            } else {
+                EXPECT_EQ(res.body_len, (size_t)0);
+            }
+            /* The owned body the borrow replaced stays the response's, freed with it. */
+            EXPECT_TRUE(res.body_owned == before.body_owned);
+            kl_http_response_free(&res);
+        }
+    }
+}
+
 /* The source may lie inside the body the response already owns: it is copied before that body
  * is freed. */
 UTEST(response, body_copy_from_the_current_owned_body) {

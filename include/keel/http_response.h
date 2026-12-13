@@ -238,13 +238,23 @@ void kl_http_response_free(KlHttpResponse *res);
  *
  * Refused (-1) before the status or a header changes for NULL @p json with a length, and on a
  * response whose stream has begun or that kl_http_response_free() released.
+ *
+ * On -1 the response is unchanged: the status, the headers and the body are exactly as before
+ * the call, whether it was refused or the Content-Type header could not be added (an allocation
+ * failure).
  * @return 0 on success, -1 on failure (as above, or the header could not be added).
  */
 int kl_http_response_json(KlHttpResponse *res, int code, const char *json, size_t len);
 
 /**
- * @brief Convenience: set status, Content-Type: text/plain, and error message.
- * @return 0 on success, -1 on header append failure.
+ * @brief Convenience: set status, Content-Type: text/plain, and error message (borrowed, as
+ *        kl_http_response_body_borrow(); NULL @p message is an empty body).
+ *
+ * Refused (-1) on a response whose stream has begun or that kl_http_response_free() released.
+ * On -1 the response is unchanged: the status, the headers and the body are exactly as before
+ * the call, whether it was refused or the Content-Type header could not be added (an allocation
+ * failure).
+ * @return 0 on success, -1 on failure (as above, or the header could not be added).
  */
 int kl_http_response_error(KlHttpResponse *res, int code, const char *message);
 
