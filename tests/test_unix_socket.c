@@ -16,6 +16,7 @@
 #include <arpa/inet.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 #include <grp.h>
 #include <pwd.h>
@@ -972,6 +973,217 @@ UTEST(unix_socket, async_client_connects_over_http_unix) {
     kl_http_server_stop(&srv);
     pthread_join(tid, NULL);
     kl_http_server_free(&srv);
+}
+
+/* A request that fails while connecting releases everything it holds, its pending connect included,
+ * before its on_done runs. A request started from that on_done may be given the same descriptor
+ * number; it must reach its own server and get that server's response. Request A is started from a
+ * watcher callback whose dispatch outlasts A's deadline, so A fails by timeout in the same loop
+ * iteration that started it. The two servers are plain nonblocking listeners served from this
+ * thread between iterations, so the order of events is fixed. */
+typedef struct {
+    int    lfd;
+    const char *tag;            /* the 2-byte body this server answers with */
+    int    conns[8];
+    size_t len[8];
+    char   buf[8][512];
+    int    nconn;
+    int    requests;
+    char   first_line[8][64];
+} RelSrv;
+
+static int rel_listen(const char *path) {
+    unlink(path);
+    int fd = create_bound_unix_socket(path);
+    if (fd < 0)
+        return -1;
+    if (listen(fd, 8) != 0 || fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void rel_serve(RelSrv *s) {
+    for (;;) {
+        int c = accept(s->lfd, NULL, NULL);
+        if (c < 0)
+            break;
+        if (s->nconn >= 8 || fcntl(c, F_SETFL, fcntl(c, F_GETFL) | O_NONBLOCK) != 0) {
+            close(c);
+            continue;
+        }
+        s->conns[s->nconn] = c;
+        s->len[s->nconn] = 0;
+        s->nconn++;
+    }
+    for (int i = 0; i < s->nconn; i++) {
+        if (s->conns[i] < 0)
+            continue;
+        ssize_t n = read(s->conns[i], s->buf[i] + s->len[i], sizeof(s->buf[i]) - 1 - s->len[i]);
+        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+            close(s->conns[i]);
+            s->conns[i] = -1;
+            continue;
+        }
+        if (n < 0)
+            continue;
+        s->len[i] += (size_t)n;
+        s->buf[i][s->len[i]] = '\0';
+        if (!strstr(s->buf[i], "\r\n\r\n"))
+            continue;
+        const char *eol = strstr(s->buf[i], "\r\n");
+        size_t l = (size_t)(eol - s->buf[i]);
+        if (l > 63)
+            l = 63;
+        if (s->requests < 8) {
+            memcpy(s->first_line[s->requests], s->buf[i], l);
+            s->first_line[s->requests][l] = '\0';
+        }
+        s->requests++;
+        char resp[128];
+        int rl = snprintf(resp, sizeof(resp),
+                          "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n%s",
+                          s->tag);
+        (void)!write(s->conns[i], resp, (size_t)rl);
+        close(s->conns[i]);
+        s->conns[i] = -1;
+    }
+}
+
+static void rel_close(RelSrv *s) {
+    for (int i = 0; i < s->nconn; i++)
+        if (s->conns[i] >= 0)
+            close(s->conns[i]);
+    if (s->lfd >= 0)
+        close(s->lfd);
+}
+
+static struct {
+    KlEventCtx   *ev;
+    KlAllocator  *a;
+    KlWakeup      wk;
+    char          url_a[300];
+    char          url_b[300];
+    KlHttpClient *b;
+    int           a_started, a_done, a_err;
+    int           b_done, b_err, b_status;
+    char          b_body[16];
+    int           fd_a, fd_b;
+} g_rel;
+
+/* The descriptor number the next socket will be given. */
+static int rel_next_fd(void) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd >= 0)
+        close(fd);
+    return fd;
+}
+
+static void rel_done_b(KlHttpClient *c, void *ud) {
+    (void)ud;
+    g_rel.b_done++;
+    g_rel.b_err = (int)kl_http_client_last_error(c);
+    const KlHttpClientResponse *r = kl_http_client_response(c);
+    if (r) {
+        g_rel.b_status = r->status;
+        size_t n = r->body_len < sizeof(g_rel.b_body) - 1 ? r->body_len : sizeof(g_rel.b_body) - 1;
+        if (r->body)
+            memcpy(g_rel.b_body, r->body, n);
+        g_rel.b_body[n] = '\0';
+    }
+}
+
+static void rel_done_a(KlHttpClient *c, void *ud) {
+    (void)ud;
+    g_rel.a_done++;
+    g_rel.a_err = (int)kl_http_client_last_error(c);
+    /* A follow-up request from the completion callback, as a retry would be. */
+    g_rel.fd_b = rel_next_fd();
+    KlHttpClientConfig cfg = { .timeout_ms = 3000 };
+    g_rel.b = kl_http_client_start(g_rel.ev, g_rel.a, &cfg, "GET", g_rel.url_b,
+                                   NULL, 0, NULL, 0, rel_done_b, NULL);
+    kl_http_client_free(c);
+}
+
+static uint64_t rel_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+static void rel_start_a(KlSocketHandle fd, KlEventMask m, void *ud) {
+    (void)fd; (void)m; (void)ud;
+    kl_wakeup_drain(&g_rel.wk);
+    kl_watcher_del(g_rel.ev, g_rel.wk.rd);
+    g_rel.fd_a = rel_next_fd();
+    KlHttpClientConfig cfg = { .timeout_ms = 1 };
+    KlHttpClient *c = kl_http_client_start(g_rel.ev, g_rel.a, &cfg, "GET", g_rel.url_a,
+                                           NULL, 0, NULL, 0, rel_done_a, NULL);
+    g_rel.a_started = (c != NULL);
+    /* The rest of this dispatch outlasts A's deadline. */
+    uint64_t t0 = rel_now_ms();
+    while (rel_now_ms() - t0 < 20) { }
+}
+
+UTEST(unix_socket, request_failing_while_connecting_leaves_next_request_its_own_server) {
+    char pa[108], pb[108], enc[220];
+    test_sock_path(pa, sizeof(pa), "relA");
+    test_sock_path(pb, sizeof(pb), "relB");
+    RelSrv sa = { .lfd = rel_listen(pa), .tag = "PA" };
+    RelSrv sb = { .lfd = rel_listen(pb), .tag = "PB" };
+    ASSERT_TRUE(sa.lfd >= 0);
+    ASSERT_TRUE(sb.lfd >= 0);
+
+    memset(&g_rel, 0, sizeof(g_rel));
+    g_rel.fd_a = g_rel.fd_b = -1;
+    pct_encode_path(pa, enc, sizeof(enc));
+    snprintf(g_rel.url_a, sizeof(g_rel.url_a), "http+unix://%s/a", enc);
+    pct_encode_path(pb, enc, sizeof(enc));
+    snprintf(g_rel.url_b, sizeof(g_rel.url_b), "http+unix://%s/b", enc);
+
+    KlAllocator a = kl_allocator_default();
+    KlEventCtx ev;
+    ASSERT_EQ(0, kl_event_ctx_init(&ev, &a));
+    g_rel.ev = &ev;
+    g_rel.a = &a;
+    ASSERT_EQ(0, kl_wakeup_open(&g_rel.wk));
+    ASSERT_EQ(0, kl_watcher_add(&ev, g_rel.wk.rd, KL_EVENT_READ, rel_start_a, NULL));
+    kl_wakeup_signal(&g_rel.wk);
+
+    uint64_t t0 = rel_now_ms();
+    while (!g_rel.b_done && rel_now_ms() - t0 < 3000) {
+        kl_event_ctx_run(&ev, 16, 5);
+        rel_serve(&sa);
+        rel_serve(&sb);
+    }
+    /* A few more iterations: anything left over from A would land now. */
+    for (int i = 0; i < 5; i++) {
+        kl_event_ctx_run(&ev, 16, 5);
+        rel_serve(&sa);
+        rel_serve(&sb);
+    }
+
+    kl_http_client_free(g_rel.b);
+    kl_wakeup_close(&g_rel.wk);
+    kl_event_ctx_free(&ev);
+    rel_close(&sa);
+    rel_close(&sb);
+    unlink(pa);
+    unlink(pb);
+
+    ASSERT_EQ(1, g_rel.a_started);
+    ASSERT_EQ(1, g_rel.a_done);
+    ASSERT_EQ((int)KL_ERR_TIMEOUT, g_rel.a_err);   /* A failed while connecting */
+    ASSERT_TRUE(g_rel.fd_a >= 0);
+    ASSERT_EQ(g_rel.fd_a, g_rel.fd_b);               /* B was given A's descriptor number */
+    ASSERT_EQ(1, g_rel.b_done);
+    ASSERT_EQ(0, g_rel.b_err);
+    ASSERT_EQ(200, g_rel.b_status);
+    ASSERT_STREQ("PB", g_rel.b_body);                /* B's response came from B's server */
+    ASSERT_EQ(0, sa.requests);                       /* nothing was sent to A's server */
+    ASSERT_EQ(1, sb.requests);
+    ASSERT_STREQ("GET /b HTTP/1.1", sb.first_line[0]);
 }
 
 UTEST(unix_socket, redirect_follows_over_http_unix) {
