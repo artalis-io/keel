@@ -2873,10 +2873,24 @@ typedef struct {
     int begin_rc, write_rc, end_rc, send_rc, on_close_rc, build_rc;
     int status_then;                                 /* the response's status after a late set */
     int committed_then;                              /* kl_http_response_committed in on_error */
+    /* On the submitted 408, from on_error: the refusal moves nothing (G4). */
+    int late_unchanged, late_offered_kept, late_copy_rc, late_drain_rc, late_begin_rc;
     int closes;
 } DlReader;
 
 static DlReader g_dl;
+static const char *g_dl_file = "keel_h2_dl_offer.tmp";   /* offered to a refused kl_http_response_file */
+#if defined(_WIN32)
+#include <io.h>
+#include <fcntl.h>
+#define DL_OPEN(p) _open((p), _O_RDONLY | _O_BINARY)
+#define DL_CLOSE(fd) _close(fd)
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#define DL_OPEN(p) open((p), O_RDONLY)
+#define DL_CLOSE(fd) close(fd)
+#endif
 static KlHttpConn *g_dl_conn;
 static MockH2Session *g_dl_mock;
 
@@ -2913,6 +2927,22 @@ static void dl_on_error(KlHttpBodyReader *self) {
         if (kl_http_response_status(res, 299) == 0) r->build_rc = 0;   /* taken: was 0 */
         r->status_then = res->status;
         r->committed_then = kl_http_response_committed(res);
+        {
+            KlHttpResponse snap;
+            memcpy(&snap, res, sizeof snap);
+            kl_http_response_body_borrow(res, "late", 4);
+            int fd = DL_OPEN(g_dl_file);
+            if (fd >= 0) kl_http_response_file(res, fd, 4);
+            r->late_offered_kept = fd >= 0 && res->file_fd != fd;
+            if (fd >= 0 && res->file_fd != fd) (void)DL_CLOSE(fd);
+            r->late_copy_rc = kl_http_response_body_copy(res, "late", 4);
+            KlAllocator a = kl_allocator_default();
+            r->late_drain_rc = kl_http_response_enable_drain(res, &a, 64);
+            KlHttpResponseWriteFn w = NULL;
+            void *wc = NULL;
+            r->late_begin_rc = kl_http_response_begin_stream(res, 200, &w, &wc);
+            r->late_unchanged = memcmp(&snap, res, sizeof snap) == 0;
+        }
         return;
     }
     KlHttpResponseWriteFn w = NULL;
@@ -2992,6 +3022,10 @@ static int dl_header_count(const MockH2Session *m, const char *name) {
 /* The 408 is on its way before on_error runs, and what on_error builds on the response does not
  * join it. Was: on_error ran first, its status, Content-Type and headers went out in the 408. */
 UTEST(h2, request_deadline_commits_the_408_before_on_error) {
+    FILE *ff = fopen(g_dl_file, "wb");
+    ASSERT_TRUE(ff != NULL);
+    fputs("late", ff);
+    fclose(ff);
     DL_SETUP(DL_ON_ERROR_BUILD, dl_stash_res);
     KlHttp2ServerStream *st = h2_open_up(&mock, c, 1);
     ASSERT_TRUE(st != NULL);
@@ -3021,6 +3055,12 @@ UTEST(h2, request_deadline_commits_the_408_before_on_error) {
     ASSERT_EQ(r.build_rc, -1);
     ASSERT_EQ(r.status_then, 408);
     ASSERT_EQ(r.committed_then, 1);                  /* the submitted answer committed it */
+    ASSERT_EQ(r.late_unchanged, 1);                  /* borrow, file, copy, drain, begin: nothing moved */
+    ASSERT_EQ(r.late_offered_kept, 1);               /* the offered descriptor stays the caller's */
+    ASSERT_EQ(r.late_copy_rc, -1);
+    ASSERT_EQ(r.late_drain_rc, -1);
+    ASSERT_EQ(r.late_begin_rc, -1);
+    remove(g_dl_file);
     ASSERT_EQ(resets, 0);
     ASSERT_EQ(live, 0);
 }

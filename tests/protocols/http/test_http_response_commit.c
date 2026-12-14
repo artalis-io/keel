@@ -12,9 +12,10 @@
  * ownership, (3) releases no resource and (4) does not disturb output already accepted.
  *
  * Covered:
- *   - unit: every committed state (a buffered, empty or file response sent, GET and HEAD; a begun,
- *     a HEAD, an ended and a failed stream; a stream over a sink, as HTTP/2's; a buffered, an empty
- *     and a file response assembled for a completion send; a buffered and a file response whose
+ *   - unit: every committed state (a buffered, empty or file response sent, GET and HEAD; a
+ *     buffered response partly sent; a begun, a HEAD, an ended and a failed stream; a stream over a
+ *     sink, as HTTP/2's, and one aborted; a buffered, an empty and a file response, and a buffered and
+ *     a file HEAD response, assembled for a completion send; a buffered and a file response whose
  *     send failed)
  *     against every mutating call. Each refusal property on its own: (1) the response byte for byte
  *     (the struct, its header, drain and owned-body bytes) and the predicate; (2) the descriptor a
@@ -24,8 +25,9 @@
  *     the sink are unchanged, and once the response is carried to its end the peer (and the sink)
  *     receive exactly what they receive without the call (a sent response's later send writes
  *     nothing; a completion send's bytes assemble again unchanged);
- *   - unit: the predicate is monotonic within one lifetime (after the end, a failed stream, a failed
- *     send), and a reset starts a fresh, mutable lifetime (0, and the setters are taken);
+ *   - unit: the predicate is monotonic within one lifetime (after the end, a failed or aborted
+ *     stream, a failed send), and a reset starts a fresh, mutable lifetime (0, and the setters are
+ *     taken); after a free it answers 0 and the released response refuses;
  *   - unit: an uncommitted response takes every call (0 until a begin commits it), and setters still
  *     replace one another;
  *   - server (every loop): the access log reports the status that went out on a begun stream, in
@@ -49,6 +51,7 @@
 #include "kl_atomic.h"
 #include "atomic_flags.h"
 #include "http_response_internal.h"   /* build_iovec (a completion send's assembly), the sink */
+#include <keel/tls.h>                 /* a bounded transport for a partly sent response */
 
 #if defined(_WIN32)
 #include <io.h>
@@ -158,6 +161,25 @@ static int sk_write(void *ctx, const KlIoVec *iov, int n, size_t len, int bounde
 static int sk_end(void *ctx) { (void)ctx; g_sink_ends++; return 0; }
 static size_t sk_pending(const void *ctx) { (void)ctx; return 0; }
 static const KlHttpStreamSink g_rc_sink = { sk_begin, sk_write, sk_end, sk_pending, NULL, NULL };
+/* The same with an abort op, as HTTP/2's: kl_http_response_stream_abort is accepted on it. */
+static int g_sink_aborts;
+static int sk_abort(void *ctx) { (void)ctx; g_sink_aborts++; return 0; }
+static const KlHttpStreamSink g_rc_sink_ab = { sk_begin, sk_write, sk_end, sk_pending, sk_abort, NULL };
+
+/* ── A transport that takes a bounded number of bytes, then blocks (WANT_WRITE) ─────────────────
+ * A TLS write standing in for a socket that fills: it passes at most g_rc_budget bytes on to the
+ * socket and answers 0 for the rest, so a buffered send stops part way (send_offset > 0). */
+static size_t g_rc_budget;
+static kl_ssize_t rc_tls_write(KlTls *tls, KlSocketHandle fd, const void *data, size_t n) {
+    (void)tls;
+    size_t k = n < g_rc_budget ? n : g_rc_budget;
+    if (k == 0) return 0;
+    long w = kl_test_sockwrite(fd, data, k);
+    if (w <= 0) return -1;
+    g_rc_budget -= (size_t)w;
+    return (kl_ssize_t)w;
+}
+static KlTls g_rc_tls;
 
 /* ── The calls ────────────────────────────────────────────────────────────────────────────────── */
 enum { C_STATUS, C_HEADER, C_BORROW, C_EMPTY, C_COPY, C_FILE, C_JSON, C_ERROR, C_COMPRESS,
@@ -280,13 +302,16 @@ static const char *snap_output_diff(const Snap *a, const Snap *b) {
 /* ── The committed states ─────────────────────────────────────────────────────────────────────── */
 enum { ST_BUF_SENT, ST_BUF_HEAD_SENT, ST_EMPTY_SENT, ST_FILE_SENT, ST_FILE_HEAD_SENT, ST_STREAM,
        ST_STREAM_HEAD, ST_STREAM_ENDED, ST_STREAM_FAILED, ST_SINK_STREAM, ST_BUILT_BUF,
-       ST_BUILT_EMPTY, ST_BUILT_FILE, ST_SEND_FAILED, ST_FILE_SEND_FAILED, ST_STATES };
+       ST_BUILT_EMPTY, ST_BUILT_FILE, ST_SEND_FAILED, ST_FILE_SEND_FAILED, ST_BUILT_HEAD_BUF,
+       ST_BUILT_HEAD_FILE, ST_SINK_ABORTED, ST_BUF_PARTIAL, ST_STATES };
 static const char *const g_state_names[ST_STATES] = {
     "buffered, sent", "buffered HEAD, sent", "empty, sent", "file, sent", "file HEAD, sent",
     "stream begun", "HEAD stream begun", "stream ended", "stream failed", "stream over a sink",
     "buffered, assembled for a completion send", "empty, assembled for a completion send",
     "file, assembled for a completion send", "buffered, its send failed",
-    "file, its send failed" };
+    "file, its send failed", "buffered HEAD, assembled for a completion send",
+    "file HEAD, assembled for a completion send", "stream over a sink, aborted",
+    "buffered, partly sent" };
 
 typedef struct {
     KlHttpResponse res;
@@ -367,12 +392,37 @@ static int rc_setup(Rc *t, int st) {
         if (st == ST_STREAM_ENDED && kl_http_response_end_stream(r) != 0) return -1;
         if (st == ST_STREAM_FAILED && kl_http_response_stream_fail(r) != 0) return -1;
         break;
+    case ST_SINK_ABORTED:
     case ST_SINK_STREAM:
         r->conn_fd = KL_INVALID_SOCKET;     /* as an HTTP/2 stream's: no HTTP/1.1 write target */
-        r->stream_sink = &g_rc_sink;
+        r->stream_sink = st == ST_SINK_ABORTED ? &g_rc_sink_ab : &g_rc_sink;
         r->stream_sink_ctx = t;
         if (kl_http_response_begin_stream(r, 201, &w, &wc) != 0) return -1;
         if (w(wc, "abc", 3) != 0) return -1;
+        if (st == ST_SINK_ABORTED && kl_http_response_stream_abort(r) != 0) return -1;
+        break;
+    case ST_BUF_PARTIAL:
+        /* The transport takes the first 10 bytes of the head and then blocks: the send stops part
+         * way, with send_offset short of the response. */
+        memset(&g_rc_tls, 0, sizeof g_rc_tls);
+        g_rc_tls.write = rc_tls_write;
+        g_rc_budget = 10;
+        r->tls = &g_rc_tls;
+        kl_http_response_body_borrow(r, "hello", 5);
+        if (kl_http_response_send(r) != 1 || r->send_offset != 10) return -1;
+        break;
+    case ST_BUILT_HEAD_BUF:
+    case ST_BUILT_HEAD_FILE:
+        r->head_request = 1;
+        if (st == ST_BUILT_HEAD_BUF) {
+            kl_http_response_body_borrow(r, "hello", 5);
+        } else {
+            t->own_fd = RC_OPEN(g_rc_file);
+            if (t->own_fd < 0) return -1;
+            kl_http_response_file(r, t->own_fd, sizeof RC_FILE_BODY - 1);
+        }
+        t->built_n = rc_assemble(r, t->built, sizeof t->built);
+        if (t->built_n == 0) return -1;
         break;
     case ST_BUILT_FILE:
         t->own_fd = RC_OPEN(g_rc_file);
@@ -420,7 +470,15 @@ static int rc_continue(Rc *t, int st) {
                kl_http_response_end_stream(r) == 0;
     case ST_STREAM_ENDED: return kl_http_response_end_stream(r) == 0;      /* already ended */
     case ST_STREAM_FAILED: return kl_http_response_end_stream(r) == -1;    /* failed for good */
-    case ST_BUILT_BUF: case ST_BUILT_EMPTY: case ST_BUILT_FILE: {
+    case ST_SINK_ABORTED: return kl_http_response_end_stream(r) == -1;     /* aborted for good */
+    case ST_BUF_PARTIAL: {                                  /* the transport frees up: the rest */
+        int rc;
+        g_rc_budget = 4096;
+        do { rc = kl_http_response_send(r); } while (rc == 1 && g_rc_budget > 0);
+        return rc == 0;
+    }
+    case ST_BUILT_BUF: case ST_BUILT_EMPTY: case ST_BUILT_FILE:
+    case ST_BUILT_HEAD_BUF: case ST_BUILT_HEAD_FILE: {
         char again[512];
         size_t n = rc_assemble(r, again, sizeof again);
         return n == t->built_n && memcmp(again, t->built, n) == 0;
@@ -526,6 +584,7 @@ UTEST(response_commit, a_reset_starts_a_fresh_mutable_lifetime) {
         int committed = kl_http_response_committed(&t.res);
         (void)rc_continue(&t, st);
         if (st == ST_STREAM || st == ST_STREAM_HEAD) (void)kl_http_response_stream_fail(&t.res);
+        if (st == ST_SINK_STREAM) (void)kl_http_response_stream_abort(&t.res);   /* none: -1 */
         int after_end = kl_http_response_committed(&t.res);
         (void)rc_peer_read(&t, (char[4096]){0}, 4096);
         kl_http_response_reset(&t.res);                  /* the next request on the connection */
@@ -538,11 +597,21 @@ UTEST(response_commit, a_reset_starts_a_fresh_mutable_lifetime) {
         int body_ok = t.res.body_len == 4 && t.res.body_mode == KL_HTTP_BODY_BUFFER;
         int still_fresh = kl_http_response_committed(&t.res);
         rc_teardown(&t);
+        /* A free ends the lifetime too: the released response answers 0 (and refuses every setter
+         * for being released). */
+        Rc u;
+        int freed = rc_setup(&u, st) == 0 && kl_http_response_committed(&u.res) == 1;
+        (void)rc_peer_read(&u, (char[4096]){0}, 4096);
+        kl_http_response_free(&u.res);
+        u.own_fd = -1;
+        freed = freed && kl_http_response_committed(&u.res) == 0 &&
+                kl_http_response_status(&u.res, 201) == -1;
+        rc_teardown(&u);
         if (!(ok && committed == 1 && after_end == 1 && fresh == 0 && status_rc == 0 &&
-              header_rc == 0 && body_ok && still_fresh == 0)) {
+              header_rc == 0 && body_ok && still_fresh == 0 && freed)) {
             printf("  %s: setup %d, committed %d, after the end %d, after reset %d, status %d, "
-                   "header %d, body %d, before its send %d\n", g_state_names[st], ok, committed,
-                   after_end, fresh, status_rc, header_rc, body_ok, still_fresh);
+                   "header %d, body %d, before its send %d, after a free %d\n", g_state_names[st],
+                   ok, committed, after_end, fresh, status_rc, header_rc, body_ok, still_fresh, freed);
             failures++;
         }
     }
