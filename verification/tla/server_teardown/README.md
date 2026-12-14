@@ -7,6 +7,8 @@ action to its source symbol. It covers:
   (`kl_http_server_stop_claim`, `kl_http_server_stop_publish`, `stop_requested`);
 - the run: its startup store and re-read of `stop_requested` (`server_run`), the loop, and
   `kl_http_server_drain_progress` at the end of each tick;
+- with `Commit` other than `"off"`, each HTTP/2 stream's response commit over its response lifetimes
+  (see [HTTP/2 stream response commit](#http2-stream-response-commit));
 - `kl_http_server_free`, step by step:
   1. `accept_alive = 0`;
   2. `kl_async_cancel_all`, with one `on_cancel` per step, until the list is empty;
@@ -60,6 +62,11 @@ deadline, and `MC_Witness_OpenAtReturn` shows the run returning with one still o
 | `DrainWaitsForClosing` | invariant | a drain that ends before its deadline, and not by a second stop, leaves no slot with a release in progress (ops posted) | `ActiveOpenOnly` |
 | `TeardownSuspendAdmitted` | invariant | an `on_cancel` that suspends another connection handling a request is accepted (the documented teardown contract), though no frame of it is on the stack | `FreeingAfterCancel` |
 | `StopEndsRun` | temporal | every stop ends the run (a drain by its deadline at the latest), whether or not any connection ends | `NoStartupRecheck` |
+| `ConfigFrozen` | invariant | an HTTP/2 stream's response configuration is immutable once committed | `CommitNoGate` |
+| `CommitMonotone` | invariant | a stream response's commit is monotonic within its lifetime: a failure, a reset, the release and the free keep it | `CommitFailUnmark` |
+| `OwnershipKept` | invariant | a setter refused on a committed stream response transfers and releases no descriptor | `CommitRelease`, `CommitTransfer` |
+| `HandoffCommitted` | invariant | whatever is handed to the session (a sink begin, `h2_submit_response`: the answer, a 500 in its place, a 408) is committed when it is handed | `CommitNoMark` |
+| `FailureFinal` | invariant | a stream lifetime that failed is never reported delivered | `CommitOkAfterFail` |
 
 **Suspensions started during the free, and why none escapes.** `kl_async_suspend` needs a frame
 driving the connection (`kl_http_conn_in_driving_frame`: `dispatch_depth > 0`, the same authority as
@@ -110,7 +117,8 @@ more than one property. The full matrix, every Buggy config against every invari
 - `SessionsAfterCtxFree` also breaks `StopWakeupOpenInCallbacks` (the wakeup closes before the
   callbacks in that order).
 
-Each other Buggy config breaks only its named property.
+Each other Buggy config breaks only its named property; for the six `MC_Buggy_Commit*` configs that was
+checked against every invariant of the spec (each control's constants, one TLC run per invariant).
 
 ## Configs
 
@@ -135,6 +143,14 @@ Each other Buggy config breaks only its named property.
 | `MC_Buggy_DeadlineIgnored` | `RunStopsAtDeadline` | the drain stops only when nothing is active |
 | `MC_Buggy_ActiveOpenOnly` | `DrainWaitsForClosing` | the drain counts only open connections, not a release whose ops are still posted |
 | `MC_Buggy_NoStartupRecheck` | temporal `StopEndsRun` | the run does not re-read `stop_requested` after its `running = 1` store: a stop during startup is lost |
+| `MC_Commit_R`, `MC_Commit_C` | ok, every invariant | one HTTP/2 connection (`Layout = "h2"`) with two stream slots, each reused once, with the response commit (`Commit = "main"`): setters from any caller, begins (accepted and refused), answers, request deadlines, failures and closes, then the free |
+| `MC_Commit_Mixed_R` | ok, every invariant | the commit beside a WebSocket and an HTTP/1.1 connection on readiness (`Layout = "ws_h1_h2"`, one stream slot reused once): their terminal callbacks write to the stream, suspend, cancel and post while it is handling, streaming or reused |
+| `MC_Buggy_CommitNoGate` | `ConfigFrozen` | the configuration setters ignore the commit |
+| `MC_Buggy_CommitFailUnmark` | `CommitMonotone` | a stream's failure clears its commit |
+| `MC_Buggy_CommitRelease` | `OwnershipKept` | a refused `kl_http_response_file` closes the descriptor the committed response holds |
+| `MC_Buggy_CommitTransfer` | `OwnershipKept` | a refused `kl_http_response_file` takes the offered descriptor |
+| `MC_Buggy_CommitNoMark` | `HandoffCommitted` | `h2_submit_response` hands the head to the session without `head_committed` (the code before the commit contract): a request deadline's `on_error` could still change the submitted 408 |
+| `MC_Buggy_CommitOkAfterFail` | `FailureFinal` | the close reports a failed stream completed (`eof_sent` alone, the error code ignored) |
 | `MC_Witness_*` | the named `W_*` | reachability of the situations below |
 
 The witnesses show:
@@ -149,7 +165,12 @@ The witnesses show:
 - the quiesce drops a connection's completion undispatched (`DroppedInQuiesce`);
 - an HTTP/2 write from a WebSocket `on_close` is queued and never sent (`H2WriteLostInFree`);
 - a WebSocket whose close frame came is still releasing when the free runs (`ClosingAtFree`);
-- a second stop ends an established drain before its deadline (`SecondStopForces`).
+- a second stop ends an established drain before its deadline (`SecondStopForces`);
+- a setter on a committed stream response is refused (`CommitRefused`);
+- a stream slot reused after a committed lifetime takes a setter: a fresh lifetime (`FreshStream`);
+- a committed stream fails and stays committed while it is still open (`CommittedFailed`);
+- a refused begin commits nothing, and the stream's later answer commits it
+  (`BeginRefusedThenAnswered`).
 
 The whole set, 35 configs, runs in about 38 s on `core`. That is mostly JVM startup; the largest
 config is `MC_C`, at 205,828 distinct states.
@@ -213,6 +234,84 @@ config is `MC_C`, at 205,828 distinct states.
   `kl_http_response_stream_abort` only schedules a flush. The model keeps the once-guard (`stOwed`),
   but no single plausible regression breaks it, so `TerminalAtMostOnce`'s Buggy configs are the
   WebSocket ones.
+
+## HTTP/2 stream response commit
+
+The response-commit contract (`kl_http_response_committed`, `docs/contracts/streaming.md`, "A
+committed response refuses every change") on HTTP/2 streams. `Commit = "off"` (every config but the
+commit ones) leaves it out: `rsp` is constant, no commit step is enabled and no close chooses an
+outcome. The two formulas that now read `rsp` read constants there that make them what they were
+(`TerminalsComplete`'s `str` is TRUE; the write arm's `queued` adds `str` TRUE and `out` "none"), so
+those configs' verdicts and distinct state counts are unchanged.
+
+**A stream response lifetime** runs from `h2_stream_create` (a free stream slot, `memset`) and
+`kl_http_response_init` in `h2_cb_on_request` to `h2_stream_destroy`, whose `kl_http_response_free`
+releases the response. The slot may then host a later stream: a new lifetime, uncommitted
+(`H2Open`). `rsp[i][s]` keeps the lifetime's facts: the commit (`com`, and `wasc`: it was committed in
+this lifetime), the configuration (`cv`, a bounded version; `cs` at the commit), the descriptors
+(`fo`, `rel`, `tk`; `os` at the commit), the head handed to the session (`sub`), a begun stream
+(`str`), a refused begin (`bf`) and the outcome (`out`). Three facts are kept apart:
+
+- **commitment** (`com`): `kl_http_response_committed` answers 1;
+- **delivery** (`out = "ok"`): the session reports the stream closed with its ended body sent and no
+  error (`h2_stream_closed`'s `completed`: `eof_sent` and error code 0). A buffered answer's delivery is
+  not observed: the stream is destroyed once the answer is submitted, so its outcome stays "none"
+  unless the submit is refused;
+- **terminal failure** (`out = "fail"`): a failure the stream's transport acts on, a reset by the peer,
+  a refused submit, the connection's release or the free. A failure keeps the commit.
+
+| Code | Model step | Commit and outcome |
+| --- | --- | --- |
+| `h2_stream_create`, `kl_http_response_init` (`h2_cb_on_request`) | `H2Open` (the first lifetime: `Init`, a stream already begun) | a fresh lifetime: nothing committed; `pc` records how the slot's previous lifetime ended |
+| `kl_http_response_begin_stream` through the sink: `h2_sink_begin` submits the HEADERS, then `headers_sent` | `H2Begin`, accepted | the status set, then committed; handed (`sub`), a stream (`str`, `stOwed`) |
+| `h2_sink_begin` refused (a failed session, a refused submit) | `H2Begin`, refused | the status and `body_mode` set, nothing committed (`bf`): still mutable; answered later by `H2Answer` (its 500) |
+| `h2_answer_and_release`: `h2_submit_response` (`head_committed` first; the buffered answer, a file read, or a 500 in its place), `h2_stream_destroy` | `H2Answer` | committed and handed; a refused submit fails; destroyed |
+| `h2_request_timeout`: `kl_http_response_error` (408), `h2_submit_response` or a reset, the seal, the reader's `on_error`, `h2_stream_destroy` | `H2Timeout` | the 408 built: committed, submitted or (refused) reset and failed; not built: reset, failed uncommitted; then one setter from `on_error`; destroyed |
+| `kl_http_response_stream_fail`, `_stream_error`, `_stream_abort`, a refused sink write: `h2_stream_fail`, `h2_sink_fail`, `h2_sink_abort` (`reset_due`, `stream_error`) | `H2Fail` | failed, commit kept; the stream stays open until its close |
+| `h2_cb_on_stream_reset`: `h2_stream_closed(completed)`, `h2_stream_destroy` | `StreamReset` | a begun stream whose head went out and that did not fail: delivered or failed; anything else: failed |
+| `h2_streams_release_all` (the connection's release; the free's session-end pass) | `CleanupH2`, `SessNotify`, `SessDestroy` | failed (`completed` 0); destroyed |
+| any setter (`kl_http_response_status`, `_header`, a body setter, `_file`, `_error`, `_enable_drain`) on a live stream's response, from any caller (the handler, a reader, a producer, a terminal callback of the free) | `AppSet` | refused once committed (`rf`) |
+
+**The commit point matches the code's.** The code has two HTTP/2 commit points, and the model commits
+in the same step as each: the sink's begin (`headers_sent`, set by `kl_http_response_begin_stream` as
+soon as `h2_sink_begin` returns 0, with no application code between) and `h2_submit_response`
+(`head_committed`, its first store after its once-guard `response_submitted`, before any branch that
+submits). A stream's response has no HTTP/1.1 wire (`conn_fd` invalid, `tls` NULL, so `res_has_wire`
+is 0): `kl_http_response_send` and the HTTP/1.x head assembly refuse it before they mark anything, so
+no other commit point exists on a stream. `h2_answer_and_release` runs no application code between
+the submit and the destroy, so `H2Answer` is one step; `h2_request_timeout` runs the reader's
+`on_error` after the commit and before the destroy, which `H2Timeout` keeps in that order.
+
+**Guard to code** (each transition the spec forbids, and what enforces it):
+
+| Forbidden | Enforced by |
+| --- | --- |
+| a setter changes a committed response (`ConfigFrozen`), or moves a descriptor (`OwnershipKept`) | `kl_http_response_committed` at the top of `kl_http_response_status`, `_header`, `_body_borrow`, `_body_copy`, `_file`, `_json`, `_error`, `kl_http_response_body_compress` (`http_compress.c`), `_enable_drain` and `kl_http_response_stream_can_begin` (every begin), each before it changes anything |
+| the commit is cleared within a lifetime (`CommitMonotone`) | nothing clears `headers_sent`, `send_offset` or `head_committed` but `kl_http_response_reset`, `kl_http_response_free` and `kl_http_response_init`; on a stream these run only at `h2_cb_on_request` (init) and `h2_stream_destroy` (free). The failure paths (`h2_stream_fail`, `h2_sink_fail`, `h2_sink_abort`, `kl_http_response_stream_fail` / `_error` / `_abort`, `h2_stream_closed`) set only `reset_due`, `stream_error` and `stream_ended` |
+| a head handed to the session uncommitted (`HandoffCommitted`) | `res->head_committed = 1` in `h2_submit_response` before any submit (the 500s included); `res->headers_sent = 1` in `kl_http_response_begin_stream` right after the sink's begin succeeds |
+| a failed lifetime reported delivered (`FailureFinal`) | `h2_cb_on_stream_reset` passes `eof_sent && error_code == 0`; a failure sets `reset_due` (`h2_stream_fail`), whose flush resets the stream with an error code, and `h2_cb_read_body` answers -1 for a failed stream before it can report its end |
+
+Assumption, not enforced by the spec: a failure the response layer records without telling the sink
+(`kl_http_response_stream_error` on a stream already ended, so `stream_error` is set and the sink's
+fail op is not called) leaves the close free to report it completed. The model's failure is one the
+transport acts on; such a recorded-only error after the end is not one, and is not modelled.
+
+**What the model does not cover of it**: the bytes (that accepted output is not disturbed) and
+field-level immutability (the configuration is a version), both left to `test_http2.c` and
+`test_http_response_commit.c`; a HEAD stream (its begin submits the whole response, the same commit
+point); TLS (the sink and the submit do not depend on it); stream 1 of an h2c upgrade (the same commit
+points; before the upgrade the connection is `http1_reuse`'s); a setter through a pointer kept past
+`h2_stream_destroy` (the released response refuses it; a pointer that reaches the slot's next stream
+is the caller obligation `slot_pool` states for connection slots, and `AppSet` on the new lifetime);
+and a begin started from a terminal callback of the free on a sibling stream of the same connection
+that has not begun (no callback act begins a stream).
+
+**Bounds.** `Layout = "h2"`: one HTTP/2 connection (the WebSocket and HTTP/1.1 slots' steps do not read
+`rsp`). `Streams = {1, 2}` in `MC_Commit_R` and `MC_Commit_C`, `{1}` in `MC_Commit_Mixed_R` (`Layout =
+"ws_h1_h2"`: with two streams it passed 7.4 million distinct states before it was stopped), the controls
+and the witnesses;
+`Lives = 2` (each slot hosts its first stream and one more); the configuration version and the
+descriptor counts are capped at 2.
 
 ## Not modelled
 

@@ -129,8 +129,9 @@ the same bytes); the proposed change is to mark it failed on any TLS failure, as
 (the four refusal properties for every refused call, monotonicity, a fresh lifetime after a reset)
 and the access log and wire checks over a server; `tests/protocols/http2/test_http2.c` the HTTP/2
 cases; `verification/tla/http1_reuse/README.md` ("Response commit") states what the TLA+ models
-check of it (immutability, monotonicity within a lifetime and ownership on refusal, for HTTP/1.x
-readiness and completion) and what is left to the tests.
+check of it (immutability, monotonicity within a lifetime, ownership on refusal and a committed
+hand-off, for HTTP/1.x readiness and completion, and for HTTP/2 streams in `server_teardown`, which
+also keeps delivery and terminal failure apart from the commit) and what is left to the tests.
 
 **Backpressure: four outcomes** (via the drain, `KlDrain.max_size` bound):
 - *accepted*: buffered (and, on readiness, opportunistically sent inline);

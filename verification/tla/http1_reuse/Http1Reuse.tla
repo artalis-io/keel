@@ -5,11 +5,11 @@
 \* Models:
 \*   src/protocols/http/http_connection.c: conn_dispatch_request_body conn_invoke_streaming_handler conn_process conn_run_post_middleware_and_handle conn_ingest_body kl_http_conn_resume_body kl_http_conn_parse_headers kl_http_conn_on_readable kl_http_conn_on_writable conn_send_complete conn_keepalive_reset conn_end_keepalive conn_note_overrun conn_body_framing_complete kl_http_conn_begin_drain kl_http_conn_reject_final kl_http_conn_tls_body_pending conn_stream_given_up conn_stream_handed_over kl_http_conn_stray_input request_body_complete request_body_received request_overrun body_kept dispatch_depth conn_body_feed_stop conn_keep_body conn_body_complete conn_deliver_owed kl_http_request_body_complete body_complete_owed
 \*   src/protocols/http/http_conn_internal.h: kl_http_conn_body_done kl_http_conn_body_read_stopped kl_http_conn_in_driving_frame request_body_complete request_body_received request_overrun body_kept comp_recv_posted comp_ops comp_tlsq_resp_pending async_op async_gen dispatch_depth reject_discard comp_gen body_complete_owed
-\*   src/protocols/http/completion_http_server.c: comp_on_read comp_on_write comp_tls_on_write comp_after_state comp_after_send_complete comp_drive_reading comp_try_reading comp_drive_body comp_start_body_read comp_tls_drive comp_tls_drive_once comp_tls_send_stream kl_comp_post_recv kl_http_comp_resume kl_http_comp_post_read kl_http_comp_carry_drive kl_http_comp_quiesce_accepts comp_drain_receive comp_drive_head
+\*   src/protocols/http/completion_http_server.c: comp_on_read comp_on_write comp_tls_on_write comp_after_state comp_after_send_complete comp_drive_reading comp_try_reading comp_drive_body comp_start_body_read comp_tls_drive comp_tls_drive_once comp_tls_send_stream kl_comp_post_recv kl_http_comp_resume kl_http_comp_post_read kl_http_comp_carry_drive kl_http_comp_quiesce_accepts comp_drain_receive comp_drive_head kl_http_comp_owns_output
 \*   src/protocols/http/async.c: kl_async_suspend kl_async_complete async_lookup async_retire async_cancel_close kl_async_cancel_all kl_async_sweep_deadlines kl_async_drive_readiness
 \*   src/protocols/http/http_server_core.c: request_handling_conn kl_http_request_await_body kl_http_request_send_response kl_http_request_pause_body kl_http_request_resume_body kl_http_server_sweep_conn_timeouts kl_http_server_free kl_http_server_conn_release kl_http_server_run_completion_loop kl_http_server_carry kl_http_conn_carry_mark kl_http_conn_carry_mark_held kl_http_conn_carry_drivable
 \*   src/protocols/http/http_server.c: server_run server_conn_transition server_carry_drive kl_http_conn_on_readable kl_http_conn_on_writable
-\*   src/protocols/http/http_response.c: kl_http_response_reset kl_http_response_begin_stream kl_http_response_end_stream kl_http_response_stream_open stream_ended kl_http_response_committed head_committed kl_http_response_build_iovec kl_http_response_send_driven kl_http_response_status kl_http_response_header kl_http_response_file kl_http_response_free kl_http_response_init
+\*   src/protocols/http/http_response.c: kl_http_response_reset kl_http_response_begin_stream kl_http_response_end_stream kl_http_response_stream_open stream_ended kl_http_response_committed head_committed kl_http_response_build_iovec kl_http_response_send_driven kl_http_response_status kl_http_response_header kl_http_response_file kl_http_response_free kl_http_response_init kl_http_response_send res_has_wire headers_sent
 \*   include/keel/http_response.h: kl_http_response_committed head_committed
 \*   src/protocols/http/http1_chunked.c: kl_http1_chunked_decode_used KL_HTTP1_CHUNK_DONE KL_HTTP1_CHUNKED_STOPPED
 \*   src/protocols/http/http1_parser_llhttp.c: on_headers_complete on_message_complete llhttp_parse kl_http_request_body_complete
@@ -118,14 +118,15 @@ LateAwait,     \* awaiting the body is refused outside a frame once the answer i
                  \* "main" (a committed response refuses every setter), and one regression per property:
                  \* "nogate" (a setter ignores the commit), "release" (a refused file setter closes the
                  \* response's descriptor), "transfer" (a refused file setter takes the offered one),
-                 \* "unmark" (the connection's end clears the commit)
+                 \* "unmark" (the connection's end clears the commit), "nomark" (an application's own
+                 \* kl_http_response_send writes the head without marking it committed)
   Owe            \* the end of a body reached by the on_data that stopped delivery: "defer" (main: on_complete
                  \* owed, delivered by the resume), "now" (on_complete at once), "drop" (owed, never delivered),
                  \* "selfnomark" (as defer, but an on_data that completes its own suspension leaves the owed
                  \* on_complete without the carry mark)
 
 ASSUME Owe \in {"defer", "now", "drop", "selfnomark"}
-ASSUME Commit \in {"off", "main", "nogate", "release", "transfer", "unmark"}
+ASSUME Commit \in {"off", "main", "nogate", "release", "transfer", "unmark", "nomark"}
 
 Predicates == {"framing", "parsed", "flag", "count", "noover", "kept", "nodisc", "op", "frame", "recv",
                "recvp", "send", "eng", "live", "livefree", "never"}
@@ -208,9 +209,11 @@ GuardNever(x) == "never" \in Guard                   \* a design that never reus
 
 (* ---------------- the response commit ---------------- *)
 (* The head is handed to an output: the answer is driven (SENDING: the readiness send assembles the
- * head, kl_http_response_build_iovec / the file head of kl_http_response_send_driven; a completion
- * loop posts what it assembled), or a stream is begun (Resp). kl_http_response_committed answers 1
- * from here on; the configuration and its ownership are recorded as they were. *)
+ * head, kl_http_response_build_iovec / the file head of kl_http_response_send_driven, in the same
+ * transition that leaves the frame; a completion loop posts what it assembled), a stream is begun
+ * (Resp), or the application sends the response itself (AppSend: kl_http_response_send on readiness,
+ * in a frame or not). kl_http_response_committed answers 1 from here on; the configuration and its
+ * ownership are recorded as they were. *)
 Mark(x) == IF Commit = "off" \/ x.com THEN x
            ELSE [x EXCEPT !.com = TRUE, !.wasc = TRUE, !.cs = x.cv, !.os = <<x.fo, x.rel, x.tk>>]
 Cap(n) == IF n < 2 THEN n + 1 ELSE n
@@ -644,6 +647,20 @@ AppSet(k) ==
   /\ c' = IF c.com THEN Refuse(c, k) ELSE Accept(c, k)
   /\ UNCHANGED msg
 
+(* The application's own kl_http_response_send, from a frame (the handler, a reader callback, an
+ * on_resume) or from outside one (a kept pointer, a timer): on readiness it assembles the head and
+ * writes it at once, so the response is committed there, whatever the connection does next (the
+ * frame may still suspend, park or begin nothing). Enabled while the response is bound to the
+ * request's wire (res_has_wire: from the head's dispatch until conn_keepalive_reset or the release).
+ * A completion loop refuses it (kl_http_comp_owns_output: one output driver per response), so its
+ * commit points are the drive and the begins only. An over-approximation in when it may run, which
+ * only adds commit points. "nomark" writes the head uncommitted. *)
+AppSend ==
+  /\ Commit # "off" /\ Model = "R" /\ c.ph # "done" /\ ~Frozen /\ ~c.com
+  /\ c.st \in {"BODY", "SENDING", "SUSP", "DRAIN"} /\ c.disp[c.gen] > 0
+  /\ c' = IF Commit = "nomark" THEN Tag(c, "handed_uncommitted") ELSE Mark(c)
+  /\ UNCHANGED msg
+
 Release ==
   /\ SlotReuse /\ Running /\ c.st = "CLOSED" /\ c.rq = <<>> /\ c.sg = 0 /\ c.cid = 1
   /\ Step({[c EXCEPT !.st = "READING", !.cid = 2, !.gen = @ + 1, !.g2 = c.gen + 1, !.closing = FALSE, !.cm = 3, !.rem = 0,
@@ -668,6 +685,7 @@ Next ==
   \/ \E g \in Gens : ExtSend(g) \/ ExtAwait(g) \/ ExtSuspend(g) \/ ExtResume(g) \/ ExtStream(g) \/ ExtEnd(g)
   \/ BodyTimeout \/ BodyError \/ Die \/ Release \/ StopRun \/ FreeBegin \/ FreeEnd
   \/ \E k \in {"cfg", "file"} : AppSet(k)
+  \/ AppSend
 Spec == Init /\ [][Next]_vars
 
 (* The sweep bounds READING_BODY (body deadline) and SENDING (idle timeout); both end the wait. A
@@ -759,6 +777,8 @@ SendEnds == (c.st = "SENDING" /\ c.ph = "run") ~> (c.st # "SENDING" \/ c.ph # "r
 ConfigFrozen    == c.com => c.cv = c.cs                        \* (a) immutable once committed
 CommitMonotone  == c.wasc => c.com                             \* (b) never uncommitted in a lifetime
 OwnershipKept   == c.com => <<c.fo, c.rel, c.tk>> = c.os       \* (c) a refusal moves no descriptor
+HandoffCommitted == "handed_uncommitted" \notin c.e            \* (d) a head written is committed
+W_DirectSend    == ~(c.com /\ c.resp = "none" /\ c.st \in {"BODY", "SUSP"})   \* committed before its drive
 W_CommitRefused == ~c.rf                                       \* a setter is refused
 W_FreshAfterCommit == ~(c.pc /\ ~c.com /\ c.cv > 0)          \* the next lifetime takes a setter
 W_Reuse         == c.gen < 2

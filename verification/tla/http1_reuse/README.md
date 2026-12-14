@@ -438,7 +438,8 @@ also be reused before they return, because what the callback wrote is still queu
 
 The response-commit contract (`kl_http_response_committed`, `docs/contracts/streaming.md`, "A
 committed response refuses every change") asks three things of every response lifetime. This is
-what the TLA+ models check of them, and what is left to the tests.
+what the TLA+ models check of them, and what is left to the tests. HTTP/2 streams are
+`server_teardown`'s (its [HTTP/2 stream response commit](../server_teardown/README.md#http2-stream-response-commit)).
 
 **What is modelled here.** `Commit = "main"` adds the response commit of the request in progress to
 this model; `Commit = "off"` (every other config) leaves it out, with every field constant and no
@@ -447,8 +448,10 @@ setter step, so those configs' state spaces and verdicts are unchanged.
 - *The commit* (`Mark`): the answer is driven (`Drive`, entering SENDING: the readiness send
   assembles the head, in `kl_http_response_build_iovec` or the file head of
   `kl_http_response_send_driven`, and a completion loop posts what it assembled), a stream is begun
-  (`Resp`: `kl_http_response_begin_stream` and the wrappers), or `ExtSend`
-  (`kl_http_request_send_response`) hands the answer over. `com` is `kl_http_response_committed`.
+  (`Resp`: `kl_http_response_begin_stream` and the wrappers), `ExtSend`
+  (`kl_http_request_send_response`) hands the answer over, or the application sends the response
+  itself (`AppSend`: `kl_http_response_send` on readiness, from a frame or not). `com` is
+  `kl_http_response_committed`. See "The commit point" below.
 - *The setters* (`AppSet`): `"cfg"` stands for the status, a header, a buffered body setter,
   `kl_http_response_enable_drain` and a begin's configuration (a bounded version `cv`); `"file"` for
   `kl_http_response_file` (`fo`: the response holds a file body; `rel`: descriptors it closed; `tk`:
@@ -467,6 +470,7 @@ setter step, so those configs' state spaces and verdicts are unchanged.
 | (a) the configuration is immutable once committed | `ConfigFrozen` (`com => cv = cs`) | `MC_Main_Commit_RP` (subset), `MC_Main_Commit_CP` (full) | `MC_Buggy_CommitNoGate_ConfigFrozen`: a setter that ignores the commit |
 | (b) commitment is monotonic within one lifetime | `CommitMonotone` (`wasc => com`; `wasc` is cleared only at a lifetime boundary) | the same | `MC_Buggy_CommitUnmark_CommitMonotone`: the connection's end clears the commit |
 | (c) a refusal transfers and releases no ownership | `OwnershipKept` (`com => <<fo, rel, tk>> = os`) | the same | `MC_Buggy_CommitRelease_OwnershipKept` (a refused file setter closes the response's descriptor), `MC_Buggy_CommitTransfer_OwnershipKept` (it takes the offered one) |
+| (d) a head the application writes is committed when it is written | `HandoffCommitted` (no `handed_uncommitted` event: `AppSend` marks; `Drive`, `Resp` and `ExtSend` apply `Mark` by construction) | the same | `MC_Buggy_CommitNoMark_HandoffCommitted`: the direct send writes the head without marking it |
 
 Limits of the extension. The commit configs set `HeadReq = FALSE` and `Tls = FALSE`, so neither a
 HEAD response nor TLS is modelled with the commit. A begin is one atomic step in the model (`Resp`),
@@ -478,15 +482,41 @@ not taken; the response then stays a stream whose head never went out, with no s
 with no fallback body the connection closes
 rather than send an empty answer, a difference below the commit that the model does not represent).
 What the model does not see is the bytes: that the peer then gets only the partial head
-is checked by the tests (`begin_fail` in `test_http_response_commit.c`). The
-model commits at `Drive` (the answer handed over when the frame returns, or an `ExtSend`), while the
-code commits earlier when a handler calls `kl_http_response_send` in its own frame, so the model
-checks less than the code enforces.
+is checked by the tests (`begin_fail` in `test_http_response_commit.c`).
+
+**The commit point.** The model commits where the code does. The code's commit points on HTTP/1.x
+(`docs/contracts/streaming.md`, "Committed when") and the model's:
+
+| Code | Model |
+| --- | --- |
+| the server's send after the frame that selected SENDING: on readiness the same transition calls `kl_http_conn_on_writable` (the batch's "immediate send", `kl_async_drive_readiness` after a resume), whose `kl_http_response_send` assembles the head (`kl_http_response_build_iovec`, or the file head of `kl_http_response_send_driven`: `head_committed`) before it writes; on a completion loop the driver assembles it for the posted send | `Mark` in `Drive`, in the step of the frame that answered (`Answer`), `FrameEnd`, or a timeout's drive |
+| a begin (`kl_http_response_begin_stream`, SSE, compressed streaming): `headers_sent` once the head is written or queued | `Mark` in `Resp` (a frame's answer, `ExtStream`) |
+| the application's own `kl_http_response_send`, readiness only (a completion loop refuses it: `kl_http_comp_owns_output`): from a handler, a reader callback or an `on_resume` before the frame returns (it may then still suspend or park), or from outside a frame through a kept pointer | `AppSend`: `Mark` with no other change, enabled from the head's dispatch until the response is reset or released (`res_has_wire`), in BODY, SENDING, SUSP or DRAIN |
+| `kl_http_request_send_response` outside a frame (a design that admits it, `WriteFrame = FALSE`; main refuses it) | `Mark` in `ExtSend` |
+
+Until this revision the model had only the first, second and fourth: a handler that sent its
+response itself and then suspended (or a reader callback that did and parked) left the model's
+response uncommitted while the code's was committed, so a setter there was accepted in the model and
+refused by the code, and the model checked less than the code enforces. `AppSend` closes that: every
+code commit point is a model commit point. `W_DirectSend` (committed with no stream begun while the
+body is read or the request is suspended, a state only `AppSend` reaches) shows it is used.
+
+The model does not commit earlier than the code anywhere it matters. `Drive` marks the response when
+the frame's transition enters SENDING, and on readiness that transition's send assembles the head at
+once; on completion the driver assembles it for the post in the same transition. One corner differs:
+a file head that cannot be assembled (`res_file_size_ok` fails, before `head_committed` is set) is not
+committed in the code, and its connection is closed in the same transition (`kl_http_conn_on_writable`:
+a send of -1 is CLOSED), so no setter can observe the difference; the model marks it and leaves the
+end to `Die`. An in-frame `kl_http_request_send_response` followed by a setter in the same frame is
+accepted in the code (the head is assembled only when the frame returns); in the model the frame is one
+step, and the same configuration is reached by an `AppSet` before it, the commit following in the
+frame's step.
 
 Witnesses: `MC_Witness_CommitRefused` (a setter is refused: the refusal is reachable, so the
-invariants are not vacuous for want of a late setter) and `MC_Witness_FreshAfterCommit` (after a
+invariants are not vacuous for want of a late setter), `MC_Witness_FreshAfterCommit` (after a
 committed lifetime, the next one takes a setter: the lifetime boundary is reachable and resets the
-commit). The commit configs use `MaxBody = 1` and `SlotReuse = TRUE`, so both boundaries occur.
+commit) and `MC_Witness_DirectSend` (the application's own send commits the response before any
+drive). The commit configs use `MaxBody = 1` and `SlotReuse = TRUE`, so both boundaries occur.
 
 Enforcing code for each transition the spec forbids: a setter on a committed response is refused by
 `kl_http_response_committed` at the top of `kl_http_response_status`, `kl_http_response_header`,
@@ -499,7 +529,10 @@ begin), each before it changes anything; nothing clears `headers_sent`, `send_of
 **What the other models cover.** None of them models the response's configuration:
 
 - `server_teardown` models an HTTP/2 stream's close notification (`streaming`, `stream_ended`,
-  `kl_http_response_stream_closed`), not its configuration or its commit;
+  `kl_http_response_stream_closed`) and, with `Commit` other than `"off"`, each stream response's
+  commit over its lifetimes: (a) to (c), the hand-off committed, and a failure final, with delivery
+  and terminal failure kept apart from the commit (its
+  [HTTP/2 stream response commit](../server_teardown/README.md#http2-stream-response-commit));
 - `h2_linger` is connection-level (the session's end and the linger);
 - `slot_pool` models the slot's `conn_init_response` (the boundary `Release` stands for here) and
   the pool's credits, not a commit;
@@ -511,13 +544,8 @@ begin), each before it changes anything; nothing clears `headers_sent`, `send_of
 **What is left to the tests** (`tests/protocols/http/test_http_response_commit.c`,
 `tests/protocols/http2/test_http2.c`):
 
-- *HTTP/2.* An HTTP/2 stream's response is committed by the same predicate (its sink's begin sets
-  `headers_sent`; `h2_submit_response` sets `head_committed`), so (a) to (c) are the same code, but
-  no model checks it on a stream. Proposed, not done: extend `server_teardown` with a per-stream
-  `com`, `cv` and ownership tuple, marked at `h2_sink_begin` and `h2_submit_response`, a per-stream
-  setter step, the same three invariants and the same four controls. Estimate: about a day of spec
-  and config work, and a full `server_teardown` tier run (its state space grows by the setter step
-  per stream; the bounds of its HTTP/2 configs would likely have to drop to one stream with a setter).
+- *HTTP/2*, beyond what `server_teardown` checks: a HEAD stream, TLS, the h2c upgrade's stream 1,
+  and the session-level failure as a cause (see its section).
 - *Accepted output is not disturbed* (the fourth refusal property): the model has no bytes; the tests
   check the outbound buffer, the sink and the exact wire bytes.
 - *Field-level immutability* (status, header bytes, body pointer and owned bytes, the whole struct):

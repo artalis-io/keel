@@ -4,6 +4,9 @@
 \* completion accept quiesce, the session-end pass with its terminal callbacks (WebSocket on_close,
 \* each HTTP/2 stream's close notification) while the event context is alive, the stop wakeup, the
 \* event context free (which reclaims a completion loop's posted operations) and the pool free.
+\* With Commit # "off" it also models each HTTP/2 stream's response commit (kl_http_response_committed)
+\* over its response lifetimes: a stream slot's response is initialized when a stream takes the slot
+\* and freed when it is destroyed, and the slot may host a later stream.
 \*
 \* Models:
 \*   src/protocols/http/http_server_core.c: kl_http_server_free accept_alive freeing kl_async_cancel_all kl_http_conn_pool_end_sessions stop_wake_rd kl_event_ctx_free kl_http_conn_pool_free kl_http_server_drain_progress kl_http_server_drain_wait server_drain_stop_listening kl_http_server_run_completion_loop kl_http_server_conn_release comp_ops
@@ -12,8 +15,9 @@
 \*   src/protocols/http/http_connection.c: kl_http_conn_pool_end_sessions kl_http_conn_pool_free kl_http_conn_release comp_closing
 \*   src/protocols/http/async.c: kl_async_suspend kl_http_conn_in_driving_frame freeing comp_closing kl_async_cancel_all async_cancel_conn async_cancel_close async_lookup on_cancel kl_async_complete kl_async_cancel
 \*   src/protocols/websocket/http_server_ws.c: kl_ws_server_cleanup ws_handle_close close_received close_sent on_close
-\*   src/protocols/http2/http2_server.c: kl_http2_server_cleanup h2_streams_release_all h2_stream_closed h2_cb_on_stream_reset h2_sink_write h2_schedule_flush streaming stream_ended
-\*   src/protocols/http/http_response.c: kl_http_response_stream_closed stream_close_fn
+\*   src/protocols/http2/http2_server.c: kl_http2_server_cleanup h2_streams_release_all h2_stream_closed h2_cb_on_stream_reset h2_sink_write h2_schedule_flush streaming stream_ended h2_stream_create h2_stream_destroy kl_http_response_init kl_http_response_free h2_submit_response head_committed response_submitted h2_sink_begin h2_answer_and_release h2_request_timeout h2_sink_fail h2_sink_abort h2_stream_fail eof_sent
+\*   src/protocols/http/http_response.c: kl_http_response_stream_closed stream_close_fn kl_http_response_committed headers_sent head_committed kl_http_response_begin_stream kl_http_response_stream_can_begin kl_http_response_status kl_http_response_header kl_http_response_file kl_http_response_error kl_http_response_stream_fail kl_http_response_stream_error stream_error kl_http_response_init kl_http_response_free
+\*   include/keel/http_response.h: kl_http_response_committed head_committed
 \*   src/protocols/http/http_conn_internal.h: kl_http_conn_in_driving_frame dispatch_depth
 \*   src/event_ctx.c: kl_event_ctx_free dispatch_depth kl_event_close
 \* End of models.
@@ -51,6 +55,18 @@
 \*   closed); FCtx (kl_event_ctx_free: timers and watchers dropped undelivered, a completion loop's
 \*   posted operations reclaimed undispatched); FPool (kl_http_conn_pool_free: its own end_sessions
 \*   call, then the slots' buffers freed). CbBody = what a terminal callback does in its one step.
+\*   Response commit (Commit # "off", HTTP/2 streams): H2Open = h2_stream_create taking a free stream
+\*   slot and kl_http_response_init (a fresh response lifetime); H2Begin = kl_http_response_begin_stream
+\*   through the stream sink (h2_sink_begin: success sets headers_sent, a commit; a refusal commits
+\*   nothing); H2Answer = h2_answer_and_release (h2_submit_response sets head_committed and hands the
+\*   head to the session, a 500 in its place included, then h2_stream_destroy); H2Timeout =
+\*   h2_request_timeout (the 408 built with kl_http_response_error and submitted, or the stream reset;
+\*   the reader's on_error, which may call a setter; h2_stream_destroy); H2Fail = a failure the stream's
+\*   transport acts on (kl_http_response_stream_fail / _error, an abort, a refused sink write:
+\*   h2_stream_fail, stream_error), the stream open until the session reports its close; AppSet = an
+\*   application setter on a live stream's response from any caller. The close of a stream
+\*   (StreamReset, CleanupH2, SessNotify, SessDestroy) decides the lifetime's outcome: delivered
+\*   (h2_stream_closed's completed: eof_sent and no error) or failed.
 \*
 \* Synchronization: the run loop, every callback and kl_http_server_free run on the loop thread, so
 \* each action is atomic. Only kl_http_server_stop runs on another thread (or a signal handler); its
@@ -78,18 +94,70 @@ CONSTANTS
   BugCancelSinglePass,       \* kl_async_cancel_all walks the list once, as it was at the start
   BugWakeFirst,              \* the stop wakeup is closed before the terminal callbacks run
   BugActiveOpenOnly,         \* the drain counts only open slots, not ones with ops still posted
-  BugFreeingAfterCancel      \* kl_http_server_free sets `freeing` only after its cancel pass
+  BugFreeingAfterCancel,     \* kl_http_server_free sets `freeing` only after its cancel pass
+  Commit         \* the HTTP/2 stream response commit: "off" (not modelled: every commit field constant,
+                 \* no commit step), "main" (the shipped code), and one regression per property:
+                 \* "nogate" (the configuration setters ignore the commit), "release" (a refused file
+                 \* setter closes the response's descriptor), "transfer" (a refused file setter takes the
+                 \* offered one), "failunmark" (a stream's failure clears the commit), "nomark"
+                 \* (h2_submit_response hands the head to the session without head_committed),
+                 \* "okafterfail" (the close reports a failed stream completed: eof_sent alone)
+
+ASSUME Commit \in {"off", "main", "nogate", "release", "transfer", "failunmark", "nomark", "okafterfail"}
 
 (* The kind of each slot, in pool order (the order kl_http_conn_pool_end_sessions walks). *)
 Kinds == CASE Layout = "ws_h1_h2" -> <<"ws", "h1", "h2">>
            [] Layout = "h1"       -> <<"h1">>
            [] Layout = "h1_h1"    -> <<"h1", "h1">>
+           [] Layout = "h2"       -> <<"h2">>
 Slots == 1..Len(Kinds)
 WS == {i \in Slots : Kinds[i] = "ws"}
 H1 == {i \in Slots : Kinds[i] = "h1"}
 H2 == {i \in Slots : Kinds[i] = "h2"}
 N  == Len(Kinds)
 NoCb == [k |-> "none", c |-> 0, s |-> 0]
+Lives == 2      \* response lifetimes per stream slot: the first stream and one that reuses the slot
+
+(* A stream slot's response, per lifetime (all constant when Commit = "off"). lt: the lifetime;
+ * com: kl_http_response_committed; wasc: it answered 1 in this lifetime; cv: the configuration
+ * (status, headers, body; a bounded version); fo: a file body's descriptor is the response's; rel:
+ * descriptors it closed; tk: descriptors it took from the caller; cs, os: cv and <<fo, rel, tk>> when
+ * it committed; rf: a setter was refused; pc: the slot's previous lifetime ended committed; sub: the
+ * head was handed to the session (response_submitted); str: a stream was begun (its close is owed to
+ * its producer); bf: a begin was refused; out: the outcome, "none", "ok" (delivered: the close
+ * reported completed) or "fail" (a terminal failure). The first lifetime of each stream is a streamed
+ * response already begun, as the teardown configs start (stOpen, stOwed). *)
+RInit(str) == [lt |-> 1, com |-> str, wasc |-> str, cv |-> 0, cs |-> 0, fo |-> 0, rel |-> 0, tk |-> 0,
+               os |-> <<0, 0, 0>>, rf |-> FALSE, pc |-> FALSE, sub |-> str, str |-> str, bf |-> FALSE,
+               out |-> "none"]
+Cap(n) == IF n < 2 THEN n + 1 ELSE n
+(* The commit: kl_http_response_committed answers 1 from here on; the configuration and its
+ * ownership are recorded as they were. *)
+Mark(x) == IF x.com THEN x ELSE [x EXCEPT !.com = TRUE, !.wasc = TRUE, !.cs = x.cv, !.os = <<x.fo, x.rel, x.tk>>]
+(* A setter on a mutable response: "cfg" (kl_http_response_status, _header, a body setter, _error,
+ * enable_drain) changes the configuration; "file" (kl_http_response_file) takes the caller's
+ * descriptor and closes the one it replaces. *)
+Accept(x, k) == IF k = "cfg" THEN [x EXCEPT !.cv = Cap(@)]
+                ELSE [x EXCEPT !.rel = IF x.fo = 1 THEN Cap(@) ELSE @, !.fo = 1, !.tk = Cap(@)]
+(* The same setter on a committed response: refused, nothing changes (main). *)
+Refuse(x, k) == CASE Commit = "nogate" /\ k = "cfg" -> Accept(x, k)
+                  [] Commit = "release" /\ k = "file" /\ x.fo = 1 -> [x EXCEPT !.rel = Cap(@), !.rf = TRUE]
+                  [] Commit = "transfer" /\ k = "file" -> [x EXCEPT !.tk = Cap(@), !.rf = TRUE]
+                  [] OTHER -> [x EXCEPT !.rf = TRUE]
+Set(x, k) == IF k = "none" THEN x ELSE IF x.com THEN Refuse(x, k) ELSE Accept(x, k)
+(* The head goes to the session: a sink begin (headers_sent) or h2_submit_response (head_committed,
+ * which "nomark" leaves out). *)
+Hand(x, site) == [(IF site = "submit" /\ Commit = "nomark" THEN x ELSE Mark(x)) EXCEPT !.sub = TRUE]
+HandTag(y) == IF y.sub /\ ~y.com THEN {"handedUncommitted"} ELSE {}
+(* A terminal failure. It keeps the commit ("failunmark" clears it). *)
+Fail(x) == [x EXCEPT !.out = IF @ = "none" THEN "fail" ELSE @,
+                     !.com = @ /\ Commit # "failunmark"]
+(* The stream's close: delivered (ok: completed, its ended body went out with no error) or failed.
+ * Completed needs the head handed and no failure before (h2_stream_closed: eof_sent and error code
+ * 0; a failed stream was reset with an error); "okafterfail" reports completed from eof_sent alone. *)
+CanOk(x) == x.str /\ x.sub /\ (x.out = "none" \/ Commit = "okafterfail")
+CloseOut(x, ok) == IF ok THEN [x EXCEPT !.out = "ok"] ELSE Fail(x)
+OkTag(x, ok) == IF ok /\ x.out = "fail" THEN {"okAfterFail"} ELSE {}
 
 RunPcs  == {"pre", "recheck", "top", "tick"}
 PreFree == RunPcs \cup {"returned"}
@@ -112,6 +180,7 @@ VARIABLES
   ph, outQ, inFin, closing,                              \* per connection
   wsSess, wsRecv, wsClosed,                              \* WebSocket
   h2Sess, stOpen, stOwed, stSealed, stNote,              \* HTTP/2 and its streams
+  rsp,                                                   \* each stream slot's response (commit)
   hph, opPend, opTerm, work,                             \* HTTP/1.1 and its async op
   ctxAlive, reclaimed, bufFreed, wakeOpen, timer, acc,   \* loop, pool, posted accepts
   sc, sst, cb, snap,                                     \* session-end cursor, callback, cancel snapshot
@@ -120,7 +189,7 @@ VARIABLES
 runV  == <<pc, running, draining, stopReq, past, dlWrites, stp>>
 connV == <<ph, outQ, inFin, closing>>
 wsV   == <<wsSess, wsRecv, wsClosed>>
-h2V   == <<h2Sess, stOpen, stOwed, stSealed, stNote>>
+h2V   == <<h2Sess, stOpen, stOwed, stSealed, stNote, rsp>>
 h1V   == <<hph, opPend, opTerm, work>>
 loopV == <<ctxAlive, reclaimed, bufFreed, wakeOpen, timer, acc>>
 curV  == <<sc, sst, cb, snap>>
@@ -140,6 +209,7 @@ Init ==
   /\ stOwed = [i \in Slots |-> [s \in Streams |-> i \in H2]]
   /\ stSealed = [i \in Slots |-> [s \in Streams |-> FALSE]]
   /\ stNote = [i \in Slots |-> [s \in Streams |-> 0]]
+  /\ rsp = [i \in Slots |-> [s \in Streams |-> RInit(i \in H2)]]
   /\ hph = [i \in Slots |-> IF i \in H1 THEN "body" ELSE "none"]
   /\ opPend = [i \in Slots |-> FALSE] /\ opTerm = [i \in Slots |-> 0] /\ work = [i \in Slots |-> FALSE]
   /\ ctxAlive = TRUE /\ reclaimed = FALSE /\ bufFreed = FALSE /\ wakeOpen = TRUE /\ timer = FALSE
@@ -165,6 +235,9 @@ CleanupH2(i) ==
   /\ stOwed' = [stOwed EXCEPT ![i] = [s \in Streams |-> FALSE]]
   /\ stOpen' = [stOpen EXCEPT ![i] = [s \in Streams |-> FALSE]]
   /\ h2Sess' = IF BugSessionNotCleared THEN h2Sess ELSE [h2Sess EXCEPT ![i] = FALSE]
+  \* h2_streams_release_all: every live stream is closed with completed 0 and destroyed
+  /\ rsp' = IF Commit = "off" THEN rsp
+            ELSE [rsp EXCEPT ![i] = [s \in Streams |-> IF h2Sess[i] /\ stOpen[i][s] THEN Fail(@[s]) ELSE @[s]]]
 
 ------------------------------------------------------------------------------
 \* The run.
@@ -229,7 +302,7 @@ ConnEnd(i) ==
        THEN /\ ph' = [ph EXCEPT ![i] = "ended"] /\ CleanupWs(i) /\ CleanupH2(i)
             /\ UNCHANGED closing
        ELSE /\ ph' = [ph EXCEPT ![i] = "closing"] /\ closing' = [closing EXCEPT ![i] = TRUE]
-            /\ UNCHANGED <<wsSess, wsClosed, h2Sess, stOpen, stOwed, stNote>>
+            /\ UNCHANGED <<wsSess, wsClosed, h2Sess, stOpen, stOwed, stNote, rsp>>
   /\ UNCHANGED <<runV, outQ, inFin, wsRecv, stSealed, h1V, loopV, curV, ev>>
 
 WsCloseFrame(i) ==
@@ -250,11 +323,18 @@ OpsRetire(i) ==
   /\ ph' = [ph EXCEPT ![i] = "ended"] /\ CleanupWs(i) /\ CleanupH2(i)
   /\ UNCHANGED <<runV, outQ, inFin, closing, wsRecv, stSealed, h1V, loopV, curV, ev>>
 
+(* The session reports the stream closed (h2_cb_on_stream_reset): the producer of a streamed response
+ * hears it, completed or not, and the stream is destroyed. With the commit modelled, that is the
+ * lifetime's outcome: delivered only for a begun stream whose head went out and that did not fail
+ * (CanOk), otherwise failed (a stream reset before it was answered is an uncommitted failure). *)
 StreamReset(i, s) ==
   /\ pc = "tick" /\ ph[i] = "open" /\ h2Sess[i] /\ stOpen[i][s]
   /\ stNote' = [stNote EXCEPT ![i][s] = IF stOwed[i][s] THEN @ + 1 ELSE @]
   /\ stOwed' = [stOwed EXCEPT ![i][s] = FALSE] /\ stOpen' = [stOpen EXCEPT ![i][s] = FALSE]
-  /\ UNCHANGED <<runV, connV, wsV, h2Sess, stSealed, h1V, loopV, curV, ev>>
+  /\ \E ok \in (IF Commit # "off" /\ stOwed[i][s] /\ CanOk(rsp[i][s]) THEN BOOLEAN ELSE {FALSE}) :
+       /\ rsp' = IF Commit = "off" THEN rsp ELSE [rsp EXCEPT ![i][s] = CloseOut(@, ok)]
+       /\ ev' = ev \cup OkTag(rsp[i][s], ok)
+  /\ UNCHANGED <<runV, connV, wsV, h2Sess, stSealed, h1V, loopV, curV>>
 
 Flush(i) ==
   /\ Model = "C" /\ i \in H1 /\ pc = "tick" /\ ph[i] = "open" /\ outQ[i] /\ outQ' = [outQ EXCEPT ![i] = FALSE]
@@ -293,6 +373,82 @@ AcceptRetire ==
 ArmTimer ==
   /\ pc = "tick" /\ ~timer /\ timer' = TRUE
   /\ UNCHANGED <<runV, connV, wsV, h2V, h1V, ctxAlive, reclaimed, bufFreed, wakeOpen, acc, curV, ev>>
+
+------------------------------------------------------------------------------
+\* The HTTP/2 stream response commit (Commit # "off"). A stream's events run inside its connection's
+\* event during the run; none is fair.
+
+(* The session's events for stream s of connection i, while the connection is open. *)
+H2Live(i, s) == Commit # "off" /\ pc = "tick" /\ ph[i] = "open" /\ h2Sess[i]
+(* The request in progress: the stream is live, not streaming, and nothing was handed to the session. *)
+Handling(i, s) == stOpen[i][s] /\ ~stOwed[i][s] /\ ~rsp[i][s].sub
+
+(* h2_stream_create takes the free slot of a destroyed stream (memset) and kl_http_response_init
+ * initializes its response: a fresh lifetime. pc records how the previous one ended. *)
+H2Open(i, s) ==
+  /\ H2Live(i, s) /\ ~stOpen[i][s] /\ rsp[i][s].lt < Lives
+  /\ stOpen' = [stOpen EXCEPT ![i][s] = TRUE] /\ stOwed' = [stOwed EXCEPT ![i][s] = FALSE]
+  /\ stSealed' = [stSealed EXCEPT ![i][s] = FALSE] /\ stNote' = [stNote EXCEPT ![i][s] = 0]
+  /\ rsp' = [rsp EXCEPT ![i][s] = [RInit(FALSE) EXCEPT !.lt = rsp[i][s].lt + 1, !.pc = rsp[i][s].com]]
+  /\ UNCHANGED <<runV, connV, wsV, h2Sess, h1V, loopV, curV, ev>>
+
+(* kl_http_response_begin_stream through the stream sink: the status is set (a configuration change),
+ * then h2_sink_begin submits the HEADERS. Success: headers_sent, the commit, and the stream streams
+ * (its close is owed). Refused (a failed session, a refused submit): nothing is committed, the
+ * response stays mutable (body_mode is STREAM, so a later begin is refused: bf), and the stream is
+ * answered later by h2_submit_response (its 500). *)
+H2Begin(i, s) ==
+  /\ H2Live(i, s) /\ Handling(i, s) /\ ~rsp[i][s].bf /\ ~rsp[i][s].com
+  /\ LET x == Accept(rsp[i][s], "cfg")  y == [Hand(x, "begin") EXCEPT !.str = TRUE] IN
+     \/ /\ rsp' = [rsp EXCEPT ![i][s] = y]
+        /\ stOwed' = [stOwed EXCEPT ![i][s] = TRUE]
+        /\ ev' = ev \cup HandTag(y)
+     \/ /\ rsp' = [rsp EXCEPT ![i][s] = [x EXCEPT !.bf = TRUE]]
+        /\ UNCHANGED <<stOwed, ev>>
+  /\ UNCHANGED <<runV, connV, wsV, h2Sess, stOpen, stSealed, stNote, h1V, loopV, curV>>
+
+(* h2_answer_and_release on a stream that does not stream: h2_submit_response marks the response
+ * committed (head_committed) and hands the head to the session (the response, or a 500 in its place),
+ * then h2_stream_destroy frees it. A refused submit fails the stream (and its session). *)
+H2Answer(i, s) ==
+  /\ H2Live(i, s) /\ Handling(i, s)
+  /\ \E ok \in BOOLEAN :
+       LET y == Hand(rsp[i][s], "submit") IN
+       /\ rsp' = [rsp EXCEPT ![i][s] = IF ok THEN y ELSE Fail(y)]
+       /\ ev' = ev \cup HandTag(y)
+  /\ stOpen' = [stOpen EXCEPT ![i][s] = FALSE]
+  /\ UNCHANGED <<runV, connV, wsV, h2Sess, stOwed, stSealed, stNote, h1V, loopV, curV>>
+
+(* h2_request_timeout, one step (no session event runs inside it): the 408 is built
+ * (kl_http_response_error, a configuration change) and submitted (h2_submit_response: committed; a
+ * refused submit resets the stream), or it cannot be built and the stream is reset uncommitted; then
+ * the reader's on_error may call a setter (k), refused once committed; then h2_stream_destroy. *)
+H2Timeout(i, s) ==
+  /\ H2Live(i, s) /\ Handling(i, s)
+  /\ \E built \in BOOLEAN, ok \in BOOLEAN, k \in {"none", "cfg", "file"} :
+       LET x == rsp[i][s]
+           y == IF built THEN Hand(Accept(x, "cfg"), "submit") ELSE x
+           z == IF built /\ ok THEN y ELSE Fail(y) IN
+       /\ rsp' = [rsp EXCEPT ![i][s] = Set(z, k)]
+       /\ ev' = ev \cup HandTag(y)
+  /\ stOpen' = [stOpen EXCEPT ![i][s] = FALSE]
+  /\ UNCHANGED <<runV, connV, wsV, h2Sess, stOwed, stSealed, stNote, h1V, loopV, curV>>
+
+(* A failure the stream's transport acts on (kl_http_response_stream_fail, _error, an abort, a refused
+ * sink write: h2_stream_fail, stream_error): the stream is reset by the next flush and stays open until
+ * the session reports its close (StreamReset). *)
+H2Fail(i, s) ==
+  /\ H2Live(i, s) /\ stOpen[i][s] /\ stOwed[i][s] /\ rsp[i][s].out = "none"
+  /\ rsp' = [rsp EXCEPT ![i][s] = Fail(@)]
+  /\ UNCHANGED <<runV, connV, wsV, h2Sess, stOpen, stOwed, stSealed, stNote, h1V, loopV, curV, ev>>
+
+(* An application setter on a live stream's response, from wherever a pointer to it is held (the
+ * handler, a body reader, a producer, a terminal callback of the free): any time the stream slot holds
+ * it, an over-approximation the refusal has to hold against. k: "cfg" or "file". *)
+AppSet(i, s, k) ==
+  /\ Commit # "off" /\ stOpen[i][s]
+  /\ rsp' = [rsp EXCEPT ![i][s] = Set(@, k)]
+  /\ UNCHANGED <<runV, connV, wsV, h2Sess, stOpen, stOwed, stSealed, stNote, h1V, loopV, curV, ev>>
 
 ------------------------------------------------------------------------------
 \* kl_http_server_free. Called once the run returned and every stopper returned.
@@ -380,7 +536,7 @@ SessSeal ==
   /\ stSealed' = IF h2Sess[i] /\ ~Skip(i) /\ ~BugNoSealFirst
                    THEN [stSealed EXCEPT ![i] = [s \in Streams |-> @[s] \/ (stOpen[i][s] /\ stOwed[i][s])]]
                    ELSE stSealed
-  /\ UNCHANGED <<runV, connV, wsV, h2Sess, stOpen, stOwed, stNote, h1V, loopV, sc, cb, snap, ev>>
+  /\ UNCHANGED <<runV, connV, wsV, h2Sess, stOpen, stOwed, stNote, rsp, h1V, loopV, sc, cb, snap, ev>>
 
 (* h2_stream_closed: the notification is owed (streaming) and cleared before the producer runs;
  * kl_http_response_stream_closed clears its fn before calling it. *)
@@ -391,6 +547,7 @@ SessNotify(s) ==
   /\ \A t \in Streams : t < s => ~(stOpen[i][t] /\ stOwed[i][t])     \* in slot order
   /\ stOwed' = [stOwed EXCEPT ![i][s] = FALSE] /\ stNote' = [stNote EXCEPT ![i][s] = @ + 1]
   /\ stSealed' = [stSealed EXCEPT ![i][s] = TRUE]
+  /\ rsp' = IF Commit = "off" THEN rsp ELSE [rsp EXCEPT ![i][s] = Fail(@)]    \* completed 0
   /\ cb' = [k |-> "st", c |-> i, s |-> s] /\ ev' = ev \cup LoopErr
   /\ UNCHANGED <<runV, connV, wsV, h2Sess, stOpen, h1V, loopV, sc, sst, snap>>
 
@@ -402,7 +559,10 @@ SessDestroy ==
   /\ IF h2Sess[i] /\ ~Skip(i)
        THEN /\ stOpen' = [stOpen EXCEPT ![i] = [s \in Streams |-> FALSE]]
             /\ h2Sess' = IF BugSessionNotCleared THEN h2Sess ELSE [h2Sess EXCEPT ![i] = FALSE]
-       ELSE UNCHANGED <<stOpen, h2Sess>>
+            \* h2_stream_destroy: a live stream never answered ends failed (its response freed)
+            /\ rsp' = IF Commit = "off" THEN rsp
+                      ELSE [rsp EXCEPT ![i] = [s \in Streams |-> IF stOpen[i][s] THEN Fail(@[s]) ELSE @[s]]]
+       ELSE UNCHANGED <<stOpen, h2Sess, rsp>>
   /\ IF sc = N THEN pc' = NextPc /\ sc' = 1 ELSE sc' = sc + 1 /\ UNCHANGED pc
   /\ sst' = "ws"
   /\ UNCHANGED <<running, draining, stopReq, past, dlWrites, stp, connV, wsV, stOwed, stSealed,
@@ -431,7 +591,7 @@ FPool ==
   /\ ev' = IF (\E i \in Slots : again(i) \/ \E s \in Streams : againSt(i, s)) THEN ev \cup LoopErr ELSE ev
   /\ bufFreed' = TRUE
   /\ UNCHANGED <<running, draining, stopReq, past, dlWrites, stp, connV, wsSess, wsRecv, h2Sess,
-                 stOpen, stOwed, stSealed, h1V, ctxAlive, reclaimed, wakeOpen, timer, acc, curV>>
+                 stOpen, stOwed, stSealed, rsp, h1V, ctxAlive, reclaimed, wakeOpen, timer, acc, curV>>
 
 (* What a terminal callback does in its one step. Every callback may: nothing; arm a timer (or a
  * watcher); try kl_async_suspend on an HTTP/1.1 connection still reading a streamed body (admitted
@@ -474,8 +634,11 @@ CbBody ==
                    ELSE /\ UNCHANGED h1V                                       \* refused
                         /\ ev' = ev \cup (IF st THEN {"teardownSuspRefused"} ELSE {})
          [] a[1] = "write" ->   \* queued on an unsealed stream (never flushed: no tick runs), else refused
+              \* (a write needs a begun stream that has not failed: rsp's str and out, constant TRUE
+              \* and "none" when Commit = "off")
               LET j == a[2]  s == a[3]
-                  queued == h2Sess[j] /\ stOpen[j][s] /\ ~stSealed[j][s] IN
+                  queued == h2Sess[j] /\ stOpen[j][s] /\ ~stSealed[j][s] /\ rsp[j][s].str
+                            /\ rsp[j][s].out # "fail" IN
               /\ cb' = NoCb /\ UNCHANGED <<connV, h1V, timer>>
               /\ ev' = ev \cup (IF queued /\ j # cb.c THEN {"lost"} ELSE {})
                           \cup (IF queued /\ j = cb.c THEN {"sibling_queued"} ELSE {})
@@ -535,6 +698,8 @@ Next ==
   \/ \E i \in Slots : ConnEnd(i) \/ WsCloseFrame(i) \/ OpsRetire(i) \/ Flush(i) \/ ClientFin(i)
                       \/ Suspend(i) \/ DoneFn(i) \/ FCancel(i) \/ FQuiesceReap(i)
   \/ \E i \in Slots, s \in Streams : StreamReset(i, s)
+  \/ \E i \in H2, s \in Streams : H2Open(i, s) \/ H2Begin(i, s) \/ H2Answer(i, s) \/ H2Timeout(i, s)
+                                  \/ H2Fail(i, s) \/ \E k \in {"cfg", "file"} : AppSet(i, s, k)
   \/ AcceptRetire \/ ArmTimer
   \/ FreeBegin \/ FCancelDone \/ FQuiesceAccept \/ FQuiesceTimer \/ FQuiesce \/ FMark
   \/ SessWs \/ SessSeal \/ (\E s \in Streams : SessNotify(s)) \/ SessDestroy
@@ -565,7 +730,7 @@ TerminalAtMostOnce ==
 TerminalsComplete ==
   pc = "done" =>
     /\ \A i \in WS : wsClosed[i] >= 1
-    /\ \A i \in H2, s \in Streams : stNote[i][s] >= 1
+    /\ \A i \in H2, s \in Streams : rsp[i][s].str => stNote[i][s] >= 1
     /\ \A i \in H1 : hph[i] = "susp" => opTerm[i] >= 1
 (* Every terminal callback, anything it arms, and the quiesce run while the event context is alive. *)
 CallbacksWhileLoopAlive == "loop_after_free" \notin ev
@@ -608,4 +773,29 @@ W_DroppedInQuiesce   == "dropped" \notin ev
 W_H2WriteLostInFree  == "lost" \notin ev
 W_ClosingAtFree      == ~(pc = "f_sess" /\ \E i \in WS : ph[i] = "closing" /\ wsSess[i] /\ wsRecv[i])
 W_SecondStopForces   == "forced" \notin ev
+
+------------------------------------------------------------------------------
+\* The HTTP/2 stream response commit, within one response lifetime (the boundaries: H2Open,
+\* kl_http_response_init on a fresh or reused stream slot; the end, h2_stream_destroy's
+\* kl_http_response_free). Each holds trivially when Commit = "off".
+RS == {<<i, s>> : i \in Slots, s \in Streams}
+(* (a) The configuration is immutable once committed. *)
+ConfigFrozen     == \A p \in RS : rsp[p[1]][p[2]].com => rsp[p[1]][p[2]].cv = rsp[p[1]][p[2]].cs
+(* (b) Commitment is monotonic within a lifetime: a failure, a reset, the release and the free keep it. *)
+CommitMonotone   == \A p \in RS : rsp[p[1]][p[2]].wasc => rsp[p[1]][p[2]].com
+(* (c) A refused setter transfers and releases no ownership. *)
+OwnershipKept    == \A p \in RS : LET x == rsp[p[1]][p[2]] IN x.com => <<x.fo, x.rel, x.tk>> = x.os
+(* (d) Commitment, not delivery: whatever is handed to the session is committed when it is handed. *)
+HandoffCommitted == "handedUncommitted" \notin ev
+(* (e) A terminal failure is final: a failed lifetime is never reported delivered. *)
+FailureFinal     == "okAfterFail" \notin ev
+
+(* Reachability witnesses of the commit: each is EXPECTED to be violated. *)
+W_CommitRefused    == ~\E p \in RS : rsp[p[1]][p[2]].rf                     \* a setter refused
+W_FreshStream      == ~\E p \in RS : LET x == rsp[p[1]][p[2]] IN             \* a reused slot's lifetime
+                        stOpen[p[1]][p[2]] /\ x.lt = 2 /\ x.pc /\ ~x.com /\ x.cv > 0   \* takes a setter
+W_CommittedFailed  == ~\E p \in RS : LET x == rsp[p[1]][p[2]] IN             \* failed, still committed,
+                        stOpen[p[1]][p[2]] /\ x.com /\ x.out = "fail"        \* in its lifetime
+W_BeginRefusedThenAnswered == ~\E p \in RS : LET x == rsp[p[1]][p[2]] IN     \* a refused begin commits
+                        x.bf /\ x.sub /\ x.com                                \* nothing; the answer does
 =============================================================================

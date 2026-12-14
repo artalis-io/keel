@@ -339,6 +339,29 @@ drain deadline bounds the run, not each connection: the model checks that the ru
 deadline, and shows a connection still open when it does. Properties, configs, bounds and what is
 not modeled are in [server_teardown/README.md](server_teardown/README.md).
 
+## The response commit across the models
+
+The response-commit contract (`docs/contracts/streaming.md`, "A committed response refuses every
+change") is checked by two models, each on its own protocol, at the code's commit points:
+
+| Property | HTTP/1.x (`http1_reuse`, readiness and completion, plaintext, not HEAD) | HTTP/2 stream (`server_teardown`, readiness and completion) |
+| --- | --- | --- |
+| (a) configuration immutable once committed (`ConfigFrozen`) | `MC_Main_Commit_RP` (subset), `_CP` (full); control `CommitNoGate` | `MC_Commit_R`, `_C`, `_Mixed_R`; control `CommitNoGate` |
+| (b) commitment monotonic within a response lifetime (`CommitMonotone`) | the same; control `CommitUnmark` (a connection's end clears it) | the same; control `CommitFailUnmark` (a stream's failure clears it) |
+| (c) a refusal transfers and releases no ownership (`OwnershipKept`) | the same; controls `CommitRelease`, `CommitTransfer` | the same; controls `CommitRelease`, `CommitTransfer` |
+| (d) what is handed to an output is committed then (`HandoffCommitted`) | the same; control `CommitNoMark` (the application's own `kl_http_response_send`) | the same; control `CommitNoMark` (`h2_submit_response`) |
+| (e) commitment kept apart from delivery and terminal failure (`FailureFinal`, and failure keeping the commit under (b)) | a transport failure keeps the commit (b); delivery is not modelled | `FailureFinal`; control `CommitOkAfterFail`; witness `CommittedFailed` |
+| fresh lifetime after legitimate reuse | `MC_Witness_FreshAfterCommit` (`conn_keepalive_reset`, a slot's next connection) | `MC_Witness_FreshStream` (a stream slot's next stream) |
+| a refused setter reachable | `MC_Witness_CommitRefused` | `MC_Witness_CommitRefused` |
+
+Outside every model, left to the tests (`tests/protocols/http/test_http_response_commit.c`,
+`tests/protocols/http2/test_http2.c`): the bytes (that output already accepted is not disturbed),
+field-level immutability (the models keep a configuration version), HEAD and TLS on both protocols, the
+bytes of an HTTP/1.x begin that fails part way (its commit is modelled: the code commits it, failed, once
+any byte of its head may have left, or changes nothing a fallback sees, which is the models' atomic
+begin taken or not taken; that the peer then gets only the partial head is a test's), the h2c
+upgrade's stream 1, and the narrower keep-alive guard `conn_head_committed`.
+
 ## dispatch_carry: one drive of held input per connection per iteration
 
 `dispatch_carry/DispatchCarry.tla` models the server loop's iteration over several connections whose

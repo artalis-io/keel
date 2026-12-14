@@ -264,6 +264,7 @@ h2_linger	MC_Witness_ProgressAtDeadline	subset	invariant W_ProgressAtDeadline	Sp
 h2_linger	MC_Witness_StaleEvent	subset	invariant W_StaleEvent	Spec	Model=R	W_StaleEvent	-	RCapture
 h2_linger	MC_Witness_TriesCapReached	subset	invariant W_TriesCapReached	Spec	Model=R	W_TriesCapReached	-	Enter RDispatch
 http1_reuse	MC_Buggy_CommitNoGate_ConfigFrozen	subset	invariant ConfigFrozen	Spec	Model=R,Tls=FALSE	ConfigFrozen	-	AppSet
+http1_reuse	MC_Buggy_CommitNoMark_HandoffCommitted	subset	invariant HandoffCommitted	Spec	Model=R,Tls=FALSE	HandoffCommitted	-	AppSend
 http1_reuse	MC_Buggy_CommitRelease_OwnershipKept	subset	invariant OwnershipKept	Spec	Model=R,Tls=FALSE	OwnershipKept	-	AppSet
 http1_reuse	MC_Buggy_CommitTransfer_OwnershipKept	subset	invariant OwnershipKept	Spec	Model=R,Tls=FALSE	OwnershipKept	-	AppSet
 http1_reuse	MC_Buggy_CommitUnmark_CommitMonotone	subset	invariant CommitMonotone	Spec	Model=R,Tls=FALSE	CommitMonotone	-	ReadEvent
@@ -387,8 +388,8 @@ http1_reuse	MC_Main_BodyStaysBody_R	subset	ok	Spec	Model=R,Tls=FALSE	BodyStaysBo
 http1_reuse	MC_Main_BodyStaysBody_RT	full	ok	Spec	Model=R,Tls=TRUE	BodyStaysBody	-	-
 http1_reuse	MC_Main_CP	subset	ok	Spec	Model=C,Tls=FALSE	AcquireInFrame BodyStaysBody BodyWhole CallbackOwn DriveOnce FrameOwn From_async_answer From_async_suspend From_early From_error From_ext_send From_ext_suspend From_fed_suspend From_leftover_suspend From_resumed_suspend KeepOnce NextStaysNext NoCompleteWhileStopped NoEarlyHead NoInputLost NothingFedPastEnd NotifyOnce OneDispatch OneHeadPerFrame OneTerminal OwedNotLost PendingOwns PlainNotParked RecvOwn ReleaseOnce ReuseFramed SendOwn SlotOwn TokenOwn TypeOK WriteInFrame	-	-
 http1_reuse	MC_Main_CT	subset	ok	Spec	Model=C,Tls=TRUE	AcquireInFrame BodyStaysBody BodyWhole CallbackOwn DriveOnce FrameOwn From_async_answer From_async_suspend From_early From_error From_ext_send From_ext_suspend From_fed_suspend From_leftover_suspend From_resumed_suspend KeepOnce NextStaysNext NoCompleteWhileStopped NoEarlyHead NoInputLost NothingFedPastEnd NotifyOnce OneDispatch OneHeadPerFrame OneTerminal OwedNotLost PendingOwns PlainNotParked RecvOwn ReleaseOnce ReuseFramed SendOwn SlotOwn TokenOwn TypeOK WriteInFrame	-	-
-http1_reuse	MC_Main_Commit_CP	full	ok	Spec	Model=C,Tls=FALSE	CommitMonotone ConfigFrozen OwnershipKept TypeOK	-	-
-http1_reuse	MC_Main_Commit_RP	subset	ok	Spec	Model=R,Tls=FALSE	CommitMonotone ConfigFrozen OwnershipKept TypeOK	-	-
+http1_reuse	MC_Main_Commit_CP	full	ok	Spec	Model=C,Tls=FALSE	CommitMonotone ConfigFrozen HandoffCommitted OwnershipKept TypeOK	-	-
+http1_reuse	MC_Main_Commit_RP	subset	ok	Spec	Model=R,Tls=FALSE	CommitMonotone ConfigFrozen HandoffCommitted OwnershipKept TypeOK	-	-
 http1_reuse	MC_Main_EndReuse_CP	subset	ok	Spec	Model=C,Tls=FALSE	FrameOwn KeepOnce NoReuseAfterEnd OneDispatch OneTerminal PendingOwns TokenOwn TypeOK	-	-
 http1_reuse	MC_Main_EndReuse_RP	subset	ok	Spec	Model=R,Tls=FALSE	FrameOwn KeepOnce NoReuseAfterEnd OneDispatch OneTerminal PendingOwns TokenOwn TypeOK	-	-
 http1_reuse	MC_Main_From_early	subset	ok	Spec	Model=R,Tls=FALSE	From_early	-	-
@@ -442,6 +443,7 @@ http1_reuse	MC_Witness_AnswerPending	full	invariant W_AnswerPending	Spec	Model=R
 http1_reuse	MC_Witness_CarriedNext	subset	invariant W_CarriedNext	Spec	Model=R,Tls=TRUE	W_CarriedNext	-	ReadEvent
 http1_reuse	MC_Witness_CarryHead	subset	invariant W_CarryHead	Spec	Model=R,Tls=TRUE	W_CarryHead	-	Carry
 http1_reuse	MC_Witness_CommitRefused	subset	invariant W_CommitRefused	Spec	Model=R,Tls=FALSE	W_CommitRefused	-	AppSet
+http1_reuse	MC_Witness_DirectSend	subset	invariant W_DirectSend	Spec	Model=R,Tls=FALSE	W_DirectSend	-	AppSend
 http1_reuse	MC_Witness_Discard	full	invariant W_Discard	Spec	Model=C,Tls=FALSE	W_Discard	-	RecvDone
 http1_reuse	MC_Witness_DoneStream	full	invariant W_DoneStream	Spec	Model=C,Tls=FALSE	W_DoneStream	-	RecvDone
 http1_reuse	MC_Witness_DrainAnswered	full	invariant W_DrainAnswered	Spec	Model=R,Tls=FALSE	W_DrainAnswered	-	ReadEvent
@@ -485,6 +487,12 @@ http1_reuse	MC_Witness_SuspInSecond	full	invariant W_SuspInSecond	Spec	Model=R,T
 http1_reuse	MC_Witness_SuspendedNotReused	subset	invariant W_SuspendedNotReused	Spec	Model=R,Tls=FALSE	W_SuspendedNotReused	-	ReadEvent Resume
 server_teardown	MC_Buggy_ActiveOpenOnly	subset	invariant DrainWaitsForClosing	Spec	Model=C	DrainWaitsForClosing	-	ConnEnd EndTick
 server_teardown	MC_Buggy_CancelSinglePass	subset	invariant NoSuspensionOutlivesCancel	Spec	Model=R	NoSuspensionOutlivesCancel	-	FCancel CbBody FCancelDone
+server_teardown	MC_Buggy_CommitFailUnmark	subset	invariant CommitMonotone	Spec	Model=R	CommitMonotone	-	(H2Fail|ConnEnd|StreamReset)
+server_teardown	MC_Buggy_CommitNoGate	subset	invariant ConfigFrozen	Spec	Model=R	ConfigFrozen	-	AppSet
+server_teardown	MC_Buggy_CommitNoMark	subset	invariant HandoffCommitted	Spec	Model=R	HandoffCommitted	-	StreamReset H2Open (H2Answer|H2Timeout)
+server_teardown	MC_Buggy_CommitOkAfterFail	subset	invariant FailureFinal	Spec	Model=R	FailureFinal	-	H2Fail StreamReset
+server_teardown	MC_Buggy_CommitRelease	subset	invariant OwnershipKept	Spec	Model=R	OwnershipKept	-	H2Open AppSet
+server_teardown	MC_Buggy_CommitTransfer	subset	invariant OwnershipKept	Spec	Model=R	OwnershipKept	-	AppSet
 server_teardown	MC_Buggy_DeadlineIgnored	subset	invariant RunStopsAtDeadline	Spec	Model=R	RunStopsAtDeadline	-	StopStep Tick EndTick
 server_teardown	MC_Buggy_FreeingAfterCancel	subset	invariant TeardownSuspendAdmitted	Spec	Model=R	TeardownSuspendAdmitted	-	FCancel CbBody
 server_teardown	MC_Buggy_NoClosingMarkFirst	subset	invariant NoSuspensionOutlivesCancel	Spec	Model=R	NoSuspensionOutlivesCancel	-	SessWs CbBody
@@ -500,14 +508,21 @@ server_teardown	MC_Buggy_WakeFirst	subset	invariant StopWakeupOpenInCallbacks	Sp
 server_teardown	MC_Buggy_WsIgnoresCloseReceived	subset	invariant TerminalAtMostOnce	Spec	Model=C	TerminalAtMostOnce	-	WsCloseFrame (OpsRetire|SessWs)
 server_teardown	MC_C	subset	ok	Spec	Model=C	CallbacksWhileLoopAlive DeadlineOneWriter DrainWaitsForClosing NoBufferUnderPostedOp NoSuspensionOutlivesCancel NothingDeliveredInFree RunStopsAtDeadline SiblingWriteRefused StopWakeupOpenInCallbacks TeardownSuspendAdmitted TerminalAtMostOnce TerminalsComplete TypeOK	-	-
 server_teardown	MC_C_h1h1	subset	ok	Spec	Model=C	CallbacksWhileLoopAlive DeadlineOneWriter DrainWaitsForClosing NoBufferUnderPostedOp NoSuspensionOutlivesCancel NothingDeliveredInFree RunStopsAtDeadline SiblingWriteRefused StopWakeupOpenInCallbacks TeardownSuspendAdmitted TerminalAtMostOnce TerminalsComplete TypeOK	-	-
+server_teardown	MC_Commit_C	subset	ok	Spec	Model=C	CallbacksWhileLoopAlive CommitMonotone ConfigFrozen DeadlineOneWriter DrainWaitsForClosing FailureFinal HandoffCommitted NoBufferUnderPostedOp NoSuspensionOutlivesCancel NothingDeliveredInFree OwnershipKept RunStopsAtDeadline SiblingWriteRefused StopWakeupOpenInCallbacks TeardownSuspendAdmitted TerminalAtMostOnce TerminalsComplete TypeOK	-	-
+server_teardown	MC_Commit_Mixed_R	subset	ok	Spec	Model=R	CallbacksWhileLoopAlive CommitMonotone ConfigFrozen DeadlineOneWriter DrainWaitsForClosing FailureFinal HandoffCommitted NoBufferUnderPostedOp NoSuspensionOutlivesCancel NothingDeliveredInFree OwnershipKept RunStopsAtDeadline SiblingWriteRefused StopWakeupOpenInCallbacks TeardownSuspendAdmitted TerminalAtMostOnce TerminalsComplete TypeOK	-	-
+server_teardown	MC_Commit_R	subset	ok	Spec	Model=R	CallbacksWhileLoopAlive CommitMonotone ConfigFrozen DeadlineOneWriter DrainWaitsForClosing FailureFinal HandoffCommitted NoBufferUnderPostedOp NoSuspensionOutlivesCancel NothingDeliveredInFree OwnershipKept RunStopsAtDeadline SiblingWriteRefused StopWakeupOpenInCallbacks TeardownSuspendAdmitted TerminalAtMostOnce TerminalsComplete TypeOK	-	-
 server_teardown	MC_Live_C	subset	ok	FairSpec	Model=C	StopEndsRun	-	-
 server_teardown	MC_Live_Drain	subset	ok	FairSpec	Model=R	StopEndsRun	-	-
 server_teardown	MC_Live_Plain	subset	ok	FairSpec	Model=R	StopEndsRun	-	-
 server_teardown	MC_R	subset	ok	Spec	Model=R	CallbacksWhileLoopAlive DeadlineOneWriter DrainWaitsForClosing NoBufferUnderPostedOp NoSuspensionOutlivesCancel NothingDeliveredInFree RunStopsAtDeadline SiblingWriteRefused StopWakeupOpenInCallbacks TeardownSuspendAdmitted TerminalAtMostOnce TerminalsComplete TypeOK	-	-
 server_teardown	MC_R_h1h1	subset	ok	Spec	Model=R	CallbacksWhileLoopAlive DeadlineOneWriter DrainWaitsForClosing NoBufferUnderPostedOp NoSuspensionOutlivesCancel NothingDeliveredInFree RunStopsAtDeadline SiblingWriteRefused StopWakeupOpenInCallbacks TeardownSuspendAdmitted TerminalAtMostOnce TerminalsComplete TypeOK	-	-
 server_teardown	MC_Stop	subset	ok	Spec	Model=R	CallbacksWhileLoopAlive DeadlineOneWriter DrainWaitsForClosing NoBufferUnderPostedOp NoSuspensionOutlivesCancel NothingDeliveredInFree RunStopsAtDeadline SiblingWriteRefused StopWakeupOpenInCallbacks TeardownSuspendAdmitted TerminalAtMostOnce TerminalsComplete TypeOK	-	-
+server_teardown	MC_Witness_BeginRefusedThenAnswered	subset	invariant W_BeginRefusedThenAnswered	Spec	Model=R	W_BeginRefusedThenAnswered	-	H2Open H2Begin (H2Answer|H2Timeout)
 server_teardown	MC_Witness_ClosingAtFree	subset	invariant W_ClosingAtFree	Spec	Model=C	W_ClosingAtFree	-	WsCloseFrame
+server_teardown	MC_Witness_CommitRefused	subset	invariant W_CommitRefused	Spec	Model=R	W_CommitRefused	-	AppSet
+server_teardown	MC_Witness_CommittedFailed	subset	invariant W_CommittedFailed	Spec	Model=R	W_CommittedFailed	-	H2Fail
 server_teardown	MC_Witness_DroppedInQuiesce	subset	invariant W_DroppedInQuiesce	Spec	Model=C	W_DroppedInQuiesce	-	FQuiesceReap
+server_teardown	MC_Witness_FreshStream	subset	invariant W_FreshStream	Spec	Model=R	W_FreshStream	-	StreamReset H2Open (AppSet|H2Begin)
 server_teardown	MC_Witness_H2WriteLostInFree	subset	invariant W_H2WriteLostInFree	Spec	Model=R	W_H2WriteLostInFree	-	SessWs CbBody
 server_teardown	MC_Witness_LateDoneFn	subset	invariant W_LateDoneFn	Spec	Model=R	W_LateDoneFn	-	Suspend FPool DoneFn
 server_teardown	MC_Witness_OpenAtReturn	subset	invariant W_OpenAtReturn	Spec	Model=R	W_OpenAtReturn	-	StopStep Tick EndTick
