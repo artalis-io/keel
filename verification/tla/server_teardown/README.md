@@ -172,8 +172,11 @@ The witnesses show:
 - a refused begin commits nothing, and the stream's later answer commits it
   (`BeginRefusedThenAnswered`).
 
-The whole set, 35 configs, runs in about 38 s on `core`. That is mostly JVM startup; the largest
-config is `MC_C`, at 205,828 distinct states.
+The whole set, 48 configs, takes about 166 s of TLC time on `core` (one config at a time would take
+that long; the tier runner overlaps them). The 35 configs without the commit take about 38 s, mostly JVM
+startup, the largest being `MC_C` at 205,828 distinct states; the commit adds `MC_Commit_C` (5,245,792
+distinct states, about 82 s), `MC_Commit_R` (1,927,912, about 32 s) and `MC_Commit_Mixed_R` (301,366,
+about 7 s), and ten small configs.
 
 ## Bounds, fairness, abstraction
 
