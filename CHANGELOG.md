@@ -12,10 +12,10 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 Beginning a stream now fails if a response body has already been set, including an explicitly empty
 body or a file body. The existing response is preserved. Applications that previously installed a
 fallback body before attempting to stream should attempt streaming first and install the fallback
-only if beginning the stream fails. Known gap (R1): on HTTP/1.x a begin that fails part way (the
-transport or the outbound buffer refuses the rest of its head) may already have written part of the
-head without marking the response committed, so a fallback installed then follows that partial head
-on the wire.
+only if beginning the stream fails and `kl_http_response_committed` answers 0. A begin that fails
+after part of its head may have left leaves the response committed and failed: the fallback is
+refused and the connection closes after the partial head. A begin that fails with nothing of its head
+out changes nothing a fallback can see.
 
 #### File response bodies: replacement closes the owned descriptor
 
@@ -46,7 +46,7 @@ eligible: a released response, and the one-body rule, still refuse.
 
 - **A committed response refuses every change (4.0).** Once a response's head is committed (its
   head assembled for a send on any loop, a stream begun, or an HTTP/2 stream's HEADERS or buffered
-  answer submitted; a begin that fails part way is a known gap, R1, see the upgrade notes), `kl_http_response_status` (which now
+  answer submitted; also a begin that fails after part of its head may have left), `kl_http_response_status` (which now
   returns `int`: 0, or -1 when refused; it returned nothing before, so a call that ignores the
   result compiles unchanged, but a function pointer declared with the old type,
   `void (*)(KlHttpResponse *, int)`, no longer matches and must be declared
@@ -366,8 +366,8 @@ eligible: a released response, and the one-body rule, still refuse.
 
 - **`kl_http_response_committed` (4.0).** Public: 1 once the response's configuration (status,
   headers, framing, body configuration) is immutable, the same point on readiness, completion and
-  HTTP/2: its head assembled for a send, begun as a stream or submitted (a begin that fails part
-  way is a known gap, R1: see the upgrade note on streaming after setting a body). Monotonic within one
+  HTTP/2: its head assembled for a send, begun as a stream or submitted, or a begin that failed after
+  part of its head may have left. Monotonic within one
   response lifetime (a failed transmission never makes it 0 again); `kl_http_response_reset` and
   `kl_http_response_free` plus `kl_http_response_init` start a fresh, mutable lifetime. It does not
   mean delivered, and 0 does not mean every setter is accepted. `http_response.h` documents the three
@@ -541,6 +541,19 @@ eligible: a released response, and the one-body rule, still refuse.
   still a data race.
 
 ### Fixed
+
+- **A begin that failed part way left the response open to a second head (4.0).** On HTTP/1.x,
+  `kl_http_response_begin_stream` (and `kl_http_sse_begin`, `kl_http_compress_stream_begin`) writes
+  its head as it is called. When the outbound buffer's bound, an allocation or the transport refused
+  the rest of the head after part of it had been written or queued, the begin returned -1 with the
+  response still uncommitted: `kl_http_response_committed` answered 0, a fallback body was accepted,
+  and the server wrote a whole second head after the partial one, carrying the failed begin's
+  `Transfer-Encoding: chunked`. Now a failed begin is one of two things. If any byte of its head may
+  have left (on TLS, once the session was written to), the response is committed and failed: every
+  setter is refused and the connection closes after the partial head. If nothing left, the begin puts
+  back the status and every header it added (Transfer-Encoding, and SSE's and compressed streaming's
+  own), so a fallback goes out exactly as it would have without the begin. The HTTP/2 begin is one
+  submit and was already all-or-nothing; a refused one now also puts the status back.
 
 - **Prevent body transmission after a HEAD file response.** A HEAD request answered with a file
   response that the handler had already sent with `kl_http_response_send` (readiness loops) no

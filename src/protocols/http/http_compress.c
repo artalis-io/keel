@@ -277,15 +277,19 @@ int kl_http_compress_stream_begin(KlHttpResponse *res, KlCompressConfig *cfg,
 
     /* Set Content-Encoding and Vary headers */
     const char *enc = comp->encoding(comp);
+    const size_t mark = res->hdr_len;
     if (add_encoding_headers(res, enc) < 0) {
         comp->destroy(comp);
         return -1;
     }
 
-    /* Start chunked stream */
+    /* Start chunked stream. A failure that left nothing of the head (the response is not
+     * committed) takes Content-Encoding and Vary back too, as the begin takes its own headers: a
+     * fallback body then goes out without them. One after part of the head left keeps them. */
     KlHttpResponseWriteFn write_fn;
     void *write_ctx;
     if (kl_http_response_begin_stream(res, status, &write_fn, &write_ctx) < 0) {
+        if (!kl_http_response_committed(res)) res->hdr_len = mark;
         comp->destroy(comp);
         return -1;
     }

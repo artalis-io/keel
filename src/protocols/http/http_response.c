@@ -3,6 +3,7 @@
 #include <keel/event_ctx.h>
 #include "socket.h"
 #include "http_response_internal.h"
+#include "drain_internal.h"     /* kl_drain_write_taken: how much of a head left */
 #include "platform.h"
 #include "kl_cstr.h"          /* kl_ascii_strncasecmp: an existing Connection header */
 #include "../../allocator_validate.h"   /* kl_allocator_ops_valid: valid-allocator gate */
@@ -298,7 +299,8 @@ void kl_http_response_free(KlHttpResponse *res) {
 /* ── Public API ──────────────────────────────────────────────────── */
 
 /* The response's head is committed: any part of it was written (headers_sent, set by the first write
- * of a head, and by a begun stream's head written or queued; send_offset, a buffered send's
+ * of a head, and by a begun stream's head written or queued, a begin that failed after part of it
+ * left included (begin_failed); send_offset, a buffered send's
  * progress), or it was handed to an output driver that writes it later (head_committed: its head
  * assembled for sending, in
  * kl_http_response_build_iovec or the file head of kl_http_response_send_driven, or an HTTP/2 stream's
@@ -1275,6 +1277,46 @@ int kl_http_response_stream_can_begin(const KlHttpResponse *res) {
            res->body_mode == KL_HTTP_BODY_NONE;
 }
 
+/* What a begin may change before its head leaves, so that a begin that fails with nothing of its
+ * head out can put it back (begin_failed). */
+typedef struct {
+    int status;
+    size_t hdr_len;
+    int keep_alive, close_notice, stream_error, drain_enabled;
+} BeginUndo;
+
+/* A begin failed after it had changed the response. `left` is 1 when any byte of its head may have
+ * left: written, kept in the outbound buffer to be written, or handed to a TLS session (whose
+ * state a failed or would-block write leaves unknown: a record may be partly out, or owed again
+ * with the same bytes). Then the head is out in part and cannot be taken back: the response is
+ * committed (headers_sent, head_committed) and failed (stream_error), so every setter, a fallback
+ * body included, is refused and the connection closes (conn_stream_handed_over), rather than a
+ * second head following the partial one. Otherwise nothing of it left: the status, the headers
+ * (Transfer-Encoding: chunked), the connection markers and the outbound buffer the begin enabled
+ * are put back as they were, and stream_error stays clear, so a fallback body is sent as if no
+ * begin had run. body_mode stays STREAM: a response that gets no fallback is still not sent as an
+ * empty success (HTTP/1.x closes the connection, as before; HTTP/2 answers 500). Returns -1. */
+static int begin_failed(KlHttpResponse *res, int left, const BeginUndo *u) {
+    if (left) {
+        res->headers_sent = 1;
+        res->head_committed = 1;
+        kl_http_response_stream_error(res);
+        return -1;
+    }
+    res->status = u->status;
+    res->hdr_len = u->hdr_len;
+    res->keep_alive = u->keep_alive;
+    res->close_notice = u->close_notice;
+    res->stream_error = u->stream_error;
+    if (res->drain_enabled && !u->drain_enabled) {
+        kl_drain_free(&res->drain);
+        res->drain_enabled = 0;
+    } else if (res->drain_enabled) {
+        res->drain.error = 0;   /* it took nothing (no byte left), so it holds what it held: none */
+    }
+    return -1;
+}
+
 int kl_http_response_begin_stream(KlHttpResponse *res, int status,
                              KlHttpResponseWriteFn *out_write, void **out_ctx) {
     /* One stream per response. A second begin (after the first, or after its end) wrote a second
@@ -1284,6 +1326,8 @@ int kl_http_response_begin_stream(KlHttpResponse *res, int status,
      * that already has a body (any body setter, an empty body included) keeps it: the begin is
      * refused and the buffered answer is what is sent. Refused before anything changes. */
     if (!kl_http_response_stream_can_begin(res)) return -1;
+    const BeginUndo undo = { res->status, res->hdr_len, res->keep_alive, res->close_notice,
+                             res->stream_error, res->drain_enabled };
     res->body_mode = KL_HTTP_BODY_STREAM;
     /* Refuse before the status line, the headers and the first chunk are written: this function
      * emits as it is called, so the check has to precede the first write rather than follow it.
@@ -1292,9 +1336,13 @@ int kl_http_response_begin_stream(KlHttpResponse *res, int status,
      * in the return value it already checks. */
     if (res->stream_sink) {
         /* A sink's transport frames the body itself (HTTP/2 DATA): no chunked framing, no head
-         * bytes here. The sink commits the head (status + headers) as it is called. */
+         * bytes here. The sink commits the head (status + headers) as it is called, in one submit:
+         * a refused one submitted nothing, so the status is put back for a fallback. */
         kl_http_response_status(res, status);
-        if (res->stream_sink->begin(res->stream_sink_ctx) < 0) return -1;
+        if (res->stream_sink->begin(res->stream_sink_ctx) < 0) {
+            res->status = undo.status;
+            return -1;
+        }
         res->headers_sent = 1;
         *out_write = kl_http_response_stream_write;
         *out_ctx = res;
@@ -1303,7 +1351,7 @@ int kl_http_response_begin_stream(KlHttpResponse *res, int status,
     if (!res_has_wire(res)) return -1;
     kl_http_response_status(res, status);
     if (kl_http_response_header(res, "Transfer-Encoding", "chunked") < 0)
-        return -1;
+        return begin_failed(res, 0, &undo);
 
     /* Wire the transport-neutral outbound stream buffer by default: stream writes
      * go through KlDrain: a non-blocking inline send with the would-block remainder
@@ -1340,15 +1388,19 @@ int kl_http_response_begin_stream(KlHttpResponse *res, int status,
     iov[iovcnt].len = 2;
     iovcnt++;
 
+    /* A failure part way leaves the head partly out: begin_failed decides from how much left. */
     if (res->drain_enabled) {
+        size_t left = 0;
         for (int i = 0; i < iovcnt; i++) {
-            if (kl_drain_write(&res->drain, iov[i].base, iov[i].len) < 0) {
-                kl_http_response_stream_error(res);
-                return -1;
-            }
+            size_t took = 0;
+            if (kl_drain_write_taken(&res->drain, iov[i].base, iov[i].len, &took) < 0)
+                return begin_failed(res, left + took > 0 || res->tls, &undo);
+            left += iov[i].len;
         }
-    } else if (stream_writev_all(res_provider(res), res->conn_fd, res->tls, iov, iovcnt) < 0) {
-        return -1;
+    } else {
+        size_t sent = 0;
+        if (stream_writev_sent(res_provider(res), res->conn_fd, res->tls, iov, iovcnt, &sent) < 0)
+            return begin_failed(res, sent > 0 || res->tls, &undo);
     }
 
     res->headers_sent = 1;

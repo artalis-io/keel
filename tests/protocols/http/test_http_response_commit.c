@@ -2,8 +2,9 @@
  * test_http_response_commit.c: a committed response refuses every call that would change it.
  *
  * A response is committed (kl_http_response_committed) once its head has been handed to an output:
- * any part of it written (a begun stream's: written or queued), its head assembled for a send (kl_http_response_build_iovec, the file head
- * of a send), a stream begun (HTTP/1.x chunked head written or queued, an HTTP/2 stream's HEADERS
+ * any part of it written (a begun stream's: written or queued, also by a begin that then failed),
+ * its head assembled for a send (kl_http_response_build_iovec, the file head of a send), a stream
+ * begun (HTTP/1.x chunked head written or queued, an HTTP/2 stream's HEADERS
  * submitted), or an HTTP/2 stream's buffered answer submitted. From then on
  * kl_http_response_status, kl_http_response_header, every body setter
  * (kl_http_response_body_borrow, _body_copy, _file, _json, _error, kl_http_response_body_compress),
@@ -36,6 +37,13 @@
  *     the wire and logs its status, and the file body's descriptor is not closed by the refused
  *     setters (a completion loop refuses the direct send, so nothing is committed in the frame); the
  *     next request on a kept-alive connection gets a fresh, mutable response.
+ *
+ *   - unit and server: a begin that fails is committed once any byte of its head may have left (cut
+ *     off by the outbound bound, by a transport failure; on TLS, a session that failed), every
+ *     fallback setter is refused, and the peer gets only the partial head, then the close; one that
+ *     fails with no byte out (an allocation, a socket that takes nothing) puts back its status and
+ *     its headers (begin_stream's Transfer-Encoding, SSE's, compressed streaming's), and its fallback
+ *     is byte for byte the response sent without the begin; readiness, completion and TLS.
  *
  * Not covered: a completion loop's committed buffered and file states are tested at unit level only
  * (a direct kl_http_response_build_iovec call), never at server level after the driver has posted
@@ -1024,6 +1032,489 @@ UTEST(response_commit, the_next_request_on_a_kept_alive_connection_gets_a_fresh_
     ASSERT_TRUE(second != NULL);
     ASSERT_TRUE(strstr(second, "\r\nX-Fresh: 1\r\n") != NULL);
     ASSERT_TRUE(strstr(second, "\r\n\r\nfresh") != NULL);
+}
+
+/* ── A begin that fails: committed once any byte of its head left, else as if never called ─────
+ * A begin writes its head as it is called. If it fails after part of the head left (written, or kept
+ * in the outbound buffer to be written; on TLS, once the session was written to), the response is
+ * committed and failed: every fallback setter is refused and only the partial head reaches the
+ * peer. If nothing left, the status and every header the begin (or SSE, or compressed streaming)
+ * added are put back, and a fallback body goes out exactly as it does without the begin. */
+
+/* An allocator that fails every request while g_fa_fail is set, and every request above
+ * g_fa_over bytes while that is non-zero. */
+static int g_fa_fail;
+static size_t g_fa_over;
+static int fa_refuse(size_t n) { return T_LOAD(g_fa_fail) || (g_fa_over && n > g_fa_over); }
+static void *fa_malloc(void *ctx, size_t n) { (void)ctx; return fa_refuse(n) ? NULL : malloc(n); }
+static void *fa_realloc(void *ctx, void *p, size_t o, size_t n) {
+    (void)ctx; (void)o;
+    return fa_refuse(n) ? NULL : realloc(p, n);
+}
+static void fa_free(void *ctx, void *p, size_t n) { (void)ctx; (void)n; free(p); }
+static KlAllocator g_fa = { fa_malloc, fa_realloc, fa_free, NULL };
+
+/* Every fallback a handler could set after a failed begin, on a committed response: each refused,
+ * nothing changed, and the descriptor offered to kl_http_response_file still the caller's. */
+static int bf_fallback_refused(KlHttpResponse *r) {
+    size_t hdr = r->hdr_len;
+    int st = r->status, mode = (int)r->body_mode;
+    int ok = kl_http_response_status(r, 503) == -1 &&
+             kl_http_response_header(r, "X-Fallback", "1") == -1 &&
+             kl_http_response_error(r, 503, "fallback") == -1 &&
+             kl_http_response_json(r, 503, "{}", 2) == -1 &&
+             kl_http_response_body_copy(r, "fallback", 8) == -1;
+    kl_http_response_body_borrow(r, "fallback", 8);
+    int fd = RC_OPEN(g_rc_offer);
+    if (fd < 0) return 0;
+    kl_http_response_file(r, fd, sizeof RC_OFFER_BODY - 1);
+    int kept = r->file_fd != fd && rc_fd_is(fd, sizeof RC_OFFER_BODY - 1);
+    (void)RC_CLOSE(fd);
+    KlHttpResponseWriteFn w = NULL;
+    void *wc = NULL;
+    ok = ok && kl_http_response_begin_stream(r, 503, &w, &wc) == -1 && w == NULL;
+    return ok && kept && r->hdr_len == hdr && r->status == st && (int)r->body_mode == mode &&
+           r->body == NULL && kl_http_response_committed(r) == 1;
+}
+
+/* A response bound to the write end of a fresh socket pair, with an allocator. */
+static int bf_open(Rc *t, KlAllocator *a) {
+    memset(t, 0, sizeof *t);
+    t->own_fd = t->aux_fd = -1;
+    if (kl_test_socketpair(t->sv) != 0) return -1;
+    if (kl_http_response_init(&t->res, a) != 0) return -1;
+    t->res.conn_fd = (KlSocketHandle)t->sv[1];
+    return 0;
+}
+
+/* Read everything the peer gets until the writer's end is closed (bounded by cap; counts past it). */
+static size_t bf_read_all(int fd, char *out, size_t cap, size_t *total) {
+    size_t n = 0;
+    *total = 0;
+    char tmp[65536];
+    for (;;) {
+        if (kl_test_poll1((KlSocketHandle)fd, 0, 2000) <= 0) break;
+        long k = kl_test_sockread((KlSocketHandle)fd, tmp, sizeof tmp);
+        if (k <= 0) break;
+        for (long i = 0; i < k && n < cap; i++) out[n++] = tmp[i];
+        *total += (size_t)k;
+    }
+    return n;
+}
+
+/* Send a response in full (the socket drains into the peer as it goes), then read what arrived. */
+static size_t bf_send_and_read(Rc *t, char *out, size_t cap) {
+    size_t n = 0, total = 0;
+    int rc = 1;
+    for (int i = 0; i < 2000 && rc == 1; i++) {
+        rc = kl_http_response_send(&t->res);
+        char tmp[4096];
+        while (kl_test_poll1((KlSocketHandle)t->sv[0], 0, 0) > 0) {
+            long k = kl_test_sockread((KlSocketHandle)t->sv[0], tmp, sizeof tmp);
+            if (k <= 0) break;
+            for (long j = 0; j < k && n < cap; j++) out[n++] = tmp[j];
+        }
+    }
+    kl_test_closesock((KlSocketHandle)t->sv[1]);
+    t->sv[1] = -1;
+    n += bf_read_all(t->sv[0], out + n, cap - n, &total);
+    return rc == 0 ? n : 0;
+}
+
+/* The same response (same headers) answered by the fallback, with no begin ever made: the bytes a
+ * no-byte failure's fallback must reproduce exactly. */
+static size_t bf_reference(void (*headers)(KlHttpResponse *), char *out, size_t cap) {
+    Rc t;
+    if (bf_open(&t, &g_ca) != 0) return 0;
+    headers(&t.res);
+    size_t n = 0;
+    if (kl_http_response_error(&t.res, 503, "fallback") == 0) n = bf_send_and_read(&t, out, cap);
+    kl_http_response_free(&t.res);
+    kl_test_closesock((KlSocketHandle)t.sv[0]);
+    return n;
+}
+
+static void bf_close(Rc *t) {
+    kl_http_response_free(&t->res);
+    if (t->sv[1] >= 0) kl_test_closesock((KlSocketHandle)t->sv[1]);
+    kl_test_closesock((KlSocketHandle)t->sv[0]);
+}
+
+/* Fill the write end until it would block: a begin's first write then takes nothing. Returns how
+ * many bytes are queued for the peer. */
+static size_t bf_fill(Rc *t) {
+    (void)kl_test_set_nonblock((KlSocketHandle)t->sv[1]);
+    static char junk[65536];
+    memset(junk, 'j', sizeof junk);
+    size_t total = 0;
+    for (int i = 0; i < 100000; i++) {
+        long k = kl_test_sockwrite((KlSocketHandle)t->sv[1], junk, sizeof junk);
+        if (k <= 0) {
+            if (kl_test_sockwrite((KlSocketHandle)t->sv[1], junk, 1) <= 0) break;
+            total += 1;
+            continue;
+        }
+        total += (size_t)k;
+    }
+    return total;
+}
+
+/* Read and discard exactly n bytes from the peer. */
+static int bf_skip(Rc *t, size_t n) {
+    char tmp[65536];
+    while (n > 0) {
+        if (kl_test_poll1((KlSocketHandle)t->sv[0], 0, 2000) <= 0) return -1;
+        long k = kl_test_sockread((KlSocketHandle)t->sv[0], tmp, n < sizeof tmp ? n : sizeof tmp);
+        if (k <= 0) return -1;
+        n -= (size_t)k;
+    }
+    return 0;
+}
+
+static void bf_hdr_plain(KlHttpResponse *r) { (void)kl_http_response_header(r, "X-Pre", "1"); }
+
+/* Pad the header block to exactly its capacity: the next header must grow it (an allocation). */
+static void bf_hdr_full(KlHttpResponse *r) {
+    (void)kl_http_response_header(r, "X-Pre", "1");
+    while (r->hdr_cap - r->hdr_len < 10) (void)kl_http_response_header(r, "X-F", "1");
+    size_t v = r->hdr_cap - r->hdr_len - 9;           /* "X-Pad: " + value + CRLF */
+    char *pad = malloc(v + 1);
+    if (!pad) return;
+    memset(pad, 'p', v);
+    pad[v] = '\0';
+    (void)kl_http_response_header(r, "X-Pad", pad);
+    free(pad);
+}
+
+/* A large header: more than the socket pair takes, so a begin's head goes out in part. */
+#define BF_BIG (8u << 20)
+static void bf_hdr_big(KlHttpResponse *r) {
+    char *v = malloc(BF_BIG + 1);
+    if (!v) return;
+    memset(v, 'v', BF_BIG);
+    v[BF_BIG] = '\0';
+    (void)kl_http_response_header(r, "X-Big", v);
+    free(v);
+}
+
+/* The bytes the peer got are the start of the begun head (its status line, then the big header's
+ * value) and nothing else: one head, cut off inside X-Big, no fallback after it. */
+static int bf_wire_is_partial_head(const char *w, size_t n, size_t total) {
+    static const char lead[] = "HTTP/1.1 200 OK\r\nX-Big: ";
+    if (n < sizeof lead - 1 || memcmp(w, lead, sizeof lead - 1) != 0) return 0;
+    for (size_t i = sizeof lead - 1; i < n; i++)
+        if (w[i] != 'v') return 0;
+    return total < BF_BIG;
+}
+
+UTEST(begin_fail, a_head_cut_off_by_the_outbound_bound_commits_the_response) {
+    ASSERT_EQ(0, rc_files());
+    Rc t;
+    ASSERT_EQ(0, bf_open(&t, &g_ca));
+    bf_hdr_big(&t.res);
+    ASSERT_EQ((size_t)BF_BIG + 9, t.res.hdr_len);
+    (void)kl_test_set_nonblock((KlSocketHandle)t.sv[1]);
+    t.res.stream_capacity = 64;                       /* the remainder cannot be kept */
+    KlHttpResponseWriteFn w = NULL;
+    void *wc = NULL;
+    int rc = kl_http_response_begin_stream(&t.res, 200, &w, &wc);
+    printf("  bound: begin %d, committed %d, headers_sent %d, head_committed %d, stream_error %d\n",
+           rc, kl_http_response_committed(&t.res), t.res.headers_sent, t.res.head_committed,
+           t.res.stream_error);
+    ASSERT_EQ(-1, rc);
+    ASSERT_EQ(1, kl_http_response_committed(&t.res));
+    ASSERT_EQ(1, t.res.headers_sent);
+    ASSERT_EQ(1, t.res.head_committed);
+    ASSERT_EQ(1, t.res.stream_error);
+    ASSERT_TRUE(bf_fallback_refused(&t.res));
+    ASSERT_EQ(-1, kl_http_response_send(&t.res));     /* nothing more of it goes out */
+    ASSERT_EQ(-1, kl_http_response_end_stream(&t.res));
+    kl_test_closesock((KlSocketHandle)t.sv[1]);       /* the connection closes */
+    t.sv[1] = -1;
+    static char wire[1 << 16];
+    size_t total = 0;
+    size_t n = bf_read_all(t.sv[0], wire, sizeof wire, &total);
+    printf("  bound: peer got %zu bytes\n", total);
+    ASSERT_TRUE(bf_wire_is_partial_head(wire, n, total));
+    bf_close(&t);
+    rc_files_remove();
+}
+
+/* A TLS transport standing in for the socket: it takes g_bf_budget bytes, then blocks (0) or fails
+ * (-1), recording what it took. */
+static char g_bf_wire[4096];
+static size_t g_bf_wn, g_bf_budget;
+static int g_bf_then_fail, g_bf_tls_calls;
+static kl_ssize_t bf_tls_write(KlTls *tls, KlSocketHandle fd, const void *d, size_t n) {
+    (void)tls; (void)fd;
+    g_bf_tls_calls++;
+    if (g_bf_budget == 0) return g_bf_then_fail ? -1 : 0;
+    size_t k = n < g_bf_budget ? n : g_bf_budget;
+    if (k > sizeof g_bf_wire - g_bf_wn) k = sizeof g_bf_wire - g_bf_wn;
+    memcpy(g_bf_wire + g_bf_wn, d, k);
+    g_bf_wn += k;
+    g_bf_budget -= k;
+    return (kl_ssize_t)k;
+}
+
+static void bf_tls_case(int *utest_result, size_t budget, int then_fail, size_t capacity) {
+    ASSERT_EQ(0, rc_files());
+    static KlTls tls;
+    memset(&tls, 0, sizeof tls);
+    tls.write = bf_tls_write;
+    g_bf_wn = 0;
+    g_bf_budget = budget;
+    g_bf_then_fail = then_fail;
+    g_bf_tls_calls = 0;
+    KlHttpResponse r;
+    ASSERT_EQ(0, kl_http_response_init(&r, &g_ca));
+    r.tls = &tls;
+    r.stream_capacity = capacity;
+    char v[201];
+    memset(v, 'v', 200);
+    v[200] = '\0';
+    ASSERT_EQ(0, kl_http_response_header(&r, "X-Big", v));
+    KlHttpResponseWriteFn w = NULL;
+    void *wc = NULL;
+    int rc = kl_http_response_begin_stream(&r, 200, &w, &wc);
+    size_t on_wire = g_bf_wn;
+    printf("  tls (budget %zu, %s, capacity %zu): begin %d, on wire %zu, committed %d\n", budget,
+           then_fail ? "then fails" : "then blocks", capacity, rc, on_wire,
+           kl_http_response_committed(&r));
+    ASSERT_EQ(-1, rc);
+    ASSERT_EQ(1, kl_http_response_committed(&r));
+    ASSERT_EQ(1, r.stream_error);
+    ASSERT_TRUE(bf_fallback_refused(&r));
+    g_bf_budget = sizeof g_bf_wire;                   /* the transport would take anything now */
+    ASSERT_EQ(-1, kl_http_response_send(&r));
+    ASSERT_EQ(on_wire, g_bf_wn);                      /* nothing followed the partial head */
+    ASSERT_TRUE(on_wire < 17 || memcmp(g_bf_wire, "HTTP/1.1 200 OK\r\n", 17) == 0);
+    kl_http_response_free(&r);
+    rc_files_remove();
+}
+
+UTEST(begin_fail, tls_a_head_cut_off_by_the_outbound_bound_commits_the_response) {
+    bf_tls_case(utest_result, 100, 0, 64);
+}
+UTEST(begin_fail, tls_a_head_cut_off_by_a_transport_failure_commits_the_response) {
+    bf_tls_case(utest_result, 100, 1, 0);
+}
+/* A TLS session that failed on the first byte of the head: its state is unknown (a record may be
+ * partly out), so the response is not offered for a fallback either. */
+UTEST(begin_fail, tls_a_session_that_failed_on_the_head_commits_the_response) {
+    bf_tls_case(utest_result, 0, 1, 0);
+}
+
+/* The begin's own allocation fails before any byte left (the Transfer-Encoding header cannot grow
+ * the header block): nothing changed, and the fallback is exactly the reference response. */
+UTEST(begin_fail, an_allocation_failure_before_the_head_leaves_the_response_as_it_was) {
+    ASSERT_EQ(0, rc_files());
+    Rc t;
+    ASSERT_EQ(0, bf_open(&t, &g_fa));
+    bf_hdr_full(&t.res);
+    ASSERT_EQ(t.res.hdr_cap, t.res.hdr_len);
+    size_t hdr = t.res.hdr_len;
+    KlHttpResponseWriteFn w = NULL;
+    void *wc = NULL;
+    T_STORE(g_fa_fail, 1);
+    int rc = kl_http_response_begin_stream(&t.res, 201, &w, &wc);
+    T_STORE(g_fa_fail, 0);
+    printf("  alloc: begin %d, committed %d, status %d, hdr %zu->%zu, stream_error %d, drain %d\n",
+           rc, kl_http_response_committed(&t.res), t.res.status, hdr, t.res.hdr_len,
+           t.res.stream_error, t.res.drain_enabled);
+    ASSERT_EQ(-1, rc);
+    ASSERT_EQ(0, kl_http_response_committed(&t.res));
+    ASSERT_EQ(200, t.res.status);
+    ASSERT_EQ(hdr, t.res.hdr_len);
+    ASSERT_EQ(0, t.res.stream_error);
+    ASSERT_EQ(0, t.res.drain_enabled);
+    ASSERT_TRUE(w == NULL);
+    ASSERT_EQ(0, kl_http_response_error(&t.res, 503, "fallback"));
+    static char wire[4096], ref[4096];
+    size_t n = bf_send_and_read(&t, wire, sizeof wire);
+    size_t rn = bf_reference(bf_hdr_full, ref, sizeof ref);
+    ASSERT_TRUE(n > 0);
+    ASSERT_EQ(rn, n);
+    ASSERT_TRUE(memcmp(wire, ref, n) == 0);
+    bf_close(&t);
+    rc_files_remove();
+}
+
+/* The socket takes nothing and the outbound buffer cannot be allocated: the begin fails with no
+ * byte of its head out. Before, the fallback carried the begin's Transfer-Encoding: chunked. */
+typedef enum { BF_BEGIN, BF_SSE, BF_COMPRESS } BfKind;
+static int bf_begin(KlHttpResponse *r, BfKind k) {
+    KlHttpResponseWriteFn w = NULL;
+    void *wc = NULL;
+    KlHttpSse sse;
+    KlHttpCompressStream cs;
+    switch (k) {
+    case BF_BEGIN: return kl_http_response_begin_stream(r, 201, &w, &wc);
+    case BF_SSE: return kl_http_sse_begin(r, &sse);
+    case BF_COMPRESS: return kl_http_compress_stream_begin(r, &g_rc_ccfg, 201, &cs);
+    }
+    return 0;
+}
+static void bf_nobyte_case(int *utest_result, BfKind k) {
+    ASSERT_EQ(0, rc_files());
+    Rc t;
+    ASSERT_EQ(0, bf_open(&t, &g_fa));
+    bf_hdr_plain(&t.res);
+    size_t hdr = t.res.hdr_len;
+    size_t queued = bf_fill(&t);
+    T_STORE(g_fa_fail, 1);
+    int rc = bf_begin(&t.res, k);
+    T_STORE(g_fa_fail, 0);
+    printf("  no byte (%d): begin %d, committed %d, status %d, hdr %zu->%zu, stream_error %d, "
+           "drain %d, queued %zu\n", (int)k, rc, kl_http_response_committed(&t.res), t.res.status,
+           hdr, t.res.hdr_len, t.res.stream_error, t.res.drain_enabled, queued);
+    ASSERT_EQ(-1, rc);
+    ASSERT_EQ(0, kl_http_response_committed(&t.res));
+    ASSERT_EQ(200, t.res.status);
+    ASSERT_EQ(hdr, t.res.hdr_len);                    /* no Transfer-Encoding, SSE or codec header */
+    ASSERT_EQ(0, t.res.stream_error);
+    ASSERT_EQ(0, t.res.drain_enabled);
+    ASSERT_EQ(0, kl_http_response_error(&t.res, 503, "fallback"));
+    ASSERT_EQ(0, bf_skip(&t, queued));                /* the filler, then only the fallback */
+    static char wire[4096], ref[4096];
+    size_t n = bf_send_and_read(&t, wire, sizeof wire);
+    size_t rn = bf_reference(bf_hdr_plain, ref, sizeof ref);
+    wire[n < sizeof wire ? n : sizeof wire - 1] = '\0';
+    ASSERT_TRUE(n > 0);
+    ASSERT_TRUE(strstr(wire, "Transfer-Encoding") == NULL);
+    ASSERT_EQ(rn, n);
+    ASSERT_TRUE(memcmp(wire, ref, n) == 0);
+    bf_close(&t);
+    rc_files_remove();
+}
+UTEST(begin_fail, no_byte_out_begin_stream_takes_back_its_header_and_status) {
+    bf_nobyte_case(utest_result, BF_BEGIN);
+}
+UTEST(begin_fail, no_byte_out_sse_takes_back_its_headers) {
+    bf_nobyte_case(utest_result, BF_SSE);
+}
+UTEST(begin_fail, no_byte_out_compressed_stream_takes_back_its_headers) {
+    bf_nobyte_case(utest_result, BF_COMPRESS);
+}
+
+/* Server (every loop): the handler's begin fails with part of its head out, then it tries a
+ * fallback. The readiness loop writes the head inline and the outbound bound refuses the rest; a
+ * completion loop queues the status line and the queue cannot take the 8 MiB header (the allocator
+ * refuses it). Either way the response is committed, the fallback refused, and the peer gets at most
+ * the one partial head, then the close. A second handler fails with no byte out (its header block
+ * cannot grow) and answers with the fallback, which arrives whole and alone. */
+static struct { int done, rc, committed, refused, fb_rc; } g_bfs;
+static void h_bf_partial(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)req; (void)ud;
+    bf_hdr_big(res);
+    KlHttpResponseWriteFn w = NULL;
+    void *wc = NULL;
+    g_fa_over = 4u << 20;
+    g_bfs.rc = kl_http_response_begin_stream(res, 200, &w, &wc);
+    g_fa_over = 0;
+    g_bfs.committed = kl_http_response_committed(res);
+    g_bfs.refused = g_bfs.rc == -1 && bf_fallback_refused(res);
+    if (g_bfs.rc == 0) (void)kl_http_response_end_stream(res);
+    T_STORE(g_bfs.done, 1);
+}
+static void h_bf_nobyte(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)req; (void)ud;
+    bf_hdr_full(res);
+    KlHttpResponseWriteFn w = NULL;
+    void *wc = NULL;
+    T_STORE(g_fa_fail, 1);
+    g_bfs.rc = kl_http_response_begin_stream(res, 200, &w, &wc);
+    T_STORE(g_fa_fail, 0);
+    g_bfs.committed = kl_http_response_committed(res);
+    g_bfs.fb_rc = kl_http_response_error(res, 503, "fallback");
+    T_STORE(g_bfs.done, 1);
+}
+static void bf_routes(KlHttpServer *s) {
+    kl_http_server_route(s, "GET", "/partial", h_bf_partial, NULL, NULL);
+    kl_http_server_route(s, "GET", "/nobyte", h_bf_nobyte, NULL, NULL);
+}
+static int bf_srv_start(void) {
+    KlHttpServerConfig cfg = { .port = 0, .max_connections = 4, .alloc = &g_fa };
+    if (kl_http_server_init(&g_srv, &cfg) < 0) return -1;
+    bf_routes(&g_srv);
+    kl_plat_thread_create(&g_tid, server_thread_fn, &g_srv);
+    for (int i = 0; i < 200 && kl_http_server_bound_port(&g_srv) == 0; i++) kl_test_sleep_ms(10);
+    return kl_http_server_bound_port(&g_srv);
+}
+/* One request; then, once the handler has run, everything until the server closes (or 3 s). */
+static size_t bf_exchange(int port, const char *path, char *out, size_t cap, size_t *total,
+                          int *closed) {
+    *total = 0;
+    *closed = 0;
+    KlSocketHandle fd = cl_connect(port);
+    if (fd == KL_INVALID_SOCKET) return 0;
+    char rq[128];
+    snprintf(rq, sizeof rq, "GET %s HTTP/1.1\r\nHost: x\r\n\r\n", path);
+    (void)kl_test_sockwrite(fd, rq, strlen(rq));
+    for (int i = 0; i < 300 && !T_LOAD(g_bfs.done); i++) kl_test_sleep_ms(10);
+    size_t n = 0;
+    char tmp[65536];
+    uint64_t start = kl_monotonic_ms();
+    while (kl_monotonic_ms() - start < 3000) {
+        if (kl_test_poll1(fd, 0, 50) <= 0) continue;
+        long k = kl_test_sockread(fd, tmp, sizeof tmp);
+        if (k <= 0) { *closed = 1; break; }
+        for (long j = 0; j < k && n + 1 < cap; j++) out[n++] = tmp[j];
+        *total += (size_t)k;
+    }
+    out[n] = '\0';
+    kl_test_closesock(fd);
+    return n;
+}
+
+UTEST(begin_fail, server_a_partial_head_is_committed_and_closed_on_every_loop) {
+    ASSERT_EQ(0, rc_files());
+    memset(&g_bfs, 0, sizeof g_bfs);
+    int port = bf_srv_start();
+    ASSERT_GT(port, 0);
+    static char wire[1 << 16];
+    size_t total = 0;
+    int closed = 0;
+    size_t n = bf_exchange(port, "/partial", wire, sizeof wire, &total, &closed);
+    srv_stop();
+    rc_files_remove();
+    printf("  server partial: begin %d, committed %d, fallback refused %d; peer got %zu bytes, "
+           "closed %d\n", g_bfs.rc, g_bfs.committed, g_bfs.refused, total, closed);
+    ASSERT_TRUE(T_LOAD(g_bfs.done));
+    ASSERT_EQ(-1, g_bfs.rc);
+    ASSERT_EQ(1, g_bfs.committed);
+    ASSERT_EQ(1, g_bfs.refused);
+    ASSERT_EQ(1, closed);
+    /* At most the status line (a completion loop may drop what it queued at the close), or the
+     * partial head; never a second head or the fallback. */
+    ASSERT_TRUE(n == 0 || bf_wire_is_partial_head(wire, n, total) ||
+                (n == 17 && memcmp(wire, "HTTP/1.1 200 OK\r\n", 17) == 0));
+}
+
+UTEST(begin_fail, server_a_begin_with_no_byte_out_sends_the_fallback_on_every_loop) {
+    ASSERT_EQ(0, rc_files());
+    memset(&g_bfs, 0, sizeof g_bfs);
+    int port = bf_srv_start();
+    ASSERT_GT(port, 0);
+    static char wire[8192];
+    size_t total = 0;
+    int closed = 0;
+    size_t n = bf_exchange(port, "/nobyte", wire, sizeof wire, &total, &closed);
+    srv_stop();
+    rc_files_remove();
+    printf("  server no byte: begin %d, committed %d, fallback %d; peer got %zu bytes\n", g_bfs.rc,
+           g_bfs.committed, g_bfs.fb_rc, n);
+    ASSERT_TRUE(T_LOAD(g_bfs.done));
+    ASSERT_EQ(-1, g_bfs.rc);
+    ASSERT_EQ(0, g_bfs.committed);
+    ASSERT_EQ(0, g_bfs.fb_rc);
+    ASSERT_TRUE(strncmp(wire, "HTTP/1.1 503 ", 13) == 0);
+    ASSERT_TRUE(strstr(wire, "Transfer-Encoding") == NULL);
+    ASSERT_TRUE(strstr(wire, "\r\nContent-Length: 8\r\n") != NULL);
+    const char *body = strstr(wire, "\r\n\r\n");
+    ASSERT_TRUE(body != NULL);
+    ASSERT_STREQ("fallback", body + 4);               /* the whole answer, and nothing after it */
+    ASSERT_TRUE(strstr(body + 4, "HTTP/1.1") == NULL);
 }
 
 UTEST_MAIN();

@@ -1,5 +1,6 @@
 #include <keel/drain.h>
 #include "drain_reserve.h"   /* internal reservation + low-water API */
+#include "drain_internal.h"  /* kl_drain_write_taken */
 #include <string.h>
 #include <stdint.h>
 
@@ -95,7 +96,8 @@ static int drain_push(KlDrain *d) {
     return 0;
 }
 
-int kl_drain_write(KlDrain *d, const char *data, size_t len) {
+int kl_drain_write_taken(KlDrain *d, const char *data, size_t len, size_t *taken) {
+    *taken = 0;
     if (!d) return -1;
     if (d->error) return -1;
     if (len == 0) return 0;
@@ -112,6 +114,7 @@ int kl_drain_write(KlDrain *d, const char *data, size_t len) {
             if (drain_ensure(d, len) < 0) return -1;
             memcpy(d->buf + d->buf_len, data, len);
             d->buf_len += len;
+            *taken = len;
             return 0;
         }
     }
@@ -123,17 +126,25 @@ int kl_drain_write(KlDrain *d, const char *data, size_t len) {
         return -1;
     }
     if ((size_t)n > len) {
+        *taken = len;
         d->error = 1;
         return -1;
     }
+    *taken = (size_t)n;
     if ((size_t)n == len) return 0;  /* all written */
 
     /* Buffer the remainder */
     size_t remain = len - (size_t)n;
-    if (drain_ensure(d, remain) < 0) return -1;
+    if (drain_ensure(d, remain) < 0) return -1;   /* the n bytes written stay taken */
     memcpy(d->buf + d->buf_len, data + n, remain);
     d->buf_len += remain;
+    *taken = len;
     return 0;
+}
+
+int kl_drain_write(KlDrain *d, const char *data, size_t len) {
+    size_t taken;
+    return kl_drain_write_taken(d, data, len, &taken);
 }
 
 /* Did buffered output cross from above the low-water mark to at or below it? */

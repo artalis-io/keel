@@ -5,12 +5,16 @@
 int kl_http_sse_begin(KlHttpResponse *res, KlHttpSse *sse) {
     if (!res || !sse) return -1;
     if (!kl_http_response_stream_can_begin(res)) return -1;   /* before any header is added */
-    if (kl_http_response_header(res, "Content-Type", "text/event-stream") < 0)
+    /* A failure that left nothing of the head (the response is not committed) takes the two
+     * headers back too, as the begin takes its own: a fallback body then goes out without them. A
+     * failure after part of the head left keeps them: the response is committed and failed. */
+    const size_t mark = res->hdr_len;
+    if (kl_http_response_header(res, "Content-Type", "text/event-stream") < 0 ||
+        kl_http_response_header(res, "Cache-Control", "no-cache") < 0 ||
+        kl_http_response_begin_stream(res, 200, &sse->write_fn, &sse->write_ctx) < 0) {
+        if (!kl_http_response_committed(res)) res->hdr_len = mark;
         return -1;
-    if (kl_http_response_header(res, "Cache-Control", "no-cache") < 0)
-        return -1;
-    if (kl_http_response_begin_stream(res, 200, &sse->write_fn, &sse->write_ctx) < 0)
-        return -1;
+    }
     sse->res = res;
     return 0;
 }

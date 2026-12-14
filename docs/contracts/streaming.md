@@ -38,11 +38,20 @@ buffered setter (`kl_http_response_body_borrow`, `kl_http_response_body_copy`,
   preserves the response: its body, status and headers are unchanged and its out-parameters are
   left untouched, so the buffered response is what is sent (a HEAD request gets its head). A file
   body's descriptor stays the response's and is closed once, when the response is reset or freed.
-  To answer with a fallback when a stream cannot begin, attempt the begin first and set the fallback
-  body only if the begin fails. Caveat (known gap, R1): on HTTP/1.x a begin that fails part way (the
-  transport or the outbound buffer refuses the rest of its head) may already have written part of the
-  head without marking the response committed, and a fallback set then is sent after that partial
-  head. There is no call that clears a body.
+  To answer with a fallback when a stream cannot begin, attempt the begin first and, if it fails, set
+  the fallback body only when `kl_http_response_committed` answers 0 (*a failed begin*, below).
+  There is no call that clears a body.
+- *A failed begin is committed or untouched.* A begin that fails once it has started (an allocation,
+  the transport, or the outbound buffer's bound refusing part of the head) leaves one of two states.
+  If any byte of its head may have left (written, kept in the outbound buffer to be written, or, on
+  TLS, handed to a session that then failed or could not take the rest), the response is committed
+  and failed: every setter, a fallback body included, is refused, nothing more of it is written, and
+  the server closes the connection after the partial head. If nothing left, the status and every
+  header the begin added (Transfer-Encoding, and SSE's and compressed streaming's own) are as they
+  were, so a fallback body is sent exactly as it would have been without the begin; the response
+  stays a failed stream (a second begin is refused, and with no fallback the connection closes,
+  HTTP/2 answers 500). There is no partial state in between: `kl_http_response_committed` is the
+  test.
 - *A stream refuses the setters.* Once a stream has begun, every buffered setter is refused and
   changes nothing: the stream is the body. A begun stream is committed (below), so
   `kl_http_response_status` and `kl_http_response_header` are refused there too.
@@ -72,7 +81,7 @@ never arrive. A transport failure never makes a response mutable again.
 | HTTP/1.x buffered or empty, readiness | its head is assembled for its first send (`kl_http_response_build_iovec`: a handler's `kl_http_response_send`, or the server's send after the handler), before any byte goes out |
 | HTTP/1.x buffered or empty, completion | the server assembles its head for the posted send (`kl_http_response_build_iovec`) |
 | HTTP/1.x file | its head is assembled for sending: the readiness send, or the completion loop's assembly before the zero-copy file send |
-| HTTP/1.x stream (`kl_http_response_begin_stream`, `kl_http_sse_begin`, `kl_http_compress_stream_begin`) | the begin succeeds (its head written or queued). Known gap, R1: a begin that fails part way may already have written part of its head and does not mark the response committed |
+| HTTP/1.x stream (`kl_http_response_begin_stream`, `kl_http_sse_begin`, `kl_http_compress_stream_begin`) | the begin succeeds (its head written or queued), or fails after any byte of its head may have left (committed and failed) |
 | HTTP/2 stream | the begin submits the stream's HEADERS |
 | HTTP/2 buffered or file answer | the server submits it (after the handler, or a request deadline's 408) |
 | HEAD | at the same points as the method's response: the head is all it sends |

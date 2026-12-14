@@ -470,7 +470,14 @@ setter step, so those configs' state spaces and verdicts are unchanged.
 
 Limits of the extension. The commit configs set `HeadReq = FALSE` and `Tls = FALSE`, so neither a
 HEAD response nor TLS is modelled with the commit. A begin is one atomic step in the model (`Resp`),
-so a begin that fails part way after writing some of its head (the known gap R1) is outside it. The
+and the code now matches that atomicity at the commit level: a begin either commits the response (it
+succeeded, or it failed after any byte of its head may have left, and the response is then committed
+and failed, which the model's commit followed by the connection's end stands for) or commits nothing
+and leaves the status and headers as they were (`begin_failed`, `http_response.c`; the model's `Resp`
+not taken; the response then stays a failed stream, so with no fallback body the connection closes
+rather than send an empty answer, a difference below the commit that the model does not represent).
+What the model does not see is the bytes: that the peer then gets only the partial head
+is checked by the tests (`begin_fail` in `test_http_response_commit.c`). The
 model commits at `Drive` (the answer handed over when the frame returns, or an `ExtSend`), while the
 code commits earlier when a handler calls `kl_http_response_send` in its own frame, so the model
 checks less than the code enforces.

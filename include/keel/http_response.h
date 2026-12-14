@@ -95,7 +95,8 @@ typedef struct KlHttpResponse {
     int head_committed;     /**< Internal: the head was handed to an output driver, whether or not a
                                  byte of it was written yet (assembled for a send on any loop; an HTTP/2
                                  stream's answer submitted). With headers_sent (unchanged: a head byte
-                                 was written, or a begun stream's head written or queued) and
+                                 was written, or a begun stream's head written or queued, all of it
+                                 or, for a begin that failed part way, some of it) and
                                  send_offset it makes the response committed
                                  (kl_http_response_committed()). */
 } KlHttpResponse;
@@ -348,12 +349,25 @@ int kl_http_response_enable_drain(KlHttpResponse *res, KlAllocator *alloc,
  * explicitly empty body included. The refusal preserves the response: its body (a file body's
  * descriptor stays the response's and is closed when the response is reset or freed), its status
  * and its headers are unchanged, @p out_write and @p out_ctx are left untouched, and the buffered
- * response is what is sent, on HTTP/1.x and HTTP/2 alike. To answer with a fallback body when a
- * stream cannot begin, attempt the begin first and set the fallback body only if it fails. Caveat
- * (known gap, R1): on HTTP/1.x a begin that fails part way may already have written part of its
- * head without marking the response committed (kl_http_response_committed() answers 0), and a
- * fallback set then is sent after that partial head. A begin refused before anything is written (a
- * body already set, a committed response, no write target) writes nothing.
+ * response is what is sent, on HTTP/1.x and HTTP/2 alike. A begin refused before anything is
+ * written (a body already set, a committed response, no write target) writes nothing.
+ *
+ * A begin that fails (-1) once it has started (an allocation, the transport, or the outbound buffer's
+ * bound, kl_http_response_stream_capacity(), refusing part of the head) leaves the response in one
+ * of two states, and kl_http_response_committed() tells which:
+ * - 1: some of its head may have left: written, or kept in the outbound buffer to be written, or
+ *   (TLS) handed to a session that then failed or could not take the rest, whose state is then
+ *   unknown. The head cannot be taken back: the response is committed and failed, every setter (a
+ *   fallback body included) is refused, nothing more of it is written, and the server closes the
+ *   connection after the partial head.
+ * - 0: nothing of its head left. The status and every header the begin added (Transfer-Encoding;
+ *   kl_http_sse_begin()'s and kl_http_compress_stream_begin()'s own) are as they were before it, so a
+ *   fallback body set now is sent exactly as it would have been without the begin. The response
+ *   stays a (failed) stream: a second begin is refused, and with no fallback body the server sends
+ *   nothing and closes the connection (HTTP/2: answers 500), as for any stream that never got its
+ *   head out.
+ * To answer with a fallback body when a stream cannot begin, attempt the begin first and, if it
+ * fails, set the fallback body only when kl_http_response_committed() answers 0.
  *
  * On a server connection it may be called as in a frame of the request or, like the body writes
  * and kl_http_response_end_stream(), out of frame while the connection is suspended: on the
@@ -670,9 +684,10 @@ int kl_http_response_stream_fail(KlHttpResponse *res);
  *   kl_http_compress_stream_begin(); on HTTP/2 the stream's HEADERS submitted), or, on HTTP/2, the
  *   stream's buffered answer submitted. A HEAD response is committed at the same points. The
  *   configuration is immutable from here on; transport progress and the stream operations a begun
- *   stream permits continue. Known gap (tracked as R1): an HTTP/1.x begin that fails part way (the
- *   transport or the outbound buffer refuses the rest of its head) may already have written part of
- *   the head, and returns -1 without marking the response committed.
+ *   stream permits continue. A begin that fails after any of its head may have left (an HTTP/1.x
+ *   head written or queued in part, before the transport or the outbound buffer refused the rest)
+ *   is committed (and failed) too; one that fails with nothing of its head out is not, and changed
+ *   nothing a fallback can see (kl_http_response_begin_stream()).
  * - TERMINAL: production is over: the body ended (kl_http_response_end_stream() succeeded, or a
  *   buffered or file response was sent in full) or failed (a stream failure, a transport failure,
  *   kl_http_response_stream_fail(), kl_http_response_stream_abort()). A terminal response that was
