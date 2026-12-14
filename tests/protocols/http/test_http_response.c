@@ -3511,4 +3511,57 @@ UTEST(response_file_owner, a_head_file_response_sent_again_writes_no_body_over_t
     head_file_twice(utest_result, 1);
 }
 
+/* A HEAD file response whose head was cut off part way (the transport took part of it, then failed)
+ * is committed and failed (headers_sent, stream_error). A further send must fail too, before the
+ * HEAD shortcut: it writes nothing and returns -1, so the connection closes after the partial head
+ * rather than treating the response as complete. */
+typedef struct {
+    size_t budget;            /* bytes the transport takes before it fails */
+    size_t wire_len;
+    int calls_after;          /* send calls once the budget is spent */
+} CutSend;
+static kl_ssize_t cut_send(void *ctx, KlSocketHandle fd, const void *buf, size_t len) {
+    CutSend *c = ctx;
+    (void)fd;
+    (void)buf;
+    if (c->wire_len >= c->budget) { c->calls_after++; return -1; }
+    size_t n = c->budget - c->wire_len < len ? c->budget - c->wire_len : len;
+    c->wire_len += n;
+    return (kl_ssize_t)n;
+}
+static const KlSocketOps g_cut_ops = { .send = cut_send, .name = "cut" };
+UTEST(response_file_owner, a_head_file_response_cut_off_part_way_fails_every_later_send) {
+    ASSERT_EQ(fo_files(), 0);
+    CutSend c;
+    memset(&c, 0, sizeof c);
+    c.budget = 5;                              /* "HTTP/": part of the status line */
+    KlSocketProvider prov = { .ops = &g_cut_ops, .context = &c };
+    KlEventCtx ev;
+    memset(&ev, 0, sizeof ev);
+    ev.loop.ops = &g_gate_ev;
+    ev.sockets = &prov;
+    KlAllocator a = kl_allocator_default();
+    KlHttpResponse res;
+    ASSERT_EQ(kl_http_response_init(&res, &a), 0);
+    res.conn_fd = 1;
+    res.ctx = &ev;
+    res.head_request = 1;
+    int fd = FO_OPEN(g_fo_a);
+    ASSERT_GE(fd, 0);
+    kl_http_response_file(&res, fd, sizeof FO_A_BODY - 1);
+    int first = kl_http_response_send(&res);
+    int headers_sent = res.headers_sent, failed = res.stream_error;
+    size_t wire_after_first = c.wire_len;
+    int second = kl_http_response_send(&res);
+    size_t wire_after_second = c.wire_len;
+    kl_http_response_free(&res);
+    fo_files_remove();
+    EXPECT_EQ(-1, first);
+    EXPECT_EQ((size_t)5, wire_after_first);
+    EXPECT_EQ(1, headers_sent);                /* committed: part of the head left */
+    EXPECT_EQ(1, failed);
+    EXPECT_EQ(-1, second);                     /* not 0: the response is failed, not complete */
+    EXPECT_EQ(wire_after_first, wire_after_second);
+}
+
 UTEST_MAIN();
