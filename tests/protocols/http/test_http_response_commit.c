@@ -1221,6 +1221,19 @@ UTEST(begin_fail, a_head_cut_off_by_the_outbound_bound_commits_the_response) {
     printf("  bound: begin %d, committed %d, headers_sent %d, head_committed %d, stream_error %d\n",
            rc, kl_http_response_committed(&t.res), t.res.headers_sent, t.res.head_committed,
            t.res.stream_error);
+#ifdef _WIN32
+    /* A Windows loopback pair may take the whole 8 MiB in one non-blocking send: then the head is
+     * out in full and the begin succeeds, which is not this case. The partial path is still run
+     * on this platform by the TLS cases below, whose transport stops where they say. */
+    if (rc == 0) {
+        printf("  bound: the transport took the whole head; the partial case is not reached here\n");
+        ASSERT_EQ(1, kl_http_response_committed(&t.res));
+        ASSERT_EQ(0, t.res.stream_error);
+        bf_close(&t);
+        rc_files_remove();
+        return;
+    }
+#endif
     ASSERT_EQ(-1, rc);
     ASSERT_EQ(1, kl_http_response_committed(&t.res));
     ASSERT_EQ(1, t.res.headers_sent);
@@ -1481,6 +1494,19 @@ UTEST(begin_fail, server_a_partial_head_is_committed_and_closed_on_every_loop) {
     printf("  server partial: begin %d, committed %d, fallback refused %d; peer got %zu bytes, "
            "closed %d\n", g_bfs.rc, g_bfs.committed, g_bfs.refused, total, closed);
     ASSERT_TRUE(T_LOAD(g_bfs.done));
+#ifdef _WIN32
+    /* A Windows readiness loop's socket may take the whole 8 MiB head in one send: then the begin
+     * succeeds and the stream ends normally, one head on the wire (the completion loop still fails
+     * the begin through its queue's allocation). */
+    if (g_bfs.rc == 0) {
+        printf("  server partial: the transport took the whole head; the partial case is not "
+               "reached here\n");
+        ASSERT_EQ(1, g_bfs.committed);
+        ASSERT_TRUE(n >= 17 && memcmp(wire, "HTTP/1.1 200 OK\r\n", 17) == 0);
+        ASSERT_TRUE(total > BF_BIG);
+        return;
+    }
+#endif
     ASSERT_EQ(-1, g_bfs.rc);
     ASSERT_EQ(1, g_bfs.committed);
     ASSERT_EQ(1, g_bfs.refused);
