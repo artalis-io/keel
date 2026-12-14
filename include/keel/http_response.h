@@ -530,11 +530,23 @@ int kl_http_response_stream_on_close(KlHttpResponse *res, KlHttpStreamCloseFn fn
  * (kl_http_response_stream_on_close()) still fires exactly once, from the loop, never from inside
  * this call, with completed 0. The response pointer stays the producer's until then.
  *
+ * Once the end of the stream's body has been handed to the session (it sends END_STREAM, possibly
+ * after this call; for a HEAD response, once its head was submitted) the response is complete and
+ * the abort is refused: -1, nothing changed, and the close notification reports what happened
+ * (completed 1 when the stream then closes cleanly). From then on the abort can no longer stop a
+ * request body that is still arriving: a body reader that refuses the data (on_data returning -1)
+ * or the server's max_body_size still resets the stream, unless the request was answered early
+ * (pre-body middleware began the stream and short-circuited), whose remaining body is ignored
+ * and resets nothing. A stream that was ended
+ * (kl_http_response_end_stream() succeeded) but whose body is still buffered, behind a closed
+ * flow-control window for instance, can still be aborted: its END_STREAM never goes out.
+ *
  * Loop thread only.
  *
  * @return 0, or -1 for a NULL response, one that is not an HTTP/2 stream's begun stream (an
- *         HTTP/1.1 producer cancels through its KlAsyncOp instead), or a stream that is no longer
- *         open (already aborted, failed, or closed).
+ *         HTTP/1.1 producer cancels through its KlAsyncOp instead), a stream that is no longer
+ *         open (already aborted, failed, or closed), or one whose body's end was already handed
+ *         to the session.
  */
 int kl_http_response_stream_abort(KlHttpResponse *res);
 

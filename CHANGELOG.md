@@ -407,7 +407,9 @@ descriptor.
 - **`kl_http_response_stream_abort()`**: a producer gives up on an HTTP/2 stream (one whose client
   stopped opening its window, say) without waiting for a writable edge. The stream's buffer is
   dropped, RST_STREAM CANCEL goes out on the next loop iteration, and the close notification fires
-  once with `completed` 0; the connection's other streams are unaffected.
+  once with `completed` 0; the connection's other streams are unaffected. A stream whose body's end
+  was already handed to the session (END_STREAM sent or about to be) is complete, and its abort is
+  refused (-1).
 - **A 32-bit Linux CI lane.** Job `Linux 32-bit (i386, epoll, ASan + UBSan)` builds the library and
   examples with gcc `-m32` and the release flags, runs every unit suite under ASan + UBSan at 32 bits,
   and replays the parser fuzz corpora there. It covers integer-width, struct-size, alignment and

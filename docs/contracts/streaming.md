@@ -566,7 +566,14 @@ compressed writers, `kl_http_response_end_stream`). The differences follow from 
   edge or other progress: the stream's buffer is dropped at once and RST_STREAM CANCEL goes out on
   the next loop iteration. Afterwards writes answer ERROR, the end returns -1, no edge fires, a
   second abort returns -1, and the close notification fires once with `completed` 0. Other streams
-  are unaffected.
+  are unaffected. Once the end of the body has been handed to the session (it sends END_STREAM,
+  possibly not yet on the wire; a HEAD stream's head is its whole response) the response is
+  complete and the abort is refused (-1, nothing changed): a clean close then reports `completed` 1.
+  From then on the abort can no longer stop a request body that is still arriving; a body reader
+  that refuses the data (`on_data` returning -1) or the server's `max_body_size` still resets the
+  stream, unless the request was answered early ("Answered early" below), whose remaining body is
+  ignored and resets nothing. An ended stream whose body is still buffered (behind a closed window) can still be
+  aborted.
 - **Answered early.** Pre-body middleware that begins a stream and short-circuits has answered the
   request: the rest of the request body is ignored, and at its end no post-body middleware, handler
   or 404 runs. A body refused after the stream began (over `max_body_size`, or a reader that refuses

@@ -401,10 +401,15 @@ static size_t h2_sink_pending(const void *ctx) {
 /* The producer gives up on the stream (kl_http_response_stream_abort): what it buffered is dropped
  * now, the RST_STREAM (CANCEL) goes out with the next flush, and the producer's close notification
  * follows when the session reports the stream closed. -1 when the stream is not open (closed,
- * already reset, or failed). */
+ * already reset, or failed) or the end of its body was already handed to the session (eof_sent:
+ * read_body answered the end, so the session sends END_STREAM, possibly not yet on the socket; a
+ * HEAD stream's at its begin): the response is complete, and the close notification's completed
+ * is decided by the same eof_sent, so an accepted abort always closes with completed 0. An ended
+ * body still buffered here (body_end without eof_sent) can be aborted: its end was not handed over. */
 static int h2_sink_abort(void *ctx) {
     KlHttp2ServerStream *s = ctx;
-    if (!s->in_use || !s->streaming || s->reset_due || s->res.stream_error) return -1;
+    if (!s->in_use || !s->streaming || s->eof_sent || s->reset_due || s->res.stream_error)
+        return -1;
     if (s->obuf) kl_free(s->h2c->alloc, s->obuf, s->ocap);
     s->obuf = NULL;
     s->ocap = s->olen = s->ooff = 0;

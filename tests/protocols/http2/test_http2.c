@@ -5418,6 +5418,96 @@ UTEST(h2, abort_resets_only_its_stream_without_a_writable_edge) {
     ASSERT_EQ(1, g_sclose_calls[0]);
 }
 
+/* Abort once the end of the body was handed to the session (read_body answered eof: END_STREAM is
+ * the session's to send) is refused: the response is complete. The stream can stay open after it
+ * (its request body still arriving), and when the session then reports a clean close the
+ * notification says completed 1, consistent with the refusal; an accepted abort there used to leave
+ * a reset owed while the notification still reported completed 1. A HEAD stream (its head is its
+ * whole response) is refused the same way. An ended stream whose body is still buffered (not yet
+ * pulled) can still be aborted: its END_STREAM never goes out, and it closes with completed 0. An
+ * accepted abort whose stream the session reports closed without error before the reset is flushed
+ * closes with completed 0 as well: the abort's contract holds whatever the close's error code. */
+static int mw_streams_ends_and_continues(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)req; (void)ud;
+    middleware_called++;
+    (void)begin_recorded(res, 1);
+    return 0;
+}
+
+UTEST(h2, abort_is_refused_once_the_ended_body_went_out) {
+    StreamRig r;
+    rig_open(&r);
+    kl_http_router_add(&test_router, "POST", "/up", test_handler, NULL, test_br_factory);
+    kl_http_router_add(&test_router, "HEAD", "/s", streaming_handler, NULL, NULL);
+    kl_http_router_add(&test_router, "GET", "/s", streaming_handler, NULL, NULL);
+    kl_http_router_use(&test_router, "POST", "/up", mw_streams_ends_and_continues, NULL);
+    kl_http2_server_upgrade(&r.conn, &test_router, &test_h2_cfg, NULL, 0);
+    const char *hn[] = {"content-length"};
+    const char *hv[] = {"4"};
+    size_t hnl[] = {14}, hvl[] = {1};
+    char buf[16];
+    int eof = 0;
+
+    /* 1: the body and its END_STREAM went out while the request body is still arriving. */
+    ASSERT_EQ(0, r.mock.callbacks.on_request(r.mock.cb_user_data, 1, "POST", 4, "/up", 3,
+                                             NULL, 0, hn, hv, hnl, hvl, 1));
+    ASSERT_EQ(1, g_nsres);
+    ASSERT_EQ((kl_ssize_t)2, rig_pull(&r, 1, buf, sizeof(buf), &eof));
+    ASSERT_EQ(1, eof);                                /* the end is the session's to send */
+    ASSERT_EQ(-1, kl_http_response_stream_abort(g_sres[0]));
+    ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
+    ASSERT_EQ(0, r.mock.reset_count);                 /* nothing owed: no reset */
+    ASSERT_EQ(0, r.mock.callbacks.on_data(r.mock.cb_user_data, 1, "abcd", 4));
+    ASSERT_EQ(0, r.mock.callbacks.on_stream_end(r.mock.cb_user_data, 1));
+    r.mock.callbacks.on_stream_reset(r.mock.cb_user_data, 1, 0);   /* a clean close */
+    ASSERT_EQ(1, g_sclose_calls[0]);
+    ASSERT_EQ(1, g_sclose_completed[0]);
+    ASSERT_EQ(0, r.mock.reset_count);
+
+    /* 2: a HEAD stream: its head is its whole response. */
+    ASSERT_EQ(0, r.mock.callbacks.on_request(r.mock.cb_user_data, 3, "HEAD", 4, "/s", 2,
+                                             NULL, 0, NULL, NULL, NULL, NULL, 0));
+    ASSERT_EQ(0, r.mock.callbacks.on_stream_end(r.mock.cb_user_data, 3));
+    ASSERT_EQ(2, g_nsres);
+    ASSERT_EQ(-1, kl_http_response_stream_abort(g_sres[1]));
+    ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
+    ASSERT_EQ(0, r.mock.reset_count);
+    r.mock.callbacks.on_stream_reset(r.mock.cb_user_data, 3, 0);
+    ASSERT_EQ(1, g_sclose_calls[1]);
+    ASSERT_EQ(1, g_sclose_completed[1]);
+
+    /* 3: ended, its body still buffered (never pulled): the abort is accepted, as before. */
+    ASSERT_EQ(0, r.mock.callbacks.on_request(r.mock.cb_user_data, 5, "GET", 3, "/s", 2,
+                                             NULL, 0, NULL, NULL, NULL, NULL, 0));
+    ASSERT_EQ(0, r.mock.callbacks.on_stream_end(r.mock.cb_user_data, 5));
+    ASSERT_EQ(3, g_nsres);
+    ASSERT_EQ(0, kl_http_response_end_stream(g_sres[2]));
+    ASSERT_EQ(0, kl_http_response_stream_abort(g_sres[2]));
+    ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
+    ASSERT_EQ(1, r.mock.reset_count);
+    ASSERT_EQ(5u, r.mock.last_reset_id);
+    ASSERT_EQ(8u, r.mock.last_reset_code);            /* CANCEL */
+    eof = 0;
+    ASSERT_TRUE(rig_pull(&r, 5, buf, sizeof(buf), &eof) < 0);   /* no END_STREAM follows */
+    r.mock.callbacks.on_stream_reset(r.mock.cb_user_data, 5, 8);
+    ASSERT_EQ(1, g_sclose_calls[2]);
+    ASSERT_EQ(0, g_sclose_completed[2]);
+
+    /* 4: accepted before the end was handed over, then a clean close reported before the flush. */
+    ASSERT_EQ(0, r.mock.callbacks.on_request(r.mock.cb_user_data, 7, "GET", 3, "/s", 2,
+                                             NULL, 0, NULL, NULL, NULL, NULL, 0));
+    ASSERT_EQ(0, r.mock.callbacks.on_stream_end(r.mock.cb_user_data, 7));
+    ASSERT_EQ(4, g_nsres);
+    ASSERT_EQ(0, kl_http_response_stream_abort(g_sres[3]));
+    r.mock.callbacks.on_stream_reset(r.mock.cb_user_data, 7, 0);   /* error 0, no flush between */
+    ASSERT_EQ(1, g_sclose_calls[3]);
+    ASSERT_EQ(0, g_sclose_completed[3]);
+    ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
+    ASSERT_EQ(1, r.mock.reset_count);                 /* the stream is gone: no reset for it */
+    ASSERT_EQ(0, r.conn.h2->num_streams);
+    rig_close(&r);
+}
+
 /* kl_http_response_stream_fail on an HTTP/2 stream: the stream is reset as for a write it could not
  * buffer (INTERNAL_ERROR), after the failing call returns, possibly in the same event, once; nothing
  * runs inside the call; the stream can
