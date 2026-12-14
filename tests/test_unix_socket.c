@@ -1190,6 +1190,7 @@ UTEST(unix_socket, request_failing_while_connecting_leaves_next_request_its_own_
     ASSERT_STREQ("GET /b HTTP/1.1", sb.first_line[0]);
 }
 
+#ifndef KEEL_NO_COMPLETION   /* kl_comp_ops_builtin exists only with the completion axis */
 /* The order of a connecting request's release: client_release_transport cancels the connect still
  * posted on the request's descriptor BEFORE it closes that descriptor, the contract its comment
  * states (no connect operation may outlive the descriptor it names). The opposite order is not known
@@ -1197,7 +1198,8 @@ UTEST(unix_socket, request_failing_while_connecting_leaves_next_request_its_own_
  * before the next submit either way); this pins the contract. The loop here is the compiled-in
  * completion backend behind a forwarding event provider whose completion table records, at each
  * cancel of the connect's descriptor, whether that descriptor still names the socket the connect
- * was posted on. Readiness backends post no connect and skip. */
+ * was posted on. Readiness backends post no connect and skip; a KEEL_NO_COMPLETION build, which has
+ * no completion table to wrap, compiles them out. */
 static struct {
     int   connects;      /* connects posted */
     int   fd;            /* the descriptor of the last one */
@@ -1381,6 +1383,8 @@ UTEST(unix_socket, request_failing_while_connecting_cancels_its_connect_before_c
     ASSERT_EQ(1, g_ord.cancel_live);
     ASSERT_EQ(0, g_ord.cancel_gone);
 }
+
+#endif /* !KEEL_NO_COMPLETION */
 
 UTEST(unix_socket, redirect_follows_over_http_unix) {
     char path[108];
