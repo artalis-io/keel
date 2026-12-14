@@ -1215,6 +1215,10 @@ descriptor.
 
 ### Documentation
 
+- **`kl_http_response_send`: one output, also on a readiness loop.** `<keel/http_response.h>` now
+  states, next to "exactly one output driver", that after a direct send that returned 0 the server
+  sends nothing more of that response (after one that returned 1, only the rest), and that a HEAD
+  response carries no body however often it is sent. No behaviour change.
 - **Who may use a response or request outside a driving frame, and when, is stated per authority.**
   `docs/contracts/streaming.md` ("Lifetime") separates the storage's lifetime (an outer bound: slot
   memory is reused in place), the access authority the caller holds and each call's eligibility.
