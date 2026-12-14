@@ -3,6 +3,7 @@
 #include <keel/http_sse.h>
 #include <keel/event_ctx.h>
 #include <keel/socket.h>
+#include <keel/tls.h>     /* KlTls: a fake session for the HEAD file resend test */
 #include "event_caps.h"   /* kl_event_caps: the loop's drive model decides the stream writer */
 #include "http_response_internal.h"
 #include <keel/http_compress.h>
@@ -3415,6 +3416,93 @@ UTEST(response_file_owner, a_reset_closes_the_kept_file_once) {
     EXPECT_TRUE(closed1);
     EXPECT_TRUE(intact);
     EXPECT_TRUE(closed2);
+}
+
+/* A HEAD response's head is the whole response, on a second send as on the first: a handler that
+ * sent its HEAD file response itself (readiness) is sent again by the driver, and that send writes
+ * nothing. Was: the second send skipped the head (already out) and sent the file body after it. */
+UTEST(response_file_owner, a_head_file_response_sent_again_writes_no_body) {
+    ASSERT_EQ(fo_files(), 0);
+    KlAllocator a = kl_allocator_default();
+    KlHttpResponse res;
+    ASSERT_EQ(kl_http_response_init(&res, &a), 0);
+    int sv[2];
+    ASSERT_EQ(kl_test_socketpair(sv), 0);
+    res.conn_fd = sv[1];
+    res.head_request = 1;
+    int fd = FO_OPEN(g_fo_a);
+    ASSERT_GE(fd, 0);
+    kl_http_response_file(&res, fd, sizeof FO_A_BODY - 1);
+    int first = kl_http_response_send(&res);
+    char buf[1024];
+    long n1 = kl_test_poll1(sv[0], 0, 200) > 0 ? kl_test_sockread(sv[0], buf, sizeof buf - 1) : 0;
+    if (n1 > 0) buf[n1] = '\0';
+    const char *he = n1 > 0 ? strstr(buf, "\r\n\r\n") : NULL;
+    int head_only = he && strstr(buf, "Content-Length: 11\r\n") != NULL && he + 4 == buf + n1;
+    int second = kl_http_response_send(&res);
+    long n2 = kl_test_poll1(sv[0], 0, 100) > 0 ? kl_test_sockread(sv[0], buf, sizeof buf - 1) : 0;
+    kl_http_response_free(&res);
+    kl_test_closesock(sv[0]);
+    kl_test_closesock(sv[1]);
+    fo_files_remove();
+    EXPECT_EQ(0, first);
+    EXPECT_TRUE(head_only);
+    EXPECT_EQ(0, second);
+    EXPECT_EQ(0L, n2);                       /* was 11: the file body */
+}
+
+/* The same on a provider without sendfile (pread + provider send) and on TLS (pread + tls->write):
+ * each path writes the head on the first send and nothing on the second. */
+typedef struct {
+    KlTls tls;                /* first: the response holds a KlTls * */
+    GateSend g;
+} HeadTls;
+static kl_ssize_t head_tls_write(KlTls *self, KlSocketHandle fd, const void *buf, size_t len) {
+    return gate_send(&((HeadTls *)(void *)self)->g, fd, buf, len);
+}
+static void head_file_twice(int *utest_result, int use_tls) {
+    ASSERT_EQ(fo_files(), 0);
+    Gate t;
+    memset(&t, 0, sizeof t);
+    t.provider = (KlSocketProvider){ .ops = &g_gate_ops, .context = &t.g };   /* no sendfile op */
+    t.ev.loop.ops = &g_gate_ev;
+    t.ev.sockets = &t.provider;
+    t.alloc = kl_allocator_default();
+    static HeadTls ht;
+    memset(&ht, 0, sizeof ht);
+    ht.tls.write = head_tls_write;
+    ht.g.open = 1;
+    t.g.open = 1;
+    ASSERT_EQ(kl_http_response_init(&t.res, &t.alloc), 0);
+    t.res.conn_fd = 1;
+    t.res.ctx = &t.ev;
+    if (use_tls) t.res.tls = &ht.tls;
+    t.res.head_request = 1;
+    int fd = FO_OPEN(g_fo_a);
+    ASSERT_GE(fd, 0);
+    kl_http_response_file(&t.res, fd, sizeof FO_A_BODY - 1);
+    GateSend *g = use_tls ? &ht.g : &t.g;
+    int first = kl_http_response_send(&t.res);
+    size_t head_len = g->wire_len;
+    g->wire[g->wire_len < sizeof g->wire ? g->wire_len : sizeof g->wire - 1] = '\0';
+    const char *he = strstr(g->wire, "\r\n\r\n");
+    int head_only = he && strstr(g->wire, "Content-Length: 11\r\n") != NULL &&
+                    he + 4 == g->wire + head_len;
+    int second = kl_http_response_send(&t.res);
+    size_t after = g->wire_len;
+    t.res.tls = NULL;
+    kl_http_response_free(&t.res);
+    fo_files_remove();
+    EXPECT_EQ(0, first);
+    EXPECT_TRUE(head_only);
+    EXPECT_EQ(0, second);
+    EXPECT_EQ(head_len, after);              /* was head_len + 11: the file body */
+}
+UTEST(response_file_owner, a_head_file_response_sent_again_writes_no_body_without_sendfile) {
+    head_file_twice(utest_result, 0);
+}
+UTEST(response_file_owner, a_head_file_response_sent_again_writes_no_body_over_tls) {
+    head_file_twice(utest_result, 1);
 }
 
 UTEST_MAIN();

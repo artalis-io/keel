@@ -800,8 +800,10 @@ int kl_http_response_send_driven(KlHttpResponse *res) {
         return 1;
     }
 
-    /* Send file body (already skipped above for HEAD) */
+    /* Send file body. A HEAD response has none: its head is the whole response, also on a send
+     * after the one that wrote the head (a handler's direct send, then the driver's). */
     if (res->body_mode == KL_HTTP_BODY_FILE) {
+        if (res->head_request) return 0;
         if (res->tls) {
             /* TLS: sendfile bypasses userspace, incompatible with encryption.
              * Fall back to pread + tls->write, one chunk per event tick
