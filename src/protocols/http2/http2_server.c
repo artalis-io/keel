@@ -86,7 +86,8 @@ static void h2_stream_destroy(KlHttp2ServerConn *h2c, KlHttp2ServerStream *strea
 }
 
 /* A streamed response's stream is being released: seal its response (every later write answers
- * CLOSED), then tell its producer, once. completed: the ended body went out. */
+ * CLOSED), then tell its producer, once. completed: the ended body went out and the stream did not
+ * fail (h2_cb_on_stream_reset decides it; a release always passes 0). */
 static void h2_stream_closed(KlHttp2ServerStream *stream, int completed) {
     if (!stream->streaming) return;
     stream->streaming = 0;
@@ -406,8 +407,9 @@ static size_t h2_sink_pending(const void *ctx) {
  * follows when the session reports the stream closed. -1 when the stream is not open (closed,
  * already reset, or failed) or the end of its body was already handed to the session (eof_sent:
  * read_body answered the end, so the session sends END_STREAM, possibly not yet on the socket; a
- * HEAD stream's at its begin): the response is complete, and the close notification's completed
- * is decided by the same eof_sent, so an accepted abort always closes with completed 0. An ended
+ * HEAD stream's at its begin): the response is complete. An accepted abort always closes with
+ * completed 0: the close notification's completed needs eof_sent and no failure (stream_error, set
+ * by the abort, or reset_due), whatever the close's error code. An ended
  * body still buffered here (body_end without eof_sent) can be aborted: its end was not handed over. */
 static int h2_sink_abort(void *ctx) {
     KlHttp2ServerStream *s = ctx;
@@ -826,8 +828,10 @@ static int h2_cb_on_request(void *ud, uint32_t stream_id,
 }
 
 /* A request refused after its response began streaming (a body over the limit, a reader that
- * refused it): a 413 or 415 can no longer be sent, so the stream is reset instead (the producer
- * hears completed=0), and the rest of its request is ignored. */
+ * refused it): a 413 or 415 can no longer be sent, so the stream is reset instead, and the rest of
+ * its request is ignored. The producer hears completed=0, also when the end of its body was already
+ * handed to the session (eof_sent) and the session reports the close as clean
+ * (h2_cb_on_stream_reset checks the failure, not only the error code). */
 static int h2_refuse_begun(KlHttp2ServerConn *h2c, KlHttp2ServerStream *stream) {
     stream->answered = 1;
     stream->reset_due = 1;
@@ -931,8 +935,14 @@ static void h2_cb_on_stream_reset(void *ud, uint32_t stream_id,
     }
 
     /* A streamed response's producer hears that it is over: completed when its ended body went out
-     * and the stream closed without error. Only this stream: the others are untouched. */
-    h2_stream_closed(stream, stream->eof_sent && error_code == 0);
+     * and the stream closed without error, and only if the stream had not failed. A failed stream
+     * keeps that outcome: one whose reset was submitted (res.stream_error) or is still owed
+     * (reset_due: the flush that would submit it has not run, or found the session failed) closes
+     * with completed 0 whatever the close's error code, as when a request body is refused after the
+     * end was handed to the session (h2_refuse_begun) and the session reports a clean close before
+     * the reset goes out. Only this stream: the others are untouched. */
+    h2_stream_closed(stream, stream->eof_sent && error_code == 0 && !stream->res.stream_error &&
+                                 !stream->reset_due);
     h2_stream_destroy(h2c, stream);
 }
 

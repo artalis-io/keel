@@ -222,6 +222,17 @@ config is `MC_C`, at 205,828 distinct states.
   `kl_http_response_stream_can_begin` refuses a sealed response, so a notification cannot begin a
   sibling that `SessNotify` has already passed (in slot order) and `SessDestroy` would release
   without its notification. Test: `test_http2` `h2.release_refuses_a_begin_on_an_unbegun_sibling_*`.
+- The close notification's `completed` value. `StreamReset` and `SessNotify` fire a stream's
+  notification once but carry no value. The code decides it: the release (`h2_streams_release_all`)
+  always passes 0, and `h2_cb_on_stream_reset` passes 1 only when the end of the body was handed to
+  the session (`eof_sent`), the close has error 0 and the stream has not failed (no reset submitted,
+  `res.stream_error`, or still owed, `reset_due`), so a failed stream is never reported completed,
+  also when the session reports a clean close before the reset goes out. Tests: `test_http2`
+  `h2.a_body_*_after_the_end_went_out_*closes_not_completed`,
+  `h2.head_refused_body_after_reset_went_out_closes_not_completed`,
+  `h2.a_reset_after_the_end_went_out_closes_not_completed`,
+  `h2.a_clean_close_before_the_end_went_out_closes_not_completed`,
+  `h2.a_clean_close_after_the_end_went_out_still_reports_completed`.
 - `kl_http_server_free` called from inside a callback. That is a contract violation:
   `kl_event_ctx_free` fails closed while `dispatch_depth != 0`, and the pool free goes on anyway.
 - The completion loop's ring close. On a completion loop this model takes "the ctx free reclaims

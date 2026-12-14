@@ -556,9 +556,15 @@ compressed writers, `kl_http_response_end_stream`). The differences follow from 
   iteration, which then does not wait.
 - **Termination: the close notification.** `kl_http_response_stream_on_close` fires exactly once
   when the stream is released: `completed` 1 once the ended body went out, 0 when the client reset
-  the stream, the connection closed or the server was freed. A reset cancels only that stream's
-  producer. It is the terminal boundary of the producer's authority: after it the response pointer
-  is not the producer's; no writable edge follows it. At
+  the stream, the connection closed or the server was freed. A failed stream is never reported
+  completed: once a stream has failed or been reset by the server (a write that failed,
+  `kl_http_response_stream_fail`, an accepted abort, a request body refused after the stream
+  began, a HEAD stream marked failed), its notification says `completed` 0, whatever the close's
+  error code, also when the end of its body had already been handed to the session and the session
+  reports the close as clean before the reset goes out. `completed` 1 thus means exactly: the
+  ended body was handed over, the stream closed without error, and it never failed. A reset
+  cancels only that stream's producer. It is the terminal boundary of the producer's authority:
+  after it the response pointer is not the producer's; no writable edge follows it. At
   `kl_http_server_free` it fires before the server's event context is freed, so the producer can
   still cancel its timers and watchers; what it arms there is released without being delivered.
   When the connection goes away (closed, failed, or freed with the server), every one of its
@@ -575,12 +581,13 @@ compressed writers, `kl_http_response_end_stream`). The differences follow from 
   second abort returns -1, and the close notification fires once with `completed` 0. Other streams
   are unaffected. Once the end of the body has been handed to the session (it sends END_STREAM,
   possibly not yet on the wire; a HEAD stream's head is its whole response) the response is
-  complete and the abort is refused (-1, nothing changed): a clean close then reports `completed` 1.
-  From then on the abort can no longer stop a request body that is still arriving; a body reader
-  that refuses the data (`on_data` returning -1) or the server's `max_body_size` still resets the
-  stream, unless the request was answered early ("Answered early" below), whose remaining body is
-  ignored and resets nothing. An ended stream whose body is still buffered (behind a closed window) can still be
-  aborted.
+  complete and the abort is refused (-1, nothing changed): a clean close then reports `completed` 1,
+  unless the stream failed afterwards. From then on the abort can no longer stop a request body that
+  is still arriving. If the request was answered early ("Answered early" below), its remaining body
+  is ignored and resets nothing. Otherwise a body reader that refuses the data (`on_data` returning
+  -1) or the server's `max_body_size` still resets the stream, which fails it: its notification
+  says `completed` 0, even if the session reports the close as clean before the reset goes out. An
+  ended stream whose body is still buffered (behind a closed window) can still be aborted.
 - **Answered early.** Pre-body middleware that begins a stream and short-circuits has answered the
   request: the rest of the request body is ignored, and at its end no post-body middleware, handler
   or 404 runs. A body refused after the stream began (over `max_body_size`, or a reader that refuses
@@ -736,7 +743,9 @@ producer's to complete.
   bounded or legacy compressed write with NULL data and a length) or a bounded call on a codec without
   `flush_bound`. On HTTP/1.1 the connection then closes at the handover and is never kept alive,
   although its head (the whole response) went out. On HTTP/2 nothing is reset (the sink is not
-  told for a HEAD stream): its head is its whole response, and it closes with `completed` 1.
+  told for a HEAD stream): its head is its whole response. It was marked failed, so it closes with
+  `completed` 0 (a failed stream is never reported completed, "Termination: the close notification"
+  under HTTP/2 above).
 - *HTTP/2.* The sink resets the stream (`RST_STREAM` `INTERNAL_ERROR`) after the failing call
   returns, possibly in the same event, as it does for a write it could not buffer; its buffered
   bytes are not dropped first (that is `kl_http_response_stream_abort`, which resets with `CANCEL`).

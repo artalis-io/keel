@@ -5508,6 +5508,279 @@ UTEST(h2, abort_is_refused_once_the_ended_body_went_out) {
     rig_close(&r);
 }
 
+/* A request body refused after the end of the stream's body was handed to the session (eof_sent:
+ * END_STREAM is the session's to send) fails the stream: h2_refuse_begun resets it and its flush
+ * marks the response failed (stream_error). The session may then report the stream's close with
+ * error 0 before that reset goes out (the refused DATA also ended the request, so both halves are
+ * closed): the close notification still reports completed 0, once. A failed stream is never
+ * reported completed. Every way a body is refused there: max_body_size, a reader whose on_data
+ * refuses the data, and a length-less body whose reader the factory refuses at its first DATA. */
+enum { RB_LIMIT, RB_READER, RB_LAZY_FACTORY };
+
+static int rb_refusing_on_data(KlHttpBodyReader *self, const char *data, size_t len) {
+    (void)self; (void)data; (void)len;
+    return -1;
+}
+static KlHttpBodyReader *rb_refusing_factory(KlAllocator *alloc, const KlHttpRequest *req,
+                                             void *ud) {
+    KlHttpBodyReader *br = test_br_factory(alloc, req, ud);
+    br->on_data = rb_refusing_on_data;
+    return br;
+}
+static KlHttpBodyReader *rb_null_factory(KlAllocator *alloc, const KlHttpRequest *req, void *ud) {
+    (void)alloc; (void)req; (void)ud;
+    return NULL;
+}
+
+static KlHttp2ServerStream *rb_find(StreamRig *r, uint32_t id) {
+    for (int i = 0; i < r->conn.h2->slots_hwm; i++)
+        if (r->conn.h2->streams[i].in_use && r->conn.h2->streams[i].stream_id == id)
+            return &r->conn.h2->streams[i];
+    return NULL;
+}
+
+static void refused_after_end_case(int *utest_result, int site, int session_failed) {
+    StreamRig r;
+    rig_open(&r);
+    memset(&g_test_br, 0, sizeof(g_test_br));
+    KlHttpBodyReaderFactory f = site == RB_LIMIT    ? test_br_factory
+                                : site == RB_READER ? rb_refusing_factory
+                                                    : rb_null_factory;
+    kl_http_router_add(&test_router, "POST", "/up", test_handler, NULL, f);
+    kl_http_router_add(&test_router, "GET", "/b", test_handler, NULL, NULL);
+    kl_http_router_use(&test_router, "POST", "/up", mw_streams_ends_and_continues, NULL);
+    kl_http2_server_upgrade(&r.conn, &test_router, &test_h2_cfg, NULL, 0);
+    if (site == RB_LIMIT) r.conn.max_body_size = 2;
+    const char *hn[] = {"content-length"};
+    const char *hv[] = {"4"};
+    size_t hnl[] = {14}, hvl[] = {1};
+    int nh = site == RB_LAZY_FACTORY ? 0 : 1;        /* lazy: no content-length */
+    char buf[16];
+    int eof = 0;
+    ASSERT_EQ(0, r.mock.callbacks.on_request(r.mock.cb_user_data, 1, "POST", 4, "/up", 3, NULL, 0,
+                                             nh ? hn : NULL, nh ? hv : NULL, nh ? hnl : NULL,
+                                             nh ? hvl : NULL, nh));
+    ASSERT_EQ(1, g_nsres);
+    ASSERT_EQ((kl_ssize_t)2, rig_pull(&r, 1, buf, sizeof(buf), &eof));
+    ASSERT_EQ(1, eof);                                /* the end is the session's to send */
+    KlHttp2ServerStream *s = rb_find(&r, 1);
+    ASSERT_TRUE(s != NULL);
+    ASSERT_EQ(1, s->eof_sent);
+    if (session_failed) {
+        /* A sibling's answer, in the same input, finds the session unable to send: the session
+         * fails, so no later flush submits anything, and the refusal below leaves its reset
+         * owed. */
+        r.mock.flush_return = -1;
+        r.mock.want_write_return = 1;
+        (void)r.mock.callbacks.on_request(r.mock.cb_user_data, 3, "GET", 3, "/b", 2, NULL, 0,
+                                          NULL, NULL, NULL, NULL, 0);
+        (void)r.mock.callbacks.on_stream_end(r.mock.cb_user_data, 3);
+        ASSERT_EQ(1, r.conn.h2->failed);
+    }
+    int handlers = handler_called;
+    ASSERT_EQ(0, r.mock.callbacks.on_data(r.mock.cb_user_data, 1, "abcd", 4));   /* refused */
+    if (session_failed) {
+        ASSERT_EQ(0, r.mock.reset_count);             /* nothing reaches a failed session */
+        ASSERT_EQ(1, s->reset_due);                   /* the reset is owed ... */
+        ASSERT_EQ(0, g_sres[0]->stream_error);        /* ... and not yet submitted */
+    } else {
+        ASSERT_EQ(1, r.mock.reset_count);             /* h2_refuse_begun: reset submitted */
+        ASSERT_EQ(1u, r.mock.last_reset_id);
+        ASSERT_EQ(0, s->reset_due);
+        ASSERT_EQ(1, g_sres[0]->stream_error);        /* the response is marked failed */
+    }
+    if (site != RB_LAZY_FACTORY) ASSERT_EQ(1, g_test_br.error_count);
+    ASSERT_EQ(0, g_sclose_calls[0]);
+    r.mock.callbacks.on_stream_reset(r.mock.cb_user_data, 1, 0);   /* a clean close, first */
+    ASSERT_EQ(1, g_sclose_calls[0]);
+    ASSERT_EQ(0, g_sclose_completed[0]);              /* failed: never completed */
+    ASSERT_EQ(handlers, handler_called);              /* the refusal runs no handler */
+    rig_close(&r);
+    ASSERT_EQ(1, g_sclose_calls[0]);                  /* once */
+}
+
+UTEST(h2, a_body_over_the_limit_after_the_end_went_out_closes_not_completed) {
+    refused_after_end_case(utest_result, RB_LIMIT, 0);
+}
+
+UTEST(h2, a_body_its_reader_refuses_after_the_end_went_out_closes_not_completed) {
+    refused_after_end_case(utest_result, RB_READER, 0);
+}
+
+UTEST(h2, a_body_whose_reader_is_refused_after_the_end_went_out_closes_not_completed) {
+    refused_after_end_case(utest_result, RB_LAZY_FACTORY, 0);
+}
+
+/* The same refusal on a session that already failed: the flush that would submit the reset never
+ * runs, so the reset is still owed (reset_due) and the response not yet marked (stream_error 0)
+ * when the session reports the clean close. The owed reset alone keeps completed 0. */
+UTEST(h2, a_body_refused_after_the_end_went_out_on_a_failed_session_closes_not_completed) {
+    refused_after_end_case(utest_result, RB_LIMIT, 1);
+}
+
+/* A HEAD stream (its head is its whole response: the end is handed over at its begin) whose request
+ * body then crosses max_body_size: h2_refuse_begun resets it and the flush submits the reset
+ * (stream_error). A clean close reported afterwards still says completed 0: HEAD is not exempt from
+ * the failure. */
+UTEST(h2, head_refused_body_after_reset_went_out_closes_not_completed) {
+    StreamRig r;
+    rig_open(&r);
+    memset(&g_test_br, 0, sizeof(g_test_br));
+    kl_http_router_add(&test_router, "HEAD", "/up", test_handler, NULL, test_br_factory);
+    kl_http_router_use(&test_router, "HEAD", "/up", mw_streams_ends_and_continues, NULL);
+    kl_http2_server_upgrade(&r.conn, &test_router, &test_h2_cfg, NULL, 0);
+    r.conn.max_body_size = 2;
+    const char *hn[] = {"content-length"};
+    const char *hv[] = {"4"};
+    size_t hnl[] = {14}, hvl[] = {1};
+    ASSERT_EQ(0, r.mock.callbacks.on_request(r.mock.cb_user_data, 1, "HEAD", 4, "/up", 3, NULL, 0,
+                                             hn, hv, hnl, hvl, 1));
+    ASSERT_EQ(1, g_nsres);
+    KlHttp2ServerStream *s = rb_find(&r, 1);
+    ASSERT_TRUE(s != NULL);
+    ASSERT_EQ(1, s->eof_sent);                       /* HEAD: its head is its whole response */
+    ASSERT_EQ(0, g_sres[0]->stream_error);
+    ASSERT_EQ(0, r.mock.callbacks.on_data(r.mock.cb_user_data, 1, "abcd", 4));   /* refused */
+    ASSERT_EQ(1, r.mock.reset_count);                /* the reset was submitted */
+    ASSERT_EQ(0, s->reset_due);
+    ASSERT_EQ(1, g_sres[0]->stream_error);
+    r.mock.callbacks.on_stream_reset(r.mock.cb_user_data, 1, 0);   /* a clean close */
+    ASSERT_EQ(1, g_sclose_calls[0]);
+    ASSERT_EQ(0, g_sclose_completed[0]);
+    rig_close(&r);
+    ASSERT_EQ(1, g_sclose_calls[0]);
+}
+
+/* A stream that never failed, whose ended body was handed to the session, and that the client then
+ * resets (RST_STREAM after the END_STREAM, with a nonzero code): the close is not clean, so the
+ * notification says completed 0. The error code still decides, with no failure involved. */
+UTEST(h2, a_reset_after_the_end_went_out_closes_not_completed) {
+    StreamRig r;
+    rig_open(&r);
+    kl_http_router_add(&test_router, "GET", "/s", streaming_handler, NULL, NULL);
+    kl_http2_server_upgrade(&r.conn, &test_router, &test_h2_cfg, NULL, 0);
+    ASSERT_EQ(0, r.mock.callbacks.on_request(r.mock.cb_user_data, 1, "GET", 3, "/s", 2,
+                                             NULL, 0, NULL, NULL, NULL, NULL, 0));
+    ASSERT_EQ(0, r.mock.callbacks.on_stream_end(r.mock.cb_user_data, 1));
+    ASSERT_EQ(1, g_nsres);
+    ASSERT_EQ(0, kl_http_response_end_stream(g_sres[0]));
+    char buf[16];
+    int eof = 0;
+    ASSERT_EQ((kl_ssize_t)2, rig_pull(&r, 1, buf, sizeof(buf), &eof));
+    ASSERT_EQ(1, eof);                               /* the end is the session's to send */
+    ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
+    KlHttp2ServerStream *s = rb_find(&r, 1);
+    ASSERT_TRUE(s != NULL);
+    ASSERT_EQ(1, s->eof_sent);
+    ASSERT_EQ(0, s->reset_due);
+    ASSERT_EQ(0, g_sres[0]->stream_error);           /* not failed */
+    ASSERT_EQ(0, r.mock.reset_count);
+    r.mock.callbacks.on_stream_reset(r.mock.cb_user_data, 1, 8);   /* the client's CANCEL */
+    ASSERT_EQ(1, g_sclose_calls[0]);
+    ASSERT_EQ(0, g_sclose_completed[0]);
+    rig_close(&r);
+    ASSERT_EQ(1, g_sclose_calls[0]);
+}
+
+/* A stream that never failed and whose end was never handed to the session closes with completed 0
+ * even when the session reports the close with error 0: its body was cut short. Both an open stream
+ * and one ended but still buffered (never pulled to its end). */
+UTEST(h2, a_clean_close_before_the_end_went_out_closes_not_completed) {
+    StreamRig r;
+    rig_open(&r);
+    kl_http_router_add(&test_router, "GET", "/s", streaming_handler, NULL, NULL);
+    kl_http2_server_upgrade(&r.conn, &test_router, &test_h2_cfg, NULL, 0);
+    for (uint32_t id = 1; id <= 3; id += 2) {
+        ASSERT_EQ(0, r.mock.callbacks.on_request(r.mock.cb_user_data, id, "GET", 3, "/s", 2,
+                                                 NULL, 0, NULL, NULL, NULL, NULL, 0));
+        ASSERT_EQ(0, r.mock.callbacks.on_stream_end(r.mock.cb_user_data, id));
+    }
+    ASSERT_EQ(2, g_nsres);
+    ASSERT_EQ(0, kl_http_response_end_stream(g_sres[1]));   /* 3: ended, its body still buffered */
+    for (int i = 0; i < 2; i++) {
+        KlHttp2ServerStream *s = rb_find(&r, i == 0 ? 1u : 3u);
+        ASSERT_TRUE(s != NULL);
+        ASSERT_EQ(0, s->eof_sent);
+        ASSERT_EQ(0, s->reset_due);
+        ASSERT_EQ(0, g_sres[i]->stream_error);       /* not failed */
+        r.mock.callbacks.on_stream_reset(r.mock.cb_user_data, i == 0 ? 1u : 3u, 0);
+        ASSERT_EQ(1, g_sclose_calls[i]);
+        ASSERT_EQ(0, g_sclose_completed[i]);
+    }
+    ASSERT_EQ(0, r.mock.reset_count);
+    rig_close(&r);
+}
+
+/* Legitimate success is unaffected: a stream whose ended body went out and that closes cleanly with
+ * no failure reports completed 1, once, and nothing is reset. A request body fully accepted (under
+ * max_body_size, by a reader) before the end; a HEAD stream (its head is its whole response); and a
+ * stream ended while its request body is still arriving, which is then accepted whole. */
+UTEST(h2, a_clean_close_after_the_end_went_out_still_reports_completed) {
+    StreamRig r;
+    rig_open(&r);
+    kl_http_router_add(&test_router, "POST", "/up", streaming_handler, NULL, test_br_factory);
+    kl_http_router_add(&test_router, "POST", "/early", test_handler, NULL, test_br_factory);
+    kl_http_router_add(&test_router, "HEAD", "/s", streaming_handler, NULL, NULL);
+    kl_http_router_use(&test_router, "POST", "/early", mw_streams_ends_and_continues, NULL);
+    kl_http2_server_upgrade(&r.conn, &test_router, &test_h2_cfg, NULL, 0);
+    r.conn.max_body_size = 8;
+    const char *hn[] = {"content-length"};
+    const char *hv[] = {"4"};
+    size_t hnl[] = {14}, hvl[] = {1};
+    char buf[16];
+    int eof = 0;
+
+    /* 1: the request body accepted whole, then the handler streams and ends. */
+    ASSERT_EQ(0, r.mock.callbacks.on_request(r.mock.cb_user_data, 1, "POST", 4, "/up", 3,
+                                             NULL, 0, hn, hv, hnl, hvl, 1));
+    ASSERT_EQ(0, r.mock.callbacks.on_data(r.mock.cb_user_data, 1, "abcd", 4));
+    ASSERT_EQ(0, r.mock.callbacks.on_stream_end(r.mock.cb_user_data, 1));
+    ASSERT_EQ(1, g_nsres);
+    ASSERT_EQ(1, g_test_br.complete_count);
+    ASSERT_EQ(0, kl_http_response_end_stream(g_sres[0]));
+    ASSERT_EQ((kl_ssize_t)2, rig_pull(&r, 1, buf, sizeof(buf), &eof));
+    ASSERT_EQ(1, eof);
+    ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
+    r.mock.callbacks.on_stream_reset(r.mock.cb_user_data, 1, 0);
+    ASSERT_EQ(1, g_sclose_calls[0]);
+    ASSERT_EQ(1, g_sclose_completed[0]);
+
+    /* 2: a HEAD stream. */
+    ASSERT_EQ(0, r.mock.callbacks.on_request(r.mock.cb_user_data, 3, "HEAD", 4, "/s", 2,
+                                             NULL, 0, NULL, NULL, NULL, NULL, 0));
+    ASSERT_EQ(0, r.mock.callbacks.on_stream_end(r.mock.cb_user_data, 3));
+    ASSERT_EQ(2, g_nsres);
+    ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
+    r.mock.callbacks.on_stream_reset(r.mock.cb_user_data, 3, 0);
+    ASSERT_EQ(1, g_sclose_calls[1]);
+    ASSERT_EQ(1, g_sclose_completed[1]);
+
+    /* 3: ended (and the end handed over) while the request body is still arriving, then
+     * accepted. */
+    ASSERT_EQ(0, r.mock.callbacks.on_request(r.mock.cb_user_data, 5, "POST", 4, "/early", 6,
+                                             NULL, 0, hn, hv, hnl, hvl, 1));
+    ASSERT_EQ(3, g_nsres);
+    eof = 0;
+    ASSERT_EQ((kl_ssize_t)2, rig_pull(&r, 5, buf, sizeof(buf), &eof));
+    ASSERT_EQ(1, eof);
+    ASSERT_EQ(0, r.mock.callbacks.on_data(r.mock.cb_user_data, 5, "ab", 2));
+    ASSERT_EQ(0, r.mock.callbacks.on_data(r.mock.cb_user_data, 5, "cd", 2));
+    ASSERT_EQ(0, r.mock.callbacks.on_stream_end(r.mock.cb_user_data, 5));
+    ASSERT_EQ(1, g_test_br.complete_count);
+    ASSERT_EQ(0, g_test_br.error_count);
+    ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
+    r.mock.callbacks.on_stream_reset(r.mock.cb_user_data, 5, 0);
+    ASSERT_EQ(1, g_sclose_calls[2]);
+    ASSERT_EQ(1, g_sclose_completed[2]);
+
+    ASSERT_EQ(0, r.mock.reset_count);                 /* nothing was reset */
+    ASSERT_EQ(0, r.conn.h2->num_streams);
+    rig_close(&r);
+    ASSERT_EQ(1, g_sclose_calls[0]);
+    ASSERT_EQ(1, g_sclose_calls[1]);
+    ASSERT_EQ(1, g_sclose_calls[2]);
+}
+
 /* A connection's release seals every stream before any producer hears of its own: a close
  * notification that begins a sibling stream which had not begun (through a response pointer that
  * pre-body middleware kept, outside the stream ownership rules) is refused, at a lower slot (already
@@ -6214,7 +6487,8 @@ UTEST(h2_stream_error, a_head_stream_is_not_reset) {
 
 /* The legacy writers on a HEAD stream: the arguments are checked before the HEAD shortcut, so an
  * invalid write answers -1 and marks the stream failed, as the bounded writer does; nothing is
- * reset. A valid write is taken (0) and emits nothing. */
+ * reset, and its clean close reports completed 0 (a failed stream is never reported completed). A
+ * valid write is taken (0), emits nothing, and the stream closes with completed 1. */
 UTEST(h2_stream_error, a_head_stream_legacy_invalid_write_fails_without_a_reset) {
     for (int site = SF_LEGACY_NULL_DATA; site <= SF_N; site++) {    /* SF_N: a valid write */
         StreamRig r;
@@ -6236,6 +6510,9 @@ UTEST(h2_stream_error, a_head_stream_legacy_invalid_write_fails_without_a_reset)
         ASSERT_NE(KL_HTTP_CONN_CLOSED, kl_http2_server_on_writable(&r.conn));
         ASSERT_EQ(0, r.mock.reset_count);
         ASSERT_EQ(0, g_sclose_calls[0]);
+        r.mock.callbacks.on_stream_reset(r.mock.cb_user_data, 1, 0);   /* the session closes it */
+        ASSERT_EQ(1, g_sclose_calls[0]);
+        ASSERT_EQ(site == SF_N ? 1 : 0, g_sclose_completed[0]);   /* failed: not completed */
         rig_close(&r);
         sf_release();
     }
@@ -6245,8 +6522,8 @@ UTEST(h2_stream_error, a_head_stream_legacy_invalid_write_fails_without_a_reset)
  * end (with a codec that fails if it is fed) and the bounded try_write and try_end both complete
  * it: nothing reset, the codec released, the close notification once with completed 1. A bounded
  * call on a codec without flush_bound, and NULL data with a length through either writer, still
- * mark it failed (those checks come first), but a HEAD stream is never reset (the sink's guard):
- * its head, its whole response, went out, and it closes completed 1 as well. */
+ * mark it failed (those checks come first). A HEAD stream is never reset (the sink's guard), but a
+ * failed stream is never reported completed: it closes with completed 0. */
 UTEST(h2_stream_error, a_head_compressed_stream_completes_without_the_codec) {
     /* 0 legacy, 1 bounded, 2 no flush_bound, 3 legacy NULL data, 4 bounded NULL data */
     for (int site = 0; site <= 4; site++) {
@@ -6286,7 +6563,7 @@ UTEST(h2_stream_error, a_head_compressed_stream_completes_without_the_codec) {
         ASSERT_EQ(0, g_sclose_calls[0]);
         r.mock.callbacks.on_stream_reset(r.mock.cb_user_data, 1, 0);   /* the session closes it */
         ASSERT_EQ(1, g_sclose_calls[0]);
-        ASSERT_EQ(1, g_sclose_completed[0]);
+        ASSERT_EQ(site <= 1 ? 1 : 0, g_sclose_completed[0]);   /* failed (2..4): not completed */
         rig_close(&r);
         sf_release();
     }

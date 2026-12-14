@@ -482,7 +482,7 @@ typedef void (*KlHttpStreamWritableFn)(void *ctx);
 int kl_http_response_stream_on_writable(KlHttpResponse *res, KlHttpStreamWritableFn fn, void *ctx);
 
 /** Close notification: the stream's response is gone. @p completed is 1 when its body was ended and
- *  all of it went out, 0 when it was cut short. */
+ *  all of it went out and the stream never failed, 0 when it was cut short or failed. */
 typedef void (*KlHttpStreamCloseFn)(void *ctx, int completed);
 
 /**
@@ -496,7 +496,12 @@ typedef void (*KlHttpStreamCloseFn)(void *ctx, int completed);
  * is not suspended. This notification is the producer's terminal signal instead. It fires exactly
  * once, when the stream is released: with @p completed 1 once the ended body went out (END_STREAM
  * sent), with 0 when the client reset the stream, the connection closed, or the server was freed
- * first. From then on the response pointer is not this producer's to use: stop writing and drop it.
+ * first. A failed stream is never reported completed: one that failed or was reset by the server
+ * (a write that failed, kl_http_response_stream_fail(), an accepted abort, a request body refused
+ * after the stream began, by a body reader or max_body_size, a HEAD stream marked failed included)
+ * closes with @p completed 0, also when the end of its body had already been handed to the session
+ * and the session reports the close as clean before the reset goes out. From then on the response
+ * pointer is not this producer's to use: stop writing and drop it.
  * It fires from the loop, never from inside a response call, and no writable edge fires after it.
  * When kl_http_server_free ends the stream, it fires before the server's event context is freed:
  * the producer may still cancel its timers and watchers, and what it arms there is released
@@ -533,13 +538,14 @@ int kl_http_response_stream_on_close(KlHttpResponse *res, KlHttpStreamCloseFn fn
  * Once the end of the stream's body has been handed to the session (it sends END_STREAM, possibly
  * after this call; for a HEAD response, once its head was submitted) the response is complete and
  * the abort is refused: -1, nothing changed, and the close notification reports what happened
- * (completed 1 when the stream then closes cleanly). From then on the abort can no longer stop a
- * request body that is still arriving: a body reader that refuses the data (on_data returning -1)
- * or the server's max_body_size still resets the stream, unless the request was answered early
- * (pre-body middleware began the stream and short-circuited), whose remaining body is ignored
- * and resets nothing. A stream that was ended
- * (kl_http_response_end_stream() succeeded) but whose body is still buffered, behind a closed
- * flow-control window for instance, can still be aborted: its END_STREAM never goes out.
+ * (completed 1 when the stream then closes cleanly and has not failed). From then on the abort can
+ * no longer stop a request body that is still arriving. If the request was answered early
+ * (pre-body middleware began the stream and short-circuited), its remaining body is ignored and
+ * resets nothing. Otherwise a body reader that refuses the data (on_data returning -1) or the
+ * server's max_body_size still resets the stream, which then closes with completed 0, whatever the
+ * close's error code. A stream that was ended (kl_http_response_end_stream() succeeded) but whose
+ * body is still buffered, behind a closed flow-control window for instance, can still be aborted:
+ * its END_STREAM never goes out.
  *
  * Loop thread only.
  *
