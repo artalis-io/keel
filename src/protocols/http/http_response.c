@@ -298,8 +298,9 @@ void kl_http_response_free(KlHttpResponse *res) {
 /* ── Public API ──────────────────────────────────────────────────── */
 
 /* The response's head is committed: any part of it was written (headers_sent, set by the first write
- * of a head, a begun stream's included; send_offset, a buffered send's progress), or it was handed to
- * an output driver that writes it later (head_committed: its head assembled for sending, in
+ * of a head, and by a begun stream's head written or queued; send_offset, a buffered send's
+ * progress), or it was handed to an output driver that writes it later (head_committed: its head
+ * assembled for sending, in
  * kl_http_response_build_iovec or the file head of kl_http_response_send_driven, or an HTTP/2 stream's
  * answer submitted). From then on its layout and its body are fixed: every setter, the header, the
  * status, enable_drain and every begin refuse it before they change anything. This is the one test

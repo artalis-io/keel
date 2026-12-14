@@ -2879,18 +2879,33 @@ typedef struct {
 } DlReader;
 
 static DlReader g_dl;
-static const char *g_dl_file = "keel_h2_dl_offer.tmp";   /* offered to a refused kl_http_response_file */
+/* The file offered to a refused kl_http_response_file: a unique name in the temporary directory
+ * (dl_file_name), not a fixed name in the working directory. */
+static char g_dl_file[512];
 #if defined(_WIN32)
 #include <io.h>
 #include <fcntl.h>
-#define DL_OPEN(p) _open((p), _O_RDONLY | _O_BINARY)
+#include <process.h>
+#define DL_OPEN(p) _open((p), _O_RDONLY | _O_BINARY | _O_NOINHERIT)
 #define DL_CLOSE(fd) _close(fd)
+#define DL_PID() ((long)_getpid())
 #else
 #include <fcntl.h>
 #include <unistd.h>
-#define DL_OPEN(p) open((p), O_RDONLY)
+#define DL_OPEN(p) open((p), O_RDONLY | O_CLOEXEC)
 #define DL_CLOSE(fd) close(fd)
+#define DL_PID() ((long)getpid())
 #endif
+static const char *dl_file_name(void) {
+    if (!g_dl_file[0]) {
+        const char *dir = getenv("TMPDIR");
+        if (!dir || !*dir) dir = getenv("TEMP");
+        if (!dir || !*dir) dir = ".";
+        snprintf(g_dl_file, sizeof g_dl_file, "%s/keel_h2_dl_offer_%ld_%u.tmp", dir, DL_PID(),
+                 (unsigned)rand());
+    }
+    return g_dl_file;
+}
 static KlHttpConn *g_dl_conn;
 static MockH2Session *g_dl_mock;
 
@@ -3022,7 +3037,7 @@ static int dl_header_count(const MockH2Session *m, const char *name) {
 /* The 408 is on its way before on_error runs, and what on_error builds on the response does not
  * join it. Was: on_error ran first, its status, Content-Type and headers went out in the 408. */
 UTEST(h2, request_deadline_commits_the_408_before_on_error) {
-    FILE *ff = fopen(g_dl_file, "wb");
+    FILE *ff = fopen(dl_file_name(), "wb");
     ASSERT_TRUE(ff != NULL);
     fputs("late", ff);
     fclose(ff);

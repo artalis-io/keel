@@ -514,6 +514,9 @@ begin), each before it changes anything; nothing clears `headers_sent`, `send_of
   check the outbound buffer, the sink and the exact wire bytes.
 - *Field-level immutability* (status, header bytes, body pointer and owned bytes, the whole struct):
   the model abstracts the configuration to a version; the tests compare the response byte for byte.
+- *A completion loop's committed buffered and file states* are tested at unit level only (a direct
+  `kl_http_response_build_iovec` call), never at server level after the driver has posted the send:
+  that would need a hook into the completion driver.
 - The narrower duplicate `conn_head_committed` (`http_connection.c`, headers_sent and send_offset
   only, for keep-alive decisions) is not modelled as a commit; unifying it with the predicate is
   deferred.

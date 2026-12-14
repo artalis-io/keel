@@ -95,7 +95,8 @@ typedef struct KlHttpResponse {
     int head_committed;     /**< Internal: the head was handed to an output driver, whether or not a
                                  byte of it was written yet (assembled for a send on any loop; an HTTP/2
                                  stream's answer submitted). With headers_sent (unchanged: a head byte
-                                 was written) and send_offset it makes the response committed
+                                 was written, or a begun stream's head written or queued) and
+                                 send_offset it makes the response committed
                                  (kl_http_response_committed()). */
 } KlHttpResponse;
 

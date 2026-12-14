@@ -2,7 +2,7 @@
  * test_http_response_commit.c: a committed response refuses every call that would change it.
  *
  * A response is committed (kl_http_response_committed) once its head has been handed to an output:
- * any part of it written, its head assembled for a send (kl_http_response_build_iovec, the file head
+ * any part of it written (a begun stream's: written or queued), its head assembled for a send (kl_http_response_build_iovec, the file head
  * of a send), a stream begun (HTTP/1.x chunked head written or queued, an HTTP/2 stream's HEADERS
  * submitted), or an HTTP/2 stream's buffered answer submitted. From then on
  * kl_http_response_status, kl_http_response_header, every body setter
@@ -36,6 +36,10 @@
  *     the wire and logs its status, and the file body's descriptor is not closed by the refused
  *     setters (a completion loop refuses the direct send, so nothing is committed in the frame); the
  *     next request on a kept-alive connection gets a fresh, mutable response.
+ *
+ * Not covered: a completion loop's committed buffered and file states are tested at unit level only
+ * (a direct kl_http_response_build_iovec call), never at server level after the driver has posted
+ * the send, because that would need a hook into the completion driver.
  */
 #include "utest.h"
 #include <keel/keel.h>
@@ -584,7 +588,6 @@ UTEST(response_commit, a_reset_starts_a_fresh_mutable_lifetime) {
         int committed = kl_http_response_committed(&t.res);
         (void)rc_continue(&t, st);
         if (st == ST_STREAM || st == ST_STREAM_HEAD) (void)kl_http_response_stream_fail(&t.res);
-        if (st == ST_SINK_STREAM) (void)kl_http_response_stream_abort(&t.res);   /* none: -1 */
         int after_end = kl_http_response_committed(&t.res);
         (void)rc_peer_read(&t, (char[4096]){0}, 4096);
         kl_http_response_reset(&t.res);                  /* the next request on the connection */
