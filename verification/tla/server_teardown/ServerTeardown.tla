@@ -396,7 +396,8 @@ H2Open(i, s) ==
  * then h2_sink_begin submits the HEADERS. Success: headers_sent, the commit, and the stream streams
  * (its close is owed). Refused (a failed session, a refused submit): nothing is committed, the
  * response stays mutable (body_mode is STREAM, so a later begin is refused: bf), and the stream is
- * answered later by h2_submit_response (its 500). *)
+ * answered later by h2_submit_response: with a 500 in place of the stream, unless a setter set a
+ * fallback body after the refusal, which is then the answer. *)
 H2Begin(i, s) ==
   /\ H2Live(i, s) /\ Handling(i, s) /\ ~rsp[i][s].bf /\ ~rsp[i][s].com
   /\ LET x == Accept(rsp[i][s], "cfg")  y == [Hand(x, "begin") EXCEPT !.str = TRUE] IN
@@ -436,7 +437,10 @@ H2Timeout(i, s) ==
 
 (* A failure the stream's transport acts on (kl_http_response_stream_fail, _error, an abort, a refused
  * sink write: h2_stream_fail, stream_error): the stream is reset by the next flush and stays open until
- * the session reports its close (StreamReset). *)
+ * the session reports its close (StreamReset). Each comes before the body's end is handed to the
+ * session (eof_sent), which is what lets the close report it failed (FailureFinal): the fail and the
+ * writes are refused once the stream ended (stream_ended), and the abort is refused after eof_sent
+ * (h2_sink_abort), so no failure follows a delivered end. *)
 H2Fail(i, s) ==
   /\ H2Live(i, s) /\ stOpen[i][s] /\ stOwed[i][s] /\ rsp[i][s].out = "none"
   /\ rsp' = [rsp EXCEPT ![i][s] = Fail(@)]
@@ -597,7 +601,11 @@ FPool ==
  * watcher); try kl_async_suspend on an HTTP/1.1 connection still reading a streamed body (admitted
  * while `freeing` is set, see the "susp" arm); write to
  * an HTTP/2 stream (queued); on a completion loop, write to another connection (post a send).
- * on_cancel only: kl_async_complete / kl_async_cancel of another pending suspension. *)
+ * on_cancel only: kl_async_complete / kl_async_cancel of another pending suspension.
+ * No act begins a stream. A close notification's begin on another stream of its connection is
+ * refused: h2_streams_release_all seals every in-use stream, begun or not (stream_ended), before its
+ * notification pass, and kl_http_response_stream_can_begin refuses a sealed response (README, "Not
+ * modelled"). *)
 Acts(c) ==
   {<<"none">>, <<"timer">>} \cup {<<"susp", j>> : j \in H1}
   \cup {<<"write", j, s>> : j \in H2, s \in Streams}

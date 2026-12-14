@@ -24,7 +24,9 @@ action to its source symbol. It covers:
 
 Each terminal callback then takes one step (`CbBody`). It may do nothing, arm a timer or watcher, try
 `kl_async_suspend` on an HTTP/1.1 connection still reading a streamed body, or write to an HTTP/2
-stream (queued). On a completion loop it may also write to another connection (post a send). The two
+stream (queued). On a completion loop it may also write to another connection (post a send). No act
+begins a stream; for a close notification and another stream of its connection that is what the code
+enforces, since the release seals every stream of the connection first ("Not modelled"). The two
 callback windows differ, as the `kl_http_server_free` header says:
 - **`on_cancel`** runs before any slot is marked closing. A suspend of another connection that is
   handling a request is accepted, and the same `kl_async_cancel_all` cancels it. No frame of that
@@ -66,7 +68,7 @@ deadline, and `MC_Witness_OpenAtReturn` shows the run returning with one still o
 | `CommitMonotone` | invariant | a stream response's commit is monotonic within its lifetime: a failure, a reset, the release and the free keep it | `CommitFailUnmark` |
 | `OwnershipKept` | invariant | a setter refused on a committed stream response transfers and releases no descriptor | `CommitRelease`, `CommitTransfer` |
 | `HandoffCommitted` | invariant | whatever is handed to the session (a sink begin, `h2_submit_response`: the answer, a 500 in its place, a 408) is committed when it is handed | `CommitNoMark` |
-| `FailureFinal` | invariant | a stream lifetime that failed is never reported delivered (the code has one open exception, an abort after END_STREAM went out: see the guard-to-code table) | `CommitOkAfterFail` |
+| `FailureFinal` | invariant | a stream lifetime that failed is never reported delivered (every failure comes before the body's end is handed to the session: see the guard-to-code table) | `CommitOkAfterFail` |
 
 **Suspensions started during the free, and why none escapes.** `kl_async_suspend` needs a frame
 driving the connection (`kl_http_conn_in_driving_frame`: `dispatch_depth > 0`, the same authority as
@@ -270,7 +272,7 @@ this lifetime), the configuration (`cv`, a bounded version; `cs` at the commit),
 | `h2_sink_begin` refused (a failed session, a refused submit) | `H2Begin`, refused | nothing committed (`bf`; the code puts the status back): still mutable; answered later by `H2Answer`, with a 500 in place of the stream unless a setter (`AppSet`) set a fallback body after the refusal, which is then the answer |
 | `h2_answer_and_release`: `h2_submit_response` (`head_committed` first; the buffered answer, a file read, or a 500 in its place), `h2_stream_destroy` | `H2Answer` | committed and handed; a refused submit fails; destroyed |
 | `h2_request_timeout`: `kl_http_response_error` (408), `h2_submit_response` or a reset, the seal, the reader's `on_error`, `h2_stream_destroy` | `H2Timeout` | the 408 built: committed, submitted or (refused) reset and failed; not built: reset, failed uncommitted; then one setter from `on_error`; destroyed |
-| `kl_http_response_stream_fail`, `_stream_error`, `_stream_abort`, a refused sink write: `h2_stream_fail`, `h2_sink_fail`, `h2_sink_abort` (`reset_due`, `stream_error`) | `H2Fail` | failed, commit kept; the stream stays open until its close |
+| `kl_http_response_stream_fail`, `_stream_error`, `_stream_abort`, a refused sink write: `h2_stream_fail`, `h2_sink_fail`, `h2_sink_abort` (`reset_due`, `stream_error`); the abort is refused after `eof_sent` | `H2Fail` | failed, commit kept; the stream stays open until its close |
 | `h2_cb_on_stream_reset`: `h2_stream_closed(completed)`, `h2_stream_destroy` | `StreamReset` | a begun stream whose head went out and that did not fail: delivered or failed; anything else: failed |
 | `h2_streams_release_all` (the connection's release; the free's session-end pass) | `CleanupH2`, `SessNotify`, `SessDestroy` | failed (`completed` 0); destroyed |
 | any setter (`kl_http_response_status`, `_header`, a body setter, `_file`, `_error`, `_enable_drain`) on a live stream's response, from any caller (the handler, a reader, a producer, a terminal callback of the free) | `AppSet` | refused once committed (`rf`) |
@@ -292,7 +294,7 @@ the submit and the destroy, so `H2Answer` is one step; `h2_request_timeout` runs
 | a setter changes a committed response (`ConfigFrozen`), or moves a descriptor (`OwnershipKept`) | `kl_http_response_committed` at the top of `kl_http_response_status`, `_header`, `_body_borrow`, `_body_copy`, `_file`, `_json`, `_error`, `kl_http_response_body_compress` (`http_compress.c`), `_enable_drain` and `kl_http_response_stream_can_begin` (every begin), each before it changes anything |
 | the commit is cleared within a lifetime (`CommitMonotone`) | nothing clears `headers_sent`, `send_offset` or `head_committed` but `kl_http_response_reset`, `kl_http_response_free` and `kl_http_response_init`; on a stream these run only at `h2_cb_on_request` (init) and `h2_stream_destroy` (free). The failure paths (`h2_stream_fail`, `h2_sink_fail`, `h2_sink_abort`, `kl_http_response_stream_fail` / `_error` / `_abort`, `h2_stream_closed`) set only `reset_due`, `stream_error` and `stream_ended` |
 | a head handed to the session uncommitted (`HandoffCommitted`) | `res->head_committed = 1` in `h2_submit_response` before any submit (the 500s included); `res->headers_sent = 1` in `kl_http_response_begin_stream` right after the sink's begin succeeds |
-| a failed lifetime reported delivered (`FailureFinal`) | `h2_cb_on_stream_reset` passes `eof_sent && error_code == 0`; a failure sets `reset_due` (`h2_stream_fail`), whose flush resets the stream with an error code, and `h2_cb_read_body` answers -1 for a failed stream before it can report its end. **Open exception, not enforced:** a `kl_http_response_stream_abort` after the stream's END_STREAM went out (`eof_sent`, set by `h2_cb_read_body` at the body's end or by a HEAD begin) sets `reset_due` (`h2_sink_abort`), but if the session then reports the stream's close with error code 0, `h2_cb_on_stream_reset` reports it completed (1): `eof_sent && error_code == 0` does not read the abort. This is a known code defect, recorded here and fixed separately; until that fix lands, this row holds for every failure except an abort in that window, and `FailureFinal` describes the code without the window |
+| a failed lifetime reported delivered (`FailureFinal`) | `h2_cb_on_stream_reset` passes `eof_sent && error_code == 0`; a failure sets `reset_due` (`h2_stream_fail`), whose flush resets the stream with an error code, and `h2_cb_read_body` answers -1 for a failed stream before it can report its end. Every failure comes before `eof_sent` (set by `h2_cb_read_body` when it answers the body's end, or by a HEAD begin): `kl_http_response_stream_fail` and the stream writes refuse an ended stream (`stream_ended`, set before its end can be handed over), and `h2_sink_abort` refuses a stream whose end was handed over (its first test returns -1 when `s->eof_sent` is set, before it sets anything). So a stream that failed has `eof_sent` 0 when its close is reported, and `completed` is 0 whatever error code the session reports. Test: `test_http2` `h2.abort_is_refused_once_the_ended_body_went_out` (an abort after END_STREAM, a HEAD stream, an ended stream still buffered, which stays abortable, and an accepted abort whose clean close arrives before the reset is flushed, which reports `completed` 0) |
 
 Assumption, not enforced by the spec: a failure the response layer records without telling the sink
 (`kl_http_response_stream_error` on a stream already ended, so `stream_error` is set and the sink's
@@ -321,7 +323,8 @@ points; before the upgrade the connection is `http1_reuse`'s); a setter through 
 `h2_stream_destroy` (the released response refuses it; a pointer that reaches the slot's next stream
 is the caller obligation `slot_pool` states for connection slots, and `AppSet` on the new lifetime);
 and a begin started from a terminal callback of the free on a sibling stream of the same connection
-that has not begun (no callback act begins a stream).
+that has not begun (no callback act begins a stream; the code refuses such a begin from a close
+notification, since the release seals every stream first: "Not modelled").
 
 **Bounds.** `Layout = "h2"`: one HTTP/2 connection (the WebSocket and HTTP/1.1 slots' steps do not read
 `rsp`). `Streams = {1, 2}` in `MC_Commit_R` and `MC_Commit_C`, `{1}` in `MC_Commit_Mixed_R` (`Layout =
