@@ -695,8 +695,11 @@ int kl_http_response_stream_fail(KlHttpResponse *res);
  *   committed stays committed. Its resources are then retired by the object's lifecycle
  *   (kl_http_response_reset(), kl_http_response_free()), as before. stream_ended is not a terminal
  *   marker by itself: it also seals a response that never produced (kl_http_response_free() sets
- *   it, and an HTTP/2 stream whose request timed out is sealed with it), so no stream can begin on
- *   it.
+ *   it, an HTTP/2 stream whose request timed out is sealed with it, and so is every stream of an
+ *   HTTP/2 connection being released, begun or not, before its close notifications run), so no
+ *   stream can begin on it. A stream abort accepted before the body's end was handed to the HTTP/2
+ *   session is a failure; once the end was handed over the abort is refused and the response stays
+ *   complete (kl_http_response_stream_abort()).
  *
  * Guarantees:
  * - It answers 1 once the response's configuration (status, headers, framing, body configuration) is

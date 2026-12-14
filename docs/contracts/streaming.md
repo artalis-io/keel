@@ -71,7 +71,10 @@ state variable.
   `kl_http_response_stream_abort`). A committed response stays committed. Its resources are retired by
   the object's lifecycle (`kl_http_response_reset`, `kl_http_response_free`). `stream_ended` is not a
   terminal marker by itself: it also seals a response that never produced (`kl_http_response_free`
-  sets it, and so does the HTTP/2 request deadline on its stream), so no stream can begin on it.
+  sets it, so does the HTTP/2 request deadline on its stream, and so does an HTTP/2 connection's
+  release on every one of its streams, begun or not, before its close notifications run), so no
+  stream can begin on it. An abort is a failure only while the body's end has not been handed to the
+  session; after that it is refused and the response stays complete ("Abort" below).
 
 Commitment means the same on a readiness loop, a completion loop and an HTTP/2 stream; only the
 timing of the transmission differs. It does not mean delivered: the bytes may still be queued, or
