@@ -436,11 +436,14 @@ H2Timeout(i, s) ==
   /\ UNCHANGED <<runV, connV, wsV, h2Sess, stOwed, stSealed, stNote, h1V, loopV, curV>>
 
 (* A failure the stream's transport acts on (kl_http_response_stream_fail, _error, an abort, a refused
- * sink write: h2_stream_fail, stream_error): the stream is reset by the next flush and stays open until
- * the session reports its close (StreamReset). Each comes before the body's end is handed to the
- * session (eof_sent), which is what lets the close report it failed (FailureFinal): the fail and the
- * writes are refused once the stream ended (stream_ended), and the abort is refused after eof_sent
- * (h2_sink_abort), so no failure follows a delivered end. *)
+ * sink write: h2_stream_fail, stream_error; a request body refused after the response began:
+ * h2_refuse_begun): the stream is reset by the next flush and stays open until the session reports
+ * its close (StreamReset). The close reports a failed stream not completed whatever its error code
+ * (FailureFinal): h2_cb_on_stream_reset passes eof_sent && error_code == 0 && !res.stream_error &&
+ * !reset_due, and every failure leaves reset_due or stream_error set, h2_refuse_begun after a
+ * delivered end (eof_sent) included. The response layer's failures also come before eof_sent: the
+ * fail and the writes are refused once the stream ended (stream_ended), the abort after eof_sent
+ * (h2_sink_abort). *)
 H2Fail(i, s) ==
   /\ H2Live(i, s) /\ stOpen[i][s] /\ stOwed[i][s] /\ rsp[i][s].out = "none"
   /\ rsp' = [rsp EXCEPT ![i][s] = Fail(@)]
