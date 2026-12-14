@@ -5,6 +5,15 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ## [Unreleased]
 
+### Fixed
+
+- A HEAD request answered with a file response that the handler had already sent with
+  `kl_http_response_send` (readiness loops) no longer has the file's contents written after the
+  response head. The connection carried bytes its client did not expect after a HEAD response.
+  Responses sent only by the server, GET and other non-HEAD responses, and completion loops were not
+  affected.
+  No public type, signature or layout change.
+
 ## [3.6.6]
 
 Patch release. Upgrade: rebuild against 3.6.6 (`libkeel.a` and the public headers; an application
