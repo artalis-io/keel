@@ -474,7 +474,8 @@ and the code now matches that atomicity at the commit level: a begin either comm
 succeeded, or it failed after any byte of its head may have left, and the response is then committed
 and failed, which the model's commit followed by the connection's end stands for) or commits nothing
 and leaves the status and headers as they were (`begin_failed`, `http_response.c`; the model's `Resp`
-not taken; the response then stays a failed stream, so with no fallback body the connection closes
+not taken; the response then stays a stream whose head never went out, with no stream error, so
+with no fallback body the connection closes
 rather than send an empty answer, a difference below the commit that the model does not represent).
 What the model does not see is the bytes: that the peer then gets only the partial head
 is checked by the tests (`begin_fail` in `test_http_response_commit.c`). The

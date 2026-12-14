@@ -39,11 +39,13 @@
  *     next request on a kept-alive connection gets a fresh, mutable response.
  *
  *   - unit and server: a begin that fails is committed once any byte of its head may have left (cut
- *     off by the outbound bound, by a transport failure; on TLS, a session that failed), every
+ *     off by the outbound bound, its status line included, by a transport failure; on TLS, a
+ *     session that failed), every
  *     fallback setter is refused, and the peer gets only the partial head, then the close; one that
  *     fails with no byte out (an allocation, a socket that takes nothing) puts back its status and
- *     its headers (begin_stream's Transfer-Encoding, SSE's, compressed streaming's), and its fallback
- *     is byte for byte the response sent without the begin; readiness, completion and TLS.
+ *     its headers (begin_stream's Transfer-Encoding, SSE's, compressed streaming's) and its outbound
+ *     buffer, and its fallback is byte for byte the response sent without the begin; readiness,
+ *     completion and TLS.
  *
  * Not covered: a completion loop's committed buffered and file states are tested at unit level only
  * (a direct kl_http_response_build_iovec call), never at server level after the driver has posted
@@ -1306,6 +1308,44 @@ static void bf_tls_case(int *utest_result, size_t budget, int then_fail, size_t 
     rc_files_remove();
 }
 
+/* The status line itself goes out in part: a drain the caller enabled, whose writer takes 10 bytes,
+ * cannot keep the other 7 under its bound of 4. The 10 bytes count (the failing segment's own
+ * share): committed, the fallback refused. No socket is written, so every platform runs it. */
+static size_t g_bf_room;
+static kl_ssize_t bf_ten_write(const char *d, size_t n, void *ctx) {
+    (void)ctx;
+    size_t k = n < g_bf_room ? n : g_bf_room;
+    if (k > sizeof g_bf_wire - g_bf_wn) k = sizeof g_bf_wire - g_bf_wn;
+    memcpy(g_bf_wire + g_bf_wn, d, k);
+    g_bf_wn += k;
+    g_bf_room -= k;
+    return (kl_ssize_t)k;
+}
+UTEST(begin_fail, a_status_line_cut_off_by_a_callers_bound_commits_the_response) {
+    ASSERT_EQ(0, rc_files());
+    Rc t;
+    ASSERT_EQ(0, bf_open(&t, &g_ca));                 /* a write target the begin accepts */
+    kl_drain_init(&t.res.drain, bf_ten_write, NULL, &g_ca);
+    kl_drain_set_max_size(&t.res.drain, 4);
+    t.res.drain_enabled = 1;
+    g_bf_wn = 0;
+    g_bf_room = 10;
+    KlHttpResponseWriteFn w = NULL;
+    void *wc = NULL;
+    int rc = kl_http_response_begin_stream(&t.res, 200, &w, &wc);
+    printf("  caller's bound: begin %d, on wire %zu, committed %d\n", rc, g_bf_wn,
+           kl_http_response_committed(&t.res));
+    ASSERT_EQ(-1, rc);
+    ASSERT_EQ((size_t)10, g_bf_wn);
+    ASSERT_TRUE(memcmp(g_bf_wire, "HTTP/1.1 2", 10) == 0);
+    ASSERT_EQ(1, kl_http_response_committed(&t.res));
+    ASSERT_EQ(1, t.res.stream_error);
+    ASSERT_TRUE(bf_fallback_refused(&t.res));
+    ASSERT_EQ((size_t)10, g_bf_wn);                   /* nothing more went out */
+    bf_close(&t);
+    rc_files_remove();
+}
+
 UTEST(begin_fail, tls_a_head_cut_off_by_the_outbound_bound_commits_the_response) {
     bf_tls_case(utest_result, 100, 0, 64);
 }
@@ -1368,6 +1408,15 @@ static int bf_begin(KlHttpResponse *r, BfKind k) {
     }
     return 0;
 }
+/* Every field of two drains equal (not memcmp: padding is not part of the value). */
+static int bf_drain_same(const KlDrain *a, const KlDrain *b) {
+    return a->write_fn == b->write_fn && a->write_ctx == b->write_ctx &&
+           a->on_drain == b->on_drain && a->drain_ctx == b->drain_ctx && a->alloc == b->alloc &&
+           a->buf == b->buf && a->buf_len == b->buf_len && a->buf_cap == b->buf_cap &&
+           a->max_size == b->max_size && a->error == b->error && a->prealloc == b->prealloc &&
+           a->low_water == b->low_water && a->on_writable == b->on_writable &&
+           a->writable_ctx == b->writable_ctx;
+}
 static void bf_nobyte_case(int *utest_result, BfKind k) {
     ASSERT_EQ(0, rc_files());
     Rc t;
@@ -1375,6 +1424,7 @@ static void bf_nobyte_case(int *utest_result, BfKind k) {
     bf_hdr_plain(&t.res);
     size_t hdr = t.res.hdr_len;
     size_t queued = bf_fill(&t);
+    KlDrain drain_before = t.res.drain;
     T_STORE(g_fa_fail, 1);
     int rc = bf_begin(&t.res, k);
     T_STORE(g_fa_fail, 0);
@@ -1387,6 +1437,7 @@ static void bf_nobyte_case(int *utest_result, BfKind k) {
     ASSERT_EQ(hdr, t.res.hdr_len);                    /* no Transfer-Encoding, SSE or codec header */
     ASSERT_EQ(0, t.res.stream_error);
     ASSERT_EQ(0, t.res.drain_enabled);
+    ASSERT_TRUE(bf_drain_same(&t.res.drain, &drain_before));
     ASSERT_EQ(0, kl_http_response_error(&t.res, 503, "fallback"));
     ASSERT_EQ(0, bf_skip(&t, queued));                /* the filler, then only the fallback */
     static char wire[4096], ref[4096];

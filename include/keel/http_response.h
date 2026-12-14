@@ -355,17 +355,18 @@ int kl_http_response_enable_drain(KlHttpResponse *res, KlAllocator *alloc,
  * A begin that fails (-1) once it has started (an allocation, the transport, or the outbound buffer's
  * bound, kl_http_response_stream_capacity(), refusing part of the head) leaves the response in one
  * of two states, and kl_http_response_committed() tells which:
- * - 1: some of its head may have left: written, or kept in the outbound buffer to be written, or
- *   (TLS) handed to a session that then failed or could not take the rest, whose state is then
- *   unknown. The head cannot be taken back: the response is committed and failed, every setter (a
+ * - 1: some of its head may have left: written, or kept in the outbound buffer to be written. On
+ *   TLS every failure once the head's write has started counts, whether or not the session took a
+ *   byte (a failed or would-block TLS write leaves the session's state unknown). The head cannot be taken back: the response is committed and failed, every setter (a
  *   fallback body included) is refused, nothing more of it is written, and the server closes the
  *   connection after the partial head.
  * - 0: nothing of its head left. The status and every header the begin added (Transfer-Encoding;
  *   kl_http_sse_begin()'s and kl_http_compress_stream_begin()'s own) are as they were before it, so a
- *   fallback body set now is sent exactly as it would have been without the begin. The response
- *   stays a (failed) stream: a second begin is refused, and with no fallback body the server sends
- *   nothing and closes the connection (HTTP/2: answers 500), as for any stream that never got its
- *   head out.
+ *   fallback body set now is sent exactly as it would have been without the begin. Only its body
+ *   mode differs: it stays a stream whose head never went out (not failed:
+ *   kl_http_response_stream_error() was not called), so a second begin is refused, and with no
+ *   fallback body the server sends nothing and closes the connection (HTTP/2: answers 500), as for
+ *   any stream that never got its head out.
  * To answer with a fallback body when a stream cannot begin, attempt the begin first and, if it
  * fails, set the fallback body only when kl_http_response_committed() answers 0.
  *

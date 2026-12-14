@@ -549,8 +549,9 @@ eligible: a released response, and the one-body rule, still refuse.
   response still uncommitted: `kl_http_response_committed` answered 0, a fallback body was accepted,
   and the server wrote a whole second head after the partial one, carrying the failed begin's
   `Transfer-Encoding: chunked`. Now a failed begin is one of two things. If any byte of its head may
-  have left (on TLS, once the session was written to), the response is committed and failed: every
-  setter is refused and the connection closes after the partial head. If nothing left, the begin puts
+  have left (on TLS, any failure once the head's write has started), the response is committed and
+  failed: every setter is refused and the connection closes after the partial head. If nothing left,
+  the begin puts
   back the status and every header it added (Transfer-Encoding, and SSE's and compressed streaming's
   own), so a fallback goes out exactly as it would have without the begin. The HTTP/2 begin is one
   submit and was already all-or-nothing; a refused one now also puts the status back.

@@ -789,7 +789,13 @@ int kl_http_response_send_driven(KlHttpResponse *res) {
              * and its layout is immutable. A head cut off part way (the spin gave up on a full
              * socket) is on the wire in part: mark the response committed (headers_sent) and failed
              * (stream_error), so no rejection is written into it, its layout is not changed, and
-             * the connection closes rather than resume it. Nothing sent: still uncommitted. */
+             * the connection closes rather than resume it. Nothing sent: still uncommitted.
+             * Deferred: on TLS head_sent counts only what tls->write accepted, so a record the
+             * session left partly out (a WANT_WRITE spin that gave up) is not counted. That cannot
+             * put a second head on the wire (the head was assembled, head_committed, so the
+             * response is already committed, and a retry rebuilds the same bytes); the proposed
+             * change is to set headers_sent and stream_error on any TLS failure here, as
+             * begin_failed does for a begin. */
             if (head_sent > 0) {
                 res->headers_sent = 1;
                 kl_http_response_stream_error(res);
@@ -1283,19 +1289,24 @@ typedef struct {
     int status;
     size_t hdr_len;
     int keep_alive, close_notice, stream_error, drain_enabled;
+    KlDrain drain;   /* the outbound buffer as it was: put back whole */
 } BeginUndo;
 
 /* A begin failed after it had changed the response. `left` is 1 when any byte of its head may have
- * left: written, kept in the outbound buffer to be written, or handed to a TLS session (whose
- * state a failed or would-block write leaves unknown: a record may be partly out, or owed again
- * with the same bytes). Then the head is out in part and cannot be taken back: the response is
+ * left: written, or kept in the outbound buffer to be written. A TLS response counts as left on
+ * any failure once the head's write has started (res->tls), whether or not the session took a
+ * byte: a failed or would-block TLS write leaves the session's state unknown (a record may be
+ * partly out, or owed again with the same bytes). Then the head is out in part and cannot be taken back: the response is
  * committed (headers_sent, head_committed) and failed (stream_error), so every setter, a fallback
  * body included, is refused and the connection closes (conn_stream_handed_over), rather than a
  * second head following the partial one. Otherwise nothing of it left: the status, the headers
- * (Transfer-Encoding: chunked), the connection markers and the outbound buffer the begin enabled
- * are put back as they were, and stream_error stays clear, so a fallback body is sent as if no
- * begin had run. body_mode stays STREAM: a response that gets no fallback is still not sent as an
- * empty success (HTTP/1.x closes the connection, as before; HTTP/2 answers 500). Returns -1. */
+ * (Transfer-Encoding: chunked), the connection markers and the outbound buffer (the drain struct
+ * and drain_enabled, a buffer the begin allocated freed) are put back as they were, and
+ * stream_error stays clear, so a fallback body is sent as if no begin had run. Only body_mode
+ * differs from before the begin: it stays STREAM (a stream whose head never went out, not failed:
+ * stream_error is 0), so a response that gets no fallback is still not sent as an empty success
+ * (HTTP/1.x closes the connection, as for any stream whose head never went out; HTTP/2 answers
+ * 500), and a second begin is refused. Returns -1. */
 static int begin_failed(KlHttpResponse *res, int left, const BeginUndo *u) {
     if (left) {
         res->headers_sent = 1;
@@ -1308,12 +1319,12 @@ static int begin_failed(KlHttpResponse *res, int left, const BeginUndo *u) {
     res->keep_alive = u->keep_alive;
     res->close_notice = u->close_notice;
     res->stream_error = u->stream_error;
-    if (res->drain_enabled && !u->drain_enabled) {
-        kl_drain_free(&res->drain);
-        res->drain_enabled = 0;
-    } else if (res->drain_enabled) {
-        res->drain.error = 0;   /* it took nothing (no byte left), so it holds what it held: none */
-    }
+    /* Nothing was taken, so a drain the caller had enabled holds what it held (nothing; a begin
+     * comes before any stream write) and only its error flag changed; one the begin enabled is
+     * freed. Either way the struct is put back whole. */
+    if (res->drain_enabled && !u->drain_enabled) kl_drain_free(&res->drain);
+    res->drain = u->drain;
+    res->drain_enabled = u->drain_enabled;
     return -1;
 }
 
@@ -1327,7 +1338,7 @@ int kl_http_response_begin_stream(KlHttpResponse *res, int status,
      * refused and the buffered answer is what is sent. Refused before anything changes. */
     if (!kl_http_response_stream_can_begin(res)) return -1;
     const BeginUndo undo = { res->status, res->hdr_len, res->keep_alive, res->close_notice,
-                             res->stream_error, res->drain_enabled };
+                             res->stream_error, res->drain_enabled, res->drain };
     res->body_mode = KL_HTTP_BODY_STREAM;
     /* Refuse before the status line, the headers and the first chunk are written: this function
      * emits as it is called, so the check has to precede the first write rather than follow it.

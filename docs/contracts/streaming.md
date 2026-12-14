@@ -43,14 +43,15 @@ buffered setter (`kl_http_response_body_borrow`, `kl_http_response_body_copy`,
   There is no call that clears a body.
 - *A failed begin is committed or untouched.* A begin that fails once it has started (an allocation,
   the transport, or the outbound buffer's bound refusing part of the head) leaves one of two states.
-  If any byte of its head may have left (written, kept in the outbound buffer to be written, or, on
-  TLS, handed to a session that then failed or could not take the rest), the response is committed
+  If any byte of its head may have left (written, or kept in the outbound buffer to be written; on
+  TLS, any failure once the head's write has started, whether or not the session took a byte, since
+  a failed or would-block TLS write leaves the session's state unknown), the response is committed
   and failed: every setter, a fallback body included, is refused, nothing more of it is written, and
   the server closes the connection after the partial head. If nothing left, the status and every
   header the begin added (Transfer-Encoding, and SSE's and compressed streaming's own) are as they
-  were, so a fallback body is sent exactly as it would have been without the begin; the response
-  stays a failed stream (a second begin is refused, and with no fallback the connection closes,
-  HTTP/2 answers 500). There is no partial state in between: `kl_http_response_committed` is the
+  were, so a fallback body is sent exactly as it would have been without the begin; only its body
+  mode differs: it stays a stream whose head never went out, with no stream error (a second begin
+  is refused, and with no fallback the connection closes, HTTP/2 answers 500). There is no partial state in between: `kl_http_response_committed` is the
   test.
 - *A stream refuses the setters.* Once a stream has begun, every buffered setter is refused and
   changes nothing: the stream is the body. A begun stream is committed (below), so
@@ -121,7 +122,10 @@ trailers: a header after the commit is refused, not sent after the body. `kl_htt
 and their ownership preconditions still apply (a server connection's response is reset and freed by
 the server). The connection's own keep-alive guard (`conn_head_committed`, `http_connection.c`) is a
 narrower duplicate of the predicate (the head markers without `head_committed`); unifying them is
-deferred. The suite `tests/protocols/http/test_http_response_commit.c` holds the call-by-state matrix
+deferred. Also deferred: a buffered or file head sent over TLS by `kl_http_response_send` that fails
+part way counts only the bytes the session accepted, not a record it left partly out. That cannot
+put a second head on the wire (the head is already committed when assembled, and a retry rebuilds
+the same bytes); the proposed change is to mark it failed on any TLS failure, as a failed begin is. The suite `tests/protocols/http/test_http_response_commit.c` holds the call-by-state matrix
 (the four refusal properties for every refused call, monotonicity, a fresh lifetime after a reset)
 and the access log and wire checks over a server; `tests/protocols/http2/test_http2.c` the HTTP/2
 cases; `verification/tla/http1_reuse/README.md` ("Response commit") states what the TLA+ models

@@ -7,6 +7,7 @@
 #include "../src/protocols/websocket/websocket_server_internal.h"
 #include <keel/http_connection.h>
 #include "../src/drain_reserve.h"   /* internal reservation + low-water API */
+#include "../src/drain_internal.h"  /* kl_drain_write_taken */
 #include <string.h>
 #include <stdlib.h>
 
@@ -62,6 +63,46 @@ static void drain_cb(void *ctx) {
 }
 
 /* ── Tests ───────────────────────────────────────────────────────────── */
+
+/* kl_drain_write_taken counts what left the caller's hands, also on a failure: a writer that takes
+ * 10 bytes, then a remainder the bound (4) cannot hold. */
+static size_t g_tk_room;
+static kl_ssize_t tk_write(const char *data, size_t len, void *ctx) {
+    (void)data; (void)ctx;
+    size_t k = len < g_tk_room ? len : g_tk_room;
+    g_tk_room -= k;
+    return (kl_ssize_t)k;
+}
+
+UTEST(drain, write_taken_counts_what_left_before_a_failure) {
+    KlAllocator a = kl_allocator_default();
+    KlDrain d;
+    size_t taken = 99;
+    kl_drain_init(&d, tk_write, NULL, &a);
+    kl_drain_set_max_size(&d, 4);
+    g_tk_room = 10;
+    ASSERT_EQ(-1, kl_drain_write_taken(&d, "HTTP/1.1 200 OK\r\n", 17, &taken));
+    ASSERT_EQ((size_t)10, taken);                 /* written, though the rest was refused */
+    ASSERT_EQ(-1, kl_drain_write_taken(&d, "x", 1, &taken));
+    ASSERT_EQ((size_t)0, taken);                  /* sticky error: nothing taken */
+    kl_drain_free(&d);
+
+    kl_drain_init(&d, tk_write, NULL, &a);
+    g_tk_room = 3;                                /* 3 written, 4 buffered: all 7 taken */
+    ASSERT_EQ(0, kl_drain_write_taken(&d, "abcdefg", 7, &taken));
+    ASSERT_EQ((size_t)7, taken);
+    ASSERT_EQ((size_t)4, kl_drain_buffered(&d));
+    ASSERT_EQ(0, kl_drain_write_taken(&d, "hi", 2, &taken));   /* appended behind the backlog */
+    ASSERT_EQ((size_t)2, taken);
+    kl_drain_free(&d);
+
+    kl_drain_init(&d, tk_write, NULL, &a);
+    kl_drain_set_max_size(&d, 4);
+    g_tk_room = 0;                                /* nothing written, nothing fits: none taken */
+    ASSERT_EQ(-1, kl_drain_write_taken(&d, "abcdefg", 7, &taken));
+    ASSERT_EQ((size_t)0, taken);
+    kl_drain_free(&d);
+}
 
 UTEST(drain, write_passthrough) {
     KlAllocator a = kl_allocator_default();
