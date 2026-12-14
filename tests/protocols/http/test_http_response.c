@@ -245,7 +245,9 @@ UTEST(response, streaming_chunked) {
  *   - readiness: a synchronous send/recv provider, so the chunks go out through kl_sock_send;
  *   - completion: output goes only through a pooled connection's output queue, which a standalone
  *     response does not have, so the stream is refused whatever the provider (as
- *     completion_output.a_streamed_response_outside_a_pooled_connection_is_refused). */
+ *     completion_output.a_streamed_response_outside_a_pooled_connection_is_refused). Its first
+ *     write is refused, so nothing of the head left: the begin leaves the response uncommitted,
+ *     with no stream error and its headers as they were, for a fallback body. */
 UTEST(response, streaming_chunked_explicit_builtin_provider) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ectx;
@@ -275,6 +277,8 @@ UTEST(response, streaming_chunked_explicit_builtin_provider) {
         w2 = write_fn(write_ctx, " world", 6);
     }
     int st_err = res.stream_error;
+    int committed = kl_http_response_committed(&res);
+    size_t hdr_len = res.hdr_len;
     if (begin == 0) end = kl_http_response_end_stream(&res);
     kl_test_closesock(pipefd[1]);
 
@@ -286,7 +290,9 @@ UTEST(response, streaming_chunked_explicit_builtin_provider) {
 
     if (completion) {
         ASSERT_EQ(begin, -1);   /* the status line already goes through the stream writer: refused */
-        ASSERT_EQ(st_err, 1);
+        ASSERT_EQ(st_err, 0);   /* nothing of the head left: not failed, not committed */
+        ASSERT_EQ(committed, 0);
+        ASSERT_EQ(hdr_len, (size_t)0);   /* no Transfer-Encoding left behind */
         ASSERT_TRUE(n <= 0);    /* nothing was sent synchronously on the loop thread */
         return;
     }
