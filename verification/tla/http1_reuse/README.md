@@ -484,8 +484,8 @@ rather than send an empty answer, a difference below the commit that the model d
 What the model does not see is the bytes: that the peer then gets only the partial head
 is checked by the tests (`begin_fail` in `test_http_response_commit.c`).
 
-**The commit point.** The model commits where the code does. The code's commit points on HTTP/1.x
-(`docs/contracts/streaming.md`, "Committed when") and the model's:
+**The commit point.** The model commits where the code does, within an access authority (below). The
+code's commit points on HTTP/1.x (`docs/contracts/streaming.md`, "Committed when") and the model's:
 
 | Code | Model |
 | --- | --- |
@@ -498,7 +498,10 @@ Until this revision the model had only the first, second and fourth: a handler t
 response itself and then suspended (or a reader callback that did and parked) left the model's
 response uncommitted while the code's was committed, so a setter there was accepted in the model and
 refused by the code, and the model checked less than the code enforces. `AppSend` closes that: every
-code commit point is a model commit point. `W_DirectSend` (committed with no stream begun while the
+code commit point within an access authority (a frame of the request, its suspension's token, or a
+pointer kept while the connection is in BODY, SENDING, SUSP or DRAIN) is a model commit point. A send
+through a pointer kept past the connection's end (CLOSED, before the release) is outside every
+authority the model grants, and the model has no step for it. `W_DirectSend` (committed with no stream begun while the
 body is read or the request is suspended, a state only `AppSend` reaches) shows it is used.
 
 The model does not commit earlier than the code anywhere it matters. `Drive` marks the response when

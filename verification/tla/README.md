@@ -350,9 +350,14 @@ change") is checked by two models, each on its own protocol, at the code's commi
 | (b) commitment monotonic within a response lifetime (`CommitMonotone`) | the same; control `CommitUnmark` (a connection's end clears it) | the same; control `CommitFailUnmark` (a stream's failure clears it) |
 | (c) a refusal transfers and releases no ownership (`OwnershipKept`) | the same; controls `CommitRelease`, `CommitTransfer` | the same; controls `CommitRelease`, `CommitTransfer` |
 | (d) what is handed to an output is committed then (`HandoffCommitted`) | the same; control `CommitNoMark` (the application's own `kl_http_response_send`) | the same; control `CommitNoMark` (`h2_submit_response`) |
-| (e) commitment kept apart from delivery and terminal failure (`FailureFinal`, and failure keeping the commit under (b)) | a transport failure keeps the commit (b); delivery is not modelled | `FailureFinal`; control `CommitOkAfterFail`; witness `CommittedFailed` |
+| (e) commitment kept apart from delivery and terminal failure (`FailureFinal`, and failure keeping the commit under (b)) | a transport failure keeps the commit (b); delivery is not modelled | `FailureFinal` (one open code exception: an abort after END_STREAM went out can be reported completed; see `server_teardown/README.md`); control `CommitOkAfterFail`; witness `CommittedFailed` |
 | fresh lifetime after legitimate reuse | `MC_Witness_FreshAfterCommit` (`conn_keepalive_reset`, a slot's next connection) | `MC_Witness_FreshStream` (a stream slot's next stream) |
 | a refused setter reachable | `MC_Witness_CommitRefused` | `MC_Witness_CommitRefused` |
+
+The new commit invariants hold largely by construction (each step applies the refusal, the mark and
+the outcome rule itself); what the models add is the step-to-code mapping, the order inside the
+composite steps, and that no teardown or connection-end step clears the commit
+(`server_teardown/README.md`, "What the five invariants check").
 
 Outside every model, left to the tests (`tests/protocols/http/test_http_response_commit.c`,
 `tests/protocols/http2/test_http2.c`): the bytes (that output already accepted is not disturbed),

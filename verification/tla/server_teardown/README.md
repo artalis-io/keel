@@ -66,7 +66,7 @@ deadline, and `MC_Witness_OpenAtReturn` shows the run returning with one still o
 | `CommitMonotone` | invariant | a stream response's commit is monotonic within its lifetime: a failure, a reset, the release and the free keep it | `CommitFailUnmark` |
 | `OwnershipKept` | invariant | a setter refused on a committed stream response transfers and releases no descriptor | `CommitRelease`, `CommitTransfer` |
 | `HandoffCommitted` | invariant | whatever is handed to the session (a sink begin, `h2_submit_response`: the answer, a 500 in its place, a 408) is committed when it is handed | `CommitNoMark` |
-| `FailureFinal` | invariant | a stream lifetime that failed is never reported delivered | `CommitOkAfterFail` |
+| `FailureFinal` | invariant | a stream lifetime that failed is never reported delivered (the code has one open exception, an abort after END_STREAM went out: see the guard-to-code table) | `CommitOkAfterFail` |
 
 **Suspensions started during the free, and why none escapes.** `kl_async_suspend` needs a frame
 driving the connection (`kl_http_conn_in_driving_frame`: `dispatch_depth > 0`, the same authority as
@@ -267,7 +267,7 @@ this lifetime), the configuration (`cv`, a bounded version; `cs` at the commit),
 | --- | --- | --- |
 | `h2_stream_create`, `kl_http_response_init` (`h2_cb_on_request`) | `H2Open` (the first lifetime: `Init`, a stream already begun) | a fresh lifetime: nothing committed; `pc` records how the slot's previous lifetime ended |
 | `kl_http_response_begin_stream` through the sink: `h2_sink_begin` submits the HEADERS, then `headers_sent` | `H2Begin`, accepted | the status set, then committed; handed (`sub`), a stream (`str`, `stOwed`) |
-| `h2_sink_begin` refused (a failed session, a refused submit) | `H2Begin`, refused | the status and `body_mode` set, nothing committed (`bf`): still mutable; answered later by `H2Answer` (its 500) |
+| `h2_sink_begin` refused (a failed session, a refused submit) | `H2Begin`, refused | nothing committed (`bf`; the code puts the status back): still mutable; answered later by `H2Answer`, with a 500 in place of the stream unless a setter (`AppSet`) set a fallback body after the refusal, which is then the answer |
 | `h2_answer_and_release`: `h2_submit_response` (`head_committed` first; the buffered answer, a file read, or a 500 in its place), `h2_stream_destroy` | `H2Answer` | committed and handed; a refused submit fails; destroyed |
 | `h2_request_timeout`: `kl_http_response_error` (408), `h2_submit_response` or a reset, the seal, the reader's `on_error`, `h2_stream_destroy` | `H2Timeout` | the 408 built: committed, submitted or (refused) reset and failed; not built: reset, failed uncommitted; then one setter from `on_error`; destroyed |
 | `kl_http_response_stream_fail`, `_stream_error`, `_stream_abort`, a refused sink write: `h2_stream_fail`, `h2_sink_fail`, `h2_sink_abort` (`reset_due`, `stream_error`) | `H2Fail` | failed, commit kept; the stream stays open until its close |
@@ -292,12 +292,26 @@ the submit and the destroy, so `H2Answer` is one step; `h2_request_timeout` runs
 | a setter changes a committed response (`ConfigFrozen`), or moves a descriptor (`OwnershipKept`) | `kl_http_response_committed` at the top of `kl_http_response_status`, `_header`, `_body_borrow`, `_body_copy`, `_file`, `_json`, `_error`, `kl_http_response_body_compress` (`http_compress.c`), `_enable_drain` and `kl_http_response_stream_can_begin` (every begin), each before it changes anything |
 | the commit is cleared within a lifetime (`CommitMonotone`) | nothing clears `headers_sent`, `send_offset` or `head_committed` but `kl_http_response_reset`, `kl_http_response_free` and `kl_http_response_init`; on a stream these run only at `h2_cb_on_request` (init) and `h2_stream_destroy` (free). The failure paths (`h2_stream_fail`, `h2_sink_fail`, `h2_sink_abort`, `kl_http_response_stream_fail` / `_error` / `_abort`, `h2_stream_closed`) set only `reset_due`, `stream_error` and `stream_ended` |
 | a head handed to the session uncommitted (`HandoffCommitted`) | `res->head_committed = 1` in `h2_submit_response` before any submit (the 500s included); `res->headers_sent = 1` in `kl_http_response_begin_stream` right after the sink's begin succeeds |
-| a failed lifetime reported delivered (`FailureFinal`) | `h2_cb_on_stream_reset` passes `eof_sent && error_code == 0`; a failure sets `reset_due` (`h2_stream_fail`), whose flush resets the stream with an error code, and `h2_cb_read_body` answers -1 for a failed stream before it can report its end |
+| a failed lifetime reported delivered (`FailureFinal`) | `h2_cb_on_stream_reset` passes `eof_sent && error_code == 0`; a failure sets `reset_due` (`h2_stream_fail`), whose flush resets the stream with an error code, and `h2_cb_read_body` answers -1 for a failed stream before it can report its end. **Open exception, not enforced:** a `kl_http_response_stream_abort` after the stream's END_STREAM went out (`eof_sent`, set by `h2_cb_read_body` at the body's end or by a HEAD begin) sets `reset_due` (`h2_sink_abort`), but if the session then reports the stream's close with error code 0, `h2_cb_on_stream_reset` reports it completed (1): `eof_sent && error_code == 0` does not read the abort. This is a known code defect, recorded here and fixed separately; until that fix lands, this row holds for every failure except an abort in that window, and `FailureFinal` describes the code without the window |
 
 Assumption, not enforced by the spec: a failure the response layer records without telling the sink
 (`kl_http_response_stream_error` on a stream already ended, so `stream_error` is set and the sink's
 fail op is not called) leaves the close free to report it completed. The model's failure is one the
 transport acts on; such a recorded-only error after the end is not one, and is not modelled.
+
+**What the five invariants check.** `ConfigFrozen`, `CommitMonotone`, `OwnershipKept`,
+`HandoffCommitted` and `FailureFinal` hold largely by construction: each step applies the refusal
+(`Set` refuses once `com`), the mark (`Hand` marks what it hands) and the outcome rule (`StreamReset`
+delivers only a begun stream that did not fail) itself, so a run that passes says little on its own,
+and the controls show only that each property reads the field it is about. Their real content is three
+things the model fixes and a reviewer can check against the code: the step-to-code mapping (the table
+above: which code is each step, and that the code's commit points and refusals are exactly the
+steps'), the order inside the composite steps (`H2Answer`: the commit before the submit, then the
+destroy, no application code between; `H2Timeout`: the 408's commit before the reader's `on_error`,
+then the destroy), and that no teardown step clears the commit (`CleanupH2`, `SessNotify`,
+`SessDestroy`, the free's cancel and callback steps leave `com` as it is; only `H2Open`, the slot's
+next lifetime, starts uncommitted). A change to any of the three in the code, not a TLC run, is what
+should send a reviewer back to this model.
 
 **What the model does not cover of it**: the bytes (that accepted output is not disturbed) and
 field-level immutability (the configuration is a version), both left to `test_http2.c` and
