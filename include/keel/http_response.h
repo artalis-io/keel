@@ -392,7 +392,12 @@ int kl_http_response_stream_on_writable(KlHttpResponse *res, KlHttpStreamWritabl
  * kl_http_response_begin_stream(), is not refused: flushing it only moves its buffered bytes onto
  * the connection's output queue, which the server sends.) A handler needs no call to send its
  * response on any loop: building it is enough. On a readiness loop the call stays a direct flush,
- * and the server resumes from what it wrote.
+ * and the server resumes from what it wrote. The application and the server still drive one output
+ * there, in turn: after a direct send that returned 0 (nothing left for the server to send) the
+ * server sends nothing more of that response, and after one that returned 1 it sends only the rest.
+ *
+ * A HEAD response carries no body, however often it is sent: its head is the whole response,
+ * written once, whatever body (buffer, file or stream) the response was given.
  *
  * Once any byte of the response head has been sent (by this call or by the server), the response
  * is committed and its serialized layout is immutable. Do not call kl_http_response_status,

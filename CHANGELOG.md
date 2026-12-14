@@ -14,6 +14,13 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   affected.
   No public type, signature or layout change.
 
+### Documentation
+
+- **`kl_http_response_send`: one output, also on a readiness loop.** `http_response.h` now states
+  that after a direct send that returned 0 the server sends nothing more of that response (after
+  one that returned 1, only the rest), and that a HEAD response carries no body however often it is
+  sent. No behaviour change.
+
 ## [3.6.6]
 
 Patch release. Upgrade: rebuild against 3.6.6 (`libkeel.a` and the public headers; an application
