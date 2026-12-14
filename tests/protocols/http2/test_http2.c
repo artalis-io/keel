@@ -5508,6 +5508,89 @@ UTEST(h2, abort_is_refused_once_the_ended_body_went_out) {
     rig_close(&r);
 }
 
+/* A connection's release seals every stream before any producer hears of its own: a close
+ * notification that begins a sibling stream which had not begun (through a response pointer that
+ * pre-body middleware kept, outside the stream ownership rules) is refused, at a lower slot (already
+ * passed by the notification pass, then destroyed) as at a higher one. The begin used to return 0 at
+ * either: at the lower slot that stream was then destroyed with no close notification, its producer
+ * left holding pointers into freed storage. Every notification owed before the release still comes,
+ * once, with completed 0. Both slots are kept: sealing only the streaming streams fails both, while
+ * sealing each stream just before its own notification (one loop instead of seal-all-then-notify)
+ * leaves a higher-slot sibling unsealed when the lower stream's notification runs, and only the
+ * higher-slot case catches that. */
+static KlHttpResponse *g_unbegun_res;
+static int g_late_begin_rc, g_late_onclose_rc, g_late_closes;
+static int mw_keeps_unbegun(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)ud;
+    if (req->path_len == 3 && memcmp(req->path, "/up", 3) == 0) g_unbegun_res = res;
+    return 0;
+}
+static void late_close(void *ctx, int completed) { (void)ctx; (void)completed; g_late_closes++; }
+static void close_begins_sibling(void *ctx, int completed) {
+    sclose(ctx, completed);
+    if (!g_unbegun_res) return;
+    KlHttpResponseWriteFn w; void *wc;
+    g_late_begin_rc = kl_http_response_begin_stream(g_unbegun_res, 200, &w, &wc);
+    if (g_late_begin_rc == 0)
+        g_late_onclose_rc = kl_http_response_stream_on_close(g_unbegun_res, late_close, NULL);
+}
+static void streaming_handler_begins_sibling_on_close(KlHttpRequest *req, KlHttpResponse *res,
+                                                      void *ud) {
+    streaming_handler(req, res, ud);
+    if (g_nsres > 0) (void)kl_http_response_stream_on_close(res, close_begins_sibling, (void *)0);
+}
+
+static void release_begin_case(int *utest_result, int unbegun_first) {
+    StreamRig r;
+    rig_open(&r);
+    g_unbegun_res = NULL;
+    g_late_begin_rc = g_late_onclose_rc = 99;
+    g_late_closes = 0;
+    kl_http_router_add(&test_router, "GET", "/s", streaming_handler_begins_sibling_on_close, NULL,
+                       NULL);
+    kl_http_router_add(&test_router, "POST", "/up", test_handler, NULL, test_br_factory);
+    kl_http_router_use(&test_router, "*", "/*", mw_keeps_unbegun, NULL);
+    kl_http2_server_upgrade(&r.conn, &test_router, &test_h2_cfg, NULL, 0);
+    const char *hn[] = {"content-length"};
+    const char *hv[] = {"10"};
+    size_t hnl[] = {14}, hvl[] = {2};
+    uint32_t up_id = unbegun_first ? 1u : 3u, s_id = unbegun_first ? 3u : 1u;
+    for (int k = 0; k < 2; k++) {
+        if ((k == 0) == (unbegun_first != 0)) {   /* its body is still arriving: it has not begun */
+            ASSERT_EQ(0, r.mock.callbacks.on_request(r.mock.cb_user_data, up_id, "POST", 4, "/up",
+                                                     3, NULL, 0, hn, hv, hnl, hvl, 1));
+        } else {
+            ASSERT_EQ(0, r.mock.callbacks.on_request(r.mock.cb_user_data, s_id, "GET", 3, "/s", 2,
+                                                     NULL, 0, NULL, NULL, NULL, NULL, 0));
+            ASSERT_EQ(0, r.mock.callbacks.on_stream_end(r.mock.cb_user_data, s_id));
+        }
+    }
+    ASSERT_TRUE(g_unbegun_res != NULL);
+    ASSERT_EQ(1, g_nsres);
+    ASSERT_EQ(1, r.mock.stream_submit_count);
+    ASSERT_EQ(2, r.conn.h2->num_streams);
+    /* The unbegun stream sits at the slot the order gives it. */
+    ASSERT_TRUE(g_unbegun_res == &r.conn.h2->streams[unbegun_first ? 0 : 1].res);
+
+    kl_http2_server_cleanup(&r.conn);
+    ASSERT_EQ(1, g_sclose_calls[0]);                  /* the owed notification, once */
+    ASSERT_EQ(0, g_sclose_completed[0]);
+    ASSERT_EQ(-1, g_late_begin_rc);                   /* the sibling is sealed: refused */
+    ASSERT_EQ(99, g_late_onclose_rc);
+    ASSERT_EQ(0, g_late_closes);
+    ASSERT_EQ(1, r.mock.stream_submit_count);         /* no head submitted for it */
+    ASSERT_EQ(1, g_test_br.destroy_count);
+    rig_close(&r);
+}
+
+UTEST(h2, release_refuses_a_begin_on_an_unbegun_sibling_at_a_lower_slot) {
+    release_begin_case(utest_result, 1);
+}
+
+UTEST(h2, release_refuses_a_begin_on_an_unbegun_sibling_at_a_higher_slot) {
+    release_begin_case(utest_result, 0);
+}
+
 /* kl_http_response_stream_fail on an HTTP/2 stream: the stream is reset as for a write it could not
  * buffer (INTERNAL_ERROR), after the failing call returns, possibly in the same event, once; nothing
  * runs inside the call; the stream can

@@ -561,6 +561,13 @@ compressed writers, `kl_http_response_end_stream`). The differences follow from 
   is not the producer's; no writable edge follows it. At
   `kl_http_server_free` it fires before the server's event context is freed, so the producer can
   still cancel its timers and watchers; what it arms there is released without being delivered.
+  When the connection goes away (closed, failed, or freed with the server), every one of its
+  streams is sealed before the first notification runs. A call from a notification that reaches
+  another stream of the connection is outside the ownership rule above, which covers only its own
+  stream; what the seal refuses there is the stream writes (they answer CLOSED) and a begin on a
+  stream that had not begun (-1), so no stream begins during the release and none is released
+  without the notification its begin would owe. (`kl_http_response_end_stream` on a sealed stream
+  that was streaming returns 0 and changes nothing, as on any ended stream.)
 - **Abort.** `kl_http_response_stream_abort` is the producer's way to give up on a stream, typically
   one whose client stopped opening its window (its writable edge never fires again). It needs no
   edge or other progress: the stream's buffer is dropped at once and RST_STREAM CANCEL goes out on

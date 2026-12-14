@@ -94,12 +94,15 @@ static void h2_stream_closed(KlHttp2ServerStream *stream, int completed) {
     kl_http_response_stream_closed(&stream->res, completed);
 }
 
-/* Release every stream (the connection is going away). Every streamed response is sealed before
+/* Release every stream (the connection is going away). Every stream's response is sealed before
  * any producer hears of it, so a producer that touches another stream of this connection from its
- * notification finds it closed rather than half torn down. */
+ * notification finds it closed rather than half torn down. That includes a stream that has not
+ * begun: stream_ended refuses kl_http_response_begin_stream on it, so no stream begins during the
+ * release, and none is destroyed below with a notification owed that the pass before missed (a
+ * stream at a lower slot than the notifying one is not visited again). */
 static void h2_streams_release_all(KlHttp2ServerConn *h2c) {
     for (int i = 0; i < h2c->slots_hwm; i++)
-        if (h2c->streams[i].in_use && h2c->streams[i].streaming)
+        if (h2c->streams[i].in_use)
             h2c->streams[i].res.stream_ended = 1;
     for (int i = 0; i < h2c->slots_hwm; i++)
         if (h2c->streams[i].in_use)

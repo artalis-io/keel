@@ -216,6 +216,12 @@ config is `MC_C`, at 205,828 distinct states.
 
 ## Not modelled
 
+- A stream that begins during the release. `CbBody` has no begin step, and `SessSeal` seals the
+  open streams that owe a notification. The code enforces the omission: the first loop of
+  `h2_streams_release_all` sets `stream_ended` on every in-use stream, begun or not, and
+  `kl_http_response_stream_can_begin` refuses a sealed response, so a notification cannot begin a
+  sibling that `SessNotify` has already passed (in slot order) and `SessDestroy` would release
+  without its notification. Test: `test_http2` `h2.release_refuses_a_begin_on_an_unbegun_sibling_*`.
 - `kl_http_server_free` called from inside a callback. That is a contract violation:
   `kl_event_ctx_free` fails closed while `dispatch_depth != 0`, and the pool free goes on anyway.
 - The completion loop's ring close. On a completion loop this model takes "the ctx free reclaims

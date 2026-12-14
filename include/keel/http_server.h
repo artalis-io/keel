@@ -778,6 +778,10 @@ int  kl_http_server_draining(const KlHttpServer *s);
  *   refused; an HTTP/2 stream write is only queued, on either loop, and no loop tick runs to flush
  *   it. On readiness a WebSocket write goes to the still-open socket as far as the socket takes it
  *   (a drain-buffered remainder is dropped), and the socket is closed right after.
+ * - Another stream of the same HTTP/2 connection is sealed before the first of its notifications
+ *   runs: the stream writes on it are refused, and kl_http_response_begin_stream on one that had
+ *   not begun returns -1 (kl_http_response_end_stream on one that was streaming returns 0 and
+ *   changes nothing).
  * - kl_async_suspend returns -1: every connection is already closing. kl_async_complete and
  *   kl_async_cancel return -1 for a suspension that has ended, which by then every one has.
  *

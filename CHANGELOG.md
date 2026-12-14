@@ -403,7 +403,9 @@ descriptor.
   the client reset it, which cancels only that stream's producer. A session provides three new
   optional ops for this (`KlHttp2ServerSession::submit_stream_response`, `resume_body`,
   `reset_stream`) and pulls the body through a new callback (`KlHttp2ServerCallbacks::read_body`);
-  the bundled nghttp2 adapter implements them. A session without them keeps the 500.
+  the bundled nghttp2 adapter implements them. A session without them keeps the 500. During a
+  connection's teardown every stream is sealed before the first close notification runs, so a begin
+  on a stream that had not begun is refused (-1).
 - **`kl_http_response_stream_abort()`**: a producer gives up on an HTTP/2 stream (one whose client
   stopped opening its window, say) without waiting for a writable edge. The stream's buffer is
   dropped, RST_STREAM CANCEL goes out on the next loop iteration, and the close notification fires
