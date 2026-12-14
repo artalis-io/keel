@@ -480,7 +480,12 @@ static int conn_server_draining(const KlHttpConn *c) {
  * buffered send by itself. */
 /* Duplicated, narrower: the response's own commit test, kl_http_response_committed (http_response.c),
  * also counts head_committed (a head assembled for a send, an HTTP/2 answer submitted). This one keeps
- * headers_sent and send_offset only, for the keep-alive decisions above; unifying the two is deferred. */
+ * headers_sent and send_offset only, for the keep-alive decisions above; unifying the two is deferred.
+ * Its callers (conn_end_keepalive, conn_end_keepalive_answered, conn_note_overrun,
+ * kl_http_conn_stray_input), and kl_http_conn_reject_final and kl_http_conn_answer_refused_body, which
+ * test headers_sent directly, take a head that a completion loop assembled and posted (head_committed
+ * only) as not yet committed. Whether any of them can run while such a send is posted is an open
+ * question (not shown either way); recorded here, not changed. */
 static int conn_head_committed(const KlHttpConn *c) {
     return c->res.headers_sent || c->res.send_offset > 0;
 }
@@ -670,6 +675,8 @@ static int conn_kept_to_framing(KlHttpConn *c) {
 void kl_http_conn_answer_refused_body(KlHttpConn *c) {
     if (!c->await_refused || !c->body_cut || c->body_error_status == 0) return;
     const KlHttpResponse *r = &c->res;
+    /* headers_sent, not kl_http_response_committed: see conn_head_committed (deferred). The error
+     * below is refused on a committed response in any case. */
     if (r->headers_sent || r->body_mode != KL_HTTP_BODY_NONE || r->status != 200 || r->hdr_len != 0)
         return;
     (void)kl_http_response_error(&c->res, c->body_error_status,
@@ -2347,6 +2354,7 @@ KlHttpConnState kl_http_conn_reject_final(KlHttpConn *c, const char *resp, size_
         c->state = KL_HTTP_CONN_SENDING;
         return c->state;
     }
+    /* headers_sent, not kl_http_response_committed: see conn_head_committed (deferred). */
     if (!c->res.headers_sent && c->res.body_mode != KL_HTTP_BODY_STREAM)
         best_effort_conn_write(c, resp, len);
     return kl_http_conn_begin_drain(c);

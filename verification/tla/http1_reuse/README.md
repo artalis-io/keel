@@ -468,6 +468,13 @@ setter step, so those configs' state spaces and verdicts are unchanged.
 | (b) commitment is monotonic within one lifetime | `CommitMonotone` (`wasc => com`; `wasc` is cleared only at a lifetime boundary) | the same | `MC_Buggy_CommitUnmark_CommitMonotone`: the connection's end clears the commit |
 | (c) a refusal transfers and releases no ownership | `OwnershipKept` (`com => <<fo, rel, tk>> = os`) | the same | `MC_Buggy_CommitRelease_OwnershipKept` (a refused file setter closes the response's descriptor), `MC_Buggy_CommitTransfer_OwnershipKept` (it takes the offered one) |
 
+Limits of the extension. The commit configs set `HeadReq = FALSE` and `Tls = FALSE`, so neither a
+HEAD response nor TLS is modelled with the commit. A begin is one atomic step in the model (`Resp`),
+so a begin that fails part way after writing some of its head (the known gap R1) is outside it. The
+model commits at `Drive` (the answer handed over when the frame returns, or an `ExtSend`), while the
+code commits earlier when a handler calls `kl_http_response_send` in its own frame, so the model
+checks less than the code enforces.
+
 Witnesses: `MC_Witness_CommitRefused` (a setter is refused: the refusal is reachable, so the
 invariants are not vacuous for want of a late setter) and `MC_Witness_FreshAfterCommit` (after a
 committed lifetime, the next one takes a setter: the lifetime boundary is reachable and resets the

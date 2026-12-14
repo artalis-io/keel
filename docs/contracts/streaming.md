@@ -39,7 +39,10 @@ buffered setter (`kl_http_response_body_borrow`, `kl_http_response_body_copy`,
   left untouched, so the buffered response is what is sent (a HEAD request gets its head). A file
   body's descriptor stays the response's and is closed once, when the response is reset or freed.
   To answer with a fallback when a stream cannot begin, attempt the begin first and set the fallback
-  body only if the begin fails. There is no call that clears a body.
+  body only if the begin fails. Caveat (known gap, R1): on HTTP/1.x a begin that fails part way (the
+  transport or the outbound buffer refuses the rest of its head) may already have written part of the
+  head without marking the response committed, and a fallback set then is sent after that partial
+  head. There is no call that clears a body.
 - *A stream refuses the setters.* Once a stream has begun, every buffered setter is refused and
   changes nothing: the stream is the body. A begun stream is committed (below), so
   `kl_http_response_status` and `kl_http_response_header` are refused there too.
@@ -56,7 +59,9 @@ state variable.
 - *TERMINAL*: production ended (the stream's end accepted, or a buffered or file response sent in
   full) or failed (a stream or transport failure, `kl_http_response_stream_fail`,
   `kl_http_response_stream_abort`). A committed response stays committed. Its resources are retired by
-  the object's lifecycle (`kl_http_response_reset`, `kl_http_response_free`).
+  the object's lifecycle (`kl_http_response_reset`, `kl_http_response_free`). `stream_ended` is not a
+  terminal marker by itself: it also seals a response that never produced (`kl_http_response_free`
+  sets it, and so does the HTTP/2 request deadline on its stream), so no stream can begin on it.
 
 Commitment means the same on a readiness loop, a completion loop and an HTTP/2 stream; only the
 timing of the transmission differs. It does not mean delivered: the bytes may still be queued, or
@@ -67,7 +72,7 @@ never arrive. A transport failure never makes a response mutable again.
 | HTTP/1.x buffered or empty, readiness | its head is assembled for its first send (`kl_http_response_build_iovec`: a handler's `kl_http_response_send`, or the server's send after the handler), before any byte goes out |
 | HTTP/1.x buffered or empty, completion | the server assembles its head for the posted send (`kl_http_response_build_iovec`) |
 | HTTP/1.x file | its head is assembled for sending: the readiness send, or the completion loop's assembly before the zero-copy file send |
-| HTTP/1.x stream (`kl_http_response_begin_stream`, `kl_http_sse_begin`, `kl_http_compress_stream_begin`) | the begin succeeds (its head written or queued) |
+| HTTP/1.x stream (`kl_http_response_begin_stream`, `kl_http_sse_begin`, `kl_http_compress_stream_begin`) | the begin succeeds (its head written or queued). Known gap, R1: a begin that fails part way may already have written part of its head and does not mark the response committed |
 | HTTP/2 stream | the begin submits the stream's HEADERS |
 | HTTP/2 buffered or file answer | the server submits it (after the handler, or a request deadline's 408) |
 | HEAD | at the same points as the method's response: the head is all it sends |

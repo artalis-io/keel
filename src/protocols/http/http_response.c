@@ -307,6 +307,8 @@ void kl_http_response_free(KlHttpResponse *res) {
  * kl_http_response_free and kl_http_response_init clears the three fields.
  * Duplicated, narrower: conn_head_committed (http_connection.c) tests headers_sent and send_offset
  * only, for the connection's own keep-alive decisions; unifying the two is deferred. */
+/* send_offset > 0 implies headers_sent on every current path (the buffered send sets both); the term
+ * is kept so the predicate stays a superset of conn_head_committed, which tests the same two fields. */
 int kl_http_response_committed(const KlHttpResponse *res) {
     return res && (res->headers_sent || res->send_offset > 0 || res->head_committed);
 }

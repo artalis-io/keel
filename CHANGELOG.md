@@ -12,7 +12,10 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 Beginning a stream now fails if a response body has already been set, including an explicitly empty
 body or a file body. The existing response is preserved. Applications that previously installed a
 fallback body before attempting to stream should attempt streaming first and install the fallback
-only if beginning the stream fails.
+only if beginning the stream fails. Known gap: on HTTP/1.x a begin that fails part way (the
+transport or the outbound buffer refuses the rest of its head) may already have written part of the
+head without marking the response committed, so a fallback installed then follows that partial head
+on the wire.
 
 #### File response bodies: replacement closes the owned descriptor
 
@@ -41,9 +44,9 @@ eligible: a released response, and the one-body rule, still refuse.
 
 ### Breaking
 
-- **A committed response refuses every change (4.0).** Once a response's head is committed (any
-  byte of it written, its head assembled for a send on any loop, a stream begun, or an
-  HTTP/2 stream's HEADERS or buffered answer submitted), `kl_http_response_status` (which now
+- **A committed response refuses every change (4.0).** Once a response's head is committed (its
+  head assembled for a send on any loop, a stream begun, or an HTTP/2 stream's HEADERS or buffered
+  answer submitted; a begin that fails part way is a known gap, see the upgrade notes), `kl_http_response_status` (which now
   returns `int`: 0, or -1 when refused; it returned nothing before, so a call that ignores the
   result compiles unchanged, but a function pointer declared with the old type,
   `void (*)(KlHttpResponse *, int)`, no longer matches and must be declared
@@ -363,7 +366,8 @@ eligible: a released response, and the one-body rule, still refuse.
 
 - **`kl_http_response_committed` (4.0).** Public: 1 once the response's configuration (status,
   headers, framing, body configuration) is immutable, the same point on readiness, completion and
-  HTTP/2: its head written, assembled for a send, begun as a stream or submitted. Monotonic within one
+  HTTP/2: its head assembled for a send, begun as a stream or submitted (a begin that fails part
+  way is a known gap: see the upgrade note on streaming after setting a body). Monotonic within one
   response lifetime (a failed transmission never makes it 0 again); `kl_http_response_reset` and
   `kl_http_response_free` plus `kl_http_response_init` start a fresh, mutable lifetime. It does not
   mean delivered, and 0 does not mean every setter is accepted. `http_response.h` documents the three

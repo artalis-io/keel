@@ -180,6 +180,7 @@ kl_http_response_begin_stream	http_response.h
 kl_http_response_body_borrow	http_response.h
 kl_http_response_body_compress	http_compress.h
 kl_http_response_body_copy	http_response.h
+kl_http_response_committed	http_response.h
 kl_http_response_enable_drain	http_response.h
 kl_http_response_end_stream	http_response.h
 kl_http_response_error	http_response.h

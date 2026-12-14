@@ -348,7 +348,11 @@ int kl_http_response_enable_drain(KlHttpResponse *res, KlAllocator *alloc,
  * descriptor stays the response's and is closed when the response is reset or freed), its status
  * and its headers are unchanged, @p out_write and @p out_ctx are left untouched, and the buffered
  * response is what is sent, on HTTP/1.x and HTTP/2 alike. To answer with a fallback body when a
- * stream cannot begin, attempt the begin first and set the fallback body only if it fails.
+ * stream cannot begin, attempt the begin first and set the fallback body only if it fails. Caveat
+ * (known gap, R1): on HTTP/1.x a begin that fails part way may already have written part of its
+ * head without marking the response committed (kl_http_response_committed() answers 0), and a
+ * fallback set then is sent after that partial head. A begin refused before anything is written (a
+ * body already set, a committed response, no write target) writes nothing.
  *
  * On a server connection it may be called as in a frame of the request or, like the body writes
  * and kl_http_response_end_stream(), out of frame while the connection is suspended: on the
@@ -659,18 +663,23 @@ int kl_http_response_stream_fail(KlHttpResponse *res);
  * there is no separate state variable:
  * - MUTABLE: the status, the headers and the body configuration (its framing: buffered, file or a
  *   stream; its body) may change, under the rules below.
- * - COMMITTED: the head was handed to an output: any byte of it written (by kl_http_response_send()
- *   or the server's send), its head assembled for a send (a buffered or file response, on any loop),
- *   its stream begun (kl_http_response_begin_stream(), kl_http_sse_begin(),
+ * - COMMITTED: the head was handed to an output: a buffered or file head assembled for a send (by
+ *   kl_http_response_send() or the server's send, on any loop; before any byte of it is written),
+ *   its stream begun successfully (kl_http_response_begin_stream(), kl_http_sse_begin(),
  *   kl_http_compress_stream_begin(); on HTTP/2 the stream's HEADERS submitted), or, on HTTP/2, the
  *   stream's buffered answer submitted. A HEAD response is committed at the same points. The
  *   configuration is immutable from here on; transport progress and the stream operations a begun
- *   stream permits continue.
+ *   stream permits continue. Known gap (tracked as R1): an HTTP/1.x begin that fails part way (the
+ *   transport or the outbound buffer refuses the rest of its head) may already have written part of
+ *   the head, and returns -1 without marking the response committed.
  * - TERMINAL: production is over: the body ended (kl_http_response_end_stream() succeeded, or a
  *   buffered or file response was sent in full) or failed (a stream failure, a transport failure,
  *   kl_http_response_stream_fail(), kl_http_response_stream_abort()). A terminal response that was
  *   committed stays committed. Its resources are then retired by the object's lifecycle
- *   (kl_http_response_reset(), kl_http_response_free()), as before.
+ *   (kl_http_response_reset(), kl_http_response_free()), as before. stream_ended is not a terminal
+ *   marker by itself: it also seals a response that never produced (kl_http_response_free() sets
+ *   it, and an HTTP/2 stream whose request timed out is sealed with it), so no stream can begin on
+ *   it.
  *
  * Guarantees:
  * - It answers 1 once the response's configuration (status, headers, framing, body configuration) is
@@ -730,8 +739,8 @@ int kl_http_response_committed(const KlHttpResponse *res);
  * A HEAD response carries no body, however often it is sent: its head is the whole response,
  * written once, whatever body (buffer, file or stream) the response was given.
  *
- *  * Committed. Once its head is handed to an output (any byte of it written by this call or by the
- * server, its head assembled for a send, its stream begun, or on HTTP/2 its answer submitted) the
+ * Committed. Once its head is handed to an output (its head assembled for a send by this call or by
+ * the server, its stream begun, or on HTTP/2 its answer submitted) the
  * response is committed: see kl_http_response_committed() for the states, the guarantees and the
  * calls a committed response refuses. A committed response still takes the calls that carry it to
  * its end: the stream writes, kl_http_response_end_stream, the stream control calls (on_writable,
