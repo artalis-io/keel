@@ -1344,7 +1344,10 @@ int kl_http_response_begin_stream(KlHttpResponse *res, int status,
      * emits as it is called, so the check has to precede the first write rather than follow it.
      * body_mode is left as STREAM, so an HTTP/2 stream still gets the 500 that
      * h2_submit_response() already reserves for a streaming body, and the caller sees the failure
-     * in the return value it already checks. */
+     * in the return value it already checks. The no-wire return below is therefore a failed begin
+     * with nothing out, not a refusal: it keeps that body_mode. Moving it above the body_mode store
+     * would answer such an HTTP/2 stream (a session without streaming ops) with whatever response
+     * was built instead of the 500. */
     if (res->stream_sink) {
         /* A sink's transport frames the body itself (HTTP/2 DATA): no chunked framing, no head
          * bytes here. The sink commits the head (status + headers) as it is called, in one submit:

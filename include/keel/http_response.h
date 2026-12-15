@@ -314,9 +314,10 @@ int kl_http_response_enable_drain(KlHttpResponse *res, KlAllocator *alloc,
  * @brief Begin chunked streaming response.
  *
  * Emits eagerly: the status line, the headers and the terminating framing go out through the
- * response's write target as this is called. A response with no HTTP/1.1 write target is therefore
- * refused before any byte is produced (and @p out_write / @p out_ctx are left untouched): any
- * response never bound to a socket. Check the return value before writing.
+ * response's write target as this is called. A response with no HTTP/1.1 write target (any response
+ * never bound to a socket) therefore fails before any byte is produced, with @p out_write / @p
+ * out_ctx left untouched: a failed begin with nothing out (below), not a refusal, since its body
+ * mode becomes a stream. Check the return value before writing.
  *
  * An HTTP/2 stream's response is the exception: its body is not chunked but sent as the stream's
  * DATA by the HTTP/2 session. The begin submits the stream's HEADERS (the status and the headers
@@ -324,8 +325,8 @@ int kl_http_response_enable_drain(KlHttpResponse *res, KlAllocator *alloc,
  * (counting payload bytes; there is no chunk framing). The stream stays open after the handler
  * returns: a producer writes it later and learns of its end from kl_http_response_stream_on_close().
  * This needs a session with the streaming ops (KlHttp2ServerSession::submit_stream_response; the
- * bundled nghttp2 adapter has them); with one that lacks them the begin is refused and the stream
- * is answered 500.
+ * bundled nghttp2 adapter has them); with one that lacks them the begin fails with nothing out and
+ * the stream is answered 500, unless a fallback body is set.
  *
  * The writer returns 0 when the chunk was accepted and -1 otherwise. It refuses, writing nothing,
  * once the stream has ended (kl_http_response_end_stream succeeded): termination is final, and a
@@ -350,7 +351,8 @@ int kl_http_response_enable_drain(KlHttpResponse *res, KlAllocator *alloc,
  * descriptor stays the response's and is closed when the response is reset or freed), its status
  * and its headers are unchanged, @p out_write and @p out_ctx are left untouched, and the buffered
  * response is what is sent, on HTTP/1.x and HTTP/2 alike. A begin refused before anything is
- * written (a body already set, a committed response, no write target) writes nothing.
+ * written (a body already set, a committed response) writes nothing. A begin with no write target
+ * writes nothing either, but is a failed begin with nothing out (below).
  *
  * A begin that fails (-1) once it has started (an allocation, the transport, or the outbound buffer's
  * bound, kl_http_response_stream_capacity(), refusing part of the head) leaves the response in one
@@ -380,8 +382,9 @@ int kl_http_response_enable_drain(KlHttpResponse *res, KlAllocator *alloc,
  * @param status    HTTP status code.
  * @param out_write Receives the write callback function.
  * @param out_ctx   Receives the write callback context.
- * @return 0 on success, -1 on write error, when the response has no HTTP/1.1 write target, or when
- *         it is refused (a stream or a body already set, above).
+ * @return 0 on success, -1 on write error, when the response has no HTTP/1.1 write target (a
+ *         failed begin with nothing out), or when it is refused (a stream or a body already set,
+ *         above).
  */
 int kl_http_response_begin_stream(KlHttpResponse *res, int status,
                              KlHttpResponseWriteFn *out_write, void **out_ctx);

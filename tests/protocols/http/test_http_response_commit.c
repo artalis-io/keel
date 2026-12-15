@@ -1395,6 +1395,39 @@ UTEST(begin_fail, tls_without_an_outbound_buffer_a_session_that_failed_commits_t
     ASSERT_TRUE(refused);
 }
 
+/* A begin with no write target at all (a response bound to no socket, TLS session or stream sink):
+ * a failed begin with nothing out, not a refusal. Its status and headers are unchanged, nothing is
+ * committed, and a fallback body is accepted; only its body mode is a stream whose head never went
+ * out, so a second begin is refused. (On an HTTP/2 stream whose session has no streaming ops that
+ * body mode is what answers 500.) */
+UTEST(begin_fail, a_begin_with_no_write_target_fails_with_nothing_out) {
+    KlHttpResponse r;
+    ASSERT_EQ(0, kl_http_response_init(&r, &g_ca));
+    ASSERT_EQ(0, kl_http_response_status(&r, 201));
+    ASSERT_EQ(0, kl_http_response_header(&r, "X-A", "one"));
+    size_t hdr = r.hdr_len;
+    KlHttpResponseWriteFn w = NULL;
+    void *wc = NULL;
+    int rc = kl_http_response_begin_stream(&r, 206, &w, &wc);
+    int status = r.status, mode = (int)r.body_mode, committed = kl_http_response_committed(&r);
+    size_t hdr_after = r.hdr_len;
+    int failed = r.stream_error;
+    int again = kl_http_response_begin_stream(&r, 206, &w, &wc);
+    int fallback = kl_http_response_body_copy(&r, "fallback", 8);
+    int mode_after = (int)r.body_mode;
+    kl_http_response_free(&r);
+    ASSERT_EQ(-1, rc);
+    ASSERT_TRUE(w == NULL && wc == NULL);
+    ASSERT_EQ(201, status);
+    ASSERT_EQ(hdr, hdr_after);
+    ASSERT_EQ(0, committed);
+    ASSERT_EQ(0, failed);
+    ASSERT_EQ((int)KL_HTTP_BODY_STREAM, mode);         /* the one difference from a refusal */
+    ASSERT_EQ(-1, again);
+    ASSERT_EQ(0, fallback);
+    ASSERT_EQ((int)KL_HTTP_BODY_BUFFER, mode_after);
+}
+
 /* The begin's own allocation fails before any byte left (the Transfer-Encoding header cannot grow
  * the header block): nothing changed, and the fallback is exactly the reference response. */
 UTEST(begin_fail, an_allocation_failure_before_the_head_leaves_the_response_as_it_was) {

@@ -52,7 +52,10 @@ buffered setter (`kl_http_response_body_borrow`, `kl_http_response_body_copy`,
   were, so a fallback body is sent exactly as it would have been without the begin; only its body
   mode differs: it stays a stream whose head never went out, with no stream error (a second begin
   is refused, and with no fallback the connection closes, HTTP/2 answers 500). There is no partial state in between: `kl_http_response_committed` is the
-  test.
+  test. A begin with no write target at all (a response bound to no socket, TLS session or HTTP/2
+  stream sink, which includes an HTTP/2 stream whose session has no streaming ops) is such a failed
+  begin with nothing out, not a refusal: its status and headers are unchanged, but its body mode is
+  a stream, which is how that HTTP/2 stream is answered 500 when no fallback body is set.
 - *A stream refuses the setters.* Once a stream has begun, every buffered setter is refused and
   changes nothing: the stream is the body. A begun stream is committed (below), so
   `kl_http_response_status` and `kl_http_response_header` are refused there too.
