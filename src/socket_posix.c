@@ -89,10 +89,21 @@ int kl_sockdef_set_ipv6only(KlSocketHandle fd, int on) {
 int kl_sockdef_set_tcp_nodelay(KlSocketHandle fd, int on) {
     return setsockopt((int)fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
 }
+/* Best-effort cork around a file body's sendfile (see set_cork in keel/socket.h). It is meant for an
+ * option whose clearing sends what it held back, as Linux TCP_CORK does; TCP_NOPUSH is used where
+ * there is no TCP_CORK.
+ *
+ * Not on Apple. Darwin's TCP_NOPUSH holds a sub-segment tail while set and does not send it when
+ * cleared: if every earlier segment has been acknowledged by then, nothing else triggers output, and
+ * the tail stays in the send buffer until the persist timer, the idle timeout or the close. Apple
+ * therefore reports the option unavailable (-1), which callers already ignore. The exclusion is
+ * decided at compile time (__APPLE__), so a Cosmopolitan binary run on macOS is not covered
+ * (Cosmopolitan maps TCP_CORK to TCP_NOPUSH on XNU, so it takes the first branch and corks with
+ * TCP_NOPUSH). FreeBSD and the other TCP_NOPUSH systems are unchanged and not qualified. */
 int kl_sockdef_set_cork(KlSocketHandle fd, int on) {
 #if defined(TCP_CORK)
     return setsockopt((int)fd, IPPROTO_TCP, TCP_CORK, &on, sizeof(on));
-#elif defined(TCP_NOPUSH)
+#elif defined(TCP_NOPUSH) && !defined(__APPLE__)
     return setsockopt((int)fd, IPPROTO_TCP, TCP_NOPUSH, &on, sizeof(on));
 #else
     (void)fd; (void)on;

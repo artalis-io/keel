@@ -14,6 +14,19 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
   affected.
   No public type, signature or layout change.
 
+- On macOS, the last bytes of a file response no longer wait in the server's send buffer. On a
+  readiness loop (kqueue, poll), a file response sends its head, then its body with sendfile under
+  the socket provider's cork, then uncorks. On macOS the cork was `TCP_NOPUSH`, and clearing it does
+  not send what it held: when the client had acknowledged everything already sent, the body's last,
+  sub-segment part could wait for seconds (until the persist timer, the idle timeout or the close),
+  on fresh and kept-alive connections alike. Present since 3.0.0. The built-in POSIX provider no longer
+  corks on Apple (it reports the option unavailable, which callers already ignore). Linux
+  (`TCP_CORK`, which sends on clear) and the completion backends (which never cork) were not
+  affected and are unchanged. The exclusion is decided at compile time, so a Cosmopolitan binary run
+  on macOS is not covered (Cosmopolitan maps `TCP_CORK` to `TCP_NOPUSH` on XNU). FreeBSD and the
+  other `TCP_NOPUSH` systems are unchanged and not qualified.
+  No public type, signature or layout change.
+
 ### Documentation
 
 - **`kl_http_response_send`: one output, also on a readiness loop.** `http_response.h` now states

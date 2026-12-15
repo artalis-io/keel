@@ -534,11 +534,9 @@ static void handle_buffered_then_await(KlHttpRequest *req, KlHttpResponse *res, 
 }
 #if !defined(_WIN32)   /* a temp file through POSIX open; the buffered cases cover Windows */
 static char g_committed_path[64];
-/* The default send buffer, not a 4 KiB one: a file response corks the socket (macOS TCP_NOPUSH),
- * and a corked loopback socket holding less than a segment does not send it until it is uncorked.
- * 4 MiB is still far more than the socket buffers take. */
 static void handle_file_then_await(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
     (void)ctx;
+    shrink_sndbuf(kl_http_request_conn(req)->stream.fd);
     int fd = open(g_committed_path, O_RDONLY);
     if (fd < 0) { g_committed_rc = -2; kl_http_request_await_body(req); return; }
     kl_http_response_status(res, 200);
@@ -560,7 +558,7 @@ static size_t g_layout_off;        /* send_offset after the handler's send */
 static char   g_layout_pad[LAYOUT_PAD + 1];
 static void handle_send_then_return(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
     (void)ctx;
-    if (g_layout_mode != LAYOUT_FILE) shrink_sndbuf(kl_http_request_conn(req)->stream.fd);
+    shrink_sndbuf(kl_http_request_conn(req)->stream.fd);
     kl_http_response_status(res, 200);
     if (g_layout_mode == LAYOUT_HEAD) {
         memset(g_layout_pad, 'p', LAYOUT_PAD);
