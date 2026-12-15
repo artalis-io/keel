@@ -54,6 +54,50 @@ extern uint64_t kl_http_response_file_max;
  * replaces a file body with another body calls it once its new body is in place. */
 void kl_http_response_drop_file(KlHttpResponse *res);
 
+/* ── Header ownership (http_response.h, "Header ownership") ─────────────────────────────────────
+ *
+ * Derived header lines: the representation metadata a body setter derives from the body it sets.
+ * KlHttpResponse.hdr_derived records which lines of hdr_buf are derived, one bit per field:
+ *   I1 (CT, CE, CC) a set bit means exactly one line of that name exists, and it is the derived one;
+ *   I2 (VARY) a set bit means exactly one Vary line lists the token Accept-Encoding; it is the
+ *      derived one and reads "Vary: Accept-Encoding". Vary lines without the token are never derived;
+ *   I3 a set bit means the response has a body or a stream (body_mode is not NONE).
+ * Every other line is the application's, or a begin's Transfer-Encoding (framing). */
+enum {
+    KL_HDR_DRV_CT   = 1,   /* Content-Type */
+    KL_HDR_DRV_CE   = 2,   /* Content-Encoding */
+    KL_HDR_DRV_VARY = 4,   /* the Accept-Encoding member of Vary */
+    KL_HDR_DRV_CC   = 8    /* Cache-Control */
+};
+
+/* The derived metadata of a body: a NULL (0) member derives nothing for that field. */
+typedef struct {
+    const char *content_type;
+    const char *content_encoding;
+    int         vary_accept_encoding;
+    const char *cache_control;
+} KlHttpDerived;
+
+/* Replace the response's derived header lines with those of `d` (NULL: none), all or nothing. A field
+ * the application already holds a value for is not derived: the setter defers to it. The fallible
+ * steps (a value with CR or LF, room in the header buffer) come before any change: on -1 nothing
+ * changed. With nothing to add it cannot fail on a live response. A NULL or released response is
+ * refused (-1, nothing read); it does not check the commit: callers refuse a committed response first. */
+int kl_http_response_derive(KlHttpResponse *res, const KlHttpDerived *d);
+
+/* 1 when the application holds a value for the field of `bit` (KL_HDR_DRV_*): a line of that name
+ * (for VARY, a Vary line listing Accept-Encoding) that is not the derived one. 0 for NULL. */
+int kl_http_response_app_holds(const KlHttpResponse *res, int bit);
+
+/* 1 when the line hdr_buf[off, off + len) (one whole "Name: value\r\n" line) is a derived one; 0 for
+ * NULL or a range outside the header block. */
+int kl_http_response_line_derived(const KlHttpResponse *res, size_t off, size_t len);
+
+/* Append "name: value\r\n" with no ownership or framing check: the framework's own lines (a begin's
+ * Transfer-Encoding). 0, or -1 (a NULL or released response, a NULL name or value, CR/LF in either,
+ * an allocation failure) with nothing changed. */
+int kl_http_response_header_framework(KlHttpResponse *res, const char *name, const char *value);
+
 /* 1 when the response is NULL or has no header buffer: kl_http_response_free() released it and
  * neither kl_http_response_init() nor kl_http_response_reset() has allocated it again. Every setter
  * and body helper refuses such a response before it changes anything (the send paths refuse it

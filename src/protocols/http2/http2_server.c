@@ -551,7 +551,8 @@ static int h2_answer_and_release(KlHttp2ServerConn *h2c, KlHttp2ServerStream *st
 
 /* Stream 1 of an h2c upgrade: take over what the HTTP/1.1-phase middleware left on the connection's
  * request and response, since it does not run again for the stream. The response headers are its
- * "Name: value\r\n" lines, re-added one by one. 0, or -1 on allocation failure. */
+ * "Name: value\r\n" lines, re-added one by one as the application's, except the lines a body setter
+ * derived (their body is not carried). 0, or -1 on allocation failure. */
 static int h2_carry_upgrade_state(KlHttp2ServerStream *stream, const KlHttpRequest *req1,
                                   const KlHttpResponse *res1) {
     stream->req.ctx = req1->ctx;
@@ -562,7 +563,9 @@ static int h2_carry_upgrade_state(KlHttp2ServerStream *stream, const KlHttpReque
         if (eol + 1 >= end) break;                    /* no terminated line left */
         const char *colon = p;                        /* (no memchr: freestanding builds) */
         while (colon < eol && *colon != ':') colon++;
-        if (colon < eol) {
+        /* A derived line describes the HTTP/1.1-phase body, which is not carried: it goes with it. */
+        if (colon < eol &&
+            !kl_http_response_line_derived(res1, (size_t)(p - res1->hdr_buf), (size_t)(eol + 2 - p))) {
             const char *v = colon + 1;
             while (v < eol && *v == ' ') v++;
             size_t nl = (size_t)(colon - p), vl = (size_t)(eol - v);

@@ -13,16 +13,12 @@ static int compress_vtable_valid(const KlCompress *c) {
     return c && c->compress && c->feed && c->encoding && c->destroy;
 }
 
-/* Append Content-Encoding and Vary as a pair. If either append fails, the header block is cut
- * back to where it was, so no Content-Encoding is left to label a body that is sent as is. */
-static int add_encoding_headers(KlHttpResponse *res, const char *enc) {
-    size_t mark = res->hdr_len;
-    if (kl_http_response_header(res, "Content-Encoding", enc) < 0 ||
-        kl_http_response_header(res, "Vary", "Accept-Encoding") < 0) {
-        res->hdr_len = mark;
-        return -1;
-    }
-    return 0;
+/* Compression derives Content-Encoding and the Accept-Encoding member of Vary from the body it
+ * encodes. An application Content-Encoding already on the response is refused rather than
+ * reinterpreted: compressing a body the application labelled would encode it twice, or under a label
+ * that does not describe it. */
+static int app_encoding(const KlHttpResponse *res) {
+    return kl_http_response_app_holds(res, KL_HDR_DRV_CE);
 }
 
 int kl_http_response_body_compress(KlHttpResponse *res, KlCompressConfig *cfg,
@@ -30,13 +26,16 @@ int kl_http_response_body_compress(KlHttpResponse *res, KlCompressConfig *cfg,
     if (!res || !cfg || !cfg->factory) return -1;
     if (len > 0 && !data) return -1;
     /* Refused before the codec is made or anything changes: a committed response (a begun stream
-     * included) keeps its body. */
+     * included) keeps its body, and so does one whose application set its own Content-Encoding. */
     if (kl_http_response_released(res) || kl_http_response_committed(res)) return -1;
+    if (app_encoding(res)) return -1;
 
     KlAllocator *alloc = res->alloc;
 
-    /* Empty body: just set empty buffer body */
+    /* Empty body: an empty buffer body, with no encoding. Replacing the body takes the previous
+     * body's derived headers with it (nothing to add: cannot fail). */
     if (len == 0) {
+        (void)kl_http_response_derive(res, NULL);
         kl_http_response_drop_file(res);
         res->body_mode = KL_HTTP_BODY_BUFFER;
         res->body = "";
@@ -44,7 +43,9 @@ int kl_http_response_body_compress(KlHttpResponse *res, KlCompressConfig *cfg,
         return 0;
     }
 
-    /* Create compression session */
+    /* The fallible steps, in order, each before anything of the response changes: the session, the
+     * compression, the derived headers (their room). Each failure releases what the earlier ones
+     * made and returns -1 with the response as it was. */
     KlCompress *comp = cfg->factory(cfg->ctx, alloc);
     if (!comp) return -1;
     if (!compress_vtable_valid(comp)) {
@@ -52,7 +53,6 @@ int kl_http_response_body_compress(KlHttpResponse *res, KlCompressConfig *cfg,
         return -1;
     }
 
-    /* Compress */
     char *out = NULL;
     size_t out_len = 0;
     int rc = comp->compress(comp, data, len, &out, &out_len, alloc);
@@ -61,7 +61,7 @@ int kl_http_response_body_compress(KlHttpResponse *res, KlCompressConfig *cfg,
         return -1;
     }
 
-    /* Expansion check: if compressed is not smaller, use original */
+    /* Expansion check: if compressed is not smaller, the original goes as a plain body (no encoding). */
     if (out_len >= len) {
         kl_free(alloc, out, out_len);
         comp->destroy(comp);
@@ -69,15 +69,14 @@ int kl_http_response_body_compress(KlHttpResponse *res, KlCompressConfig *cfg,
         return 0;
     }
 
-    /* Set Content-Encoding and Vary headers */
-    const char *enc = comp->encoding(comp);
-    if (add_encoding_headers(res, enc) < 0) {
+    const KlHttpDerived d = { .content_encoding = comp->encoding(comp), .vary_accept_encoding = 1 };
+    if (!d.content_encoding || kl_http_response_derive(res, &d) < 0) {
         kl_free(alloc, out, out_len);
         comp->destroy(comp);
         return -1;
     }
 
-    /* Store as owned body */
+    /* Infallible from here: store as the owned body. */
     if (res->body_owned) {
         kl_free(alloc, res->body_owned, res->body_owned_size);
     }
@@ -263,6 +262,7 @@ int kl_http_compress_stream_begin(KlHttpResponse *res, KlCompressConfig *cfg,
     /* Refused before the codec is made or a header added: the response already has a stream, or a
      * body (any body setter), which it keeps. */
     if (!kl_http_response_stream_can_begin(res)) return -1;
+    if (app_encoding(res)) return -1;   /* an application Content-Encoding is not reinterpreted */
 
     KlAllocator *alloc = res->alloc;
     memset(cs, 0, sizeof(*cs));
@@ -275,10 +275,12 @@ int kl_http_compress_stream_begin(KlHttpResponse *res, KlCompressConfig *cfg,
         return -1;
     }
 
-    /* Set Content-Encoding and Vary headers */
-    const char *enc = comp->encoding(comp);
+    /* Content-Encoding and Vary, derived (the response has no body, so nothing derived is removed:
+     * they are appended, and the begin's own rollback below is exact). */
     const size_t mark = res->hdr_len;
-    if (add_encoding_headers(res, enc) < 0) {
+    const int marks = res->hdr_derived;
+    const KlHttpDerived d = { .content_encoding = comp->encoding(comp), .vary_accept_encoding = 1 };
+    if (!d.content_encoding || kl_http_response_derive(res, &d) < 0) {
         comp->destroy(comp);
         return -1;
     }
@@ -289,7 +291,10 @@ int kl_http_compress_stream_begin(KlHttpResponse *res, KlCompressConfig *cfg,
     KlHttpResponseWriteFn write_fn;
     void *write_ctx;
     if (kl_http_response_begin_stream(res, status, &write_fn, &write_ctx) < 0) {
-        if (!kl_http_response_committed(res)) res->hdr_len = mark;
+        if (!kl_http_response_committed(res)) {
+            res->hdr_len = mark;
+            res->hdr_derived = marks;
+        }
         comp->destroy(comp);
         return -1;
     }

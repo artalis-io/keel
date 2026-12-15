@@ -39,6 +39,7 @@ tests/protocols/http/test_http_redirect.c
 tests/protocols/http/test_http_request.c
 tests/protocols/http/test_http_response.c
 tests/protocols/http/test_http_response_commit.c
+tests/protocols/http/test_http_response_headers.c
 tests/protocols/http/test_http_router.c
 tests/protocols/http/test_http_router_sealed.c
 tests/protocols/http/test_http_request_frame.c
@@ -70,6 +71,7 @@ tests/protocols/http2/test_http2_client.c
 tests/protocols/http2/test_http2_client_hostname_fail.c
 tests/protocols/http2/test_http2_client_vtable.c
 tests/protocols/http2/test_http2_overflow.c
+tests/protocols/http2/test_http2_response_headers.c
 tests/protocols/proxy_protocol/test_proxy_protocol.c
 tests/protocols/websocket/smoke_pollcomp_ws.c
 tests/protocols/websocket/test_websocket.c

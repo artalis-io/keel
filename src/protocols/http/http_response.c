@@ -185,28 +185,6 @@ int kl_http_response_released(const KlHttpResponse *res) {
     return !res || !res->hdr_buf || res->hdr_cap == 0;
 }
 
-static int hdr_append(KlHttpResponse *res, const char *data, size_t len) {
-    /* Defence in depth: the effective guard is in the setters (kl_http_response_header, this
-     * function's only caller, refuses a released response first). Kept here because this is where
-     * a zero capacity would be doubled into kl_realloc(p, 0). */
-    if (kl_http_response_released(res)) return -1;
-    if (len > SIZE_MAX - res->hdr_len) return -1;
-    while (res->hdr_len + len > res->hdr_cap) {
-        size_t new_cap;
-        if (res->hdr_cap > SIZE_MAX / 2)
-            return -1;
-        new_cap = res->hdr_cap * 2;
-        char *new_buf = kl_realloc(res->alloc, res->hdr_buf,
-                                   res->hdr_cap, new_cap);
-        if (!new_buf) return -1;
-        res->hdr_buf = new_buf;
-        res->hdr_cap = new_cap;
-    }
-    memcpy(res->hdr_buf + res->hdr_len, data, len);
-    res->hdr_len += len;
-    return 0;
-}
-
 /* ── Init / Reset / Free ─────────────────────────────────────────── */
 
 int kl_http_response_init(KlHttpResponse *res, KlAllocator *alloc) {
@@ -330,6 +308,181 @@ static int contains_crlf(const char *s, size_t len) {
     return 0;
 }
 
+/* Room for `extra` more header bytes, doubling the buffer. The fallible step of every header change,
+ * taken before anything changes: on -1 the buffer, its length and its contents are as they were (a
+ * failed realloc keeps the old block). Capacity is not configuration. The released test is defence
+ * in depth (the setters refuse a released response first): it is where a zero capacity would be
+ * doubled into kl_realloc(p, 0). */
+static int hdr_reserve(KlHttpResponse *res, size_t extra) {
+    if (kl_http_response_released(res)) return -1;
+    if (extra > SIZE_MAX - res->hdr_len) return -1;
+    while (res->hdr_len + extra > res->hdr_cap) {
+        if (res->hdr_cap > SIZE_MAX / 2) return -1;
+        size_t new_cap = res->hdr_cap * 2;
+        char *new_buf = kl_realloc(res->alloc, res->hdr_buf, res->hdr_cap, new_cap);
+        if (!new_buf) return -1;
+        res->hdr_buf = new_buf;
+        res->hdr_cap = new_cap;
+    }
+    return 0;
+}
+
+/* Append "name: value\r\n" into room hdr_reserve made: cannot fail. */
+static void hdr_put(KlHttpResponse *res, const char *name, size_t nl, const char *value, size_t vl) {
+    char *p = res->hdr_buf + res->hdr_len;
+    memcpy(p, name, nl);           p += nl;
+    memcpy(p, ": ", 2);            p += 2;
+    memcpy(p, value, vl);          p += vl;
+    memcpy(p, "\r\n", 2);
+    res->hdr_len += nl + vl + 4;
+}
+
+/* The length of the line "name: value\r\n", or 0 when it would overflow. */
+static size_t hdr_line_len(size_t nl, size_t vl) {
+    if (nl > SIZE_MAX / 4 || vl > SIZE_MAX / 4) return 0;
+    return nl + vl + 4;
+}
+
+/* ── Header ownership ────────────────────────────────────────────────────────────────────────────
+ * Which lines are derived (http_response_internal.h, I1-I3): one bit per field, and a set bit names
+ * a unique line, so a line's provenance needs no per-line mark. */
+
+static const char *const drv_name[4] = { "Content-Type", "Content-Encoding", "Vary", "Cache-Control" };
+static const int drv_bit[4] = { KL_HDR_DRV_CT, KL_HDR_DRV_CE, KL_HDR_DRV_VARY, KL_HDR_DRV_CC };
+
+static int name_is(const char *name, size_t nl, const char *field) {
+    size_t fl = strlen(field);
+    return nl == fl && kl_ascii_strncasecmp(name, field, fl) == 0;
+}
+
+/* The end of the line starting at i: past its LF (every line is "name: value\r\n"). */
+static size_t line_end(const KlHttpResponse *res, size_t i) {
+    size_t e = i;
+    while (e < res->hdr_len && res->hdr_buf[e] != '\n') e++;
+    return e < res->hdr_len ? e + 1 : e;
+}
+
+/* 1 when the comma-separated list value[0, len) lists `tok` (case-insensitive, optional whitespace). */
+static int lists_token(const char *v, size_t len, const char *tok) {
+    size_t tl = strlen(tok), i = 0;
+    while (i < len) {
+        while (i < len && (v[i] == ' ' || v[i] == '\t' || v[i] == ',')) i++;
+        size_t t = i;
+        while (i < len && v[i] != ',') i++;
+        size_t e = i;
+        while (e > t && (v[e - 1] == ' ' || v[e - 1] == '\t' || v[e - 1] == '\r' || v[e - 1] == '\n'))
+            e--;
+        if (e - t == tl && kl_ascii_strncasecmp(v + t, tok, tl) == 0) return 1;
+    }
+    return 0;
+}
+
+/* 1 when the line [i, end) is a line of field k: named drv_name[k] and, for Vary, listing
+ * Accept-Encoding. */
+static int line_of_field(const KlHttpResponse *res, size_t i, size_t end, int k) {
+    const char *name = drv_name[k];
+    size_t nl = strlen(name);
+    if (end - i <= nl || res->hdr_buf[i + nl] != ':' ||
+        kl_ascii_strncasecmp(res->hdr_buf + i, name, nl) != 0)
+        return 0;
+    if (drv_bit[k] != KL_HDR_DRV_VARY) return 1;
+    return lists_token(res->hdr_buf + i + nl + 1, end - i - nl - 1, "Accept-Encoding");
+}
+
+/* The first line of field k: 1 with [*ls, *le), or 0. */
+static int find_field(const KlHttpResponse *res, int k, size_t *ls, size_t *le) {
+    size_t i = 0;
+    while (i < res->hdr_len) {
+        size_t e = line_end(res, i);
+        if (line_of_field(res, i, e, k)) { *ls = i; *le = e; return 1; }
+        i = e;
+    }
+    return 0;
+}
+
+static int drv_index(int bit) {
+    for (int k = 0; k < 4; k++) if (drv_bit[k] == bit) return k;
+    return -1;
+}
+
+int kl_http_response_app_holds(const KlHttpResponse *res, int bit) {
+    int k = drv_index(bit);
+    size_t ls, le;
+    if (!res || k < 0 || (res->hdr_derived & bit)) return 0;   /* set: by I1/I2 the only such line is derived */
+    return find_field(res, k, &ls, &le);
+}
+
+int kl_http_response_line_derived(const KlHttpResponse *res, size_t off, size_t len) {
+    if (!res || off > res->hdr_len || len > res->hdr_len - off) return 0;
+    for (int k = 0; k < 4; k++)
+        if ((res->hdr_derived & drv_bit[k]) && line_of_field(res, off, off + len, k)) return 1;
+    return 0;
+}
+
+/* Remove the derived line of field k (its bit is set, so it exists and is unique) and clear the bit. */
+static void drop_derived_field(KlHttpResponse *res, int k) {
+    size_t ls, le;
+    if (find_field(res, k, &ls, &le)) {
+        memmove(res->hdr_buf + ls, res->hdr_buf + le, res->hdr_len - le);
+        res->hdr_len -= le - ls;
+    }
+    res->hdr_derived &= ~drv_bit[k];
+}
+
+int kl_http_response_derive(KlHttpResponse *res, const KlHttpDerived *d) {
+    if (kl_http_response_released(res)) return -1;   /* NULL or released: refused, nothing read */
+    const char *val[4] = { NULL, NULL, NULL, NULL };
+    if (d) {
+        val[0] = d->content_type;
+        val[1] = d->content_encoding;
+        val[2] = d->vary_accept_encoding ? "Accept-Encoding" : NULL;
+        val[3] = d->cache_control;
+    }
+    /* The block's own bound first, before any line is read: what it would add must be countable
+     * (a header block can never reach it, so this refuses nothing a real response holds). */
+    size_t most = 0;
+    for (int k = 0; k < 4; k++) {
+        if (!val[k]) continue;
+        size_t line = hdr_line_len(strlen(drv_name[k]), strlen(val[k]));
+        if (line == 0 || line > SIZE_MAX / 8) return -1;
+        most += line;
+    }
+    if (most > SIZE_MAX - res->hdr_len) return -1;
+    /* What it adds, and what it removes (every line derived from the previous body). */
+    size_t need = 0, freed = 0;
+    int add = 0;
+    for (int k = 0; k < 4; k++) {
+        size_t ls, le;
+        if ((res->hdr_derived & drv_bit[k]) && find_field(res, k, &ls, &le)) freed += le - ls;
+        if (!val[k]) continue;
+        size_t vl = strlen(val[k]);
+        if (contains_crlf(val[k], vl)) return -1;
+        if (kl_http_response_app_holds(res, drv_bit[k])) continue;    /* the application's stands */
+        need += hdr_line_len(strlen(drv_name[k]), vl);
+        add |= drv_bit[k];
+    }
+    /* The fallible step, before any change. */
+    if (need > freed && hdr_reserve(res, need - freed) < 0) return -1;
+    for (int k = 0; k < 4; k++)
+        if (res->hdr_derived & drv_bit[k]) drop_derived_field(res, k);
+    for (int k = 0; k < 4; k++)
+        if (add & drv_bit[k]) {
+            hdr_put(res, drv_name[k], strlen(drv_name[k]), val[k], strlen(val[k]));
+            res->hdr_derived |= drv_bit[k];
+        }
+    return 0;
+}
+
+int kl_http_response_header_framework(KlHttpResponse *res, const char *name, const char *value) {
+    if (!name || !value || kl_http_response_released(res)) return -1;
+    size_t nl = strlen(name), vl = strlen(value);
+    if (contains_crlf(name, nl) || contains_crlf(value, vl)) return -1;
+    size_t line = hdr_line_len(nl, vl);
+    if (line == 0 || hdr_reserve(res, line) < 0) return -1;
+    hdr_put(res, name, nl, value, vl);
+    return 0;
+}
+
 int kl_http_response_header(KlHttpResponse *res, const char *name, const char *value) {
     if (!name || !value || kl_http_response_released(res) || kl_http_response_committed(res))
         return -1;
@@ -337,14 +490,39 @@ int kl_http_response_header(KlHttpResponse *res, const char *name, const char *v
     size_t value_len = strlen(value);
     if (contains_crlf(name, name_len) || contains_crlf(value, value_len))
         return -1;
-    size_t saved_len = res->hdr_len;
-    if (hdr_append(res, name, name_len) < 0 ||
-        hdr_append(res, ": ", 2) < 0 ||
-        hdr_append(res, value, value_len) < 0 ||
-        hdr_append(res, "\r\n", 2) < 0) {
-        res->hdr_len = saved_len;  /* rollback partial append */
+    /* An empty name, or one with a ':', is refused: the line's name is what precedes its first ':',
+     * so such a name would make a line of another field (or of none) than the one checked below,
+     * and the ownership invariants (http_response_internal.h, I1/I2) identify a field's lines by
+     * that name. No other field-name validation is made here (deferred). */
+    if (name_len == 0) return -1;
+    for (size_t i = 0; i < name_len; i++)
+        if (name[i] == ':') return -1;
+    /* Framing fields are the framework's: it derives them from the body when the head is built. */
+    if (name_is(name, name_len, "Content-Length") || name_is(name, name_len, "Transfer-Encoding"))
         return -1;
+    /* The derived field this application value supersedes, if any. Content-Encoding is not
+     * superseded: a derived one labels a body compression encoded, and another label would
+     * misdescribe it. */
+    int k = -1;
+    if (name_is(name, name_len, "Content-Encoding")) {
+        if (res->hdr_derived & KL_HDR_DRV_CE) return -1;
+    } else if (name_is(name, name_len, "Content-Type")) {
+        k = 0;
+    } else if (name_is(name, name_len, "Cache-Control")) {
+        k = 3;
+    } else if (name_is(name, name_len, "Vary") &&
+               lists_token(value, value_len, "Accept-Encoding")) {
+        k = 2;
     }
+    size_t line = hdr_line_len(name_len, value_len);
+    if (line == 0 || line > SIZE_MAX - res->hdr_len) return -1;   /* the bound, before any line is read */
+    size_t freed = 0, ls, le;
+    int supersede = k >= 0 && (res->hdr_derived & drv_bit[k]) && find_field(res, k, &ls, &le);
+    if (supersede) freed = le - ls;
+    if (line > freed && hdr_reserve(res, line - freed) < 0)
+        return -1;                                       /* the only fallible step: nothing changed */
+    if (k >= 0 && (res->hdr_derived & drv_bit[k])) drop_derived_field(res, k);
+    hdr_put(res, name, name_len, value, value_len);
     return 0;
 }
 
@@ -356,13 +534,19 @@ void kl_http_response_drop_file(KlHttpResponse *res) {
     res->file_fd = -1;
 }
 
-void kl_http_response_body_borrow(KlHttpResponse *res, const char *data, size_t len) {
-    if (len > 0 && !data) return;
-    if (kl_http_response_released(res) || kl_http_response_committed(res)) return;
+/* Install a buffered body (borrowed): the infallible tail of every buffered setter. */
+static void res_set_buffer(KlHttpResponse *res, const char *data, size_t len) {
     kl_http_response_drop_file(res);
     res->body_mode = KL_HTTP_BODY_BUFFER;
     res->body = data;
     res->body_len = len;
+}
+
+void kl_http_response_body_borrow(KlHttpResponse *res, const char *data, size_t len) {
+    if (len > 0 && !data) return;
+    if (kl_http_response_released(res) || kl_http_response_committed(res)) return;
+    (void)kl_http_response_derive(res, NULL);   /* the previous body's metadata goes: cannot fail */
+    res_set_buffer(res, data, len);
 }
 
 int kl_http_response_body_copy(KlHttpResponse *res, const char *data, size_t len) {
@@ -371,7 +555,7 @@ int kl_http_response_body_copy(KlHttpResponse *res, const char *data, size_t len
 
     /* Contract (http_response.h): on -1 the response is unchanged, and data may point into the
      * response's current body. The new body is complete before the response's owned body is
-     * released. */
+     * released. The copy is the only fallible step. */
     char *owned = NULL;
     if (len > 0) {
         owned = kl_malloc(res->alloc, len);
@@ -379,20 +563,18 @@ int kl_http_response_body_copy(KlHttpResponse *res, const char *data, size_t len
         memcpy(owned, data, len);
     }
 
+    (void)kl_http_response_derive(res, NULL);   /* nothing to add: cannot fail */
     if (res->body_owned)
         kl_free(res->alloc, res->body_owned, res->body_owned_size);
     res->body_owned = owned;
     res->body_owned_size = len;
-
-    kl_http_response_drop_file(res);
-    res->body_mode = KL_HTTP_BODY_BUFFER;
-    res->body = owned ? owned : "";
-    res->body_len = len;
+    res_set_buffer(res, owned ? owned : "", len);
     return 0;
 }
 
 void kl_http_response_file(KlHttpResponse *res, int fd, uint64_t size) {
     if (kl_http_response_released(res) || kl_http_response_committed(res)) return;
+    (void)kl_http_response_derive(res, NULL);   /* nothing to add: cannot fail */
     if (res->file_fd != fd) kl_http_response_drop_file(res);   /* the same one again: kept */
     res->body_mode = KL_HTTP_BODY_FILE;
     res->file_fd = fd;
@@ -400,31 +582,33 @@ void kl_http_response_file(KlHttpResponse *res, int fd, uint64_t size) {
     res->file_offset = 0;
 }
 
+/* json and error: the derived Content-Type replaces the previous body's metadata first. It is the
+ * only step that can fail (room for the line), and it changes nothing when it does; the status and
+ * the body cannot fail after the refusals that precede them. So on -1 the status, the headers, the
+ * derived marks and the body (a file body's descriptor, an owned body) are exactly as before. */
+static int res_set_typed(KlHttpResponse *res, int code, const char *ctype, const char *data,
+                         size_t len) {
+    const KlHttpDerived d = { .content_type = ctype };
+    if (kl_http_response_derive(res, &d) < 0) return -1;
+    kl_http_response_status(res, code);
+    res_set_buffer(res, data, len);
+    return 0;
+}
+
 int kl_http_response_json(KlHttpResponse *res, int code, const char *json, size_t len) {
     /* NULL with a length is refused as kl_http_response_body_copy refuses it, before the status or
-     * a header changes: the borrow below would ignore it and leave the previous body in place. */
+     * a header changes. */
     if (len > 0 && !json) return -1;
     if (kl_http_response_released(res) || kl_http_response_committed(res))
         return -1;                                        /* refused before anything changes */
-    /* The header first: it is the only step that can fail, and a failed append leaves hdr_len as it
-     * was. Once it is in, the status and the borrow cannot fail (the refusals above are theirs), so
-     * on -1 the status, the headers and the body are unchanged. */
-    if (kl_http_response_header(res, "Content-Type", "application/json") < 0)
-        return -1;
-    kl_http_response_status(res, code);
-    kl_http_response_body_borrow(res, json, len);
-    return 0;
+    return res_set_typed(res, code, "application/json", json, len);
 }
 
 int kl_http_response_error(KlHttpResponse *res, int code, const char *message) {
     if (kl_http_response_released(res) || kl_http_response_committed(res))
         return -1;                                        /* refused before anything changes */
-    if (kl_http_response_header(res, "Content-Type", "text/plain") < 0)
-        return -1;                                        /* as in json: nothing changed */
-    kl_http_response_status(res, code);
     if (!message) message = "";
-    kl_http_response_body_borrow(res, message, strlen(message));
-    return 0;
+    return res_set_typed(res, code, "text/plain", message, strlen(message));
 }
 
 /* The socket provider for a response (ctx->sockets; NULL = POSIX). */
@@ -1365,7 +1549,7 @@ int kl_http_response_begin_stream(KlHttpResponse *res, int status,
     }
     if (!res_has_wire(res)) return -1;
     kl_http_response_status(res, status);
-    if (kl_http_response_header(res, "Transfer-Encoding", "chunked") < 0)
+    if (kl_http_response_header_framework(res, "Transfer-Encoding", "chunked") < 0)
         return begin_failed(res, 0, &undo);
 
     /* Wire the transport-neutral outbound stream buffer by default: stream writes

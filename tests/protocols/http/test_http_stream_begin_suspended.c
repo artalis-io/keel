@@ -1334,8 +1334,10 @@ UTEST(stream_begin_suspended, an_error_body_refuses_every_begin) { bb_case(utest
 UTEST(stream_begin_suspended, a_compressed_body_refuses_every_begin) { bb_case(utest_result, K_COMPRESS); }
 UTEST(stream_begin_suspended, a_file_body_refuses_every_begin) { bb_case(utest_result, K_FILE); }
 
-/* Before commitment the setters replace one another: the last body set is sent, and the headers an
- * earlier setter added stay. Nothing of this involves a begin, which none of them allows. */
+/* Before commitment the setters replace one another: the last body set is sent, and the header lines
+ * an earlier setter derived from its body go with it (docs/contracts/streaming.md, "Header
+ * ownership"; they used to accumulate: Content-Encoding and Vary on the borrowed body, two
+ * Content-Types). Nothing of this involves a begin, which none of them allows. */
 enum { C_COMPRESS_THEN_BORROW, C_JSON_THEN_ERROR, C_FILE_THEN_COPY, C_COPY_THEN_EMPTY };
 static int g_chain;
 static int g_chain_rc[3];
@@ -1368,11 +1370,11 @@ static void handle_chain(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
 }
 static void routes_chain(KlHttpServer *s) { kl_http_server_route(s, "GET", "/chain", handle_chain, NULL, NULL); }
 
-UTEST(stream_begin_suspended, body_setters_replace_each_other_and_headers_accumulate) {
+UTEST(stream_begin_suspended, body_setters_replace_each_other_and_derived_headers_go_with_their_body) {
     static const char *want[] = {
-        "HTTP/1.1 200 OK\r\nContent-Encoding: x-fake\r\nVary: Accept-Encoding\r\nContent-Length: 24\r\n"
+        "HTTP/1.1 200 OK\r\nContent-Length: 24\r\n"
         "Connection: keep-alive\r\n\r\nBUFFERED-BODY-0123456789",
-        "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Type: text/plain\r\n"
+        "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\n"
         "Content-Length: 14\r\nConnection: keep-alive\r\n\r\nNot Found Body",
         "HTTP/1.1 200 OK\r\nContent-Length: 24\r\nConnection: keep-alive\r\n\r\nBUFFERED-BODY-0123456789",
         "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",

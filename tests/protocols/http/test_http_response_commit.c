@@ -634,7 +634,7 @@ UTEST(response_commit, a_reset_starts_a_fresh_mutable_lifetime) {
 
 /* The control: before the head is committed every call is taken (the predicate stays 0 until a
  * begin commits the response), and setters still replace one another (the last body set is the one
- * sent; headers accumulate). */
+ * sent; the header lines a setter derived go with its body). */
 UTEST(response_commit, an_uncommitted_response_takes_every_call) {
     ASSERT_EQ(0, rc_files());
     int failures = 0;

@@ -8,11 +8,17 @@ int kl_http_sse_begin(KlHttpResponse *res, KlHttpSse *sse) {
     /* A failure that left nothing of the head (the response is not committed) takes the two
      * headers back too, as the begin takes its own: a fallback body then goes out without them. A
      * failure after part of the head left keeps them: the response is committed and failed. */
+    /* Both are derived: an application Content-Type or Cache-Control set before stands in its place.
+     * The response has no body yet, so nothing derived is removed and the rollback is exact. */
     const size_t mark = res->hdr_len;
-    if (kl_http_response_header(res, "Content-Type", "text/event-stream") < 0 ||
-        kl_http_response_header(res, "Cache-Control", "no-cache") < 0 ||
+    const int marks = res->hdr_derived;
+    const KlHttpDerived d = { .content_type = "text/event-stream", .cache_control = "no-cache" };
+    if (kl_http_response_derive(res, &d) < 0 ||
         kl_http_response_begin_stream(res, 200, &sse->write_fn, &sse->write_ctx) < 0) {
-        if (!kl_http_response_committed(res)) res->hdr_len = mark;
+        if (!kl_http_response_committed(res)) {
+            res->hdr_len = mark;
+            res->hdr_derived = marks;
+        }
         return -1;
     }
     sse->res = res;

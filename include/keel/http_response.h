@@ -99,6 +99,10 @@ typedef struct KlHttpResponse {
                                  or, for a begin that failed part way, some of it) and
                                  send_offset it makes the response committed
                                  (kl_http_response_committed()). */
+    int hdr_derived;        /**< Internal: which lines of hdr_buf a body setter derived from the body
+                                 it set (Content-Type, Content-Encoding, the Accept-Encoding member of
+                                 Vary, Cache-Control), as opposed to the application's ("Header
+                                 ownership" below). Set by these functions; do not touch. */
 } KlHttpResponse;
 
 /**
@@ -134,12 +138,33 @@ void kl_http_response_reset(KlHttpResponse *res);
 int kl_http_response_status(KlHttpResponse *res, int code);
 
 /**
- * @brief Append a header. Both name and value must be null-terminated.
+ * @brief Append an application header. Both name and value must be null-terminated.
  *        Strings containing CR or LF are rejected (header injection guard).
  *        Only before the response is committed (see kl_http_response_committed()): a
  *        committed response refuses it and its headers stay as committed. There are no trailers.
+ *
+ * Header ownership (docs/contracts/streaming.md, "Header ownership"). The header is the
+ * application's: no body setter removes or replaces it.
+ * - Content-Length and Transfer-Encoding are framing, derived from the body when the head is
+ *   built: refused.
+ * - Content-Type and Cache-Control take precedence over a value a body setter derived (json, error,
+ *   SSE): if the field is currently derived, the derived line is removed and this one added; a
+ *   derived setter called later derives none of it. Vary with a value that lists Accept-Encoding
+ *   does the same for the member compression derives; any other Vary value is added beside it.
+ * - Content-Encoding is symmetric with compression: while compression owns it (the body is one
+ *   compression encoded) this call refuses it, as a different label would misdescribe the body;
+ *   while the application owns it, compression refuses the response
+ *   (kl_http_response_body_compress(), kl_http_compress_stream_begin()). Replacing the compressed
+ *   body with a plain body removes the derived Content-Encoding, and the application may then set
+ *   its own. Each refusal leaves the configuration and its ownership as they were.
+ * - Anything else is appended. Ownership is not multiplicity: a field added twice is sent twice.
+ * - An empty name, or a name containing ':', is refused: the field a line belongs to is what
+ *   precedes its first ':', so such a name would add a line of another field than the one checked.
+ *   No other field-name validation is made.
+ *
  * @return 0 on success, -1 on failure (CRLF injection, a NULL @p res, @p name or @p value, alloc
- *         failure, a committed or released response). On -1 the headers are unchanged.
+ *         failure, an empty name or one with ':', a framing field, Content-Encoding over a compressed body,
+ *         a committed or released response). On -1 the response is unchanged.
  */
 int kl_http_response_header(KlHttpResponse *res, const char *name, const char *value);
 
@@ -162,10 +187,12 @@ int kl_http_response_header(KlHttpResponse *res, const char *name, const char *v
  *
  * A response has one body: buffered (one of these setters) or streamed (a begin), never both.
  * Before the response is committed the setters may replace one another: the last body set is the
- * one sent. Headers are not replaced with it: they accumulate, so a header a setter added
- * (kl_http_response_json() and kl_http_response_error() add Content-Type,
- * kl_http_response_body_compress() Content-Encoding and Vary) stays when a later setter replaces
- * its body. A file body that another body replaces (another file, or any of these setters) has
+ * one sent. The header lines a setter derived from its body go with it (kl_http_response_json()
+ * and kl_http_response_error() derive Content-Type, kl_http_response_body_compress()
+ * Content-Encoding and Vary: Accept-Encoding): a later setter removes them before it derives its
+ * own, and this one, kl_http_response_body_copy() and kl_http_response_file() derive none. The
+ * application's headers (kl_http_response_header(), middleware) are never removed or replaced by a
+ * body setter (docs/contracts/streaming.md, "Header ownership"). A file body that another body replaces (another file, or any of these setters) has
  * its descriptor closed by the replacement (kl_http_response_file()). Once a body has
  * been set by any of these setters, an explicitly empty one (`len` 0) included, a stream can no
  * longer begin on the response: kl_http_response_begin_stream(), kl_http_sse_begin() and
@@ -271,13 +298,18 @@ void kl_http_response_free(KlHttpResponse *res);
  * @brief Convenience: set status, Content-Type: application/json, and body (borrowed, as
  *        kl_http_response_body_borrow()).
  *
+ * The Content-Type is derived from this body: it replaces the header lines the previous body
+ * derived, and goes when a later setter replaces this body. An application Content-Type
+ * (kl_http_response_header()) takes precedence: with one on the response this derives none and
+ * still succeeds (docs/contracts/streaming.md, "Header ownership").
+ *
  * Refused (-1) before the status or a header changes for NULL @p json with a length, and on a
  * NULL @p res, a committed response (a begun stream included) or one kl_http_response_free()
  * released.
  *
- * On -1 the response is unchanged: the status, the headers and the body are exactly as before
- * the call, whether it was refused or the Content-Type header could not be added (an allocation
- * failure).
+ * On -1 the response is unchanged: the status, the headers (and which are derived) and the body
+ * (an owned body, a file body's descriptor) are exactly as before the call, whether it was refused
+ * or the Content-Type header could not be added (an allocation failure).
  * @return 0 on success, -1 on failure (as above, or the header could not be added).
  */
 int kl_http_response_json(KlHttpResponse *res, int code, const char *json, size_t len);
@@ -286,11 +318,15 @@ int kl_http_response_json(KlHttpResponse *res, int code, const char *json, size_
  * @brief Convenience: set status, Content-Type: text/plain, and error message (borrowed, as
  *        kl_http_response_body_borrow(); NULL @p message is an empty body).
  *
+ * The Content-Type is derived as in kl_http_response_json(): it replaces the previous body's
+ * derived lines (a json Content-Type included, so the response carries one), and an application
+ * Content-Type takes precedence.
+ *
  * Refused (-1) on a NULL @p res, a committed response (a begun stream included) or one
  * kl_http_response_free() released.
- * On -1 the response is unchanged: the status, the headers and the body are exactly as before
- * the call, whether it was refused or the Content-Type header could not be added (an allocation
- * failure).
+ * On -1 the response is unchanged: the status, the headers (and which are derived) and the body
+ * are exactly as before the call, whether it was refused or the Content-Type header could not be
+ * added (an allocation failure).
  * @return 0 on success, -1 on failure (as above, or the header could not be added).
  */
 int kl_http_response_error(KlHttpResponse *res, int code, const char *message);

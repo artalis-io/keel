@@ -42,13 +42,26 @@ typedef struct {
 /**
  * @brief Compress a buffer body and set it on the response.
  *
- * Creates a compression session, compresses data, sets Content-Encoding
- * and Vary: Accept-Encoding headers. If compression expands the data,
- * falls back to uncompressed (no Content-Encoding header).
+ * Creates a compression session, compresses data, and derives Content-Encoding and Vary:
+ * Accept-Encoding from the encoded body. If compression expands the data, falls back to the
+ * uncompressed body, as kl_http_response_body_borrow() sets it (no Content-Encoding header).
  * Refused (-1, nothing changed) on a committed response (a begun stream included; see
  * kl_http_response_committed()), like the other body setters (kl_http_response_body_borrow()). Like
- * them it sets the response's body: a stream can no longer begin on the response afterwards, and
- * the Content-Encoding and Vary headers it adds stay if a later setter replaces the body.
+ * them it sets the response's body: a stream can no longer begin on the response afterwards.
+ *
+ * Header ownership (docs/contracts/streaming.md, "Header ownership"): it replaces the header lines
+ * the previous body derived (a json Content-Type included), and its own go when a later setter
+ * replaces this body. An application Vary that lists Accept-Encoding stands in for the derived
+ * member (Vary: Origin from CORS is kept beside it). Content-Encoding is owned by one party at a
+ * time: a response with an application Content-Encoding is refused (-1, nothing changed), as
+ * compression does not reinterpret the application's encoding; while compression owns it,
+ * kl_http_response_header() refuses an application Content-Encoding; replacing the compressed body
+ * with a plain body removes the derived Content-Encoding and Vary member, and the application may
+ * then set its own. Each refusal leaves the configuration and its ownership as they were.
+ *
+ * Failure: every fallible step (the session, the compression, room for the headers) comes before
+ * the response changes, so on -1 the response keeps its status, headers, body and what it owns
+ * (an owned body, a file body's descriptor).
  *
  * @param res  Response to set body on.
  * @param cfg  Compression config (factory + context).
@@ -62,8 +75,10 @@ int kl_http_response_body_compress(KlHttpResponse *res, KlCompressConfig *cfg,
 /**
  * @brief Begin a compressed chunked streaming response.
  *
- * Sets Content-Encoding and Vary headers, starts chunked stream,
- * and initializes the compress stream handle.
+ * Derives Content-Encoding and Vary: Accept-Encoding (as kl_http_response_body_compress()), starts
+ * the chunked stream, and initializes the compress stream handle. Refused (-1, nothing changed)
+ * on a response with an application Content-Encoding. A begin that fails with nothing of its head
+ * out takes the two headers back.
  *
  * @param res    Response.
  * @param cfg    Compression config.
