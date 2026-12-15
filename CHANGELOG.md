@@ -66,7 +66,8 @@ eligible: a released response, and the one-body rule, still refuse.
   The predicate is one test, public as `kl_http_response_committed` (see "Added"), shared by every
   refusal and the begins; a refusal mutates no state, transfers no ownership, releases no resource
   and does not disturb output already accepted. `KlHttpResponse` gains an internal field, `head_committed`, at its end (an ABI change of
-  the struct's size). HTTP/1.x has no trailers: a header after the commit is refused, not sent after
+  the struct's size: `sizeof(KlHttpResponse)` grows from 344 to 352 bytes on 64-bit targets, and
+  from 196 to 200 on i386; other 32-bit targets may differ). HTTP/1.x has no trailers: a header after the commit is refused, not sent after
   the body. See "Upgrade notes" above and `docs/contracts/streaming.md` ("A committed response
   refuses every change").
 - **Beginning a stream on a response that already has a body is refused (4.0).**
