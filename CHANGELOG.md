@@ -543,6 +543,16 @@ eligible: a released response, and the one-body rule, still refuse.
 
 ### Fixed
 
+- **Response setters refuse a NULL response.** `kl_http_response_status`,
+  `kl_http_response_header`, `kl_http_response_body_copy`, `kl_http_response_json` and
+  `kl_http_response_error` dereferenced a NULL response; they now return -1, as
+  `kl_http_response_body_compress`, `kl_http_response_enable_drain` and
+  `kl_http_response_begin_stream` already did. `kl_http_response_body_borrow` and
+  `kl_http_response_file`, which return nothing, now return without effect (a refused file
+  descriptor stays the caller's). A NULL header name or value on a live response was already
+  refused and is now documented as leaving the headers unchanged. No public type, signature or
+  layout change.
+
 - **A begin that failed part way left the response open to a second head (4.0).** On HTTP/1.x,
   `kl_http_response_begin_stream` (and `kl_http_sse_begin`, `kl_http_compress_stream_begin`) writes
   its head as it is called. When the outbound buffer's bound, an allocation or the transport refused

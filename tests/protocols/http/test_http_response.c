@@ -3564,4 +3564,87 @@ UTEST(response_file_owner, a_head_file_response_cut_off_part_way_fails_every_lat
     EXPECT_EQ(wire_after_first, wire_after_second);
 }
 
+/* A NULL response is refused as a released one is: every setter returns -1 (the void ones return)
+ * without touching anything, so a caller that passes kl_http_conn_response() of a connection it no
+ * longer holds, or a NULL from its own lookup, gets the refusal contract rather than a crash. One
+ * test per setter, so a crash names its setter. */
+UTEST(response_null, status_refuses_a_null_response) {
+    EXPECT_EQ(-1, kl_http_response_status(NULL, 404));
+}
+
+UTEST(response_null, header_refuses_a_null_response) {
+    EXPECT_EQ(-1, kl_http_response_header(NULL, "X-A", "1"));
+    EXPECT_EQ(-1, kl_http_response_header(NULL, NULL, NULL));
+}
+
+UTEST(response_null, body_copy_refuses_a_null_response) {
+    EXPECT_EQ(-1, kl_http_response_body_copy(NULL, "x", 1));
+    EXPECT_EQ(-1, kl_http_response_body_copy(NULL, NULL, 0));
+}
+
+UTEST(response_null, json_refuses_a_null_response) {
+    EXPECT_EQ(-1, kl_http_response_json(NULL, 201, "{}", 2));
+}
+
+UTEST(response_null, error_refuses_a_null_response) {
+    EXPECT_EQ(-1, kl_http_response_error(NULL, 500, "e"));
+    EXPECT_EQ(-1, kl_http_response_error(NULL, 500, NULL));
+}
+
+UTEST(response_null, body_borrow_ignores_a_null_response) {
+    kl_http_response_body_borrow(NULL, "x", 1);   /* returns nothing: reaching here is the test */
+    kl_http_response_body_borrow(NULL, NULL, 0);
+    EXPECT_TRUE(1);
+}
+
+UTEST(response_null, file_ignores_a_null_response) {
+    ASSERT_EQ(fo_files(), 0);
+    int fd = FO_OPEN(g_fo_a);
+    ASSERT_GE(fd, 0);
+    kl_http_response_file(NULL, fd, sizeof FO_A_BODY - 1);   /* refused: the fd stays the caller's */
+    EXPECT_TRUE(FO_IS_A(fd));                     /* still open on the same file */
+    EXPECT_EQ(0, FO_CLOSE(fd));
+    fo_files_remove();
+}
+
+/* The neighbours that already refused a NULL response, kept that way. */
+UTEST(response_null, the_other_setters_already_refused_a_null_response) {
+    KlAllocator a = kl_allocator_default();
+    KlCompressConfig cc = { .factory = bn_factory };
+    g_bn_made = 0;
+    EXPECT_EQ(-1, kl_http_response_body_compress(NULL, &cc, "x", 1));
+    EXPECT_EQ(0, g_bn_made);
+    EXPECT_EQ(-1, kl_http_response_enable_drain(NULL, &a, 0));
+    KlHttpResponseWriteFn w = NULL;
+    void *wc = NULL;
+    EXPECT_EQ(-1, kl_http_response_begin_stream(NULL, 200, &w, &wc));
+    EXPECT_TRUE(w == NULL && wc == NULL);
+    EXPECT_EQ(0, kl_http_response_committed(NULL));
+}
+
+/* On a live response, a NULL header name or value is refused and changes nothing. */
+UTEST(response_null, header_refuses_a_null_name_or_value_and_changes_nothing) {
+    KlAllocator a = kl_allocator_default();
+    KlHttpResponse res;
+    ASSERT_EQ(0, kl_http_response_init(&res, &a));
+    ASSERT_EQ(0, kl_http_response_header(&res, "X-A", "1"));
+    ASSERT_EQ(0, kl_http_response_status(&res, 202));
+    size_t len = res.hdr_len, cap = res.hdr_cap;
+    char before[256];
+    ASSERT_TRUE(len <= sizeof before);
+    memcpy(before, res.hdr_buf, len);
+
+    EXPECT_EQ(-1, kl_http_response_header(&res, NULL, "1"));
+    EXPECT_EQ(-1, kl_http_response_header(&res, "X-B", NULL));
+    EXPECT_EQ(-1, kl_http_response_header(&res, NULL, NULL));
+
+    EXPECT_EQ(len, res.hdr_len);
+    EXPECT_EQ(cap, res.hdr_cap);
+    EXPECT_EQ(0, memcmp(before, res.hdr_buf, len));
+    EXPECT_EQ(202, res.status);
+    EXPECT_EQ((int)KL_HTTP_BODY_NONE, (int)res.body_mode);
+    EXPECT_EQ(0, kl_http_response_committed(&res));
+    kl_http_response_free(&res);
+}
+
 UTEST_MAIN();

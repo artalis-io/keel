@@ -122,12 +122,13 @@ void kl_http_response_reset(KlHttpResponse *res);
  *
  * Only before the response is committed (see kl_http_response_committed()). On a committed
  * response, and on one kl_http_response_free() released, the call is refused and changes nothing:
- * the status stays the one the head was committed with, which is what the access log reports.
+ * the status stays the one the head was committed with, which is what the access log reports. A
+ * NULL @p res is refused the same way.
  *
  * It returned nothing through 3.x. A caller that ignores the result compiles and behaves as before;
  * only a function pointer of the old type needs its type updated.
  *
- * @return 0 when the status was set, -1 when the call was refused (a committed or released
+ * @return 0 when the status was set, -1 when the call was refused (a NULL, committed or released
  *         response).
  */
 int kl_http_response_status(KlHttpResponse *res, int code);
@@ -137,8 +138,8 @@ int kl_http_response_status(KlHttpResponse *res, int code);
  *        Strings containing CR or LF are rejected (header injection guard).
  *        Only before the response is committed (see kl_http_response_committed()): a
  *        committed response refuses it and its headers stay as committed. There are no trailers.
- * @return 0 on success, -1 on failure (CRLF injection, NULL args, alloc failure, a committed or
- *         released response).
+ * @return 0 on success, -1 on failure (CRLF injection, a NULL @p res, @p name or @p value, alloc
+ *         failure, a committed or released response). On -1 the headers are unchanged.
  */
 int kl_http_response_header(KlHttpResponse *res, const char *name, const char *value);
 
@@ -150,7 +151,8 @@ int kl_http_response_header(KlHttpResponse *res, const char *name, const char *v
  * (http_compress.h) refuse a committed response (kl_http_response_committed()): one whose
  * stream has begun (the stream is its body), or whose head was sent or handed to the server's send.
  * They change nothing (a file body's descriptor stays the response's), and those that return a
- * value return -1.
+ * value return -1. A NULL @p res is refused the same way by each of them: nothing is touched, and
+ * those that return a value return -1.
  *
  * NULL data with a length is refused the same way by the setters that take a length (this one,
  * kl_http_response_body_copy(), kl_http_response_json(), kl_http_response_body_compress()): nothing
@@ -199,7 +201,7 @@ void kl_http_response_body_borrow(KlHttpResponse *res, const char *data, size_t 
  * @param data Body bytes (copied). May be NULL when @p len is 0.
  * @param len  Length in bytes. 0 sets an empty body and allocates nothing.
  * @return 0 on success; -1 if the allocation fails, if @p data is NULL with a nonzero @p len, or on
- *         a response that is released or committed. On -1 the response is unchanged.
+ *         a response that is NULL, released or committed. On -1 the response is unchanged.
  */
 int kl_http_response_body_copy(KlHttpResponse *res, const char *data, size_t len);
 
@@ -237,7 +239,8 @@ int kl_http_response_body_copy(KlHttpResponse *res, const char *data, size_t len
  *
  * A call the response refuses (a committed response, a begun stream included, or a response
  * kl_http_response_free() released) changes nothing and does not take the descriptor: it stays the
- * caller's to close. The caller can tell by res->file_fd, which is then not @p fd.
+ * caller's to close. The caller can tell by res->file_fd, which is then not @p fd. A NULL @p res is
+ * refused the same way: the descriptor stays the caller's.
  *
  * @param fd   Open file descriptor (on success, ownership transferred to the response: closed
  *             when another body replaces it, or by kl_http_response_reset() /
@@ -269,7 +272,8 @@ void kl_http_response_free(KlHttpResponse *res);
  *        kl_http_response_body_borrow()).
  *
  * Refused (-1) before the status or a header changes for NULL @p json with a length, and on a
- * committed response (a begun stream included) or one kl_http_response_free() released.
+ * NULL @p res, a committed response (a begun stream included) or one kl_http_response_free()
+ * released.
  *
  * On -1 the response is unchanged: the status, the headers and the body are exactly as before
  * the call, whether it was refused or the Content-Type header could not be added (an allocation
@@ -282,8 +286,8 @@ int kl_http_response_json(KlHttpResponse *res, int code, const char *json, size_
  * @brief Convenience: set status, Content-Type: text/plain, and error message (borrowed, as
  *        kl_http_response_body_borrow(); NULL @p message is an empty body).
  *
- * Refused (-1) on a committed response (a begun stream included) or one kl_http_response_free()
- * released.
+ * Refused (-1) on a NULL @p res, a committed response (a begun stream included) or one
+ * kl_http_response_free() released.
  * On -1 the response is unchanged: the status, the headers and the body are exactly as before
  * the call, whether it was refused or the Content-Type header could not be added (an allocation
  * failure).

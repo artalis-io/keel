@@ -54,10 +54,10 @@ extern uint64_t kl_http_response_file_max;
  * replaces a file body with another body calls it once its new body is in place. */
 void kl_http_response_drop_file(KlHttpResponse *res);
 
-/* 1 when the response has no header buffer: kl_http_response_free() released it and neither
- * kl_http_response_init() nor kl_http_response_reset() has allocated it again. Every setter and body
- * helper refuses such a response before it changes anything (the send paths refuse it because it
- * has no write target and a sealed stream). */
+/* 1 when the response is NULL or has no header buffer: kl_http_response_free() released it and
+ * neither kl_http_response_init() nor kl_http_response_reset() has allocated it again. Every setter
+ * and body helper refuses such a response before it changes anything (the send paths refuse it
+ * because it has no write target and a sealed stream). */
 int kl_http_response_released(const KlHttpResponse *res);
 
 /* 1 while kl_http_response_begin_stream() would accept the response: no head sent, no stream begun

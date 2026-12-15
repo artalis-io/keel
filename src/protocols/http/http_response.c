@@ -173,15 +173,16 @@ static int format_chunk_hdr(char *buf, size_t n) {
 
 /* ── Header buffer management ────────────────────────────────────── */
 
-/* 1 when the response has no header buffer: kl_http_response_free() released it (or init failed)
- * and neither init nor reset has allocated it again. Every setter below (status, header, body,
- * file, json, error, and body_compress) refuses it before it changes anything; growing a zero
+/* 1 when there is no response (NULL) or it has no header buffer: kl_http_response_free() released
+ * it (or init failed) and neither init nor reset has allocated it again. Every setter below (status,
+ * header, body, file, json, error, and body_compress) refuses it before it changes anything, so a
+ * NULL response is refused as a released one is, never dereferenced; growing a zero
  * capacity would double 0 into a kl_realloc(p, 0), which the allocator contract forbids (and which
  * frees p on some C libraries). The send paths need no buffer test: kl_http_response_free leaves no
  * write target (res_has_wire) and a sealed stream (stream_ended), so send, enable_drain,
  * begin_stream and end_stream already refuse a released response. */
 int kl_http_response_released(const KlHttpResponse *res) {
-    return !res->hdr_buf || res->hdr_cap == 0;
+    return !res || !res->hdr_buf || res->hdr_cap == 0;
 }
 
 static int hdr_append(KlHttpResponse *res, const char *data, size_t len) {
