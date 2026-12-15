@@ -553,6 +553,17 @@ begin), each before it changes anything; nothing clears `headers_sent`, `send_of
   check the outbound buffer, the sink and the exact wire bytes.
 - *Field-level immutability* (status, header bytes, body pointer and owned bytes, the whole struct):
   the model abstracts the configuration to a version; the tests compare the response byte for byte.
+- *Header ownership* (docs/contracts/streaming.md, "Header ownership"): which header lines a body
+  setter derived and which are the application's (`hdr_derived`), a body replacement removing only
+  the previous body's derived lines, an application value taking precedence, the refused framing
+  and Content-Encoding cases, and a -1 leaving the whole previous configuration (lines, marks, body,
+  owned body, descriptor). The model abstracts the configuration to a version (`cv`): a setter on a
+  mutable response is one `cfg` step that changes it, a refused one changes nothing, so the change
+  adds no state, transition or refusal to it. The tests hold it:
+  `tests/protocols/http/test_http_response_headers.c` (HTTP/1.x wire, provenance, allocation
+  failures at each allocation of the setters and the begins it exercises, begin undo, router
+  inspection) and
+  `tests/protocols/http2/test_http2_response_headers.c` (the HTTP/2 submission, the h2c carry).
 - *A completion loop's committed buffered and file states* are tested at unit level only (a direct
   `kl_http_response_build_iovec` call), never at server level after the driver has posted the send:
   that would need a hook into the completion driver.

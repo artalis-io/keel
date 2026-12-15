@@ -298,6 +298,12 @@ the submit and the destroy, so `H2Answer` is one step; `h2_request_timeout` runs
 | a head handed to the session uncommitted (`HandoffCommitted`) | `res->head_committed = 1` in `h2_submit_response` before any submit (the 500s included); `res->headers_sent = 1` in `kl_http_response_begin_stream` right after the sink's begin succeeds |
 | a failed lifetime reported delivered (`FailureFinal`) | `h2_cb_on_stream_reset` passes `completed` as `eof_sent && error_code == 0 && !res.stream_error && !reset_due` (`h2_stream_closed`; the release passes 0): a stream that failed, its reset still owed (`reset_due`, set by `h2_stream_fail`, `h2_sink_abort` and `h2_refuse_begun`) or submitted (`res.stream_error`, set by the flush that submits it and by the response layer for every failure it records), closes with `completed` 0 whatever error code the session reports, also when the failure came after `eof_sent` (`h2_refuse_begun`: a request body refused by its reader or `max_body_size` after the end was handed over). Before that, the response layer's failures are also bounded: `kl_http_response_stream_fail` and the stream writes refuse an ended stream (`stream_ended`), and `h2_sink_abort` refuses one whose end was handed over (`eof_sent`). Tests: `test_http2` `h2.abort_is_refused_once_the_ended_body_went_out`, `h2.a_body_*_after_the_end_went_out_*closes_not_completed`, `h2.head_refused_body_after_reset_went_out_closes_not_completed`, `h2.a_reset_after_the_end_went_out_closes_not_completed`, `h2.a_clean_close_after_the_end_went_out_still_reports_completed` |
 
+Header ownership (which header lines a body setter derived, their replacement with the body, the
+application's precedence; docs/contracts/streaming.md, "Header ownership") is not modelled: `AppSet`
+stands for any setter on a stream's response and the configuration has no header lines. It is left
+to `tests/protocols/http2/test_http2_response_headers.c` and the HTTP/1.x suite
+`tests/protocols/http/test_http_response_headers.c`; the HTTP/2 answer is built from the same lines.
+
 A failure the response layer records without telling the sink (`kl_http_response_stream_error` on a
 stream already ended: `stream_error` is set, the sink's fail op is not called, no reset is owed) is
 `H2Fail` too: the close's failure test reads `res.stream_error`, so such a stream also closes with
