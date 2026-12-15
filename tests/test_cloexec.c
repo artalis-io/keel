@@ -9,7 +9,16 @@
  * POSIX. The deterministic check snapshots the open descriptors, creates a loop, a KlWakeup, a
  * KlThreadPool and a KlDatagram, and requires every NEW descriptor to carry FD_CLOEXEC. It is
  * generic, so a descriptor added to Keel later is covered without editing this test. Where fork/exec
- * is practical, a real exec'd shell also confirms it cannot open any of them.
+ * is practical, a real exec'd child also confirms it did not inherit any of them. The child is this
+ * test binary, re-exec'd in a probe mode that, as the first thing main does, asks fcntl(F_GETFD)
+ * about each listed descriptor before it opens anything itself. (Not a shell: a shell opens and
+ * saves descriptors of its own while it applies a redirection, so a probe like `(: <&10)` can
+ * succeed on the shell's own copy of fd 10, as bash 3.2 does on macOS, and report an fd as
+ * inherited that never was.) One deliberately inheritable sentinel descriptor rides along, and the
+ * child must see it, so a probe that cannot see inherited descriptors fails instead of passing.
+ * The child reports success with a distinctive exit code, and the binary is located by its own
+ * absolute path (never by a PATH lookup of argv[0]), so an unrelated program that happens to run
+ * in its place and exits 0 cannot make the check pass.
  *
  * Windows. The wakeup channel's socket handles must not be inheritable (HANDLE_FLAG_INHERIT clear).
  *
@@ -33,13 +42,26 @@
 #include <errno.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #if !defined(_WIN32)
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/wait.h>
+#include <limits.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>   /* _NSGetExecutablePath */
+#endif
 
 #define MAX_FD 1024
+#define CLOEXEC_CHILD_FLAG "--cloexec-exec-child"
+/* The child's exit codes. Only CHILD_OK passes; anything else (an exec failure, a crash, a
+ * different program exiting 0) fails the test. */
+#define CHILD_OK         42   /* nothing inherited, sentinel seen */
+#define CHILD_INHERITED   1   /* a Keel descriptor was inherited */
+#define CHILD_EXEC_FAIL   2   /* execv itself failed */
+#define CHILD_NO_SENTINEL 3   /* the sentinel was not visible: the probe would be blind */
+static const char *g_self;   /* this binary's absolute path, re-exec'd as the probe; NULL if unknown */
 static void snapshot(unsigned char open_fd[MAX_FD]) {
     for (int fd = 0; fd < MAX_FD; fd++) open_fd[fd] = (fcntl(fd, F_GETFD) != -1);
 }
@@ -77,19 +99,31 @@ UTEST(cloexec, every_descriptor_keel_creates_is_close_on_exec) {
     ASSERT_EQ(leaking, 0);
 
 #if !defined(__COSMOPOLITAN__)
-    /* The real consequence: an exec'd child must not be able to use any of them. */
-    char script[1024]; size_t off = 0;
-    off += (size_t)snprintf(script + off, sizeof script - off, "for fd in");
-    for (int i = 0; i < nlist; i++) off += (size_t)snprintf(script + off, sizeof script - off, " %d", list[i]);
-    snprintf(script + off, sizeof script - off,
-             "; do if (: <&$fd) 2>/dev/null || (: >&$fd) 2>/dev/null; then exit 1; fi; done; exit 0");
+    /* The real consequence: an exec'd child must not have inherited any of them. A sentinel that IS
+     * inheritable (dup clears FD_CLOEXEC) proves the child can see an inherited descriptor at all. */
+    ASSERT_TRUE(g_self != NULL);   /* the binary's own absolute path could not be determined */
+    int sentinel = dup(2);
+    ASSERT_GE(sentinel, 0);
+    ASSERT_EQ((fcntl(sentinel, F_GETFD) & FD_CLOEXEC), 0);
+    char nums[66][16];
+    const char *args[70]; int na = 0;
+    args[na++] = g_self;
+    args[na++] = CLOEXEC_CHILD_FLAG;
+    snprintf(nums[0], sizeof nums[0], "%d", sentinel);
+    args[na++] = nums[0];
+    for (int i = 0; i < nlist; i++) {
+        snprintf(nums[i + 1], sizeof nums[i + 1], "%d", list[i]);
+        args[na++] = nums[i + 1];
+    }
+    args[na] = NULL;
     pid_t pid = fork();
     ASSERT_GE((int)pid, 0);
-    if (pid == 0) { execl("/bin/sh", "sh", "-c", script, (char *)NULL); _exit(2); }
+    if (pid == 0) { execv(g_self, (char *const *)args); _exit(CHILD_EXEC_FAIL); }
     int status = 0;
     ASSERT_EQ((int)waitpid(pid, &status, 0), (int)pid);
+    close(sentinel);
     ASSERT_TRUE(WIFEXITED(status));
-    ASSERT_EQ(WEXITSTATUS(status), 0);                      /* 1 = the child could see one */
+    ASSERT_EQ(WEXITSTATUS(status), CHILD_OK);   /* 1 inherited, 2 exec failed, 3 no sentinel */
 #endif
 
     kl_datagram_close_begin(&dg);
@@ -232,4 +266,47 @@ UTEST(cloexec, websocket_client_marks_its_socket) {
     ASSERT_EQ(g_inheritable_at_connect, 0);
 }
 
+#if !defined(_WIN32)
+/* The exec'd child of every_descriptor_keel_creates_is_close_on_exec. argv: the sentinel, then the
+ * descriptors Keel created. Runs before anything else in the process opens a descriptor, so an open
+ * one can only have been inherited. Exit codes: the CHILD_* values above. */
+static int cloexec_child(int n, const char *const fds[]) {
+    int bad = 0;
+    if (n < 1 || fcntl(atoi(fds[0]), F_GETFD) == -1) bad = CHILD_NO_SENTINEL;
+    for (int i = 1; i < n; i++) {
+        int fd = atoi(fds[i]);
+        if (fcntl(fd, F_GETFD) != -1) {
+            if (!bad) bad = CHILD_INHERITED;
+            fprintf(stderr, "  fd %d created by Keel was inherited across exec\n", fd);
+        }
+    }
+    if (bad == CHILD_NO_SENTINEL) fprintf(stderr, "  the inheritable sentinel fd was not visible in the child\n");
+    return bad ? bad : CHILD_OK;
+}
+
+/* This binary's absolute path, without a PATH search: argv[0] may name another program. */
+static const char *self_path(const char *argv0) {
+#if defined(__linux__)
+    (void)argv0;
+    return "/proc/self/exe";   /* the exact binary, whatever argv[0] says */
+#else
+    static char resolved[PATH_MAX];
+#if defined(__APPLE__)
+    char exe[PATH_MAX];
+    uint32_t size = sizeof exe;
+    if (_NSGetExecutablePath(exe, &size) == 0 && realpath(exe, resolved)) return resolved;
+#endif
+    if (argv0 && strchr(argv0, '/') && realpath(argv0, resolved)) return resolved;
+    return NULL;   /* found by a PATH lookup: refuse rather than guess (the test fails) */
+#endif
+}
+
+UTEST_STATE();
+int main(int argc, const char *const argv[]) {
+    if (argc >= 2 && strcmp(argv[1], CLOEXEC_CHILD_FLAG) == 0) return cloexec_child(argc - 2, argv + 2);
+    g_self = self_path(argv[0]);
+    return utest_main(argc, argv);
+}
+#else
 UTEST_MAIN();
+#endif
