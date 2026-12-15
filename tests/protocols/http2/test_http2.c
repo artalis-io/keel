@@ -7294,6 +7294,39 @@ UTEST(h2, a_refused_begin_leaves_the_headers_for_the_fallback) {
     ASSERT_EQ(1, ct);
 }
 
+/* A refused sink begin puts the status back: the handler set 201, began with 206 on a session that
+ * refuses the stream's submit, then answered with a buffered body. The answer goes out with 201, the
+ * status the response had before the begin (was: 206, the refused begin's). */
+static int g_status_after_refusal;
+static void status_begin_refused_then_body(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)req; (void)ud;
+    handler_called++;
+    kl_http_response_status(res, 201);
+    KlHttpResponseWriteFn w; void *wc;
+    g_begin_rc = kl_http_response_begin_stream(res, 206, &w, &wc);
+    g_status_after_refusal = res->status;
+    (void)kl_http_response_body_copy(res, "fallback", 8);
+}
+
+UTEST(h2, a_refused_begin_puts_the_status_back_for_the_fallback) {
+    StreamRig r;
+    rig_open(&r);
+    r.mock.stream_submit_fail = 1;
+    g_begin_rc = 0;
+    g_status_after_refusal = 0;
+    kl_http_router_add(&test_router, "GET", "/s", status_begin_refused_then_body, NULL, NULL);
+    kl_http2_server_upgrade(&r.conn, &test_router, &test_h2_cfg, NULL, 0);
+    ASSERT_EQ(0, r.mock.callbacks.on_request(r.mock.cb_user_data, 1, "GET", 3, "/s", 2,
+                                             NULL, 0, NULL, NULL, NULL, NULL, 0));
+    ASSERT_EQ(0, r.mock.callbacks.on_stream_end(r.mock.cb_user_data, 1));
+    int status = r.mock.last_status, submits = r.mock.submit_count;
+    rig_close(&r);
+    ASSERT_EQ(-1, g_begin_rc);
+    ASSERT_EQ(201, g_status_after_refusal);       /* was 206 */
+    ASSERT_EQ(1, submits);
+    ASSERT_EQ(201, status);                       /* the fallback's head: was 206 */
+}
+
 /* An h2c upgrade whose stream-1 answer could not be flushed (the session failed) closes in that
  * event: the leftover bytes the upgrade carried are not parsed (their requests would run handlers
  * for answers that could only be the close), and the open stream's producer hears of it now. */
