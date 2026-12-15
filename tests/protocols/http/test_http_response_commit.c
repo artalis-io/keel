@@ -1358,6 +1358,43 @@ UTEST(begin_fail, tls_a_session_that_failed_on_the_head_commits_the_response) {
     bf_tls_case(utest_result, 0, 1, 0);
 }
 
+/* The same TLS rule on the begin's path without an outbound buffer: a response with no allocator
+ * cannot enable its drain, so the head goes straight to the session (stream_writev_sent). A session
+ * that failed on the first byte of the head leaves its state unknown: committed and failed, the
+ * fallback refused, although no byte was counted as sent. No server connection takes this path (its
+ * response always has the connection's allocator); a standalone response reaches it. */
+UTEST(begin_fail, tls_without_an_outbound_buffer_a_session_that_failed_commits_the_response) {
+    ASSERT_EQ(0, rc_files());
+    static KlTls tls;
+    memset(&tls, 0, sizeof tls);
+    tls.write = bf_tls_write;
+    g_bf_wn = 0;
+    g_bf_budget = 0;
+    g_bf_then_fail = 1;
+    g_bf_tls_calls = 0;
+    KlHttpResponse r;
+    ASSERT_EQ(0, kl_http_response_init(&r, &g_ca));
+    r.tls = &tls;
+    r.alloc = NULL;                                    /* no drain: the direct write path */
+    KlHttpResponseWriteFn w = NULL;
+    void *wc = NULL;
+    int rc = kl_http_response_begin_stream(&r, 200, &w, &wc);
+    int drain = r.drain_enabled, committed = kl_http_response_committed(&r), failed = r.stream_error;
+    int tls_calls = g_bf_tls_calls;
+    r.alloc = &g_ca;
+    int refused = bf_fallback_refused(&r);
+    r.tls = NULL;
+    kl_http_response_free(&r);
+    rc_files_remove();
+    ASSERT_EQ(-1, rc);
+    ASSERT_EQ(0, drain);
+    ASSERT_GE(tls_calls, 1);                           /* the head's write was started */
+    ASSERT_EQ((size_t)0, g_bf_wn);
+    ASSERT_EQ(1, committed);                           /* was 0: offered for a fallback */
+    ASSERT_EQ(1, failed);
+    ASSERT_TRUE(refused);
+}
+
 /* The begin's own allocation fails before any byte left (the Transfer-Encoding header cannot grow
  * the header block): nothing changed, and the fallback is exactly the reference response. */
 UTEST(begin_fail, an_allocation_failure_before_the_head_leaves_the_response_as_it_was) {
