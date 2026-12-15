@@ -152,7 +152,7 @@ checked against every invariant of the spec (each control's constants, one TLC r
 | `MC_Buggy_CommitRelease` | `OwnershipKept` | a refused `kl_http_response_file` closes the descriptor the committed response holds |
 | `MC_Buggy_CommitTransfer` | `OwnershipKept` | a refused `kl_http_response_file` takes the offered descriptor |
 | `MC_Buggy_CommitNoMark` | `HandoffCommitted` | `h2_submit_response` hands the head to the session without `head_committed` (the code before the commit contract): a request deadline's `on_error` could still change the submitted 408 |
-| `MC_Buggy_CommitOkAfterFail` | `FailureFinal` | the close reports a failed stream completed (`eof_sent` alone, the error code ignored) |
+| `MC_Buggy_CommitOkAfterFail` | `FailureFinal` | the close reports a failed stream completed (the failure test dropped: `eof_sent && error_code == 0` alone) |
 | `MC_Witness_*` | the named `W_*` | reachability of the situations below |
 
 The witnesses show:
@@ -258,8 +258,10 @@ this lifetime), the configuration (`cv`, a bounded version; `cs` at the commit),
 (`str`), a refused begin (`bf`) and the outcome (`out`). Three facts are kept apart:
 
 - **commitment** (`com`): `kl_http_response_committed` answers 1;
-- **delivery** (`out = "ok"`): the session reports the stream closed with its ended body sent and no
-  error (`h2_stream_closed`'s `completed`: `eof_sent` and error code 0). A buffered answer's delivery is
+- **delivery** (`out = "ok"`): the session reports the stream closed with its ended body sent, no
+  error and no failure (`h2_cb_on_stream_reset`'s `completed`: `eof_sent && error_code == 0 &&
+  !res.stream_error && !reset_due`, which `CanOk` and the choice of `ok` in `StreamReset` model; see
+  "Guard to code"). A buffered answer's delivery is
   not observed: the stream is destroyed once the answer is submitted, so its outcome stays "none"
   unless the submit is refused;
 - **terminal failure** (`out = "fail"`): a failure the stream's transport acts on, a reset by the peer,
@@ -296,10 +298,22 @@ the submit and the destroy, so `H2Answer` is one step; `h2_request_timeout` runs
 | a head handed to the session uncommitted (`HandoffCommitted`) | `res->head_committed = 1` in `h2_submit_response` before any submit (the 500s included); `res->headers_sent = 1` in `kl_http_response_begin_stream` right after the sink's begin succeeds |
 | a failed lifetime reported delivered (`FailureFinal`) | `h2_cb_on_stream_reset` passes `completed` as `eof_sent && error_code == 0 && !res.stream_error && !reset_due` (`h2_stream_closed`; the release passes 0): a stream that failed, its reset still owed (`reset_due`, set by `h2_stream_fail`, `h2_sink_abort` and `h2_refuse_begun`) or submitted (`res.stream_error`, set by the flush that submits it and by the response layer for every failure it records), closes with `completed` 0 whatever error code the session reports, also when the failure came after `eof_sent` (`h2_refuse_begun`: a request body refused by its reader or `max_body_size` after the end was handed over). Before that, the response layer's failures are also bounded: `kl_http_response_stream_fail` and the stream writes refuse an ended stream (`stream_ended`), and `h2_sink_abort` refuses one whose end was handed over (`eof_sent`). Tests: `test_http2` `h2.abort_is_refused_once_the_ended_body_went_out`, `h2.a_body_*_after_the_end_went_out_*closes_not_completed`, `h2.head_refused_body_after_reset_went_out_closes_not_completed`, `h2.a_reset_after_the_end_went_out_closes_not_completed`, `h2.a_clean_close_after_the_end_went_out_still_reports_completed` |
 
-Assumption, not enforced by the spec: a failure the response layer records without telling the sink
-(`kl_http_response_stream_error` on a stream already ended, so `stream_error` is set and the sink's
-fail op is not called) leaves the close free to report it completed. The model's failure is one the
-transport acts on; such a recorded-only error after the end is not one, and is not modelled.
+A failure the response layer records without telling the sink (`kl_http_response_stream_error` on a
+stream already ended: `stream_error` is set, the sink's fail op is not called, no reset is owed) is
+`H2Fail` too: the close's failure test reads `res.stream_error`, so such a stream also closes with
+`completed` 0.
+
+**`completed` is model-checked in the commit configs.** `CanOk` is the code's test term by term:
+`x.str /\ x.sub` a begun stream whose head went out, `x.out = "none"` the failure test
+(`!res.stream_error && !reset_due`: every step that fails a stream sets `out` to "fail" where the code
+sets `reset_due` or `stream_error`), and the free choice of `ok` in `StreamReset` stands for
+`eof_sent && error_code == 0`. `FailureFinal` (a failed lifetime is never reported delivered) holds
+in `MC_Commit_R`, `MC_Commit_C` and `MC_Commit_Mixed_R`, and `MC_Buggy_CommitOkAfterFail` (the failure
+test dropped, the code before the test was added) violates it; `MC_Witness_CommittedFailed` reaches a
+committed stream that failed. What stays outside the model: `eof_sent` and the error code (left free),
+and the split between a reset still owed (`reset_due`) and one submitted (`res.stream_error`), which
+the mock-session tests cover (each term dropped is caught: verification/tla/README.md, gap table).
+With `Commit = "off"` the close carries no value.
 
 **What the five invariants check.** `ConfigFrozen`, `CommitMonotone`, `OwnershipKept`,
 `HandoffCommitted` and `FailureFinal` hold largely by construction: each step applies the refusal
@@ -341,12 +355,14 @@ descriptor counts are capped at 2.
   `kl_http_response_stream_can_begin` refuses a sealed response, so a notification cannot begin a
   sibling that `SessNotify` has already passed (in slot order) and `SessDestroy` would release
   without its notification. Test: `test_http2` `h2.release_refuses_a_begin_on_an_unbegun_sibling_*`.
-- The close notification's `completed` value. `StreamReset` and `SessNotify` fire a stream's
-  notification once but carry no value. The code decides it: the release (`h2_streams_release_all`)
-  always passes 0, and `h2_cb_on_stream_reset` passes 1 only when the end of the body was handed to
-  the session (`eof_sent`), the close has error 0 and the stream has not failed (no reset submitted,
-  `res.stream_error`, or still owed, `reset_due`), so a failed stream is never reported completed,
-  also when the session reports a clean close before the reset goes out. Tests: `test_http2`
+- The close notification's `completed` value outside the commit configs. With `Commit = "off"` (the
+  teardown configs) `StreamReset` and `SessNotify` fire a stream's notification once but carry no
+  value; the commit configs model it ("HTTP/2 stream response commit", `completed` is model-checked):
+  the release (`h2_streams_release_all`, `SessNotify`) always passes 0, and `h2_cb_on_stream_reset`
+  passes 1 only when the end of the body was handed to the session (`eof_sent`), the close has error 0
+  and the stream has not failed (no reset submitted, `res.stream_error`, or still owed, `reset_due`),
+  so a failed stream is never reported completed, also when the session reports a clean close before
+  the reset goes out. `eof_sent`, the error code and the owed/submitted split are not modelled. Tests: `test_http2`
   `h2.a_body_*_after_the_end_went_out_*closes_not_completed`,
   `h2.head_refused_body_after_reset_went_out_closes_not_completed`,
   `h2.a_reset_after_the_end_went_out_closes_not_completed`,

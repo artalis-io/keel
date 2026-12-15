@@ -101,7 +101,8 @@ CONSTANTS
                  \* setter closes the response's descriptor), "transfer" (a refused file setter takes the
                  \* offered one), "failunmark" (a stream's failure clears the commit), "nomark"
                  \* (h2_submit_response hands the head to the session without head_committed),
-                 \* "okafterfail" (the close reports a failed stream completed: eof_sent alone)
+                 \* "okafterfail" (the close reports a failed stream completed: the failure test
+                 \* dropped, eof_sent && error_code == 0 alone)
 
 ASSUME Commit \in {"off", "main", "nogate", "release", "transfer", "failunmark", "nomark", "okafterfail"}
 
@@ -152,9 +153,15 @@ HandTag(y) == IF y.sub /\ ~y.com THEN {"handedUncommitted"} ELSE {}
 (* A terminal failure. It keeps the commit ("failunmark" clears it). *)
 Fail(x) == [x EXCEPT !.out = IF @ = "none" THEN "fail" ELSE @,
                      !.com = @ /\ Commit # "failunmark"]
-(* The stream's close: delivered (ok: completed, its ended body went out with no error) or failed.
- * Completed needs the head handed and no failure before (h2_stream_closed: eof_sent and error code
- * 0; a failed stream was reset with an error); "okafterfail" reports completed from eof_sent alone. *)
+(* The stream's close: delivered (ok: completed) or failed. h2_cb_on_stream_reset passes completed
+ * = eof_sent && error_code == 0 && !res.stream_error && !reset_due to h2_stream_closed. CanOk is
+ * that test: x.str /\ x.sub is a begun stream whose head went out; x.out = "none" is
+ * !res.stream_error && !reset_due (every failure step, H2Fail, a refused submit in H2Answer or
+ * H2Timeout, sets out to "fail" where the code sets reset_due or stream_error); the choice of ok in
+ * StreamReset is eof_sent && error_code == 0, which the model leaves free. So a failed stream is
+ * never reported completed (FailureFinal), whatever the close's error code. "okafterfail" drops the
+ * failure test (eof_sent && error_code == 0 alone). Not modelled: the split between a reset still
+ * owed (reset_due) and one submitted (res.stream_error), and eof_sent itself. *)
 CanOk(x) == x.str /\ x.sub /\ (x.out = "none" \/ Commit = "okafterfail")
 CloseOut(x, ok) == IF ok THEN [x EXCEPT !.out = "ok"] ELSE Fail(x)
 OkTag(x, ok) == IF ok /\ x.out = "fail" THEN {"okAfterFail"} ELSE {}
@@ -437,8 +444,9 @@ H2Timeout(i, s) ==
 
 (* A failure the stream's transport acts on (kl_http_response_stream_fail, _error, an abort, a refused
  * sink write: h2_stream_fail, stream_error; a request body refused after the response began:
- * h2_refuse_begun): the stream is reset by the next flush and stays open until the session reports
- * its close (StreamReset). The close reports a failed stream not completed whatever its error code
+ * h2_refuse_begun), or one the response layer only records (kl_http_response_stream_error on an
+ * ended stream: stream_error, no reset): the stream is reset by the next flush, if a reset is owed,
+ * and stays open until the session reports its close (StreamReset). The close reports a failed stream not completed whatever its error code
  * (FailureFinal): h2_cb_on_stream_reset passes eof_sent && error_code == 0 && !res.stream_error &&
  * !reset_due, and every failure leaves reset_due or stream_error set, h2_refuse_begun after a
  * delivered end (eof_sent) included. The response layer's failures also come before eof_sent: the
