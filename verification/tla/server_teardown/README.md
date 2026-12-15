@@ -303,7 +303,7 @@ stream already ended: `stream_error` is set, the sink's fail op is not called, n
 `H2Fail` too: the close's failure test reads `res.stream_error`, so such a stream also closes with
 `completed` 0.
 
-**`completed` is model-checked in the commit configs.** `CanOk` is the code's test term by term:
+**`completed` in the commit configs.** `FailureFinal` covers it there, largely by construction (`StreamReset` applies the outcome rule itself); its content is the correspondence. `CanOk` is the code's test term by term:
 `x.str /\ x.sub` a begun stream whose head went out, `x.out = "none"` the failure test
 (`!res.stream_error && !reset_due`: every step that fails a stream sets `out` to "fail" where the code
 sets `reset_due` or `stream_error`), and the free choice of `ok` in `StreamReset` stands for
@@ -313,6 +313,17 @@ test dropped, the code before the test was added) violates it; `MC_Witness_Commi
 committed stream that failed. What stays outside the model: `eof_sent` and the error code (left free),
 and the split between a reset still owed (`reset_due`) and one submitted (`res.stream_error`), which
 the mock-session tests cover (each term dropped is caught: verification/tla/README.md, gap table).
+
+The correspondence `out = "none"` with `!res.stream_error && !reset_due` holds in one direction only.
+A failure always sets one of the two flags, but `h2_cb_read_body` clears `reset_due` when it answers
+-1 for a failed stream (the session then resets the stream itself) and does not set
+`res.stream_error`, so such a stream can reach its close with neither flag set. Assumed, not
+enforced by this model (an assume-guarantee on the HTTP/2 session vtable): the session does not pull
+a stream's body after the pull that answered its end, so `reset_due` is cleared there only while
+`eof_sent` is 0, and the close then reports `completed` 0 from `eof_sent` alone; and the session's own
+reset of that stream closes it with a nonzero error code, which reports 0 as well. The bundled
+nghttp2 adapter meets both (nghttp2 stops pulling a data source once it signalled EOF, and resets the
+stream with INTERNAL_ERROR on `NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE`).
 With `Commit = "off"` the close carries no value.
 
 **What the five invariants check.** `ConfigFrozen`, `CommitMonotone`, `OwnershipKept`,
