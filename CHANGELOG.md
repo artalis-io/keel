@@ -24,6 +24,24 @@ successful replacement. Applications must not retain or close a descriptor after
 ownership to the response. A failed or refused replacement preserves the existing body and its
 descriptor.
 
+#### 4.0: Header ownership: derived headers go with their body
+
+The header lines a body operation derives from the body it sets (Content-Type from
+`kl_http_response_json`, `kl_http_response_error` and `kl_http_sse_begin`, Cache-Control from
+`kl_http_sse_begin`, Content-Encoding and Vary: Accept-Encoding from the compression calls) now
+belong to that body: replacing the body removes them, so a response carries one Content-Type after
+`kl_http_response_json` then `kl_http_response_error`, and none of the previous body's after
+`kl_http_response_body_borrow`, `_body_copy` or `_file`. Code that relied on a json or error
+Content-Type surviving a later plain body must set it with `kl_http_response_header`: application
+headers are never removed by a body operation, and an application Content-Type or Cache-Control now
+takes precedence over a derived one in either order. `kl_http_response_header` refuses
+Content-Length and Transfer-Encoding (the framework derives them), and Content-Encoding while the
+body is one compression encoded; `kl_http_response_body_compress` and
+`kl_http_compress_stream_begin` refuse a response that already holds an application
+Content-Encoding. `kl_http_response_header` also refuses an empty name and a name containing ':'.
+Check those return values where such a call is possible. A header the application
+adds twice is still sent twice.
+
 #### 4.0: Changing a response after it is committed
 
 A response is committed once its head is handed to an output: a handler's own
@@ -65,11 +83,41 @@ eligible: a released response, and the one-body rule, still refuse.
   body reader's `on_error` after a request deadline's submitted 408 could still change the response.
   The predicate is one test, public as `kl_http_response_committed` (see "Added"), shared by every
   refusal and the begins; a refusal mutates no state, transfers no ownership, releases no resource
-  and does not disturb output already accepted. `KlHttpResponse` gains an internal field, `head_committed`, at its end (an ABI change of
-  the struct's size: `sizeof(KlHttpResponse)` grows from 344 to 352 bytes on 64-bit targets, and
-  from 196 to 200 on i386; other 32-bit targets may differ). HTTP/1.x has no trailers: a header after the commit is refused, not sent after
+  and does not disturb output already accepted. `KlHttpResponse` gains an internal field, `head_committed`, at its end, and a second one,
+  `hdr_derived` (header ownership, below), after it (an ABI change of the struct's size:
+  `sizeof(KlHttpResponse)` grows from 344 to 352 bytes on 64-bit targets, where `hdr_derived` fills
+  the tail padding, and from 196 to 204 on i386; other 32-bit targets may differ). HTTP/1.x has no trailers: a header after the commit is refused, not sent after
   the body. See "Upgrade notes" above and `docs/contracts/streaming.md` ("A committed response
   refuses every change").
+- **Header ownership: derived headers go with their body; framing headers are the framework's
+  (4.0).** A body operation's derived header lines (Content-Type from `kl_http_response_json`,
+  `kl_http_response_error`, `kl_http_sse_begin`; Cache-Control from `kl_http_sse_begin`;
+  Content-Encoding and the Accept-Encoding member of Vary from `kl_http_response_body_compress` and
+  `kl_http_compress_stream_begin`) are replaced with their body: a body setter removes the previous
+  body's derived lines before it derives its own, and the plain setters derive none. Before, they
+  accumulated: `kl_http_response_json` then `kl_http_response_error` sent two Content-Types, and a
+  compressed body replaced by a plain one kept its Content-Encoding, so the client decoded plain
+  bytes. An application Content-Type or Cache-Control takes precedence over a derived one in either
+  order (the derived setter then derives none and still succeeds); an application Vary that lists
+  Accept-Encoding stands in for compression's member, and other Vary values (CORS's Origin) are kept
+  beside it. Refused now (-1, nothing changed): `kl_http_response_header` with Content-Length or
+  Transfer-Encoding (they were sent beside the framework's own: two Content-Lengths, or
+  Transfer-Encoding with a Content-Length), and with Content-Encoding while the body is one
+  compression encoded; `kl_http_response_body_compress` and `kl_http_compress_stream_begin` on a
+  response that holds an application Content-Encoding (they sent two codings); and
+  `kl_http_response_header` with an empty name or a name containing ':' (such a name made a line of
+  another field than the one it was checked as, which the ownership rules rely on; no other
+  field-name validation is added). Content-Encoding is owned by one party at a time: compression is
+  refused while the application owns it, the application's is refused while compression owns it,
+  and replacing the compressed body with a plain one removes the derived metadata so the application
+  may set its own. Two contracts govern a -1: a configuration setter that is refused or fails
+  preserves the previous valid configuration (status, header lines and which are derived, body,
+  owned body, file descriptor); a begin that fails follows the existing commitment and recovery
+  semantics ("A failed begin" in `docs/contracts/streaming.md`), unchanged here. HTTP/2 answers carry the same header lines. On
+  stream 1 of an h2c upgrade the HTTP/1.1 phase's derived lines are no longer carried (their body
+  is not). Ownership is not multiplicity: application headers are appended, and a field the
+  application adds twice is sent twice. See "Upgrade notes" above and `docs/contracts/streaming.md`
+  ("Header ownership"), which also lists what stays deferred.
 - **Beginning a stream on a response that already has a body is refused (4.0).**
   A response has one body: buffered or streamed. Once a body setter has set one
   (`kl_http_response_body_borrow`, `kl_http_response_body_copy`, `kl_http_response_json`,
@@ -82,7 +130,8 @@ eligible: a released response, and the one-body rule, still refuse.
   body and streamed instead; on HTTP/2 with a session that has no streaming ops the body was lost
   and the stream answered 500. The reverse rule is unchanged: once a stream has begun,
   the body setters are refused. Setters still replace one another before the response is
-  committed, while the headers they add accumulate. There is no call that clears a body. See
+  committed, and the header lines they derive go with their body (header ownership, above). There
+  is no call that clears a body. See
   "Upgrade notes" above and `docs/contracts/streaming.md` ("One body per response").
 - **Allocation alignment is part of the allocator contract, fixed once per build (4.0).** Every
   block a `KlAllocator` returns to Keel (`malloc`, and `realloc` whether it moves, grows or shrinks

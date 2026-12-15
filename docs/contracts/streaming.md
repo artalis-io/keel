@@ -25,10 +25,9 @@ buffered setter (`kl_http_response_body_borrow`, `kl_http_response_body_copy`,
 `kl_http_response_file`) or by beginning a stream (`kl_http_response_begin_stream`,
 `kl_http_sse_begin`, `kl_http_compress_stream_begin`).
 - *Setters replace each other.* Before the response is committed a setter replaces the body an
-  earlier one set; the last body set is the one sent. Headers accumulate rather than being
-  replaced: a header a setter added (Content-Type from `kl_http_response_json` /
-  `kl_http_response_error`, Content-Encoding and Vary from `kl_http_response_body_compress`) stays
-  when a later setter replaces its body. A file body's descriptor is closed once, by the setter that
+  earlier one set; the last body set is the one sent. The header lines a setter derived from the
+  body it set go with that body; application headers stay ("Header ownership", below). A file
+  body's descriptor is closed once, by the setter that
   replaces it (another file included; the same descriptor set again is kept), or else when the
   response is reset or freed.
 - *A body refuses a begin.* Once any setter has set a body, an explicitly empty one (`len` 0)
@@ -59,6 +58,99 @@ buffered setter (`kl_http_response_body_borrow`, `kl_http_response_body_copy`,
 - *A stream refuses the setters.* Once a stream has begun, every buffered setter is refused and
   changes nothing: the stream is the body. A begun stream is committed (below), so
   `kl_http_response_status` and `kl_http_response_header` are refused there too.
+
+**Header ownership.** A response's header lines are of three kinds, and who owns a line decides
+what replaces it.
+
+- *Framing*: Content-Length and Transfer-Encoding, the Connection: keep-alive / close the server adds
+  on HTTP/1.x, and on HTTP/2 the `:status` and the removal of connection-specific fields. The
+  framework's: they are derived from the body mode when the head is built (a begin's
+  Transfer-Encoding: chunked is written into the header lines by the begin itself).
+  `kl_http_response_header` refuses Content-Length and Transfer-Encoding (-1, nothing changed). An
+  application Connection header keeps its existing meaning (its close option is honoured; other
+  tokens are sent beside the server's keep-alive).
+- *Derived representation metadata*: lines a body operation derives from the body it installs.
+  Content-Type (`kl_http_response_json`: application/json; `kl_http_response_error`: text/plain;
+  `kl_http_sse_begin`: text/event-stream), Cache-Control: no-cache (`kl_http_sse_begin`), and
+  Content-Encoding with the Accept-Encoding member of Vary (`kl_http_response_body_compress`,
+  `kl_http_compress_stream_begin`). A response holds at most one derived line per field. They belong
+  to their body: a body setter that replaces the body removes every line derived from the previous
+  one, then derives its own. The plain setters (`kl_http_response_body_borrow`,
+  `kl_http_response_body_copy`, `kl_http_response_file`) derive nothing, so after them no derived
+  line remains (a json or error Content-Type included); so does a compression that falls back to the
+  plain body (it did not shrink it) or an empty one.
+- *Application headers*: `kl_http_response_header`, middleware (CORS's Vary: Origin and its
+  Access-Control-* fields), and on stream 1 of an h2c upgrade the lines the HTTP/1.1 phase set (the
+  lines derived there are not carried: their body is not). A body operation never removes or
+  replaces one. `kl_http_response_header` refuses an empty name and a name containing ':' (-1,
+  nothing changed): the field a line belongs to is what precedes its first ':', and the ownership
+  rules here identify a field's lines by that name, so they rely on this refusal. It is the only
+  field-name check made (general field-name validation is deferred, below).
+
+*Precedence.* An application value takes precedence over a derived one where that stays consistent
+with the operation's contract:
+- Content-Type and Cache-Control: the application's value wins, in either order. A derived setter
+  that finds an application value of the field derives none and still succeeds (its body, status
+  and stream are set as usual), and `kl_http_response_header` for a field that is currently derived
+  removes the derived line before it adds the application's. This holds because these fields only
+  label the representation: what json, error and SSE promise is the body, the status and the
+  framing, and the label is the application's to refine (application/problem+json, a charset). The
+  application's label is sent whatever it says.
+- Vary is a list: the derived member is Accept-Encoding only. An application Vary line that lists
+  Accept-Encoding (in any letter case, alone or among others) supersedes the derived member as
+  above; one that does not (CORS's Origin) is sent beside it, and neither removes the other.
+- Content-Encoding has no precedence: it says what the bytes are, so an application value cannot
+  stand in for compression's or the reverse. The rule is symmetric, and each refusal is -1 with the
+  configuration and its ownership as they were:
+  - if the application owns Content-Encoding, framework compression is refused
+    (`kl_http_response_body_compress`, `kl_http_compress_stream_begin`);
+  - if compression owns it (the body is one compression encoded), the application's
+    `kl_http_response_header("Content-Encoding", ...)` is refused;
+  - replacing the compressed body with a plain body removes the derived encoding metadata (its
+    Content-Encoding and Vary member), and the application may then set its own.
+  An application Content-Encoding on a plain body is the application's statement about bytes it
+  encoded itself.
+
+*Ownership is not multiplicity.* The contract guarantees that derived lines are replaced with their
+body and never duplicate an application value of the same field. It does not guarantee a head without
+repeated fields: `kl_http_response_header` appends, so an application that adds a field twice (two
+Content-Type lines, two Set-Cookie lines) sends both, unmerged and unvalidated.
+
+*Refusal and failure: two contracts.*
+- Configuration setters (`kl_http_response_status`, `kl_http_response_header`, the body setters,
+  `kl_http_response_body_compress`): a call that returns -1, refused or failed, preserves the
+  previous valid configuration: the status, the header lines and which of them are derived, the body
+  mode, the body and what the response owns of it (an owned body stays allocated, a file body's
+  descriptor stays the response's and open). Each takes its fallible steps (an allocation, a
+  compression, room in the header buffer) before it changes anything.
+- Begin operations (`kl_http_response_begin_stream`, `kl_http_sse_begin`,
+  `kl_http_compress_stream_begin`): a refused begin changes nothing; a begin that fails follows the
+  commitment and recovery semantics of *a failed begin* (above), which this contract does not change:
+  with nothing of its head out the status and the lines it added (the derived ones and their marks
+  included) are as they were but its body mode is a stream, and part way the response is committed
+  and failed.
+
+All of this is configuration: from the commit on every one of these calls is refused (below). The
+header lines (`hdr_buf`) stay the complete configured view, the application's and the derived ones,
+from which the head is built; only the framing fields are added when it is built, so a caller that
+inspects a response after `kl_http_router_dispatch` sees what will be sent.
+
+Deferred, outside this contract (one line each):
+- the headers of framework-generated rejections: one policy for HTTP/1.x and HTTP/2 (HTTP/1.x
+  rejects a request it refuses, a 413 for instance, with fixed bytes and none of the application's
+  headers; HTTP/2's 413 and 408 and both protocols' 404 and 405 go through `kl_http_response_error`,
+  keep them, and defer to an application Content-Type);
+- status-specific framing: a Content-Length on a 1xx, 204 or 304 answer;
+- HTTP/2's limit of 64 response fields per head (`H2_MAX_RESP_HEADERS`; further fields are dropped);
+- general field-name validation and header normalisation (field-name token syntax beyond the empty
+  and ':' refusal above, whitespace around a name, merging);
+- public calls that replace or remove a header.
+
+The suites `tests/protocols/http/test_http_response_headers.c` (HTTP/1.x wire, the provenance cases,
+the all-or-nothing cases under a failing allocator, begin undo, router inspection) and
+`tests/protocols/http2/test_http2_response_headers.c` (the same cases as submitted to an HTTP/2
+session) hold this contract. The TLA+ models do not: they abstract the configuration to one value and
+check its immutability and ownership on refusal, not which lines it holds or who owns them.
 
 **A committed response refuses every change.** One response lifetime passes through three
 conceptual states. They describe the existing fields (the head markers `headers_sent`, `send_offset`
