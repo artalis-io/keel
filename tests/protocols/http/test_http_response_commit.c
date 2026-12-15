@@ -1403,6 +1403,7 @@ UTEST(begin_fail, tls_without_an_outbound_buffer_a_session_that_failed_commits_t
 UTEST(begin_fail, a_begin_with_no_write_target_fails_with_nothing_out) {
     KlHttpResponse r;
     ASSERT_EQ(0, kl_http_response_init(&r, &g_ca));
+    r.conn_fd = KL_INVALID_SOCKET;                    /* bound to nothing (init leaves 0) */
     ASSERT_EQ(0, kl_http_response_status(&r, 201));
     ASSERT_EQ(0, kl_http_response_header(&r, "X-A", "one"));
     size_t hdr = r.hdr_len;
