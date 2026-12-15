@@ -1225,9 +1225,7 @@ static void bb_exchange(int port, int kind, int path, int oof, int head, BbOut *
     if (fd != KL_INVALID_SOCKET && resp.buf && hello.buf) {
         const char *rq = head ? "HEAD /bb HTTP/1.1\r\nHost: x\r\n\r\n" : "GET /bb HTTP/1.1\r\nHost: x\r\n\r\n";
         (void)kl_test_sockwrite(fd, rq, strlen(rq));
-        /* Generous: a file response on macOS (kqueue, poll) is sometimes held about 5 s before its
-         * body goes out, with or without a begin. */
-        wire_read_until(fd, &resp, done_bb, 10000);
+        wire_read_until(fd, &resp, done_bb, 3000);
         const char *h = "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n";
         if (!resp.closed && resp.len == g_bb_want) {
             (void)kl_test_sockwrite(fd, h, strlen(h));

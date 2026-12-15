@@ -934,30 +934,9 @@ static void send_case(int *utest_result, const char *path, const char *body) {
     int port = srv_start(routes);
     ASSERT_GT(port, 0);
     static char wire[8192];
-    /* Read until the server's own close: on macOS a file body sent with sendfile under TCP_NOPUSH
-     * can stay in the socket after its head until something else pushes it (clearing the option
-     * does not). What matters here is everything the connection carried, and nothing after it. */
-    size_t n = 0;
-    wire[0] = '\0';
-    KlSocketHandle fd = cl_connect(port);
-    ASSERT_TRUE(fd != KL_INVALID_SOCKET);
-    char rq[128];
-    snprintf(rq, sizeof rq, "GET %s HTTP/1.1\r\nHost: x\r\n\r\n", path);
-    (void)kl_test_sockwrite(fd, rq, strlen(rq));
+    size_t n = exchange(port, "GET", path, wire, sizeof wire, 300);
     int logged = wait_log();
-    for (int phase = 0; phase < 2; phase++) {
-        uint64_t last = kl_monotonic_ms();
-        while (n + 1 < sizeof wire && kl_monotonic_ms() - last < (phase ? 2000u : 300u)) {
-            if (kl_test_poll1(fd, 0, 20) <= 0) continue;
-            long r = kl_test_sockread(fd, wire + n, sizeof wire - 1 - n);
-            if (r <= 0) break;
-            n += (size_t)r;
-            wire[n] = '\0';
-            last = kl_monotonic_ms();
-        }
-        if (phase == 0) srv_stop();                   /* the server closes the connection */
-    }
-    kl_test_closesock(fd);
+    srv_stop();
     rc_files_remove();
     late_print(path, &g_late, logged, wire);
     const char *he = strstr(wire, "\r\n\r\n");

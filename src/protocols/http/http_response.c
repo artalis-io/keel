@@ -1065,7 +1065,9 @@ int kl_http_response_send_driven(KlHttpResponse *res) {
             return (res->file_offset < res->file_size) ? 1 : 0;
         }
 
-        /* Cork: coalesce headers + file data into fewer segments (best-effort). */
+        /* Cork the body (best-effort): the head is already sent, so this only lets the kernel
+         * coalesce the sendfile'd segments, where the provider's cork sends what it held when it
+         * is cleared (not on Apple, whose provider reports the option unavailable). */
         (void)kl_sock_set_cork(sp, res->conn_fd, 1);
         size_t remaining = (size_t)(res->file_size - res->file_offset);
         while (remaining > 0) {
@@ -1083,7 +1085,7 @@ int kl_http_response_send_driven(KlHttpResponse *res) {
                 return -1;      /* the body cannot reach its length; close, never keep-alive */
             remaining = (size_t)(res->file_size - res->file_offset);
         }
-        (void)kl_sock_set_cork(sp, res->conn_fd, 0);   /* uncork -> flush */
+        (void)kl_sock_set_cork(sp, res->conn_fd, 0);   /* uncork: send any held tail */
         return 0;
     }
 

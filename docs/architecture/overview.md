@@ -323,8 +323,8 @@ Headers and body are sent in a single `writev(2)` call, one syscall for the enti
 
 ### File mode (`kl_http_response_file`)
 
-1. Headers are sent via `write(2)`
-2. On Linux: `TCP_CORK` is set, then `sendfile(2)`, then `TCP_CORK` is cleared, coalescing headers and file data into minimum packets
+1. Headers are sent via `write(2)` (the accepted socket has `TCP_NODELAY`, so they go out at once)
+2. The body is sent with `sendfile(2)` under the socket provider's best-effort cork, cleared after it. The cork may let the kernel coalesce the body's segments, chiefly across sendfile calls split by would-block; it does not combine the head with the body, which is already sent. The cork is meant for an option whose clearing sends what it held, as Linux `TCP_CORK` does. The built-in POSIX provider uses `TCP_CORK`, else `TCP_NOPUSH`, but not on Apple, where clearing `TCP_NOPUSH` does not send a held sub-segment tail (it could wait for the persist timer, the idle timeout or the close), so macOS sends the body uncorked. The Apple exclusion is decided at compile time, so a Cosmopolitan binary run on macOS is not covered by it (Cosmopolitan maps `TCP_CORK` to `TCP_NOPUSH` on XNU). FreeBSD and the other `TCP_NOPUSH` systems are unchanged and not qualified. Completion backends never cork.
 3. On macOS: `sendfile(2)` with the macOS-specific API (reversed src/dst parameters, length via pointer)
 4. Fallback: `read` + `write` loop for platforms without `sendfile`
 
@@ -458,7 +458,7 @@ The response builds headers into a growable buffer (initial capacity 512 bytes).
 1. **Header pointers into read buffer**: `KlHttpRequest` fields are direct pointers into `read_buf`, not copied strings
 2. **sendfile(2)**: file responses bypass userspace entirely, kernel copies file→socket
 3. **writev(2) batching**: headers + body sent as a single scatter-gather I/O, one syscall
-4. **TCP_CORK**: on Linux, coalesces headers + sendfile data into minimum TCP segments
+4. **TCP_CORK**: on Linux, may coalesce the body's segments, chiefly across sendfile calls split by would-block (the head is sent before it; not used on Apple, see File mode)
 5. **Streaming writes**: chunked transfer encoding writes directly to the socket fd, no intermediate buffer
 6. **Route parameter capture**: `KlHttpParam` values point into `read_buf`, not allocated strings
 

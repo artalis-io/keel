@@ -106,8 +106,14 @@ typedef struct KlSocketOps {
     int     (*set_reuseport)(void *ctx, KlSocketHandle fd, int on);
     int     (*set_ipv6only)(void *ctx, KlSocketHandle fd, int on);
     int     (*set_tcp_nodelay)(void *ctx, KlSocketHandle fd, int on);
-    /* Cork/uncork to coalesce header+file into fewer segments during a file send:
-     * on=1 before, on=0 (flush) after. Best-effort (-1 where unavailable). */
+    /* Cork/uncork around a file body's sendfile: on=1 before it, on=0 after. The
+     * response head has already been sent by then; corking may let the kernel coalesce
+     * the body's segments, and is meant for a cork whose clearing sends what it held
+     * (Linux TCP_CORK). Best-effort (-1 where unavailable; the caller ignores it).
+     * The built-in POSIX provider uses TCP_CORK, else TCP_NOPUSH, but not on Apple,
+     * where clearing TCP_NOPUSH does not send a held tail (a compile-time exclusion:
+     * a Cosmopolitan binary run on macOS is not covered (Cosmopolitan maps TCP_CORK
+     * to TCP_NOPUSH on XNU); FreeBSD is unchanged and not qualified). */
     int     (*set_cork)(void *ctx, KlSocketHandle fd, int on);
     /* lifecycle. `socket`/`accept` return a KlSocketHandle (KL_INVALID_SOCKET on
      * failure). */

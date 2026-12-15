@@ -592,6 +592,18 @@ eligible: a released response, and the one-body rule, still refuse.
 
 ### Fixed
 
+- **A file response's last bytes no longer wait on macOS.** On a readiness loop (kqueue, poll), a
+  file response sends its head, then its body with sendfile under the socket provider's cork, then
+  uncorks. On macOS the cork was `TCP_NOPUSH`, and clearing it does not send what it held: when the
+  client had acknowledged everything already sent, the body's last, sub-segment part could stay in
+  the server's send buffer for seconds (until the persist timer, the idle timeout or the close),
+  on fresh and kept-alive connections alike. Present since 3.0.0. The built-in POSIX provider no longer
+  corks on Apple (it reports the option unavailable, which callers already ignore), so the body goes
+  out as it is queued. Linux (`TCP_CORK`, which sends on clear) and the completion backends (which
+  never cork) were not affected and are unchanged. The exclusion is decided at compile time, so a
+  Cosmopolitan binary run on macOS is not covered (Cosmopolitan maps `TCP_CORK` to `TCP_NOPUSH` on
+  XNU). FreeBSD and the other `TCP_NOPUSH` systems are unchanged and not qualified. No public type, signature or layout change.
+
 - **Response setters refuse a NULL response.** `kl_http_response_status`,
   `kl_http_response_header`, `kl_http_response_body_copy`, `kl_http_response_json` and
   `kl_http_response_error` dereferenced a NULL response; they now return -1, as
