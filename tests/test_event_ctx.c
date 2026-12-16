@@ -190,4 +190,92 @@ UTEST(event_ctx, run_interrupted_by_signal_is_an_empty_tick) {
 }
 #endif
 
+#if defined(KEEL_DEBUG) && !defined(KEEL_FREESTANDING)
+/* ── KEEL_DEBUG: kl_watcher_del reports a backend removal it could not confirm ──
+ * A provider wrapping the built-in readiness backend records what its del returned, and can be told
+ * to report a refusal after removing. Readiness only: a completion backend's built-in table carries
+ * the completion driver too and cannot be wrapped this way (and its del never refuses). */
+#include "../src/event_builtin.h"        /* the built-in backend, wrapped below */
+#include "../src/event_caps.h"           /* kl_event_caps: readiness or completion */
+#include "../src/event_ctx_internal.h"   /* keel__watcher_del_failures */
+
+static int g_del_refuse, g_del_last;
+static int recording_del(KlEventLoop *l, KlSocketHandle fd) {
+    int r = kl_event_del_builtin(l, fd);
+    if (g_del_refuse) r = -1;
+    g_del_last = r;
+    return r;
+}
+static const KlEventOps recording_ops = {
+    kl_event_init_builtin, kl_event_add_builtin, kl_event_mod_builtin, recording_del,
+    kl_event_wait_builtin, kl_event_close_builtin, kl_event_caps_builtin,
+    kl_event_native_provider_builtin, NULL,
+};
+static const KlEventProvider recording_provider = { &recording_ops, "builtin-recording-del" };
+
+static int readiness_build(void) {
+    KlAllocator alloc = kl_allocator_default();
+    KlEventLoop probe = { 0 };
+    probe.alloc = &alloc;
+    if (kl_event_init(&probe) != 0) return 0;
+    const unsigned caps = kl_event_caps(&probe);
+    kl_event_close(&probe);
+    return !(caps & KL_EVENT_CAP_COMPLETION);
+}
+
+/* A refused removal is reported once, and the watcher is removed anyway: it is no longer found, and
+ * its callback does not run for readiness that follows. */
+UTEST(event_ctx_debug, refused_removal_is_reported_and_the_watcher_still_removed) {
+    if (!readiness_build()) UTEST_SKIP("the recording wrapper is readiness-only");
+    KlAllocator alloc = kl_allocator_default();
+    KlEventCtx ev;
+    ASSERT_EQ(kl_event_ctx_init_ex(&ev, &alloc, &recording_provider), 0);
+    int fds[2];
+    ASSERT_EQ(kl_test_socketpair(fds), 0);
+    set_nonblocking(fds[0]); set_nonblocking(fds[1]);
+    WatcherCtx wc = {0};
+    ASSERT_EQ(kl_watcher_add(&ev, fds[0], KL_EVENT_READ, test_watcher_cb, &wc), 0);
+
+    const int before = keel__watcher_del_failures();
+    g_del_refuse = 1;
+    kl_watcher_del(&ev, fds[0]);
+    g_del_refuse = 0;
+    EXPECT_EQ(keel__watcher_del_failures(), before + 1);
+    EXPECT_EQ(kl_watcher_mod(&ev, fds[0], KL_EVENT_READ), -1);   /* not found: removed */
+
+    (void)kl_test_sockwrite(fds[1], "x", 1);
+    for (int i = 0; i < 3; i++) (void)kl_event_ctx_run(&ev, 8, 10);
+    EXPECT_EQ(wc.called, 0);
+
+    kl_event_ctx_free(&ev);
+    kl_test_closesock(fds[0]); kl_test_closesock(fds[1]);
+}
+
+/* The breach itself: the handle is closed before its watcher is deleted. The diagnostic fires exactly
+ * when the backend refuses the removal (epoll and kqueue do for a closed descriptor; poll and Windows
+ * select() still hold the stale entry and remove it), and the watcher is removed either way. */
+UTEST(event_ctx_debug, close_before_delete_is_reported_when_the_backend_refuses) {
+    if (!readiness_build()) UTEST_SKIP("the recording wrapper is readiness-only");
+    KlAllocator alloc = kl_allocator_default();
+    KlEventCtx ev;
+    ASSERT_EQ(kl_event_ctx_init_ex(&ev, &alloc, &recording_provider), 0);
+    int fds[2];
+    ASSERT_EQ(kl_test_socketpair(fds), 0);
+    set_nonblocking(fds[0]); set_nonblocking(fds[1]);
+    WatcherCtx wc = {0};
+    const KlSocketHandle h = fds[0];
+    ASSERT_EQ(kl_watcher_add(&ev, h, KL_EVENT_READ, test_watcher_cb, &wc), 0);
+
+    kl_test_closesock(fds[0]);                     /* the breach: closed while still watched */
+    const int before = keel__watcher_del_failures();
+    g_del_last = 0;
+    kl_watcher_del(&ev, h);
+    EXPECT_EQ(keel__watcher_del_failures(), before + (g_del_last < 0 ? 1 : 0));
+    EXPECT_EQ(kl_watcher_mod(&ev, h, KL_EVENT_READ), -1);        /* removed whatever del reported */
+
+    kl_event_ctx_free(&ev);
+    kl_test_closesock(fds[1]);
+}
+#endif
+
 UTEST_MAIN();
