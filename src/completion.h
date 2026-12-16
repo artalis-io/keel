@@ -165,6 +165,17 @@ typedef struct KlCompletionOps {
      * KlStream promises byte reads/writes only). See docs/archive/audits/generic_transport_audit.md §8. */
     int  (*post_sendfile)(KlStream *stream, const KlIoVec *head_iov, int head_n,
                           size_t head_total, int file_fd, uint64_t count);
+    /* Cancel every op posted on `fd`. For a connect posted on `fd` (post_connect) the requirement is
+     * strict: once cancel returns, no KL_COMP_CONNECT for it is surfaced by any later drain, a
+     * completion already queued (in the kernel, on the port, or in the backend's own list) included;
+     * only an event a drain had already returned before the call is excepted. The caller deletes the
+     * connect's detached watcher and may close `fd` right after it (kl_watcher_del in event_ctx.h).
+     * pollcomp frees the connect op; io_uring and IOCP mark it aborted and their drain frees its
+     * completion unreported; EFI drops the queued op. Known gap, lwIP raw: cancel alone does not
+     * meet this. lwr_comp_cancel -> kl_lwr_tcp_abort -> lwr_srv_kill -> lwr_mark_dead leaves
+     * pend_connect set, and kl_lwr_drain still emits KL_LWR_CONNECT with the watcher udata for a dead
+     * slot; only kl_lwr_tcp_close (lwr_slot_clear) clears it. The in-tree async client cancels,
+     * deletes the watcher and closes the socket synchronously, so it is not reachable in-tree. */
     void (*cancel)(struct KlEventCtx *ctx, KlSocketHandle fd);
     /* Neutral datagram post seam: descriptors carry fd + payload/buffer + KlCompLife, so the
      * backend never dereferences a transport. See completion_io.h KlDgramSendOp/KlDgramRecvOp + ownership.

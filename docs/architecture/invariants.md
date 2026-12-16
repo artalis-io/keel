@@ -135,6 +135,72 @@ nested / overflow / depth-0), demonstrated to fail against the pre-fix behavior.
 - **Enforced by:** ASan/UBSan/LSan over the completion driver (`make smoke-pollcomp-asan`,
   container `make smoke-iouring-asan`); the R3 lifetime audit builds the full target table.
 
+#### Watcher lifecycle
+
+The contract text is on `kl_watcher_del` in [event_ctx.h](../../include/keel/event_ctx.h), on
+`kl_event_del` (with the `KlEventOps.del` provider requirement) in
+[event.h](../../include/keel/event.h), and on `KlCompletionOps.cancel` in
+[completion.h](../../src/completion.h). In short:
+
+- **Identity** is (ctx, fd): one watcher per handle per context.
+- **Logical removal is synchronous.** `kl_watcher_del` unlinks the watcher whatever the backend
+  reports; its callback is never invoked again, and events for it already drained into the current
+  batch are discarded by the dispatch scan.
+- **Quarantine until batch end.** A node removed during a bracketed batch (a callback dispatched by
+  Keel's own loops, or within `kl_event_ctx_dispatch_begin`/`_end`) stays allocated until the
+  outermost bracket closes, so no watcher added in that batch can take its address; a node is never
+  dereferenced after removal. An external dispatcher calling `kl_event_dispatch` without the bracket
+  gets the immediate free, as the batch contract on `kl_event_dispatch` allows.
+- **Physical retirement is the backend's.** Once `del` returns, no later wait or drain reports the
+  udata of the registration `add`/`mod` made (a posted connect is covered by the cancel requirement
+  instead). A backend that cannot remove synchronously neutralises the registration and
+  retires it itself (io_uring: poll remove, the removed watch's completion freed unreported; IOCP:
+  `CancelIoEx`, the aborted probe freed unreported). A posted completion connect is cancelled
+  (`kl_comp_cancel`) before its detached watcher is deleted; after the cancel no `KL_COMP_CONNECT`
+  for it is surfaced.
+- **A failed backend removal** that can leave a registration behind comes, through the public API,
+  only from a caller breach (close before delete; on epoll, the open file kept alive elsewhere). Logical removal and quarantine still
+  hold. A registration that survives may report: its reports are dropped until a later watcher
+  reuses the storage, then arrive as spurious readiness for that watcher's own handle and user_data.
+  Only epoll can keep a registration after a refusal (while the open file lives on elsewhere);
+  kqueue drops it on close. There is no recovery mechanism; a `KEEL_DEBUG` build reports each
+  refusal the backend reports (epoll, kqueue). poll, Windows select() and the completion backends
+  return 0 for a close before delete, so the report is not a general breach detector.
+
+Per-backend evidence for the stale-event cases (a deleted watcher's event later in the same batch, a
+reused node address, a reused descriptor number), from a review probe run on the real backends with
+a LIFO allocator that forces address reuse, and from mutants that remove the quarantine or a
+backend's retirement step:
+
+| Backend | Status | Evidence |
+|---|---|---|
+| epoll | CONFIRMED | probe, Linux; quarantine mutant killed |
+| kqueue | CONFIRMED | probe, macOS; quarantine mutant killed |
+| poll | CONFIRMED | probe, Linux and macOS |
+| pollcomp | CONFIRMED | probe, Linux and macOS |
+| io_uring | CONFIRMED | probe, Linux; quarantine mutant and removed-watch retirement mutant killed |
+| Windows select() | CONFIRMED | probe (sockets), Windows; quarantine mutant killed |
+| IOCP | CONFIRMED | probe (sockets), Windows; quarantine mutant and aborted-probe retirement mutant killed |
+| lwIP raw, lwIP sockets | source only | not probed: a qualification limitation |
+| UEFI EFI_TCP4 | source only | not probed: a qualification limitation |
+
+The deterministic regression in the suite is `tests/test_watcher_aba.c` (it fails with the
+quarantine removed).
+
+Open items, not decided here:
+
+- **Connect cancellation managed by the substrate.** Today the caller cancels a posted completion
+  connect before deleting its watcher; moving that into the substrate awaits a design proposal.
+- **lwIP raw connect cancel.** Cancel alone does not meet the cancel requirement there:
+  `lwr_comp_cancel` -> `kl_lwr_tcp_abort` / `lwr_srv_kill` / `lwr_mark_dead` leave `pend_connect`
+  set, and `kl_lwr_drain` still emits `KL_LWR_CONNECT` for a dead slot with the watcher udata; only
+  `kl_lwr_tcp_close` (`lwr_slot_clear`) clears it. The in-tree async client cancels, deletes and
+  closes synchronously, so it is not reachable in-tree.
+- **`kl_watcher_add` / `kl_watcher_mod` on backend failure.** Both change the watcher node before the
+  backend call and keep the change when it fails: a failed `kl_watcher_mod` keeps the new mask, and
+  a failed upsert through `kl_watcher_add` keeps the new callback and user_data. Whether they should
+  be atomic on failure is a separate design question.
+
 ### I6: Platform backends are transport-mechanical, not protocol-aware
 
 Event/completion backends and socket providers move bytes and deliver ops. They contain no HTTP,

@@ -256,6 +256,38 @@ int kl_watcher_rearm(KlEventCtx *ctx, KlSocketHandle fd) {
     return r;
 }
 
+/* ── KEEL_DEBUG: a backend removal that kl_watcher_del could not confirm ──
+ * kl_watcher_del removes the watcher whatever kl_event_del reports (event_ctx.h). Through the public
+ * API, a refused removal means a caller breach: the descriptor was closed before its watcher was
+ * deleted (epoll and kqueue refuse the removal). On epoll a registration may survive, while the
+ * open file lives on under another descriptor, and report spuriously to a later watcher. Only a
+ * backend that reports the refusal triggers this (epoll, kqueue); poll, Windows select() and the
+ * completion backends return 0 for a close before delete, so it is not a general breach detector.
+ * A debug build says so on stderr and counts it; it does not abort, because a -1 is
+ * not always a breach: a readiness backend also returns -1 for a handle it holds no registration
+ * for (a detached watcher on a readiness loop, which only white-box tests create; on kqueue, a
+ * watcher added with an empty interest mask). Nothing is recovered. A release (or freestanding)
+ * build compiles this to nothing. */
+#if defined(KEEL_DEBUG) && !defined(KEEL_FREESTANDING)
+#include <stdio.h>
+#include "kl_atomic.h"
+static int watcher_del_failures;
+int keel__watcher_del_failures(void) { return kl_atomic_load_int(&watcher_del_failures); }
+static void watcher_del_failed(KlSocketHandle fd, KlEventMask mask) {
+    int n;
+    do {
+        n = kl_atomic_load_int(&watcher_del_failures);
+    } while (n < INT_MAX && !kl_atomic_cas_int(&watcher_del_failures, n, n + 1));
+    fprintf(stderr, "keel: KEEL_DEBUG: kl_watcher_del: the event backend refused to remove handle "
+                    "%lld (interest %d); was it closed before its watcher was deleted? The watcher "
+                    "is removed; on epoll a registration may survive if the open file lives on.\n",
+            (long long)fd, (int)mask);
+}
+#define WATCHER_DEL_FAILED(fd, mask) watcher_del_failed((fd), (mask))
+#else
+#define WATCHER_DEL_FAILED(fd, mask) ((void)0)
+#endif
+
 void kl_watcher_del(KlEventCtx *ctx, KlSocketHandle fd) {
     if (!ctx || !kl_handle_valid(fd)) return;
 
@@ -265,7 +297,8 @@ void kl_watcher_del(KlEventCtx *ctx, KlSocketHandle fd) {
         if ((*pp)->fd == fd) {
             KlWatcher *w = *pp;
             *pp = w->next;
-            kl_event_del(&ctx->loop, fd);
+            if (kl_event_del(&ctx->loop, fd) < 0)
+                WATCHER_DEL_FAILED(fd, w->mask);   /* KEEL_DEBUG only; removed regardless */
             if (ctx->dispatch_depth > 0) {
                 /* Deleted DURING a batch; defer the free so this node's address cannot be
                  * reused by a mid-batch kl_watcher_add before the batch's remaining events are

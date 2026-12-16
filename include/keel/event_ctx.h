@@ -244,8 +244,44 @@ int  kl_watcher_mod(KlEventCtx *ctx, KlSocketHandle fd, KlEventMask mask);
 /**
  * @brief Remove a watcher and deregister its FD from the event loop.
  *
- * Call it BEFORE closing the FD: a watched FD closed without it is a contract breach whose
- * per-backend consequences are described at kl_event_del.
+ * A watcher is identified by (ctx, fd). The removal is logical at once and does not depend on the
+ * backend: the watcher is unlinked from @p ctx whatever kl_event_del reports (its result is not
+ * returned). From the moment this returns:
+ *   - its callback is never invoked again, including for events of the batch being dispatched that
+ *     were drained before the removal (they are discarded);
+ *   - its storage is released at once, or, when the call is made during a bracketed batch
+ *     (inside a callback that Keel's own loops dispatch, or anywhere within a
+ *     kl_event_ctx_dispatch_begin/_end bracket), when the outermost bracket closes; it is never
+ *     dereferenced after the removal, and within a bracketed batch no watcher added later in it can
+ *     reuse it. An external dispatcher that calls kl_event_dispatch without the bracket gets the
+ *     immediate free (see the BATCH CONTRACT at kl_event_dispatch below);
+ *   - the backend registration is gone, or the backend retires it itself (the provider requirement
+ *     at kl_event_del).
+ * The first two hold even when the backend removal fails.
+ *
+ * Through the public API, a failed backend removal that can leave a registration behind arises only
+ * from a caller breach: the FD was closed before this call, or, on epoll, its open file is kept
+ * alive under another descriptor. (A backend also fails a removal when it holds nothing for the FD,
+ * as kqueue does for a watcher added with an empty interest mask; nothing is left behind then.) A
+ * registration left behind may still report. Keel has no recovery for it: those reports
+ * are dropped while no watcher occupies the removed watcher's storage, and once a later watcher
+ * reuses that storage they arrive as spurious readiness for the new watcher, with its own FD and
+ * user_data. A KEEL_DEBUG build reports each failed removal (see kl_watcher_del in event_ctx.c).
+ * That report fires only where the backend reports the refusal (epoll, kqueue); poll, Windows
+ * select() and the completion backends return 0 for a close before delete, so it is not a general
+ * breach detector.
+ *
+ * The caller's side:
+ *   - delete while the FD is still open, and before closing it;
+ *   - do not rely on closing the number to end a registration while the open file lives on under
+ *     another descriptor (dup, fork, descriptor passing): on epoll the registration belongs to the
+ *     open file, so delete first;
+ *   - treat readiness as a hint: a callback tolerates a report with nothing to do (a read or write
+ *     that would block);
+ *   - on a completion engine, a connect posted on the FD (KlCompletionOps.post_connect, reported to
+ *     a detached watcher) is cancelled with kl_comp_cancel (src/completion_io.h) before its watcher
+ *     is deleted, as the async HTTP client does.
+ * The per-backend consequences of closing a watched FD without this call are at kl_event_del.
  */
 void kl_watcher_del(KlEventCtx *ctx, KlSocketHandle fd);
 

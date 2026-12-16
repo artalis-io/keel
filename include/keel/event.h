@@ -72,6 +72,9 @@ struct KlEventOps {
     int  (*init)(KlEventLoop *loop);
     int  (*add)(KlEventLoop *loop, KlSocketHandle fd, KlEventMask mask, void *udata);
     int  (*mod)(KlEventLoop *loop, KlSocketHandle fd, KlEventMask mask, void *udata);
+    /** Provider requirement, stated at kl_event_del: once it returns, no later wait or drain
+     *  reports the udata of the registration add/mod made; -1 only when none was held or one may
+     *  survive. A posted connect is covered by the completion cancel requirement instead. */
     int  (*del)(KlEventLoop *loop, KlSocketHandle fd);
     int  (*wait)(KlEventLoop *loop, KlEvent *out, int max, int timeout_ms);
     void (*close)(KlEventLoop *loop);
@@ -128,6 +131,30 @@ int  kl_event_mod(KlEventLoop *loop, KlSocketHandle fd, KlEventMask mask, void *
 
 /**
  * @brief Remove a file descriptor from the event loop.
+ *
+ * @return 0 when no registration for @p fd is left that can report: it was removed, or the backend
+ *         neutralised it and retires it on its own (below). -1 when the backend did not confirm a
+ *         removal: it held no registration for @p fd (the readiness backends report that as -1;
+ *         the completion backends return 0 for a handle they do not watch), or the OS refused the
+ *         removal, as epoll and kqueue do for a descriptor that is already closed. After such a
+ *         refusal only epoll can still hold a registration, and only while the open file lives on
+ *         under another descriptor (dup, fork, descriptor passing); kqueue drops a descriptor's
+ *         registrations when it is closed (the breach cases below).
+ *
+ * Events a kl_event_wait already returned are not retracted. A caller that dispatches a returned
+ * batch and removes a registration part-way through must itself ignore that registration's later
+ * events in the batch (KlEventCtx does: see kl_watcher_del in event_ctx.h).
+ *
+ * Provider requirement (KlEventOps.del): once del returns, no later wait, and on a completion
+ * backend no later drain, reports the udata of the registration that add/mod made for @p fd. It
+ * does not cover an operation posted on @p fd: a connect posted on a completion backend
+ * (KlCompletionOps.post_connect) still reports its watcher's udata after del unless it was
+ * cancelled first (the cancel requirement in src/completion.h). A backend that cannot remove a
+ * registration synchronously (a kernel poll or an overlapped probe still in flight) neutralises it
+ * and retires it itself, dropping its final completion unreported, and returns 0 (io_uring: a poll
+ * remove, and the drain frees a removed watch's completion; IOCP: CancelIoEx, and the drain frees
+ * the aborted probe). A provider returns -1 only when it held no registration for @p fd or a
+ * registration may survive; never merely because the retirement is deferred.
  *
  * Remove a handle BEFORE closing it. Keel's registration guarantees hold only for that lifecycle
  * (register, del, then close); no backend protects a registration against its handle being closed,

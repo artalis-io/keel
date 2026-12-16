@@ -39,4 +39,11 @@ struct KlTimerEntry {
     int64_t   id;            /* Monotonic timer ID. */
 };
 
+#if defined(KEEL_DEBUG) && !defined(KEEL_FREESTANDING)
+/* KEEL_DEBUG only (event_ctx.c): how many times, process-wide, kl_watcher_del found that the event
+ * backend did not confirm its removal (kl_event_del returned -1). Each one is also reported on
+ * stderr. For tests; absent from a release build. */
+int keel__watcher_del_failures(void);
+#endif
+
 #endif /* KEEL_SRC_EVENT_CTX_INTERNAL_H */
