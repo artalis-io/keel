@@ -5,6 +5,14 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ## [Unreleased]
 
+## [3.6.7]
+
+Patch release. Upgrade: rebuild against 3.6.7 (`libkeel.a` and the public headers). No public type,
+signature or layout change: ABI-compatible with 3.6.0-3.6.6. No migration is needed. The macOS fix
+below covers builds made with the native macOS toolchain only: a Cosmopolitan binary run on macOS
+is not covered, and FreeBSD and the other `TCP_NOPUSH` systems are unchanged and not qualified.
+2.x has been end-of-life since 2026-12-11 and receives no fix; 2.x users should upgrade to 3.6.7.
+
 ### Fixed
 
 - A HEAD request answered with a file response that the handler had already sent with
