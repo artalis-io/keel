@@ -2,6 +2,7 @@
 #define KEEL_THREAD_POOL_H
 
 #include <keel/allocator.h>
+#include <stddef.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -34,13 +35,31 @@ typedef struct KlWorkItem {
  * Append-only config (see docs/contracts/compatibility.md): callers
  * zero-initialize and recompile per major version; every member is optional and
  * its zero/NULL value selects the built-in default. New members are appended
- * after alloc.
+ * after stack_size.
+ *
+ * Worker stack (stack_size): every worker thread is created with a stack of at
+ * least this many bytes, 8 MiB when 0, so work_fn may recurse deeply on every
+ * platform (a platform-default thread stack is as small as 128 KiB on musl).
+ * The size is reserved address space, committed by the OS only as the stack
+ * grows: 4 workers at 8 MiB reserve 32 MiB of virtual memory, not 32 MiB of RSS.
+ * On a 32-bit host that reservation is a real share of the address space (many
+ * workers at 8 MiB can exhaust it); a worker whose stack cannot be mapped falls
+ * back to the default stack as described below.
+ *   - Too small: a value below the platform minimum is ROUNDED UP to it, never
+ *     refused (POSIX: PTHREAD_STACK_MIN), and on POSIX every value is then
+ *     rounded up to a page multiple; Windows rounds the reservation to its
+ *     allocation granularity.
+ *   - Not applicable: when the size cannot be applied (the platform refuses it,
+ *     or a thread cannot be created with it), the worker is started with the
+ *     platform's default stack instead and pool creation still succeeds;
+ *     kl_thread_pool_stack_size() then returns 0.
  */
 typedef struct KlThreadPoolConfig {
     int num_workers;          /**< 0 = auto-detect via sysconf(_SC_NPROCESSORS_ONLN) */
     int queue_capacity;       /**< Items that may wait beyond one per worker: submit refuses once
                                    queue_capacity + num_workers are in flight (0 = 64) */
     KlAllocator *alloc;       /**< NULL = ctx's allocator */
+    size_t stack_size;        /**< worker thread stack in bytes; 0 = default (8 MiB) */
 } KlThreadPoolConfig;
 
 typedef struct KlThreadPool KlThreadPool;
@@ -52,6 +71,20 @@ typedef struct KlThreadPool KlThreadPool;
  * @return Pool on success, NULL on failure.
  */
 KlThreadPool *kl_thread_pool_create(KlEventCtx *ctx, const KlThreadPoolConfig *cfg);
+
+/**
+ * @brief The stack size every worker was started with.
+ *
+ * The value is fixed while kl_thread_pool_create runs and never changes after it
+ * returns, so any thread that received the pool pointer after that return may
+ * call this, until kl_thread_pool_free is requested.
+ * @param pool Thread pool (NULL returns 0).
+ * @return The size in bytes applied to every worker after rounding up (see
+ *         KlThreadPoolConfig), or 0 when at least one worker was started with
+ *         the platform's default stack because the requested size could not be
+ *         applied.
+ */
+size_t kl_thread_pool_stack_size(const KlThreadPool *pool);
 
 /**
  * @brief Submit work. Copies *item into the internal queue.

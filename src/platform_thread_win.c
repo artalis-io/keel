@@ -17,6 +17,7 @@
 #include "platform_thread.h"
 #include "platform.h"   /* kl_plat_thread_tag */
 
+#include <stdint.h>
 #include <stdlib.h>
 
 /* CreateThread wants DWORD WINAPI f(LPVOID); the seam's entry point returns void. This trampoline
@@ -39,6 +40,35 @@ int kl_plat_thread_create(KlPlatThread *out, KlPlatThreadFn fn, void *arg) {
     HANDLE h = CreateThread(NULL, 0, win_trampoline, s, 0, NULL);
     if (h == NULL) { free(s); return -1; }
     out->h = h;
+    return 0;
+}
+
+/* STACK_SIZE_PARAM_IS_A_RESERVATION makes dwStackSize the reserved address space, committed as the
+ * stack grows; without it the size would be committed up front. The reservation is rounded to the
+ * allocation granularity here, as the kernel would, so the size reported back is the one asked of
+ * it. Win32 refuses no request for being small, so there is no minimum to raise it to. */
+int kl_plat_thread_create_stack(KlPlatThread *out, KlPlatThreadFn fn, void *arg, size_t *stack_size) {
+    if (!out || !fn || !stack_size || *stack_size == 0) return -1;
+    WinStart *s = malloc(sizeof(*s));
+    if (!s) return -1;
+    s->fn = fn; s->arg = arg;
+
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    size_t gran = si.dwAllocationGranularity ? (size_t)si.dwAllocationGranularity : (size_t)65536;
+    size_t want = *stack_size;
+    size_t rem = want % gran;
+    HANDLE h = NULL;
+    if (rem == 0 || want <= SIZE_MAX - (gran - rem)) {
+        if (rem != 0) want += gran - rem;
+        h = CreateThread(NULL, (SIZE_T)want, win_trampoline, s, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        if (h != NULL) { out->h = h; *stack_size = want; return 0; }
+    }
+    /* The size could not be applied: start the thread as kl_plat_thread_create does, and say so. */
+    h = CreateThread(NULL, 0, win_trampoline, s, 0, NULL);
+    if (h == NULL) { free(s); return -1; }
+    out->h = h;
+    *stack_size = 0;
     return 0;
 }
 

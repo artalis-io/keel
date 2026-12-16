@@ -34,6 +34,8 @@
 #ifndef KEEL_SRC_PLATFORM_THREAD_H
 #define KEEL_SRC_PLATFORM_THREAD_H
 
+#include <stddef.h>
+
 #if defined(_WIN32)
 #include <windows.h>
 typedef struct { HANDLE h; } KlPlatThread;
@@ -50,8 +52,22 @@ typedef struct { pthread_cond_t c; } KlPlatCond;
  * return value, and Win32's DWORD return would otherwise have to be invented from nothing. */
 typedef void (*KlPlatThreadFn)(void *arg);
 
-/* Start a thread running fn(arg). Returns 0, or -1 with *out untouched. */
+/* Start a thread running fn(arg) with the platform's default attributes. Returns 0, or -1 with *out
+ * untouched. */
 int  kl_plat_thread_create(KlPlatThread *out, KlPlatThreadFn fn, void *arg);
+
+/* Start a thread running fn(arg) with a stack of at least *stack_size bytes (> 0). KlThreadPool's
+ * workers need it: a platform-default stack is as small as 128 KiB on some C libraries. The request is
+ * rounded UP, never refused for being small: POSIX raises it to PTHREAD_STACK_MIN and then to a
+ * multiple of the page size (some hosts reject anything else); Win32 rounds the reservation to the
+ * allocation granularity, as CreateThread itself would, and reserves rather than commits it.
+ *
+ * If the size cannot be applied (rounding would overflow, the attribute is refused, or creation with
+ * it fails), the thread is started with the default attributes instead, exactly as
+ * kl_plat_thread_create would. On success *stack_size holds the size applied, or 0 when the thread
+ * fell back to the default. Returns 0, or -1 (no thread started) when the arguments are invalid or
+ * the default-attribute creation fails too. */
+int  kl_plat_thread_create_stack(KlPlatThread *out, KlPlatThreadFn fn, void *arg, size_t *stack_size);
 /* Wait for the thread to finish and release its handle. Must be called exactly once per successful
  * create; the pool joins every worker it started before freeing anything they touch. */
 void kl_plat_thread_join(KlPlatThread *t);

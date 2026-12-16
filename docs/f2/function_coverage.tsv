@@ -270,6 +270,7 @@ kl_systemd_listen_fd_by_name	http_server.h	direct-assertion	tests/test_unix_sock
 kl_systemd_listen_fds	http_server.h	direct-assertion	tests/test_unix_socket.c:494 (ASSERT_EQ(3,&n) / -1)
 kl_thread_pool_create	thread_pool.h	direct-assertion	tests/test_thread_pool.c (pool!=NULL asserted; underpins submit/free flows)
 kl_thread_pool_free	thread_pool.h	indirect-execution	tests/test_thread_pool.c (shutdown/drain exercised; effects asserted via cancel_fn counters)
+kl_thread_pool_stack_size	thread_pool.h	direct-assertion	tests/test_thread_pool.c:645 (default 8 MiB, explicit, rounded-up and fallback-0 results asserted)
 kl_thread_pool_submit	thread_pool.h	direct-assertion	tests/test_thread_pool.c:78 (ASSERT_EQ 0 / -1 backpressure)
 kl_timer_add	timer.h	direct-assertion	tests/test_timer.c:30 (distinct ids asserted; drives fire-order tests)
 kl_timer_cancel	timer.h	direct-assertion	tests/test_timer.c:95 (ASSERT_EQ 0 / -1)

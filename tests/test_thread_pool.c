@@ -1,3 +1,6 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE   /* pthread_getattr_np: reads a worker's actual stack size */
+#endif
 #include "utest.h"
 #include <keel/keel.h>
 #include <keel/thread_pool.h>
@@ -9,6 +12,12 @@
 #endif   /* MSVC has no <unistd.h>; the harness helpers cover it */
 #include <string.h>
 #include <stdatomic.h>
+#include <stdint.h>
+#include <limits.h>
+#if !defined(_WIN32)
+#include <signal.h>
+#include <sys/wait.h>
+#endif
 
 /* ── Helpers ───────────────────────────────────────────────────────── */
 
@@ -575,6 +584,212 @@ UTEST(thread_pool, destruction_from_done_is_deferred_and_drains_remaining_work) 
     kl_event_ctx_free(&ev);
     ASSERT_EQ(4, calls);
     ASSERT_EQ(4, refused);
+}
+
+/* ── Worker stack size ────────────────────────────────────────────── */
+
+#define MIB ((size_t)1024 * 1024)
+
+/* The calling thread's stack size as the platform reports it, or 0 where it cannot be read. */
+static size_t current_thread_stack(void) {
+#if defined(__linux__) || defined(__COSMOPOLITAN__)
+    pthread_attr_t a;
+    size_t sz = 0;
+    if (pthread_getattr_np(pthread_self(), &a) != 0) return 0;
+    if (pthread_attr_getstacksize(&a, &sz) != 0) sz = 0;
+    (void)pthread_attr_destroy(&a);
+    return sz;
+#elif defined(__APPLE__)
+    return pthread_get_stacksize_np(pthread_self());
+#elif defined(_WIN32) && defined(_WIN32_WINNT) && _WIN32_WINNT >= 0x0602
+    ULONG_PTR lo = 0, hi = 0;
+    GetCurrentThreadStackLimits(&lo, &hi);   /* the whole reservation */
+    return (size_t)(hi - lo);
+#else
+    return 0;
+#endif
+}
+
+typedef struct {
+    atomic_int done;
+    size_t observed;
+} StackProbe;
+
+static void stack_probe_work(void *ud) { ((StackProbe *)ud)->observed = current_thread_stack(); }
+static void stack_probe_done(void *ud) { atomic_fetch_add(&((StackProbe *)ud)->done, 1); }
+
+/* Start a one-worker pool with the given stack_size, run one probe on its worker, and return what the
+ * pool reports applying (*applied) and what the worker's own stack measures (*observed, 0 if unreadable).
+ * Returns 0, or -1 if the pool could not be created or the probe did not run. */
+static int run_stack_probe(size_t stack_size, size_t *applied, size_t *observed) {
+    KlAllocator alloc = kl_allocator_default();
+    KlEventCtx ev;
+    if (kl_event_ctx_init(&ev, &alloc) != 0) return -1;
+    KlThreadPoolConfig cfg = { .num_workers = 1, .queue_capacity = 4, .stack_size = stack_size };
+    KlThreadPool *pool = kl_thread_pool_create(&ev, &cfg);
+    if (!pool) { kl_event_ctx_free(&ev); return -1; }
+    *applied = kl_thread_pool_stack_size(pool);
+    StackProbe probe;
+    memset(&probe, 0, sizeof probe);
+    atomic_init(&probe.done, 0);
+    KlWorkItem item = { .work_fn = stack_probe_work, .done_fn = stack_probe_done, .user_data = &probe };
+    int rc = kl_thread_pool_submit(pool, &item);
+    for (int i = 0; rc == 0 && i < 1000 && atomic_load(&probe.done) == 0; i++) kl_event_ctx_run(&ev, 16, 10);
+    if (atomic_load(&probe.done) != 1) rc = -1;
+    kl_thread_pool_free(pool);
+    kl_event_ctx_free(&ev);
+    *observed = probe.observed;
+    return rc;
+}
+
+UTEST(thread_pool, stack_default_is_8mib) {
+    size_t applied = 0, observed = 0;
+    ASSERT_EQ(0, run_stack_probe(0, &applied, &observed));
+    ASSERT_EQ(8 * MIB, applied);   /* a page and granularity multiple already: no rounding */
+    if (observed == 0) UTEST_SKIP("this platform does not report a thread's stack size");
+    ASSERT_GE(observed, 8 * MIB);
+}
+
+UTEST(thread_pool, stack_explicit_sizes_are_applied) {
+    const size_t want[] = { 1 * MIB, 16 * MIB };
+    int unreadable = 0;
+    for (size_t i = 0; i < sizeof want / sizeof want[0]; i++) {
+        size_t applied = 0, observed = 0;
+        ASSERT_EQ(0, run_stack_probe(want[i], &applied, &observed));
+        ASSERT_EQ(want[i], applied);
+        if (observed == 0) { unreadable = 1; continue; }
+        ASSERT_GE(observed, want[i]);
+    }
+    if (unreadable) UTEST_SKIP("this platform does not report a thread's stack size");
+}
+
+/* Policy: a size below the platform minimum is rounded up, not refused, and the result is a page
+ * (POSIX) or allocation-granularity (Windows) multiple. The pool runs work on that stack. */
+UTEST(thread_pool, stack_below_minimum_is_rounded_up) {
+    const size_t tiny[] = { 1, 4097 };
+    for (size_t i = 0; i < sizeof tiny / sizeof tiny[0]; i++) {
+        size_t applied = 0, observed = 0;
+        ASSERT_EQ(0, run_stack_probe(tiny[i], &applied, &observed));
+        ASSERT_GT(applied, tiny[i]);
+#if defined(_WIN32)
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        ASSERT_EQ((size_t)0, applied % (size_t)si.dwAllocationGranularity);
+#else
+        long pg = sysconf(_SC_PAGESIZE);
+        ASSERT_GT(pg, 0L);
+        ASSERT_EQ((size_t)0, applied % (size_t)pg);
+#if defined(PTHREAD_STACK_MIN)
+        ASSERT_GE(applied, (size_t)PTHREAD_STACK_MIN);
+#endif
+#endif
+        if (observed != 0) ASSERT_GE(observed, applied);
+    }
+}
+
+/* A size above the minimum that is not a page multiple is rounded up to one, not passed through
+ * (some hosts, macOS among them, refuse an unaligned size, which would silently fall back), so the
+ * applied size is nonzero, aligned and no smaller than asked. */
+UTEST(thread_pool, stack_unaligned_size_is_page_rounded) {
+    const size_t want = 1 * MIB + 1;
+    size_t applied = 0, observed = 0;
+    ASSERT_EQ(0, run_stack_probe(want, &applied, &observed));
+    ASSERT_NE((size_t)0, applied);
+    ASSERT_GE(applied, want);
+#if defined(_WIN32)
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    ASSERT_EQ((size_t)0, applied % (size_t)si.dwAllocationGranularity);
+#else
+    long pg = sysconf(_SC_PAGESIZE);
+    ASSERT_GT(pg, 0L);
+    ASSERT_EQ((size_t)0, applied % (size_t)pg);
+#endif
+    if (observed != 0) ASSERT_GE(observed, applied);
+}
+
+/* A size that cannot be applied leaves the pool working on default-stack workers, and the pool says
+ * so: SIZE_MAX cannot be page-rounded; a near-SIZE_MAX page multiple is refused by the attribute or
+ * by thread creation on every platform, since no address space holds it. */
+UTEST(thread_pool, stack_unappliable_size_falls_back_to_default) {
+    const size_t huge[] = { SIZE_MAX, SIZE_MAX & ~(size_t)0xFFFF };
+    for (size_t i = 0; i < sizeof huge / sizeof huge[0]; i++) {
+        size_t applied = 1, observed = 0;
+        ASSERT_EQ(0, run_stack_probe(huge[i], &applied, &observed));   /* created, and ran work */
+        ASSERT_EQ((size_t)0, applied);
+    }
+}
+
+UTEST(thread_pool, stack_size_of_null_pool_is_zero) {
+    ASSERT_EQ((size_t)0, kl_thread_pool_stack_size(NULL));
+}
+
+/* Deep recursion on a worker: DEEP_FRAMES frames of DEEP_FRAME_BYTES each, about 1.5 MiB of stack,
+ * which overflows a 128 KiB (musl), 512 KiB (macOS) or 1 MiB stack and fits the 8 MiB default. Each
+ * frame's array is handed to the next call, which reads it: an array whose address escapes cannot be
+ * shrunk to the bytes touched (clang does that to a local-only volatile array), and the add after the
+ * call rules out a tail call. */
+#define DEEP_FRAMES 1536
+#define DEEP_FRAME_BYTES 1024
+
+static int recurse_deep(int depth, volatile unsigned char *parent) {
+    volatile unsigned char frame[DEEP_FRAME_BYTES];
+    for (size_t i = 0; i < sizeof frame; i += 64) frame[i] = (unsigned char)depth;
+    int up = parent ? (parent[DEEP_FRAME_BYTES - 64] & 1) : 0;
+    if (depth == 0) return up;
+    return recurse_deep(depth - 1, frame) + up;
+}
+
+typedef struct {
+    atomic_int done;
+    int result;
+} DeepJob;
+
+static void deep_work(void *ud) { ((DeepJob *)ud)->result = recurse_deep(DEEP_FRAMES, NULL); }
+static void deep_done(void *ud) { atomic_fetch_add(&((DeepJob *)ud)->done, 1); }
+
+/* Runs the recursion on a default-config pool's worker. 0 when it completed with the right answer. */
+static int deep_recursion_on_default_pool(void) {
+    KlAllocator alloc = kl_allocator_default();
+    KlEventCtx ev;
+    if (kl_event_ctx_init(&ev, &alloc) != 0) return 2;
+    KlThreadPool *pool = kl_thread_pool_create(&ev, NULL);
+    if (!pool) { kl_event_ctx_free(&ev); return 3; }
+    DeepJob job;
+    memset(&job, 0, sizeof job);
+    atomic_init(&job.done, 0);
+    KlWorkItem item = { .work_fn = deep_work, .done_fn = deep_done, .user_data = &job };
+    int rc = kl_thread_pool_submit(pool, &item) == 0 ? 0 : 4;
+    for (int i = 0; rc == 0 && i < 2000 && atomic_load(&job.done) == 0; i++) kl_event_ctx_run(&ev, 16, 10);
+    if (rc == 0 && atomic_load(&job.done) != 1) rc = 5;
+    kl_thread_pool_free(pool);
+    kl_event_ctx_free(&ev);
+    if (rc == 0 && job.result != DEEP_FRAMES / 2) rc = 6;
+    return rc;
+}
+
+UTEST(thread_pool, deep_recursion_fits_default_worker_stack) {
+#if defined(_WIN32)
+    ASSERT_EQ(0, deep_recursion_on_default_pool());
+#else
+    /* In a child, so a worker that overflows its stack is reported as a failure, not a dead suite. */
+    fflush(NULL);
+    pid_t pid = fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0) {
+        alarm(60);
+        _exit(deep_recursion_on_default_pool());
+    }
+    int status = 0;
+    pid_t w;
+    do { w = waitpid(pid, &status, 0); } while (w < 0 && errno == EINTR);
+    ASSERT_EQ(pid, w);
+    if (WIFSIGNALED(status))
+        fprintf(stderr, "deep_recursion: the worker's process was killed by signal %d "
+                        "(its stack is smaller than the recursion needs)\n", WTERMSIG(status));
+    ASSERT_TRUE(WIFEXITED(status));
+    ASSERT_EQ(0, WEXITSTATUS(status));
+#endif
 }
 
 UTEST_MAIN();

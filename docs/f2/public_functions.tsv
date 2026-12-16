@@ -312,6 +312,7 @@ kl_systemd_listen_fd_by_name	http_server.h
 kl_systemd_listen_fds	http_server.h
 kl_thread_pool_create	thread_pool.h
 kl_thread_pool_free	thread_pool.h
+kl_thread_pool_stack_size	thread_pool.h
 kl_thread_pool_submit	thread_pool.h
 kl_timer_add	timer.h
 kl_timer_cancel	timer.h

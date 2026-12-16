@@ -133,7 +133,7 @@ Below the axes, orthogonal modules, each independently testable:
 | `KlAsyncFn` | `async.h` | Async callback: `void (*)(KlAsyncOp *op, void *user_data)` |
 | `KlThreadPool` | `thread_pool.h` | Opaque thread pool: workers, work/done queues, pipe watcher |
 | `KlWorkItem` | `thread_pool.h` | Work item: work_fn (worker), done_fn (event loop), cancel_fn (shutdown) |
-| `KlThreadPoolConfig` | `thread_pool.h` | Config: num_workers, queue_capacity, allocator |
+| `KlThreadPoolConfig` | `thread_pool.h` | Config: num_workers, queue_capacity, allocator, stack_size (worker stack; 0 = 8 MiB) |
 | `KlWakeup` | `wakeup.h` | Cross-thread wakeup channel: `.rd` registers as a KlWatcher, `.wr` is signalled from any thread (pipe or loopback socket pair, per platform) |
 | `KlUrl` | `url.h` | Parsed URL: is_https, host, port, path |
 | `KlHttpClientHeader` | `http_client.h` | Request/response header: name, value |
@@ -403,7 +403,16 @@ kl_event_wait fires                  write(pipe_wr, "1") ←──────�
 KlThreadPool *kl_thread_pool_create(KlEventCtx *ctx, const KlThreadPoolConfig *cfg);
 int            kl_thread_pool_submit(KlThreadPool *pool, const KlWorkItem *item);
 void           kl_thread_pool_free(KlThreadPool *pool);
+size_t         kl_thread_pool_stack_size(const KlThreadPool *pool);
 ```
+
+`KlThreadPoolConfig` (zero-initialise; every 0/NULL selects the default): `num_workers` (0 = CPU
+count), `queue_capacity` (0 = 64), `alloc` (NULL = the ctx's), `stack_size` (worker stack in bytes,
+0 = 8 MiB). Workers get an explicit stack because a platform default can be as small as 128 KiB
+(musl). A size below the platform minimum is rounded up to it, and on POSIX to a page multiple; a
+size the platform cannot apply starts the worker with the default stack instead, and
+`kl_thread_pool_stack_size` then returns 0 (else the size every worker got). The stack is reserved
+address space, committed only as it grows.
 
 ### Three Callbacks
 

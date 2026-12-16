@@ -15,6 +15,10 @@
 #endif
 
 #define KL_TP_DEFAULT_CAPACITY 64
+/* Worker stack when the config leaves stack_size 0. A platform default can be as small as 128 KiB,
+ * too small for deep recursion in work_fn; 8 MiB matches the usual main-thread stack and is reserved
+ * address space, committed only as the stack grows. */
+#define KL_TP_DEFAULT_STACK ((size_t)8 * 1024 * 1024)
 
 struct KlThreadPool {
     KlEventCtx *ev_ctx;
@@ -52,6 +56,7 @@ struct KlThreadPool {
     KlPlatThread *threads;
     int threads_cap;      /* entries allocated in `threads` (what kl_free is given) */
     int num_workers;      /* workers actually started (<= threads_cap) */
+    size_t stack_size;    /* stack every started worker got, or 0 if any fell back to the default */
 };
 
 /* ── Worker thread ────────────────────────────────────────────────── */
@@ -201,12 +206,21 @@ KlThreadPool *kl_thread_pool_create(KlEventCtx *ctx, const KlThreadPoolConfig *c
     pool->threads_cap = num_workers;
 
     /* Spawn worker threads */
+    /* Spawned with the requested stack (0 = KL_TP_DEFAULT_STACK), rounded up by the PAL. A worker
+     * whose stack could not be applied still starts, with the default attributes; the pool records
+     * that by reporting 0 from kl_thread_pool_stack_size. */
+    size_t stack_req = (cfg && cfg->stack_size > 0) ? cfg->stack_size : KL_TP_DEFAULT_STACK;
     int started = 0;
+    int fell_back = 0;
     for (int i = 0; i < num_workers; i++) {
-        if (kl_plat_thread_create(&pool->threads[i], worker_thread, pool) != 0)
+        size_t applied = stack_req;
+        if (kl_plat_thread_create_stack(&pool->threads[i], worker_thread, pool, &applied) != 0)
             break;
+        if (applied == 0) fell_back = 1;
+        else pool->stack_size = applied;
         started++;
     }
+    if (fell_back) pool->stack_size = 0;
 
     if (started == 0) { ctx->last_error = KL_ERR_THREAD; goto fail_threads; }
     pool->num_workers = started;
@@ -252,6 +266,11 @@ int kl_thread_pool_submit(KlThreadPool *pool, const KlWorkItem *item)
     kl_plat_mutex_unlock(&pool->mutex);
 
     return 0;
+}
+
+size_t kl_thread_pool_stack_size(const KlThreadPool *pool)
+{
+    return pool ? pool->stack_size : 0;
 }
 
 int keel__thread_pool_shutting_down(KlThreadPool *pool)

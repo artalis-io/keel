@@ -527,6 +527,20 @@ eligible: a released response, and the one-body rule, still refuse.
 - **`make fuzz-replay`**: runs each parser fuzz harness once over its checked-in corpus through a
   small driver (`fuzz/replay_main.c`) instead of libFuzzer, so any compiler at any word size can
   memory-check the parsers against the seeds under whatever sanitizer flags the build carries.
+- **`KlThreadPoolConfig.stack_size` sets the worker thread stack (4.0).** Pool threads got a
+  platform-default stack that is too small for deep recursion on musl and Cosmopolitan (as small as
+  128 KiB). Every worker is now created with a stack of at least `stack_size` bytes, 8 MiB when it is
+  0, so existing callers get 8 MiB with no code change. A value below the platform minimum is rounded
+  up to it (`PTHREAD_STACK_MIN` on POSIX), never refused, then to a page multiple on POSIX or the
+  allocation granularity on Windows (where the size is a reservation, `STACK_SIZE_PARAM_IS_A_RESERVATION`).
+  A size the platform cannot apply starts that worker with the default stack instead of failing pool
+  creation; the new `kl_thread_pool_stack_size()` returns the size every worker got, or 0 after such a
+  fallback. Memory: the stack is reserved address space committed lazily as it grows, so 4 workers at
+  8 MiB reserve 32 MiB of virtual memory, not 32 MiB of RSS.
+  - ABI: `KlThreadPoolConfig` gains a trailing `size_t stack_size`, so the struct grows (16 to 24
+    bytes on 64-bit targets, 12 to 16 on 32-bit). It is caller-constructed and passed by pointer, and
+    no public struct embeds it; zero-initialised callers need only a rebuild. New export:
+    `kl_thread_pool_stack_size`.
 
 ### Changed
 
