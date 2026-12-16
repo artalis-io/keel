@@ -34,16 +34,23 @@ int kl_plat_thread_create(KlPlatThread *out, KlPlatThreadFn fn, void *arg) {
     return 0;
 }
 
+/* A reported minimum, or the conservative 16 KiB when the report is not positive. A function of its
+ * argument so the check stays a runtime one in every configuration: PTHREAD_STACK_MIN is a constant
+ * on most C libraries and a sysconf call on glibc 2.34+, which can fail. */
+static size_t posix_stack_min_or_default(long reported) {
+    return reported > 0 ? (size_t)reported : (size_t)16384;
+}
+
 /* The smallest stack pthread_attr_setstacksize accepts. PTHREAD_STACK_MIN may be a runtime
  * expression (glibc 2.34+) or absent; the sysconf name and a conservative constant stand in. */
 static size_t posix_stack_min(void) {
-    long v = -1;
 #if defined(PTHREAD_STACK_MIN)
-    v = (long)PTHREAD_STACK_MIN;
+    return posix_stack_min_or_default((long)PTHREAD_STACK_MIN);
 #elif defined(_SC_THREAD_STACK_MIN)
-    v = sysconf(_SC_THREAD_STACK_MIN);
+    return posix_stack_min_or_default(sysconf(_SC_THREAD_STACK_MIN));
+#else
+    return (size_t)16384;
 #endif
-    return v > 0 ? (size_t)v : (size_t)16384;
 }
 
 /* Round a requested stack up to the floor, then to a page multiple (macOS and older glibc refuse
