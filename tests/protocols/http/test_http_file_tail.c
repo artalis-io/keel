@@ -44,8 +44,21 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
-#if defined(__linux__)
-#include <linux/sockios.h>          /* SIOCOUTQ */
+/* SIOCOUTQ / SIOCOUTQNSD (Linux): from <linux/sockios.h> where the C library ships it (glibc does,
+ * musl does not by default); otherwise the stable Linux UAPI values: SIOCOUTQ is TIOCOUTQ (from
+ * <sys/ioctl.h>; its number differs per architecture) and SIOCOUTQNSD is 0x894B. */
+#if defined(__linux__) && !defined(__COSMOPOLITAN__)
+#  if defined(__has_include)
+#    if __has_include(<linux/sockios.h>)
+#      include <linux/sockios.h>
+#    endif
+#  endif
+#  if !defined(SIOCOUTQ) && defined(TIOCOUTQ)
+#    define SIOCOUTQ TIOCOUTQ
+#  endif
+#  if !defined(SIOCOUTQNSD)
+#    define SIOCOUTQNSD 0x894B
+#  endif
 #endif
 
 #define FT_READ_TIMEOUT_MS 30000    /* the idle timeout: far past the deadline below */
