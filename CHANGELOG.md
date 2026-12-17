@@ -668,6 +668,15 @@ eligible: a released response, and the one-body rule, still refuse.
   rather than at connect, so `socket()` fails when the slot table is full, and a connect that fails
   locally leaves the socket's slot reserved until its close.
 
+- **lwIP raw: a cancelled connect is not reported.** When an outbound connect on the raw provider
+  had already finished (connected, or refused and its connection dead) on an lwIP tick whose drain
+  had not yet reported it, cancelling it (`kl_comp_cancel`) left that result owed, and a later drain
+  still reported it, as `KL_COMP_CONNECT`, to the watcher the connect was posted with. The provider's
+  cancel now drops the owed result as well, so the raw provider meets the connect-cancel requirement
+  of `KlCompletionOps.cancel` as the other completion backends do. In-tree, a connect is cancelled
+  only right before its socket is closed, and that close cleared the owed result, so the async
+  client did not observe this. No public type, signature or layout change.
+
 - **A request that fails while connecting releases its pending connect operation.** An async
   `KlHttpClient` request to an `http+unix://` socket that ends with an error while its connect is
   still pending on a completion event loop, its request deadline for example, now cancels that

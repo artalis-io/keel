@@ -572,11 +572,19 @@ static int lwr_comp_post_sendfile(KlStream *stream, const KlIoVec *head_iov, int
  * detaches callbacks so lwIP's internal tcp_err isn't re-entered, RSTs the peer). Every op posted
  * on it then completes on the next kl_comp_drain: the send's WRITE fails, an armed recv's READ
  * fails, so the driver, which releases the conn after the last of them, always gets there. On a
- * connection that is already dead (or a stale handle) this is a no-op: its outstanding ops have
- * their failed completions owed already. */
+ * connection that is already dead (or a stale handle) the abort is a no-op: its outstanding ops have
+ * their failed completions owed already.
+ *
+ * A client's connect is the exception, as on pollcomp: it is dropped, not failed. Its result may
+ * already be owed (the connect finished, or failed and left the slot dead, on a tick whose drain has
+ * not reported it yet), and the abort does not clear that; kl_lwr_client_drop_connect does, so no
+ * later drain reports a KL_COMP_CONNECT for a cancelled connect (the cancel requirement in
+ * completion.h). The abort has detached the callbacks, so none can owe a new one. */
 static void lwr_comp_cancel(struct KlEventCtx *ctx, KlSocketHandle fd) {
     KlLwrState *st = ctx ? ctx->loop._backend : NULL;
-    if (st && kl_handle_valid(fd)) kl_lwr_tcp_abort(st->lwrctx, (void *)fd);
+    if (!st || !kl_handle_valid(fd)) return;
+    kl_lwr_tcp_abort(st->lwrctx, (void *)fd);
+    kl_lwr_client_drop_connect(st->lwrctx, (void *)fd);
 }
 
 /* UDP datagram over the raw completion loop. udp.c drives these on a completion loop

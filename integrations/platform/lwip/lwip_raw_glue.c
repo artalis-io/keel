@@ -1038,6 +1038,14 @@ void kl_lwr_client_unwatch(void *lwrctx, void *conn) {
     if (c) c->watcher_mask = 0;
 }
 
+/* Live or dead: a connect that failed (lwr_cli_err) or was aborted leaves its slot dead, and its
+ * result may already be owed (pend_connect). Clearing it here is what keeps kl_lwr_drain from
+ * reporting that result to the watcher afterwards. A stale handle or NULL matches nothing. */
+void kl_lwr_client_drop_connect(void *lwrctx, void *conn) {
+    KlLwrConn *c = lwr_cli_slot(lwrctx, conn);
+    if (c) c->pend_connect = 0;
+}
+
 int kl_lwr_next_client_ready(void *lwrctx, int *cursor, void **watcher_udata, unsigned *mask) {
     KlLwrCtx *ctx = lwrctx;
     if (!ctx || !cursor) return 0;

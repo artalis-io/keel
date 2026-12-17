@@ -157,7 +157,9 @@ The contract text is on `kl_watcher_del` in [event_ctx.h](../../include/keel/eve
   retires it itself (io_uring: poll remove, the removed watch's completion freed unreported; IOCP:
   `CancelIoEx`, the aborted probe freed unreported). A posted completion connect is cancelled
   (`kl_comp_cancel`) before its detached watcher is deleted; after the cancel no `KL_COMP_CONNECT`
-  for it is surfaced.
+  for it is surfaced. On lwIP raw the cancel also clears a connect result the slot already owes
+  (`kl_lwr_client_drop_connect`, live slot or dead); before that it did not, and a later drain could
+  still report it (`raw_connect_cancel_test`).
 - **A failed backend removal** that can leave a registration behind comes, through the public API,
   only from a caller breach (close before delete; on epoll, the open file kept alive elsewhere). Logical removal and quarantine still
   hold. A registration that survives may report: its reports are dropped until a later watcher
@@ -191,11 +193,6 @@ Open items, not decided here:
 
 - **Connect cancellation managed by the substrate.** Today the caller cancels a posted completion
   connect before deleting its watcher; moving that into the substrate awaits a design proposal.
-- **lwIP raw connect cancel.** Cancel alone does not meet the cancel requirement there:
-  `lwr_comp_cancel` -> `kl_lwr_tcp_abort` / `lwr_srv_kill` / `lwr_mark_dead` leave `pend_connect`
-  set, and `kl_lwr_drain` still emits `KL_LWR_CONNECT` for a dead slot with the watcher udata; only
-  `kl_lwr_tcp_close` (`lwr_slot_clear`) clears it. The in-tree async client cancels, deletes and
-  closes synchronously, so it is not reachable in-tree.
 - **`kl_watcher_add` / `kl_watcher_mod` on backend failure.** Both change the watcher node before the
   backend call and keep the change when it fails: a failed `kl_watcher_mod` keeps the new mask, and
   a failed upsert through `kl_watcher_add` keeps the new callback and user_data. Whether they should

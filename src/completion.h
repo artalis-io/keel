@@ -171,11 +171,8 @@ typedef struct KlCompletionOps {
      * only an event a drain had already returned before the call is excepted. The caller deletes the
      * connect's detached watcher and may close `fd` right after it (kl_watcher_del in event_ctx.h).
      * pollcomp frees the connect op; io_uring and IOCP mark it aborted and their drain frees its
-     * completion unreported; EFI drops the queued op. Known gap, lwIP raw: cancel alone does not
-     * meet this. lwr_comp_cancel -> kl_lwr_tcp_abort -> lwr_srv_kill -> lwr_mark_dead leaves
-     * pend_connect set, and kl_lwr_drain still emits KL_LWR_CONNECT with the watcher udata for a dead
-     * slot; only kl_lwr_tcp_close (lwr_slot_clear) clears it. The in-tree async client cancels,
-     * deletes the watcher and closes the socket synchronously, so it is not reachable in-tree. */
+     * completion unreported; EFI drops the queued op; lwIP raw aborts the connection and clears the
+     * result it may already owe the watcher (kl_lwr_client_drop_connect), live slot or dead. */
     void (*cancel)(struct KlEventCtx *ctx, KlSocketHandle fd);
     /* Neutral datagram post seam: descriptors carry fd + payload/buffer + KlCompLife, so the
      * backend never dereferences a transport. See completion_io.h KlDgramSendOp/KlDgramRecvOp + ownership.

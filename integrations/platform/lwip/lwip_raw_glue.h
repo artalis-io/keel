@@ -228,6 +228,10 @@ int kl_lwr_connect(void *lwrctx, void *conn, const uint8_t ip4[4], uint16_t port
 void kl_lwr_client_watch(void *lwrctx, void *conn, unsigned mask, void *watcher_udata);
 /* Drop the recorded watcher for `conn` (kl_event del). Idempotent. */
 void kl_lwr_client_unwatch(void *lwrctx, void *conn);
+/* Drop the connect result owed to `conn`'s watcher, if any (the backend's connect cancel, after
+ * kl_lwr_tcp_abort): no KL_LWR_CONNECT record for that connect is produced by a later
+ * kl_lwr_drain. A client slot, live or dead; a no-op for any other handle. Idempotent. */
+void kl_lwr_client_drop_connect(void *lwrctx, void *conn);
 
 /* Scan client slots for one whose armed readiness watcher condition is met (writable = connected +
  * sndbuf headroom; readable = rx queued or peer-closed). Starts at *cursor (advanced past the hit).
