@@ -1160,6 +1160,10 @@ $(SMOKE_IOURING_CLIENT_BIN): tests/smoke_iouring_client.c $(KEEL_LIB)
 # occur; kl_event_mod_builtin now retargets the in-flight poll atomically via
 # io_uring_prep_poll_update (IORING_POLL_UPDATE_EVENTS). test_async is 19/19 over io_uring (verified
 # under ASan+UBSan in the Apple container).
+#
+# → +1 (watcher_aba): its batch-reclamation cases run on mock loops, and its connect cases (a connect
+# posted on a watcher that is then deleted, its control, a refused post) need the compiled-in
+# completion backend, so they run here and on pollcomp and IOCP (the WIN_IOCP list already has it).
 IOURING_TEST_SUITES = allocator alpn anon_pipe async cloexec completion_output http_stream_relay stream_termination stream_fail compress compress_bounded cross_module datagram_batch completion_life datagram_live loop_teardown \
                           datagram_multicast datagram_public datagram_socket decompress dgram_close dgram_core \
                           dgram_recv dgram_recv_classify dgram_send dgram_slots dns_resolver drain error event_fairness event_hangup \
@@ -1170,7 +1174,7 @@ IOURING_TEST_SUITES = allocator alpn anon_pipe async cloexec completion_output h
                           http_response http_router http_router_sealed http_server_integration http_server_stats http_split_request http_body_complete http_request_frame http_body_truncated http_dispatch_carry http_end_keepalive http_sse http_suspend_hangup http_stream_begin_suspended http_response_commit http_tls \
                           iouring_retire iouring_sqe_fail peer_addr peer_cert proxy_protocol read_flow_control reject_drain \
                           resolver_cache sockaddr stream_single_shot stream_transport thread_pool timeout timer tls \
-                          tls_integration udp_cmsg unix_socket url version wakeup websocket websocket_client \
+                          tls_integration udp_cmsg unix_socket url version wakeup watcher_aba websocket websocket_client \
                           websocket_overflow websocket_client_peer websocket_split_frames
 IOURING_TEST_BIN = $(foreach s,$(IOURING_TEST_SUITES),$(call test_bin_for,$(s)))
 # Suites that need a FRESH PROCESS PER TEST rather than sharing one (#307).
@@ -1225,7 +1229,7 @@ POLLCOMP_ELIGIBLE ?= allocator alpn anon_pipe async cloexec completion_output ht
                         http_request http_response http_router http_router_sealed http_server_integration http_server_stats \
                         http_split_request http_body_complete http_request_frame http_body_truncated http_dispatch_carry http_end_keepalive http_sse http_suspend_hangup http_stream_begin_suspended http_response_commit http_tls peer_addr peer_cert proxy_protocol read_flow_control \
                         reject_drain resolver_cache sockaddr stream_single_shot thread_pool timeout \
-                        timer tls tls_integration url version wakeup websocket websocket_client \
+                        timer tls tls_integration url version wakeup watcher_aba websocket websocket_client \
                         websocket_overflow websocket_client_peer websocket_split_frames
 POLLCOMP_TEST_SUITES = $(filter-out $(COMPLETION_EXCLUDE),$(POLLCOMP_ELIGIBLE))
 POLLCOMP_TEST_BIN = $(foreach s,$(POLLCOMP_TEST_SUITES),$(call test_bin_for,$(s)))
