@@ -1,3 +1,7 @@
+<p align="center">
+  <a href="logo.png"><img src="logo-small.png" alt="Keel" width="200"></a>
+</p>
+
 # KEEL: Kernel Event Engine, Lightweight
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
