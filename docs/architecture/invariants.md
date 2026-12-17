@@ -179,20 +179,29 @@ reused node address, a reused descriptor number), from a review probe run on the
 a LIFO allocator that forces address reuse, and from mutants that remove the quarantine or a
 backend's retirement step:
 
-| Backend | Status | Evidence |
-|---|---|---|
-| epoll | CONFIRMED | probe, Linux; quarantine mutant killed |
-| kqueue | CONFIRMED | probe, macOS; quarantine mutant killed |
-| poll | CONFIRMED | probe, Linux and macOS |
-| pollcomp | CONFIRMED | probe, Linux and macOS |
-| io_uring | CONFIRMED | probe, Linux; quarantine mutant and removed-watch retirement mutant killed |
-| Windows select() | CONFIRMED | probe (sockets), Windows; quarantine mutant killed |
-| IOCP | CONFIRMED | probe (sockets), Windows; quarantine mutant and aborted-probe retirement mutant killed |
-| lwIP raw, lwIP sockets | source only | not probed: a qualification limitation |
-| UEFI EFI_TCP4 | source only | not probed: a qualification limitation |
+Three kinds of assurance, kept apart: VERIFIED (checked by TLC in the `watcher_lifecycle` model:
+`NoStaleWatcherDispatch`, `NoDispatchAfterDel`, `NoUseAfterFree`, `QuarantineSound`, for the
+ctx-level mechanism, under the backend's assumed mode), ASSUMED (the backend's removal guarantee, in
+one of two modes the model takes as given: confirmed detachment, or suppression of late reports by a
+removed flag) and SUPPORTED (runtime evidence from the probe and mutants, or source reading only). An
+assumed guarantee is never verified by the model.
+
+| Backend | ASSUMED (model mode) | SUPPORTED: status | SUPPORTED: evidence |
+|---|---|---|---|
+| epoll | detachment | CONFIRMED (runtime) | probe, Linux; quarantine mutant killed |
+| kqueue | detachment | CONFIRMED (runtime) | probe, macOS; quarantine mutant killed |
+| poll | detachment | CONFIRMED (runtime) | probe, Linux and macOS |
+| pollcomp | detachment | CONFIRMED (runtime) | probe, Linux and macOS |
+| io_uring | suppression (`removed`) | CONFIRMED (runtime) | probe, Linux; quarantine mutant and removed-watch retirement mutant killed |
+| Windows select() | detachment | CONFIRMED (runtime) | probe (sockets), Windows; quarantine mutant killed |
+| IOCP | suppression (`watcher_removed`) | CONFIRMED (runtime) | probe (sockets), Windows; quarantine mutant and aborted-probe retirement mutant killed |
+| lwIP raw, lwIP sockets | detachment | source only | not probed: a qualification limitation |
+| UEFI EFI_TCP4 | detachment | source only | not probed: a qualification limitation |
 
 The deterministic regression in the suite is `tests/test_watcher_aba.c` (it fails with the
 quarantine removed).
+
+The TLA+ model [`verification/tla/watcher_lifecycle`](../../verification/tla/watcher_lifecycle/README.md) checks the deletion, quarantine and dispatch invariants, with the backend removal kept as an assumption in two modes (detachment, suppression) and the review mutants as its controls.
 
 A connect posted on a watcher that is then deleted, with no cancel by the caller, while another
 watcher takes the freed node's address (`connect_posted_on_a_deleted_watcher_is_cancelled_by_the_delete`

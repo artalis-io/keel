@@ -422,6 +422,19 @@ deferred receive (`CancelOnlyHasOp`, `NoOrphanRead`); with a receive posted it r
 L2 (`DrainEndsIdle`, `MC_Limit_CancelNeverRetires`); :977 is unreachable on a completion loop, whose
 every connection is driven (`DrivenOnCompletion`).
 
+### With watcher_lifecycle
+
+[watcher_lifecycle](../watcher_lifecycle/README.md) covers watcher dispatch and storage-lifetime
+safety (which watcher lifetime an event reaches, the quarantine to the outermost dispatch bracket);
+this model covers operation and resource retirement. That model assumes the backend half of
+`kl_watcher_del` (no report of a deleted watcher after `kl_event_del` returns), and for a connect
+posted on a watcher it relies on this model's `DelImpliesCancel` and `NoDispatchToDetached`. Neither
+model treats logical cancellation or removal as physical retirement: here a cancel requested or
+acknowledged retires nothing (G3), and there a removed io_uring or IOCP watch stays a backend record
+until its final completion is reaped, as an assumption of that model. The runtime retirement of a
+removed watch is in neither model: here watches are retired only at the close ("Not modelled"; K18
+stays open). The correspondence table is in its README, "Composition with completion_retire".
+
 ## Tiers and timing
 
 See [`tiers.txt`](tiers.txt): 122 configs in the subset, 14 more in the full tier (the

@@ -83,10 +83,12 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 # Documents outside verification/ that state the contracts the models check. async_lifecycle: the
 # KlAsyncOp suspension lifecycle (async_op, server_teardown, http1_reuse); early_rejection_drain: the
 # lingering half-close after an early final response (h2_linger); streaming: request-body reading and
-# keep-alive reuse (http1_reuse).
+# keep-alive reuse (http1_reuse); invariants: the watcher lifecycle and its provider assumptions
+# (watcher_lifecycle, completion_retire).
 CONTRACT_DOCS='docs/contracts/async_lifecycle.md
 docs/contracts/early_rejection_drain.md
-docs/contracts/streaming.md'
+docs/contracts/streaming.md
+docs/architecture/invariants.md'
 
 # Sections of verification/**.md that state no modeled contract, as "<path>|<heading>" (the nearest
 # heading above the changed line, exactly). How to run TLC, how the sync gate is used (its rules are

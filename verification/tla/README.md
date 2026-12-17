@@ -68,7 +68,8 @@ There are two tiers, and only one of them is a qualification.
   The documents that state one: every section of a `verification/**.md` except those `tla_scope.sh`
   lists as doc-only (today: how to run TLC, how to use the sync gate, history, follow-ups), and the
   contract documents the models check (`docs/contracts/async_lifecycle.md`,
-  `early_rejection_drain.md`, `streaming.md`, and any `docs/**.md` a model directory cites).
+  `early_rejection_drain.md`, `streaming.md`, `docs/architecture/invariants.md`, and any
+  `docs/**.md` a model directory cites).
 - **Nightly**: the complete full tier, negative controls included.
 - **Release qualification**: the full tier on the exact candidate tree, on every push to a
   `release/**` branch and on manual dispatch on a given ref (input `tier`, default `full`). The job
@@ -403,6 +404,19 @@ ends) is conditional, each with its provider-progress and fairness assumptions a
 configs that show what happens without them (io_uring's three wait-forever cases, IOCP's lost packet
 and its probe retention). Its obligations, mapping, configs, correspondence and assume-guarantee
 entries are in [completion_retire/README.md](completion_retire/README.md).
+
+## watcher_lifecycle: KlWatcher deletion, quarantine and dispatch
+
+`watcher_lifecycle/WatcherLifecycle.tla` models the watchers of one `KlEventCtx`: watcher lifetimes
+(a ghost identity) in reusable storage slots, the ctx list, nested dispatch batches, the quarantine
+of nodes deleted inside a batch until the outermost `kl_event_ctx_dispatch_end`, and the membership
+scan at dispatch. It checks that no event reaches a later lifetime in a reused slot, that a deleted
+watcher is never called, that a dispatch never reads a freed slot, and that the quarantine holds to
+the outermost bracket. The backend's part (`kl_event_del`'s provider requirement) is an explicit
+assumption in two modes, confirmed detachment and suppression of late reports, mapped per backend;
+the controls that drop it are the review mutants M2 and M3. The connect a completion backend posts
+on a watcher stays in `completion_retire`. Identity, modes, assume-guarantee, configs and the
+composition with `completion_retire` are in [watcher_lifecycle/README.md](watcher_lifecycle/README.md).
 
 ## comp_conn: the completion driver's connection lifecycle
 

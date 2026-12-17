@@ -1,0 +1,69 @@
+# verification/tla/watcher_lifecycle/tiers.txt: the two tiers of watcher_lifecycle (tools/check_tla.sh).
+#
+#   make check-tla             the full qualification (also make check-tla-full): every config here.
+#   make check-tla-subset      the local subset: the `subset` lines below; not a qualification.
+#
+# Line kinds (read by tools/check_tla.sh, before TLC runs):
+#   axes <Const>...                       the constants a holds claim is keyed by
+#   subset|full <Config> <seconds> <kind>: <what it shows>
+#   full-only <claim> <reason>            a claim no subset config makes, kept in the full tier
+#
+# The full tier adds larger bounds (three slots, four lifetimes, nesting 3) for each assumption
+# mode; MC_Suppress_Slots3 and MC_Suppress_Nest3 split the suppression mode's bounds to stay inside
+# the per-config budget. Every claim they make is made in the subset under the same Backend by
+# MC_Detach and MC_Suppress, so no full-only line is needed.
+#
+# Runtimes: wall seconds per config (JVM start included, rounded, at least 1) in one run of
+# tools/check_tla.sh --tier full --model watcher_lifecycle on an x86-64 Linux host (128 CPUs), TLC_JOBS=8,
+# TLC_HEAP_MB=8000, TLC 1.7.4, JDK 21;
+# notes, not checked.
+
+axes Backend
+
+subset MC_Buggy_IgnoreRemoved 1 control: suppression mode without the removed check (M2: io_uring w->removed && res <= 0, event_iouring.c:1650; M3: IOCP without the watcher_removed drop, event_iocp.c:1804): a late report of an ended lifetime reaches the lifetime that took its slot, across batches (probe cross_batch)
+subset MC_Buggy_IgnoreRemovedGDel 1 control: the same mutation against the assumption itself: a drain hands over a report of a lifetime whose kl_watcher_del had returned
+subset MC_Buggy_InnerReclaim 1 control: kl_event_ctx_dispatch_end reclaims at every End, not only the outermost (the depth test at event_ctx.c:354 dropped): a nested batch's End frees a slot while the outer batch is still being dispatched
+subset MC_Buggy_InnerReclaimABA 1 control: the same mutation: the slot an inner End freed is taken by a new lifetime, and an outer-batch event of the ended lifetime reaches it (probe same_batch_nested)
+subset MC_Buggy_NoCheckNoQuarantine 1 control: no membership scan and no quarantine: the dispatch reads a block freed earlier in the batch
+subset MC_Buggy_NoMembershipCheck 1 control: dispatch_watcher without its membership scan (event_ctx.c:424-428): an event of the batch reaches a lifetime deleted earlier in the batch
+subset MC_Buggy_NoQuarantine 1 control: kl_watcher_del frees at once inside a batch (M1: no ctx->retired, event_ctx.c:313): a slot deleted inside a batch is free before the outermost End
+subset MC_Buggy_NoQuarantineABA 1 control: the same mutation (M1), detachment mode: a slot freed mid-batch is taken by a new lifetime in the same batch, and an event of the ended lifetime passes the membership scan and reaches the new one (probe same_batch)
+subset MC_Buggy_NoQuarantineABA_Suppress 1 control: the same mutation (M1) in the suppression mode: the backend's removed flag does not help an event already drained (probe same_batch on io_uring and IOCP)
+subset MC_Detach 1 ok: confirmed detachment (epoll, kqueue, poll, Windows select(), pollcomp watches, lwIP sockets, lwIP raw, EFI): the verified properties, with GDel and DetachConfirmed as the assumed mode encoded, two slots, three lifetimes, nesting 2
+full MC_Detach_Full 19 ok: confirmed detachment: the verified properties, with GDel and DetachConfirmed as the assumed mode encoded, three slots, four lifetimes, nesting 3
+subset MC_Limit_CloseBeforeDel 1 control: out of contract: the handle closed before kl_watcher_del, and on epoll a registration that survives while the open file lives on: confirmed detachment does not hold
+subset MC_Limit_CloseBeforeDelABA 1 control: the same breach: once a later lifetime takes the slot, the survivor's reports arrive as its spurious readiness (event_ctx.h, kl_watcher_del)
+subset MC_Suppress 1 ok: suppression of late reports (io_uring removed, IOCP watcher_removed): the verified properties, with GDel as the assumed mode encoded, two slots, three lifetimes, nesting 2
+full MC_Suppress_Nest3 9 ok: suppression of late reports: the verified properties, with GDel as the assumed mode encoded, two slots, four lifetimes, nesting 3
+full MC_Suppress_Slots3 49 ok: suppression of late reports: the verified properties, with GDel as the assumed mode encoded, three slots, four lifetimes, nesting 2
+subset MC_Witness_DelInBatchReuse 1 witness: a slot deleted inside a batch is held until the outermost End, then taken by a later lifetime
+subset MC_Witness_LateSuppressed 1 witness: suppression mode: a late report of an ended lifetime is drained after its slot was taken by a later lifetime, and dropped unreported
+subset MC_Witness_LegitOnReuse 1 witness: detachment mode: an event delivered to its own lifetime in a reused slot (deletion, reuse and dispatch all reachable)
+subset MC_Witness_LegitOnReuse_Suppress 1 witness: suppression mode: the same
+subset MC_Witness_NestedHeld 1 witness: depth 2: a nested batch (a callback's own tick) deletes a watcher; the inner End frees nothing and the slot stays quarantined in the outer batch
+subset MC_Witness_NestedHeld2 1 witness: depth 3: a watcher deleted in the innermost batch stays quarantined across both inner Ends (depth 3 to 2, then 2 to 1); only the outermost End may free it
+subset MC_Witness_StaleDropped 1 witness: an event of a lifetime deleted earlier in the same batch is consumed by the membership scan
+
+# ---- coverage matrix (generated by tools/check_tla.sh --record; checked on every run) ----
+#   DetachConfirmed
+#     holds  subset: Detach | full tier only: Detach_Full
+#     fails  subset: Limit_CloseBeforeDel | full tier only: -
+#   GDel
+#     holds  subset: Detach Suppress | full tier only: Detach_Full Suppress_Nest3 Suppress_Slots3
+#     fails  subset: Buggy_IgnoreRemovedGDel | full tier only: -
+#   NoDispatchAfterDel
+#     holds  subset: Detach Suppress | full tier only: Detach_Full Suppress_Nest3 Suppress_Slots3
+#     fails  subset: Buggy_NoMembershipCheck | full tier only: -
+#   NoStaleWatcherDispatch
+#     holds  subset: Detach Suppress | full tier only: Detach_Full Suppress_Nest3 Suppress_Slots3
+#     fails  subset: Buggy_IgnoreRemoved Buggy_InnerReclaimABA Buggy_NoQuarantineABA Buggy_NoQuarantineABA_Suppress Limit_CloseBeforeDelABA | full tier only: -
+#   NoUseAfterFree
+#     holds  subset: Detach Suppress | full tier only: Detach_Full Suppress_Nest3 Suppress_Slots3
+#     fails  subset: Buggy_NoCheckNoQuarantine | full tier only: -
+#   QuarantineSound
+#     holds  subset: Detach Suppress | full tier only: Detach_Full Suppress_Nest3 Suppress_Slots3
+#     fails  subset: Buggy_InnerReclaim Buggy_NoQuarantine | full tier only: -
+#   TypeOK
+#     holds  subset: Detach Suppress | full tier only: Detach_Full Suppress_Nest3 Suppress_Slots3
+#     fails  subset: - | full tier only: -
+# ---- end of coverage matrix ----
