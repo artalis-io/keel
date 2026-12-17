@@ -19,6 +19,11 @@
 struct KlWatcher {
     KlSocketHandle fd;       /* Watched file descriptor */
     KlEventMask mask;        /* Event interest mask */
+    /* 1 while a completion connect posted on fd may still report to this watcher: set by
+     * kl_comp_post_connect when the backend accepted the post (the node is the connect's tagged
+     * udata), cleared when that KL_COMP_CONNECT is dispatched (before on_ready) and by
+     * kl_watcher_del, which cancels the connect (kl_comp_cancel) before it unlinks the node. */
+    unsigned char connect_posted;
     KlWatcherFn on_ready;    /* Callback when FD is ready */
     void *user_data;         /* Opaque user pointer */
     struct KlWatcher *next;  /* Next watcher in the ctx-owned list */

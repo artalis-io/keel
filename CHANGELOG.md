@@ -604,6 +604,23 @@ eligible: a released response, and the one-body rule, still refuse.
   server still accepts after a stop. Reading the `bound_port` field directly from another thread is
   still a data race.
 
+- **`kl_watcher_del` cancels a completion connect posted on its handle.** On a completion event
+  loop (io_uring, IOCP, pollcomp, lwIP raw, UEFI), a connect posted on a handle
+  (`kl_comp_post_connect`, reported to the watcher it was posted with) that has not reported yet is
+  now cancelled by `kl_watcher_del` itself, once, before the watcher is removed: it is never
+  reported afterwards, to that watcher or to a later one that takes the removed watcher's storage,
+  and the handle may be closed right after the delete. A delete after the connect has reported
+  cancels nothing. The async `KlHttpClient` no longer cancels its connects itself; its requests
+  release their connections in the same order as before (the connect cancelled once, on the open
+  socket, before the socket is closed). One visible difference: on lwIP raw, a racing connection that
+  had already connected when another attempt won (a Happy Eyeballs straggler) is now closed
+  gracefully; the client's cancel used to abort it (an RST). On every other loop nothing changes.
+  Readiness event loops post no connect and are unchanged.
+  The substrate assumes of a completion provider that its cancel invokes no callback and does not
+  re-enter the event context, and that a connect is the only operation posted on its handle
+  (`docs/architecture/invariants.md`, "Provider assumptions"). No public type, signature or layout
+  change.
+
 ### Fixed
 
 - **A file response's last bytes no longer wait on macOS.** On a readiness loop (kqueue, poll), a

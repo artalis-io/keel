@@ -183,6 +183,7 @@ int kl_watcher_add(KlEventCtx *ctx, KlSocketHandle fd, KlEventMask mask,
 
     w->fd = fd;
     w->mask = mask;
+    w->connect_posted = 0;
     w->on_ready = on_ready;
     w->user_data = user_data;
     w->gen = ++ctx->watcher_gen;   /* a new registration, whatever address it reuses */
@@ -223,6 +224,7 @@ void *kl_watcher_add_detached(KlEventCtx *ctx, KlSocketHandle fd,
 
     w->fd = fd;
     w->mask = KL_EVENT_WRITE;
+    w->connect_posted = 0;
     w->on_ready = on_ready;
     w->user_data = user_data;
     w->gen = ++ctx->watcher_gen;   /* a new registration, whatever address it reuses */
@@ -296,6 +298,15 @@ void kl_watcher_del(KlEventCtx *ctx, KlSocketHandle fd) {
     while (*pp) {
         if ((*pp)->fd == fd) {
             KlWatcher *w = *pp;
+            /* A completion connect posted on fd that has not reported yet still names this node
+             * (its tagged udata). Cancel it first, while the node is linked and fd still open:
+             * after the cancel no drain surfaces that connect (KlCompletionOps.cancel), so no later
+             * watcher at this address can receive it. The cancel invokes no callback and does not
+             * re-enter the ctx (a provider assumption, completion.h), so pp stays valid. */
+            if (w->connect_posted) {
+                w->connect_posted = 0;
+                kl_comp_cancel(ctx, fd);
+            }
             *pp = w->next;
             if (kl_event_del(&ctx->loop, fd) < 0)
                 WATCHER_DEL_FAILED(fd, w->mask);   /* KEEL_DEBUG only; removed regardless */
@@ -404,8 +415,9 @@ const KlEventLoop *kl_event_ctx_loop_const(const KlEventCtx *ctx) {
     return ctx ? &ctx->loop : NULL;
 }
 
-void keel__event_dispatch_watcher(KlEventCtx *ctx, void *watcher, KlEventMask ready) {
-    KlWatcher *w = watcher;
+/* kl_event_dispatch's watcher case, and a completion connect's (`connect`: clear the watcher's
+ * posted connect once it is found live, before on_ready). */
+static void dispatch_watcher(KlEventCtx *ctx, KlWatcher *w, KlEventMask ready, int connect) {
     /* A prior event in the SAME drain batch may already have freed this watcher (see the
      * kl_event_dispatch batch contract). Confirm the node is still linked by pointer identity
      * before touching it; NEVER dereference a possibly-freed node. */
@@ -414,6 +426,8 @@ void keel__event_dispatch_watcher(KlEventCtx *ctx, void *watcher, KlEventMask re
         if (it == w) { w_live = 1; break; }
     if (!w_live)
         return;  /* watcher retired earlier in this batch; stale event, consumed */
+    if (connect)
+        w->connect_posted = 0;   /* the connect has reported: nothing left for kl_watcher_del to cancel */
     KlSocketHandle wfd = w->fd;   /* full handle width: intptr_t, NOT int; a completion backend
                                    * whose handle is a pointer (lwip-raw: a tcp_pcb*) would be
                                    * truncated + sign-extended by an int, breaking watcher rearm. */
@@ -434,6 +448,26 @@ void keel__event_dispatch_watcher(KlEventCtx *ctx, void *watcher, KlEventMask re
         if (it == w) { same = it; break; }
     if (same && same->gen == gen && same->mask == mask_before)
         kl_watcher_rearm(ctx, wfd);
+}
+
+void keel__event_dispatch_watcher(KlEventCtx *ctx, void *watcher, KlEventMask ready) {
+    dispatch_watcher(ctx, watcher, ready, 0);
+}
+
+void keel__event_dispatch_connect(KlEventCtx *ctx, const void *watcher_udata, KlEventMask ready) {
+    uintptr_t tag = (uintptr_t)watcher_udata;
+    if (!(tag & 1))
+        return;   /* not a watcher tag: nothing to dispatch (kl_event_dispatch's return 0) */
+    dispatch_watcher(ctx, (KlWatcher *)(tag & ~(uintptr_t)1), ready, 1);
+}
+
+void keel__watcher_connect_posted(KlEventCtx *ctx, const void *watcher_udata) {
+    uintptr_t tag = (uintptr_t)watcher_udata;
+    if (!ctx || !(tag & 1))
+        return;
+    const KlWatcher *target = (const KlWatcher *)(tag & ~(uintptr_t)1);
+    for (KlWatcher *it = ctx->watchers; it; it = it->next)
+        if (it == target) { it->connect_posted = 1; return; }
 }
 
 /* Every object type this file places in memory obtained from a KlAllocator. */

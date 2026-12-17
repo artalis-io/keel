@@ -40,8 +40,9 @@ typedef enum {
                        * the async KlHttpClient, NOT the server driver; so, like KL_COMP_WATCHER,
                        * the result is routed to a tagged KlWatcher (target = the tagged
                        * KlWatcher udata the client registered; `bytes` carries KL_EVENT_WRITE,
-                       * `ok` reflects connect success) and dispatched via kl_event_dispatch to
-                       * the client's connect watcher (he_on_writable). The backend leaves the
+                       * `ok` reflects connect success) and dispatched, as kl_event_dispatch
+                       * does, to the client's connect watcher (he_on_writable), whose posted
+                       * connect is cleared first (keel__event_dispatch_connect). The backend leaves the
                        * socket so getsockopt(SO_ERROR) reports the truth, so the client's
                        * existing win/fail logic is unchanged. See
                        * docs/archive/phases/phase10_lwip_raw_client_design.md §3 / §8. */
@@ -168,11 +169,18 @@ typedef struct KlCompletionOps {
     /* Cancel every op posted on `fd`. For a connect posted on `fd` (post_connect) the requirement is
      * strict: once cancel returns, no KL_COMP_CONNECT for it is surfaced by any later drain, a
      * completion already queued (in the kernel, on the port, or in the backend's own list) included;
-     * only an event a drain had already returned before the call is excepted. The caller deletes the
-     * connect's detached watcher and may close `fd` right after it (kl_watcher_del in event_ctx.h).
-     * pollcomp frees the connect op; io_uring and IOCP mark it aborted and their drain frees its
-     * completion unreported; EFI drops the queued op; lwIP raw aborts the connection and clears the
-     * result it may already owe the watcher (kl_lwr_client_drop_connect), live slot or dead. */
+     * only an event a drain had already returned before the call is excepted. The substrate makes
+     * this call itself: kl_watcher_del cancels a connect posted on `fd` that has not reported, before
+     * it unlinks the connect's watcher (event_ctx.h), and the owner of `fd` may close it right after
+     * the delete. pollcomp frees the connect op; io_uring and IOCP mark it aborted and their drain
+     * frees its completion unreported; EFI drops the queued op; lwIP raw aborts the connection and
+     * clears the result it may already owe the watcher (kl_lwr_client_drop_connect), live slot or
+     * dead. The substrate relies on two more provider assumptions here:
+     *   A-d1-1  cancel invokes no callback and does not re-enter the event context (kl_watcher_del
+     *           calls it with the watcher still linked and goes on walking the watcher list);
+     *   A-d1-2  while a connect is posted on `fd`, it is the only op posted on `fd` (nothing else
+     *           is cancelled with it; the async client posts nothing else on a connecting socket
+     *           and arms its readiness watch only after the connect has reported). */
     void (*cancel)(struct KlEventCtx *ctx, KlSocketHandle fd);
     /* Neutral datagram post seam: descriptors carry fd + payload/buffer + KlCompLife, so the
      * backend never dereferences a transport. See completion_io.h KlDgramSendOp/KlDgramRecvOp + ownership.
@@ -190,7 +198,10 @@ typedef struct KlCompletionOps {
     /* Post one outbound connect on `fd` (a nonblocking socket the client created + owns)
      * to `addr`; its completion is surfaced as KL_COMP_CONNECT targeting `watcher_udata`
      * (the tagged KlWatcher the client registered on `fd`): the client-side
-     * outbound counterpart of post_accept. See completion.h KL_COMP_CONNECT + the async HTTP client (http_client_async.c). */
+     * outbound counterpart of post_accept. Returns 0 only when the connect is posted (it then
+     * reports exactly once, unless cancelled); on -1 it owes no completion. kl_comp_post_connect
+     * marks the watcher only on 0, and that mark is what makes kl_watcher_del cancel (A-d1-1,
+     * A-d1-2 at cancel). See completion.h KL_COMP_CONNECT + the async HTTP client (http_client_async.c). */
     int  (*post_connect)(struct KlEventCtx *ctx, KlSocketHandle fd,
                          const KlSockAddr *addr, void *watcher_udata);
     /* Teardown accept-side FORCE-COMPLETION. Called once at server teardown, AFTER

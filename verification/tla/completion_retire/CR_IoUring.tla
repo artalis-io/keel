@@ -8,7 +8,7 @@
 \*   src/event_iouring.c: kl_event_close_builtin iou_retire_quiet iou_retire_all iou_neuter_unconsumed neutered iou_teardown_begin teardown forked cq_dropped iou_retire_mark_all iou_retire_queue_cancels iou_retire_cancel_flags iou_retire_record iou_retire_reap iou_has_caller_storage_op iou_retained_push iou_release_copies iou_forked_copy owner_pid retire_cancel KL_IOU_RETIRE_BOUND_MS KL_IOU_RETIRE_REPOST_MS IOSQE_CQE_SKIP_SUCCESS io_uring_wait_cqe_timeout ETIME KL_IOU_RETIRE_SLICE_MS iou_comp_cancel iou_comp_cancel_dgram iou_shutdown_accepts iou_comp_drain iou_complete iou_op_free iou_post_unsent_cancels cancel_unsent aborted iou_comp_post_recv iou_comp_post_send iou_prep_send_tail iou_comp_post_dgram_recv iou_comp_post_accept iou_comp_post_connect iou_arm_watch iou_sqe kl_event_add_builtin kl_event_mod_builtin kl_event_del_builtin iou_comp_retire_dgram
 \*   src/completion_dispatch.c: kl_comp_teardown_begin_raw kl_comp_drain kl_comp_cancel kl_comp_cancel_dgram kl_comp_retire_dgram kl_comp_shutdown_accepts_raw
 \*   src/completion.h: teardown_begin kl_comp_teardown_begin_raw
-\*   src/protocols/http/http_client_async.c: kl_comp_cancel kl_sock_close client_release_transport client_drop_connect_fd
+\*   src/protocols/http/http_client_async.c: kl_watcher_del kl_sock_close client_release_transport client_drop_connect_fd
 \* End of models.
 \*
 \* Action map (src/event_iouring.c at 1ea68028 unless named):
@@ -23,12 +23,17 @@
 \*                   the op's own unconsumed SQE (:1347, :1270, #565) before the ASYNC_CANCEL is
 \*                   queued; KCancel / LoseCancel / ReapCancelCqe: the ASYNC_CANCEL answered (0,
 \*                   -EALREADY, -ENOENT), lost, its CQE skipped (:1644)
+\*   WatcherDel      kl_watcher_del (event_ctx.c) on a connect's watcher while the connect is
+\*                   posted (its connect_posted mark, set by kl_comp_post_connect, cleared by the
+\*                   connect's dispatch, keel__event_dispatch_connect): the cancel (Cancel's
+\*                   effects, unless already cancelled) before the watcher is unlinked; DelNoCancel:
+\*                   the delete without it
 \*   FdInvalidate    a descriptor closed with its op's SQE still queued: an owner after the hook,
-\*                   or an owner that closes a cancelled op's descriptor with the loop running
-\*                   on (http_client_async.c: client_release_transport :127 for the request's own
-\*                   connect, client_drop_connect_fd :111 for a racing attempt; each calls
-\*                   kl_comp_cancel (:131, :114) before kl_sock_close, and the cancel has already
-\*                   neutered the SQE; CloseUncancelledConnect: the close with no cancel)
+\*                   or an owner that closes a connect's descriptor with the loop running on after
+\*                   deleting the connect's watcher (http_client_async.c:
+\*                   client_release_transport and client_drop_connect_fd each call kl_watcher_del
+\*                   before kl_sock_close, and the delete has cancelled, and so neutered, the
+\*                   connect's queued SQE; CloseUncancelledConnect: the close with no delete)
 \*   ShutdownAccepts iou_shutdown_accepts :1726; QuiesceEnd kl_http_comp_quiesce_accepts returning
 \*   CloseBegin      kl_event_ctx_free -> kl_event_close_builtin -> iou_retire_quiet / iou_retire_all :789
 \*   Prep            the unarmed watches freed + iou_neuter_unconsumed(st, NULL, 0) :790-797
@@ -145,7 +150,7 @@ ReapRun(o) ==
            /\ LET disp == ~(connDrop /\ Bug # "ConnAbortDispatched")
                   h    == IF disp /\ ~(squiesce /\ K(o) # "acc") THEN "emit" ELSE "drop"
               IN /\ Retire({o}, h, "done", "freed", TRUE, IF h = "emit" THEN EmitMult ELSE 1)
-                 /\ ev' = ev \cup (IF disp /\ connDrop /\ wdead[o] THEN {"dispDeadWatcher"} ELSE {})
+                 /\ ev' = ev \cup (IF h = "emit" /\ K(o) = "conn" /\ wdead[o] THEN {"dispDeadWatcher"} ELSE {})
                              \cup (IF h = "emit" /\ child = "closed" THEN {"emitAfterChild"} ELSE {})
                              \cup (IF h = "emit" /\ lp # "run" THEN {"dispAfterClose"} ELSE {})
                  \* the completion of a released tenant's op is dispatched to the slot's next one
@@ -168,11 +173,11 @@ StaleReap(o) ==
   /\ UNCHANGED <<neut, inval, abort, kill, csq, ccq>> /\ UNCHANGED <<uv, lv, pv>>
   /\ UNCHANGED <<child, intf, stale, ev>> /\ UNCHANGED tv /\ UNCHANGED xv
 
-Cancel(o) ==
-  /\ lp \in {"run", "prefree"} /\ trk[o] = "yes" /\ ~abort[o] /\ K(o) # "watch"
+(* kl_comp_cancel's effects on one op (Cancel's, and WatcherDel's when it cancels); the guard is
+   the caller's. It no longer frees a connect's watcher: that is WatcherDel's. *)
+CancelEffects(o) ==
   /\ abort' = [abort EXCEPT ![o] = TRUE]
   /\ creqg' = [creqg EXCEPT ![o] = TRUE]
-  /\ wdead' = IF K(o) = "conn" THEN [wdead EXCEPT ![o] = TRUE] ELSE wdead
   \* iou_neuter_unconsumed(st, o, 0) rewrites the op's own unconsumed SQE as a NOP keeping its
   \* user_data before the ASYNC_CANCEL is queued (#565). NoCancelNeuter, the cancel before #565: a
   \* cancel queued behind the op's own live SQE shares its submission batch ("sqb").
@@ -187,6 +192,27 @@ Cancel(o) ==
   /\ UNCHANGED <<kst, inval, kill, ccq>> /\ UNCHANGED <<trk, rec, nret, how, parts, holds>>
   /\ UNCHANGED lv /\ UNCHANGED pv /\ UNCHANGED gv /\ UNCHANGED tv
   /\ UNCHANGED <<exposed, ocomp, raddr, rocc, selfq>>
+
+Cancel(o) ==
+  /\ lp \in {"run", "prefree"} /\ trk[o] = "yes" /\ ~abort[o] /\ K(o) # "watch"
+  /\ CancelEffects(o)
+  /\ UNCHANGED wdead
+
+(* kl_watcher_del on the watcher a connect was posted with, while the connect is posted: tracked and
+   not yet reaped, which is when its watcher carries the connect_posted mark (set by a successful
+   kl_comp_post_connect, cleared by the connect's dispatch before its callback runs). The delete
+   cancels the connect first, unless it was already cancelled (Cancel's effects: on io_uring the
+   neuter of its queued SQE and an ASYNC_CANCEL), then frees the watcher (wdead). A delete after
+   the dispatch finds no mark and cancels nothing; there is no op left to model then.
+   DelNoCancel: the delete without the cancel (the substrate before kl_watcher_del cancelled,
+   when the caller had to). *)
+WatcherDel(o) ==
+  /\ K(o) = "conn" /\ lp \in {"run", "prefree"} /\ trk[o] = "yes" /\ ~wdead[o]
+  /\ wdead' = [wdead EXCEPT ![o] = TRUE]
+  /\ IF ~abort[o] /\ Bug # "DelNoCancel"
+       THEN CancelEffects(o)
+       ELSE /\ UNCHANGED kv /\ UNCHANGED <<trk, rec, nret, how, parts, holds>>
+            /\ UNCHANGED <<lv, pv, gv, tv, xv>>
 
 (* The kernel consumes a queued ASYNC_CANCEL (after its op's own SQE) and answers it, keyed by the
    op's user_data: 0 (found and cancelled: -ECANCELED follows; the cancel's CQE may be skipped),
@@ -242,19 +268,21 @@ ReapCancelCqe(o) ==
   /\ UNCHANGED <<exposed, ocomp, creqg, raddr, selfq>>
 
 (* A descriptor closed while its op's SQE is still queued: an owner tearing objects down after the
-   teardown hook (K12, only the free follows), or an owner that closes a cancelled op's descriptor
-   right after the cancel with the loop running on (the second branch: http_client_async.c closes a
-   cancelled connect's descriptor so). The second branch's guard abort[o] is enforced by the two
-   places that close a connecting descriptor: client_release_transport (the request's own connect,
-   on success, error and cancel) and client_drop_connect_fd (a racing attempt); each cancels the
-   connect before it closes the descriptor. Since #565 the cancel has neutered that op's queued SQE
-   (NoStaleOwnerClose); NoCancelNeuter shows the step without it. CloseUncancelledConnect drops the
-   guard: a connecting descriptor closed with no cancel, the client's error path before 297b8c1a. *)
+   teardown hook (K12, only the free follows), or an owner that closes a connect's descriptor with
+   the loop running on, right after deleting the connect's watcher (the second branch:
+   http_client_async.c closes a connecting descriptor so). The second branch's guard wdead[o] is
+   enforced by the two places that close a connecting descriptor: client_release_transport (the
+   request's own connect, on success, error and cancel) and client_drop_connect_fd (a racing
+   attempt); each deletes the watcher before it closes the descriptor, and the delete cancels the
+   connect (WatcherDel; DelImpliesCancel). Since #565 the cancel has neutered that op's queued SQE
+   (NoStaleOwnerClose); NoCancelNeuter shows the step without it, DelNoCancel the delete without the
+   cancel. CloseUncancelledConnect drops the guard: a connecting descriptor closed with no delete and
+   no cancel, the client's error path before 297b8c1a. *)
 FdInvalidate(o) ==
   /\ lp \in {"run", "prefree"} /\ trk[o] = "yes" /\ ~inval[o] /\ kst[o] = "sq"
   /\ inval' = [inval EXCEPT ![o] = TRUE]
   /\ \/ /\ tdown /\ lp' = "prefree" /\ UNCHANGED ccl
-     \/ /\ K(o) = "conn" /\ (abort[o] \/ Bug = "CloseUncancelledConnect")
+     \/ /\ K(o) = "conn" /\ (wdead[o] \/ Bug = "CloseUncancelledConnect")
         /\ ccl' = ccl \cup {o} /\ UNCHANGED lp
   /\ UNCHANGED <<kst, neut, abort, kill, csq, ccq>> /\ UNCHANGED <<uv, lv>>
   /\ UNCHANGED <<prep, past, quiescing, squiesce, pool>> /\ UNCHANGED gv
@@ -472,7 +500,7 @@ ChildCallbackPost ==
 
 OpStep(o) ==
   \/ Post(o) \/ Submit(o) \/ Complete(o) \/ Drop(o) \/ ReapRun(o) \/ StaleReap(o)
-  \/ Cancel(o) \/ KCancel(o) \/ LoseCancel(o) \/ ReapCancelCqe(o) \/ FdInvalidate(o)
+  \/ Cancel(o) \/ WatcherDel(o) \/ KCancel(o) \/ LoseCancel(o) \/ ReapCancelCqe(o) \/ FdInvalidate(o)
   \/ CloseReap(o) \/ ChildCancel(o) \/ ChildDrain(o) \/ CloseFreeQueued(o)
 
 Next ==

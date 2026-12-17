@@ -19,6 +19,9 @@
 \*   AbortEmit   pc_comp_drain's abort pass first (:731-740) -> pc_emit_abort :491
 \*   Cancel      pc_comp_cancel :472: a connect is unlinked and freed at once; any other op is marked
 \*               aborted
+\*   WatcherDel  kl_watcher_del (event_ctx.c) on a connect's watcher while the connect is posted:
+\*               Cancel's effects (the connect freed) unless already cancelled, then the watcher
+\*               freed; DelNoCancel: the delete without the cancel
 \*   ShutdownAccepts pc_shutdown_accepts :870 marks every accept aborted
 \*   CloseBegin  kl_pollcomp_ev_close :183: every op (and its token reference) freed in one step
 \*
@@ -58,7 +61,9 @@ ReapRun(o) ==
               /\ oev' = [oev EXCEPT ![o] = @ \cup use
                                              \cup (IF h = "emit" /\ o \in ConnOps /\ Gen(o) = 1 /\ crel
                                                    THEN {"sdisp"} ELSE {})]
-           /\ UNCHANGED <<ev, parts, wdead>>
+              \* a connect's result delivered to the watcher deleted under it (DelNoCancel only)
+              /\ ev' = ev \cup (IF h = "emit" /\ K(o) = "conn" /\ wdead[o] THEN {"dispDeadWatcher"} ELSE {})
+           /\ UNCHANGED <<parts, wdead>>
   /\ UNCHANGED <<neut, inval, abort, kill, csq, ccq>> /\ UNCHANGED owner
   /\ UNCHANGED pv /\ UNCHANGED <<child, intf, stale>> /\ UNCHANGED tv
   /\ UNCHANGED <<exposed, creqg, raddr, selfq>>
@@ -77,8 +82,7 @@ AbortEmit(o) ==
   /\ UNCHANGED pv /\ UNCHANGED <<child, intf, stale, ev>> /\ UNCHANGED tv
   /\ UNCHANGED <<exposed, ocomp, creqg, raddr, selfq>>
 
-Cancel(o) ==
-  /\ lp \in {"run", "prefree"} /\ trk[o] = "yes" /\ ~abort[o]
+CancelEffects(o) ==
   /\ abort' = [abort EXCEPT ![o] = TRUE]
   /\ creqg' = [creqg EXCEPT ![o] = TRUE]
   /\ cans' = [cans EXCEPT ![o] = "ack"]
@@ -88,10 +92,27 @@ Cancel(o) ==
             /\ ev' = ev \cup {"pcConnDrop"}
        ELSE /\ UNCHANGED <<kst, trk, rec, nret, how, holds, rocc>>
             /\ UNCHANGED <<lref, finals, cbuf, tgen, otok, ev>>
-  /\ UNCHANGED <<neut, inval, kill, csq, ccq>> /\ UNCHANGED <<parts, wdead, owner>>
+  /\ UNCHANGED <<neut, inval, kill, csq, ccq>> /\ UNCHANGED <<parts, owner>>
   /\ UNCHANGED pv /\ UNCHANGED <<child, intf, stale, oev>>
   /\ UNCHANGED <<tdown, cqd, freeing, ctd, ccl, crel>>
   /\ UNCHANGED <<exposed, ocomp, raddr, selfq>>
+
+Cancel(o) ==
+  /\ lp \in {"run", "prefree"} /\ trk[o] = "yes" /\ ~abort[o]
+  /\ CancelEffects(o)
+  /\ UNCHANGED wdead
+
+(* kl_watcher_del on the watcher a connect was posted with, while the connect is posted (still in
+   st->ops, its watcher still marked connect_posted). The delete cancels it first unless already
+   cancelled (Cancel's effects: the connect unlinked and freed), then frees the watcher.
+   DelNoCancel: the delete without the cancel; the connect then completes on a later drain. *)
+WatcherDel(o) ==
+  /\ K(o) = "conn" /\ lp \in {"run", "prefree"} /\ trk[o] = "yes" /\ ~wdead[o]
+  /\ wdead' = [wdead EXCEPT ![o] = TRUE]
+  /\ IF ~abort[o] /\ Bug # "DelNoCancel"
+       THEN CancelEffects(o)
+       ELSE /\ UNCHANGED kv /\ UNCHANGED <<trk, rec, nret, how, parts, holds>>
+            /\ UNCHANGED <<lv, pv, gv, tv, xv>>
 
 (* An owner tearing objects down after the teardown hook closes a descriptor whose op is still
    pending: only the free follows. *)
@@ -127,7 +148,7 @@ CloseBegin ==
   /\ UNCHANGED <<prep, past, quiescing, squiesce, pool>> /\ UNCHANGED <<gv, tv>>
   /\ UNCHANGED <<exposed, ocomp, creqg, raddr, selfq>>
 
-OpStep(o) == Post(o) \/ ReapRun(o) \/ AbortEmit(o) \/ Cancel(o) \/ FdInvalidate(o)
+OpStep(o) == Post(o) \/ ReapRun(o) \/ AbortEmit(o) \/ Cancel(o) \/ WatcherDel(o) \/ FdInvalidate(o)
 
 Next ==
   \/ \E o \in Ops : OpStep(o)

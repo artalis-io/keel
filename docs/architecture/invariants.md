@@ -155,11 +155,16 @@ The contract text is on `kl_watcher_del` in [event_ctx.h](../../include/keel/eve
   udata of the registration `add`/`mod` made (a posted connect is covered by the cancel requirement
   instead). A backend that cannot remove synchronously neutralises the registration and
   retires it itself (io_uring: poll remove, the removed watch's completion freed unreported; IOCP:
-  `CancelIoEx`, the aborted probe freed unreported). A posted completion connect is cancelled
-  (`kl_comp_cancel`) before its detached watcher is deleted; after the cancel no `KL_COMP_CONNECT`
-  for it is surfaced. On lwIP raw the cancel also clears a connect result the slot already owes
-  (`kl_lwr_client_drop_connect`, live slot or dead); before that it did not, and a later drain could
-  still report it (`raw_connect_cancel_test`).
+  `CancelIoEx`, the aborted probe freed unreported).
+- **A posted connect is the substrate's to cancel.** `kl_comp_post_connect` marks the watcher its
+  tag names (`connect_posted`, only when the backend accepted the post); the completion tick clears
+  the mark when the connect reports, before the watcher's callback runs; `kl_watcher_del` that finds
+  the mark cancels the connect (`kl_comp_cancel`), once, before it unlinks the watcher. After the
+  cancel no `KL_COMP_CONNECT` for it is surfaced, so it never reaches a later watcher at the freed
+  node's address, and the descriptor may be closed right after the delete. No caller cancels a
+  connect itself; the async client does not. On lwIP raw the cancel also clears a connect result the
+  slot already owes (`kl_lwr_client_drop_connect`, live slot or dead); before that it did not, and a
+  later drain could still report it (`raw_connect_cancel_test`).
 - **A failed backend removal** that can leave a registration behind comes, through the public API,
   only from a caller breach (close before delete; on epoll, the open file kept alive elsewhere). Logical removal and quarantine still
   hold. A registration that survives may report: its reports are dropped until a later watcher
@@ -189,10 +194,51 @@ backend's retirement step:
 The deterministic regression in the suite is `tests/test_watcher_aba.c` (it fails with the
 quarantine removed).
 
+A connect posted on a watcher that is then deleted, with no cancel by the caller, while another
+watcher takes the freed node's address (`connect_posted_on_a_deleted_watcher_is_cancelled_by_the_delete`
+in `tests/test_watcher_aba.c`; the G4 case of `raw_connect_cancel_test` on lwIP raw): no report to
+either watcher, and the backend surfaces no `KL_COMP_CONNECT`. Which deletes cancel is pinned in
+`tests/test_unix_socket.c` (after the report, from its own callback, after `kl_watcher_mod`, through a
+pool's release: none; while posted: exactly one) and in `tests/test_watcher_aba.c` (after a
+refused post: none). With the cancel removed from `kl_watcher_del` the connect reports to the new
+watcher:
+
+| Backend | Status | Evidence |
+|---|---|---|
+| pollcomp | CONFIRMED | test, Linux and macOS; mutant without the cancel killed |
+| io_uring | CONFIRMED | test, Linux; mutant without the cancel killed |
+| IOCP | CONFIRMED | test, Windows; mutant without the cancel killed |
+| lwIP raw | CONFIRMED | test (raw harness), Linux; mutant without the cancel killed |
+| UEFI EFI_TCP4 | CONFIRMED | mock harness (`mock_efi_test`, the deleted-watcher case and its control), Linux; mutant without the cancel killed |
+| readiness backends | not applicable | they post no connect: the mark is never set |
+
+#### Provider assumptions (assume-guarantee)
+
+What the substrate's connect cancel assumes of a completion provider, and what it guarantees in
+return. The TLA+ model `verification/tla/completion_retire` carries the same entries in its
+assume-guarantee table.
+
+| # | Assumption | Relied on by | Per backend |
+|---|---|---|---|
+| A-d1-1 | `KlCompletionOps.cancel` invokes no callback and does not re-enter the event context | `kl_watcher_del` calls it with the watcher still linked and goes on unlinking it | pollcomp frees or marks ops; io_uring marks, neuters and queues a cancel SQE; IOCP marks and calls `CancelIoEx`; lwIP raw aborts the connection with its callbacks detached first; EFI drops the queued op: none calls back |
+| A-d1-2 | While a connect is posted on a handle, it is the only op posted on that handle | the cancel ends every op on the handle, so nothing else is cancelled with the connect | the async client posts nothing else on a connecting socket and arms its readiness watch only after the connect has reported |
+| A-d1-3 | The connect cancel is strict: once it returns, no `KL_COMP_CONNECT` for the connect is surfaced by a later drain, a queued completion included | the guarantee below | pollcomp frees the op; io_uring and IOCP mark it aborted and drop its completion; lwIP raw aborts and clears an owed result; EFI drops the queued op |
+| A-d1-4 | `KlCompletionOps.cancel` is idempotent: a second cancel of the same handle changes nothing the first did not | `kl_comp_cancel` does not clear the watcher's mark, so a delete after an explicit cancel cancels again | io_uring skips an op already aborted; pollcomp has nothing left (the connect was freed by the first); IOCP sets the same mark again and a second `CancelIoEx` finds nothing or the same op; lwIP raw: the abort is a no-op on a dead slot and the drop of the owed result is idempotent; EFI: the queued op is already dropped |
+
+Guarantee: under these, once `kl_watcher_del` returns, no `KL_COMP_CONNECT` for a connect posted on
+the handle is surfaced, to any watcher (A-d1-3 is the cancel requirement stated on
+`KlCompletionOps.cancel` in [completion.h](../../src/completion.h)). The model checks it on io_uring,
+IOCP and pollcomp (`DelImpliesCancel`, `NoDispatchToDetached`).
+
+One window is not a cancel's: a connect's completion drained in a batch but not yet dispatched
+(Happy Eyeballs losers deleted by the winner's callback in the same batch, say). The mark is still
+set, so the delete cancels, and the cancel finds nothing on io_uring, pollcomp, IOCP and EFI (the
+op was freed or untracked at the drain); on lwIP raw it aborts a connected loser, as the client's
+own cancel did before. The drained event itself is discarded by the dispatch's liveness scan (the
+node is quarantined until the batch ends).
+
 Open items, not decided here:
 
-- **Connect cancellation managed by the substrate.** Today the caller cancels a posted completion
-  connect before deleting its watcher; moving that into the substrate awaits a design proposal.
 - **`kl_watcher_add` / `kl_watcher_mod` on backend failure.** Both change the watcher node before the
   backend call and keep the change when it fails: a failed `kl_watcher_mod` keeps the new mask, and
   a failed upsert through `kl_watcher_add` keeps the new callback and user_data. Whether they should

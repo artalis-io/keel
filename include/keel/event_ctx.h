@@ -256,7 +256,11 @@ int  kl_watcher_mod(KlEventCtx *ctx, KlSocketHandle fd, KlEventMask mask);
  *     reuse it. An external dispatcher that calls kl_event_dispatch without the bracket gets the
  *     immediate free (see the BATCH CONTRACT at kl_event_dispatch below);
  *   - the backend registration is gone, or the backend retires it itself (the provider requirement
- *     at kl_event_del).
+ *     at kl_event_del);
+ *   - kl_watcher_del cancels a connect posted on the fd: on a completion engine, a connect posted on
+ *     the FD (KlCompletionOps.post_connect, reported to a detached watcher) that has not reported
+ *     yet is cancelled (kl_comp_cancel, src/completion_io.h), once, before the watcher is unlinked,
+ *     so it is never reported afterwards, to this watcher or to a later one at its storage.
  * The first two hold even when the backend removal fails.
  *
  * Through the public API, a failed backend removal that can leave a registration behind arises only
@@ -277,10 +281,7 @@ int  kl_watcher_mod(KlEventCtx *ctx, KlSocketHandle fd, KlEventMask mask);
  *     another descriptor (dup, fork, descriptor passing): on epoll the registration belongs to the
  *     open file, so delete first;
  *   - treat readiness as a hint: a callback tolerates a report with nothing to do (a read or write
- *     that would block);
- *   - on a completion engine, a connect posted on the FD (KlCompletionOps.post_connect, reported to
- *     a detached watcher) is cancelled with kl_comp_cancel (src/completion_io.h) before its watcher
- *     is deleted, as the async HTTP client does.
+ *     that would block).
  * The per-backend consequences of closing a watched FD without this call are at kl_event_del.
  */
 void kl_watcher_del(KlEventCtx *ctx, KlSocketHandle fd);

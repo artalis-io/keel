@@ -39,6 +39,8 @@
 #include "../../../../src/completion_life.h" /* KlCompLife create/retain/release/mark_dead */
 #include "../../../../src/socket.h"        /* KlSocketProvider, KlSocketOps, kl_handle_valid */
 #include "../../../../src/completion.h"    /* KlCompletionOps, KlCompletionEvent, KL_COMP_* */
+#include "../../../../src/completion_io.h" /* kl_comp_post_connect: the posted-connect delete case */
+#include "../../../../src/watcher_internal.h" /* kl_watcher_add_detached: the connect's watcher */
 #include <keel/event.h>
 #include <keel/stream_detail.h>      /* KlStream layout (stack streams for the server io ops) */
 
@@ -1106,6 +1108,130 @@ static void t_stale_guard_no_uaf(void) {
     for (int i = 0; i < dn; i++) if (evs[i].kind == KL_COMP_CONNECT) emitted_connect = 1;
     CHECK(emitted_connect == 0, "F6: stale connect op dropped (no completion emitted)");
 
+    kl_uefi_event_provider_reset();
+}
+
+/* ─────────────────────────────────────────────────────────────────────────────
+ * A connect posted on a watcher that is then deleted (no cancel by the caller): kl_watcher_del
+ * cancels it (el_cancel drops the queued op), so it reports to no watcher, not even one that takes
+ * the freed node's address. The context runs the EFI provider behind a forwarding provider that
+ * counts the cancels of the connecting handle and the drained KL_COMP_CONNECTs; watcher nodes come
+ * from a LIFO free list, so the next watcher takes the deleted one's node. The second case is the
+ * control: the same connect, its watcher kept, is reported exactly once.
+ * ───────────────────────────────────────────────────────────────────────────── */
+/* The watcher node's size is learned from the first watcher (kl_watcher_add_detached allocates
+ * nothing else), so the opaque layout is never needed. */
+static struct { void *lifo[16]; int n; void *last; size_t wsz; int learn; } g_dwfa;
+#define DW_WSZ (g_dwfa.wsz)
+static void *dwfa_malloc(void *c, size_t n) {
+    (void)c;
+    if (g_dwfa.learn) { g_dwfa.wsz = n; g_dwfa.learn = 0; }
+    void *p = (DW_WSZ && n == DW_WSZ && g_dwfa.n > 0) ? g_dwfa.lifo[--g_dwfa.n] : malloc(n ? n : 1);
+    if (DW_WSZ && n == DW_WSZ) g_dwfa.last = p;
+    return p;
+}
+static void *dwfa_realloc(void *c, void *p, size_t o, size_t n) { (void)c; (void)o; return realloc(p, n ? n : 1); }
+static void dwfa_free(void *c, void *p, size_t n) {
+    (void)c;
+    if (!p) return;
+    if (DW_WSZ && n == DW_WSZ && g_dwfa.n < 16) { g_dwfa.lifo[g_dwfa.n++] = p; return; }
+    free(p);
+}
+static KlAllocator g_dw_alloc = { .malloc = dwfa_malloc, .realloc = dwfa_realloc, .free = dwfa_free, .ctx = NULL };
+static void dwfa_drain(void) { while (g_dwfa.n > 0) free(g_dwfa.lifo[--g_dwfa.n]); g_dwfa.last = NULL; }
+
+static KlEventOps      g_dw_ops;
+static KlCompletionOps g_dw_comp;
+static const KlCompletionOps *g_dw_efi;
+static KlSocketHandle g_dw_fd;
+static int g_dw_cancels, g_dw_drained, g_dw_old_calls, g_dw_new_calls;
+static void dw_cancel(struct KlEventCtx *ctx, KlSocketHandle fd) {
+    if (fd == g_dw_fd) g_dw_cancels++;
+    g_dw_efi->cancel(ctx, fd);
+}
+static int dw_drain(struct KlEventCtx *ctx, KlCompletionEvent *out, int max, int timeout_ms) {
+    int n = g_dw_efi->drain(ctx, out, max, timeout_ms);
+    for (int i = 0; i < n; i++) if (out[i].kind == KL_COMP_CONNECT) g_dw_drained++;
+    return n;
+}
+/* The connect's watcher. Its report re-arms it (a WRITE watch the provider then relays), so it drops
+ * its interest at once: a later call can only be another connect report. */
+static KlEventCtx *g_dw_ev;
+static void dw_old_cb(KlSocketHandle fd, KlEventMask r, void *ud) {
+    (void)r; (void)ud;
+    g_dw_old_calls++;
+    (void)kl_watcher_mod(g_dw_ev, fd, 0);
+}
+static void dw_new_cb(KlSocketHandle fd, KlEventMask r, void *ud) { (void)fd; (void)r; (void)ud; g_dw_new_calls++; }
+
+static int dw_ctx_init(KlEventCtx *ev) {
+    const KlEventProvider *ep = kl_uefi_event_provider(&g_bs, (EFI_HANDLE)0x1);
+    g_dw_efi = COMP(ep);
+    g_dw_ops = *ep->ops;
+    g_dw_comp = *g_dw_efi;
+    g_dw_comp.cancel = dw_cancel;
+    g_dw_comp.drain = dw_drain;
+    g_dw_ops.completion = &g_dw_comp;
+    static KlEventProvider fwd;
+    fwd.ops = &g_dw_ops;
+    fwd.name = "efi-counted";
+    g_dw_cancels = g_dw_drained = g_dw_old_calls = g_dw_new_calls = 0;
+    g_dw_fd = KL_INVALID_SOCKET;
+    if (kl_event_ctx_init_ex(ev, &g_dw_alloc, &fwd) != 0) return -1;
+    ev->sockets = kl_uefi_socket_provider(&g_bs, (EFI_HANDLE)0x1);
+    return 0;
+}
+
+static void t_connect_posted_on_deleted_watcher(int delete_it) {
+    T_CASE(delete_it ? "connect posted on a deleted watcher: the delete cancels it"
+                     : "connect posted, its watcher kept: reported exactly once (control)");
+    reset_counters();
+    g_tcp_connect_mode = TOK_COMPLETE_OK;   /* uncancelled, the connect completes on the first drain */
+    g_tcp_close_mode   = TOK_COMPLETE_OK;
+    kl_uefi_event_provider_reset();
+    kl_uefi_socket_provider_reset();
+    KlEventCtx ev;
+    g_dw_ev = &ev;
+    CHECK(dw_ctx_init(&ev) == 0, "event ctx init (EFI completion, counted)");
+    const KlSocketProvider *p = ev.sockets;
+    KlSocketHandle fd = p->ops->socket(p->context, 2, 1, 0);
+    CHECK(kl_handle_valid(fd), "socket claimed");
+    g_dw_fd = fd;
+    g_dwfa.learn = (DW_WSZ == 0);   /* the first watcher teaches the node size */
+    void *tag = kl_watcher_add_detached(&ev, fd, dw_old_cb, NULL);
+    g_dwfa.learn = 0;
+    void *node = (void *)((uintptr_t)tag & ~(uintptr_t)1);
+    KlSockAddr a; mk_addr(&a);
+    CHECK(tag != NULL && kl_comp_post_connect(&ev, fd, &a, tag) == 0, "connect posted");
+
+    KlSocketHandle fd2 = KL_INVALID_SOCKET;
+    if (delete_it) {
+        kl_watcher_del(&ev, fd);   /* no kl_comp_cancel, no drain before it */
+        CHECK(g_dw_cancels == 1, "kl_watcher_del cancelled the posted connect once");
+        fd2 = p->ops->socket(p->context, 2, 1, 0);
+        CHECK(kl_handle_valid(fd2), "second socket claimed");
+        /* No interest: only a misdelivered connect report could call it. */
+        CHECK(kl_watcher_add(&ev, fd2, 0, dw_new_cb, NULL) == 0, "a watcher added on the second socket");
+        CHECK(g_dwfa.last == node, "the new watcher took the freed node");
+    }
+    for (int i = 0; i < 8; i++) (void)kl_event_ctx_run(&ev, 8, 0);
+
+    if (delete_it) {
+        CHECK(g_dw_old_calls == 0, "no CONNECT callback");
+        CHECK(g_dw_new_calls == 0, "no report to the watcher at the freed node");
+        CHECK(g_dw_drained == 0, "the provider surfaced no KL_COMP_CONNECT: it holds no connect op");
+        kl_watcher_del(&ev, fd2);
+        p->ops->close(p->context, fd2);
+    } else {
+        CHECK(g_dw_old_calls == 1, "the connect reported once");
+        CHECK(g_dw_drained == 1, "one KL_COMP_CONNECT drained");
+        kl_watcher_del(&ev, fd);
+        CHECK(g_dw_cancels == 0, "a delete after the report cancels nothing");
+    }
+    p->ops->close(p->context, fd);
+    for (int i = 0; i < 2; i++) (void)kl_event_ctx_run(&ev, 8, 0);
+    kl_event_ctx_free(&ev);
+    dwfa_drain();
     kl_uefi_event_provider_reset();
 }
 
@@ -3397,6 +3523,8 @@ int main(void) {
     t_platform_ready_gate();           /* frozen-monotonic-timer gate on the snapshot */
     t_clock_snapshot();                /* TLS-platform-lifetime snapshot clock gate */
     t_stale_guard_no_uaf();
+    t_connect_posted_on_deleted_watcher(1);
+    t_connect_posted_on_deleted_watcher(0);
     t_cancel_fails_quarantine();
     t_io_status_after_failure_on_a_gone_conn();
     t_io_status_after_a_receive_error();

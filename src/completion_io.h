@@ -95,8 +95,8 @@ int kl_comp_run(struct KlEventCtx *ctx, int max, int timeout_ms);
  * completion without a second cancel, including a send the backend would otherwise re-post from
  * a part-way completion (it is ended there instead, as a failed write; one whose completion was
  * already whole may still report it whole). A pending connect op on `fd` is different: it is
- * dropped with no completion at all, because the async client frees its connect watcher and
- * closes the socket right after the cancel. Backend-defined (event_pollcomp.c marks the ops
+ * dropped with no completion at all, because kl_watcher_del makes this call for it just before it
+ * unlinks the connect's watcher, and the socket may be closed right after. Backend-defined (event_pollcomp.c marks the ops
  * aborted; event_iouring.c marks them and submits a cancel; event_iocp.c marks its sends and
  * CancelIoEx's every op on the socket); stubbed in completion_readiness_stub.c on readiness
  * builds, where it is never called. */
@@ -144,16 +144,19 @@ KlDgramRetireResult kl_comp_retire_dgram(struct KlEventCtx *ctx, struct KlCompLi
 
 /* Post one outbound connect on a completion loop. `fd` is a nonblocking socket the
  * async KlHttpClient created and owns; `addr` is the destination; `watcher_udata` is the tagged
- * KlWatcher the client already registered on `fd` (kl_watcher_add). The backend performs the
+ * KlWatcher the client already registered on `fd` (kl_watcher_add_detached). The backend performs the
  * native connect (pollcomp: connect()+POLLOUT+SO_ERROR; io_uring: IORING_OP_CONNECT; IOCP:
  * ConnectEx) and, on completion, surfaces a KL_COMP_CONNECT event targeting `watcher_udata`
  * (bytes = KL_EVENT_WRITE, ok = success), which the driver routes to the client's connect
- * watcher via kl_event_dispatch, leaving the socket so getsockopt(SO_ERROR) reports the
+ * watcher as kl_event_dispatch does, leaving the socket so getsockopt(SO_ERROR) reports the
  * truth, so the client's Happy-Eyeballs win/fail logic is unchanged. The client branches to
  * this only when the loop advertises KL_EVENT_CAP_COMPLETION; the readiness path uses a
  * KL_EVENT_WRITE watcher directly. Declared here (the shared seam) and stubbed in
  * completion_absent.c under KEEL_NO_COMPLETION, where it is never reached. Returns 0 on
- * posted, -1 on a hard local failure (caller closes the fd + tries the next address). */
+ * posted, -1 on a hard local failure (caller closes the fd + tries the next address). On 0 the
+ * watcher `watcher_udata` names is marked as having the connect posted, until the connect reports
+ * (the mark is cleared before its callback runs) or kl_watcher_del cancels it (kl_comp_cancel)
+ * before unlinking the watcher: a caller never cancels a connect itself. */
 int kl_comp_post_connect(struct KlEventCtx *ctx, KlSocketHandle fd,
                          const KlSockAddr *addr, void *watcher_udata);
 

@@ -29,4 +29,17 @@
 void *kl_watcher_add_detached(KlEventCtx *ctx, KlSocketHandle fd,
                               KlWatcherFn on_ready, void *user_data);
 
+/* The connect a successful kl_comp_post_connect posted against `watcher_udata` (the tagged
+ * pointer kl_watcher_add_detached returned): mark the watcher it names, found by pointer identity
+ * in ctx->watchers, as having that connect posted, so kl_watcher_del cancels it. A tag that names
+ * no linked watcher (NULL included) matches nothing. Called only by kl_comp_post_connect. */
+void keel__watcher_connect_posted(KlEventCtx *ctx, const void *watcher_udata);
+
+/* Dispatch a KL_COMP_CONNECT: kl_event_dispatch's watcher case for the connect's tagged pointer,
+ * except that the watcher, found live by the same pointer scan, has its posted connect cleared
+ * before on_ready runs (the connect has reported; a kl_watcher_del from on_ready cancels nothing).
+ * A tag that names no linked watcher is consumed, as kl_event_dispatch does. Called only by the
+ * completion tick (kl_comp_run). */
+void keel__event_dispatch_connect(KlEventCtx *ctx, const void *watcher_udata, KlEventMask ready);
+
 #endif /* KEEL_SRC_WATCHER_INTERNAL_H */

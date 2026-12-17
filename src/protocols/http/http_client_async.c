@@ -28,7 +28,7 @@
 #include "../../allocator_validate.h"   /* kl_allocator_ops_valid: valid-allocator gate */
 #include "resolve_sync.h" /* kl_resolve_sync: blocking name resolution -> KlSockAddr */
 #include "event_caps.h" /* event↔socket capability negotiation */
-#include "completion_io.h"  /* kl_comp_post_connect / kl_comp_cancel: completion connect */
+#include "completion_io.h"  /* kl_comp_post_connect: completion connect */
 #include "watcher_internal.h" /* kl_watcher_add_detached: completion connect */
 #include "http_client_internal.h"
 #include "../dns/dns_resolver_internal.h" /* kl_dns_resolver_create_sp: the resolver on the client's provider */
@@ -104,33 +104,29 @@ static int client_comp_connect(KlHttpClient *c, KlSocketHandle fd, const KlSockA
     return 0;
 }
 
-/* Tear down one racing connect fd (loser/failure/deadline). On a completion loop a pending
- * connect op still references the fd; drop it (kl_comp_cancel frees the PC_CONNECT op) before
- * removing the (detached) watcher + closing the fd, so no stale completion dispatches against
- * the freed watcher. On a readiness loop this is just watcher_del + close. */
+/* Tear down one racing connect fd (loser/failure/deadline): delete its watcher, then close the
+ * fd. On a completion loop a connect still posted on the fd is cancelled by kl_watcher_del itself,
+ * before the watcher goes away (event_ctx.h), so no stale completion dispatches against the freed
+ * watcher and none outlives the descriptor. On a readiness loop this is just watcher_del + close. */
 static void client_drop_connect_fd(KlHttpClient *c, KlSocketHandle fd)
 {
-    if (client_loop_is_completion(c))
-        kl_comp_cancel(c->ev_ctx, fd);
     kl_watcher_del(c->ev_ctx, fd);
     kl_sock_close(c->sockets, fd);
 }
 
 /* Release the request's own connection (c->fd and c->tls): the one teardown every path that ends
- * the request takes (success, error, cancel). While the request is CONNECTING on a completion loop,
- * its connect may still be posted on c->fd, so it is cancelled before the watcher and the socket go
- * away, as client_drop_connect_fd does for a racing attempt: no connect operation may outlive the
- * descriptor it names, whose number the next socket can take. (A racing attempt is never c->fd;
- * KlConnectOp drops those through cli_co_cancel_attempt.) A pooled connection is offered back to
- * its pool only when `reuse` is set (a complete response on a reusable connection) and is
- * discarded otherwise. Leaves c->fd invalid and c->tls NULL; a no-op when there is nothing held. */
+ * the request takes (success, error, cancel). The watcher is deleted before the socket goes away;
+ * while the request is CONNECTING on a completion loop its connect may still be posted on c->fd,
+ * and kl_watcher_del cancels it first, as for a racing attempt (client_drop_connect_fd): no connect
+ * operation may outlive the descriptor it names, whose number the next socket can take. (A racing
+ * attempt is never c->fd; KlConnectOp drops those through cli_co_cancel_attempt.) A pooled
+ * connection is offered back to its pool only when `reuse` is set (a complete response on a
+ * reusable connection) and is discarded otherwise. Leaves c->fd invalid and c->tls NULL; a no-op
+ * when there is nothing held. */
 static void client_release_transport(KlHttpClient *c, int reuse)
 {
-    if (kl_handle_valid(c->fd)) {
-        if (c->state == KL_HTTP_CLIENT_CONNECTING && client_loop_is_completion(c))
-            kl_comp_cancel(c->ev_ctx, c->fd);
+    if (kl_handle_valid(c->fd))
         kl_watcher_del(c->ev_ctx, c->fd);
-    }
 
     if (c->pool) {
         c->pool_conn.fd = c->fd;

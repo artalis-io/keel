@@ -3,8 +3,9 @@
  *
  * The platform-independent core of the completion driver: drain the ctx's completion
  * loop and route each finished op. The GENERIC kinds are handled here directly:
- * KL_COMP_WATCHER / KL_COMP_CONNECT relay to kl_event_dispatch (client + generic
- * watcher path), and due timers fire via kl_timer_fire. The NON-generic kinds
+ * KL_COMP_WATCHER relays to kl_event_dispatch and KL_COMP_CONNECT to its connect variant,
+ * keel__event_dispatch_connect (client + generic watcher path), and due timers fire via
+ * kl_timer_fire. The NON-generic kinds
  * (ACCEPT/READ/WRITE → the server; DGRAM_RECV/DGRAM_SEND → the datagram stack) are routed
  * through the opaque KlEventCtx conn-dispatch hook (comp_conn_dispatch), set by the server when
  * those features are used and NULL otherwise (datagram completions route by the token's own dispatch).
@@ -21,6 +22,7 @@
 #include "completion.h"          /* the abstract completion axis (KlCompletionEvent) */
 #include "completion_life.h"       /* KlCompLife dispatch: type-safe token routing (datagram + pipe) */
 #include "completion_io.h"           /* kl_comp_run (the seam this TU defines) */
+#include "watcher_internal.h"        /* keel__event_dispatch_connect: KL_COMP_CONNECT */
 
 #define KL_COMP_MAX_EVENTS 64
 
@@ -76,11 +78,15 @@ int kl_comp_run(struct KlEventCtx *ctx, int max, int timeout_ms) {
         }
         case KL_COMP_CONNECT:
             /* An outbound connect finished. The consumer is the async KlHttpClient, not
-             * the server driver, so route it exactly like KL_COMP_WATCHER: the backend has
+             * the server driver, so it is routed like KL_COMP_WATCHER: the backend has
              * done the native connect and left the socket so getsockopt(SO_ERROR) reports
              * the truth, then relayed the result against the client's tagged connect watcher.
              * Dispatch it to that watcher (he_on_writable), which does the SO_ERROR win/fail
-             * check unchanged. target = the tagged KlWatcher; bytes = KL_EVENT_WRITE. */
+             * check unchanged. target = the tagged KlWatcher; bytes = KL_EVENT_WRITE. The one
+             * difference: the watcher's posted connect is cleared (inside the same liveness scan,
+             * before on_ready), so a kl_watcher_del after this report cancels nothing. */
+            keel__event_dispatch_connect(ctx, ev[i].target, (KlEventMask)ev[i].bytes);
+            break;
         case KL_COMP_WATCHER: {
             /* A readiness FD watch fired (thread-pool wakeup, timer, generic watcher).
              * Route it through the SAME watcher-dispatch the readiness loop uses: the

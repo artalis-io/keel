@@ -22,6 +22,9 @@
 \*                   unless send_cancelled or quiescing; the quiescing drop set
 \*   Cancel          iocp_comp_cancel :1487 (send_cancelled :1497, then CancelIoEx(fd, NULL), whose
 \*                   result is not used) / iocp_comp_cancel_dgram / kl_comp_pipe_cancel :1308
+\*   WatcherDel      kl_watcher_del (event_ctx.c) on a connect's watcher while the connect is
+\*                   posted: Cancel's effects (watcher_removed, CancelIoEx) unless already
+\*                   cancelled, then the watcher freed; DelNoCancel: the delete without the cancel
 \*   ShutdownAccepts iocp_shutdown_accepts :2008 (quiescing; the listen socket closed first cancels
 \*                   the AcceptEx); QuiesceEnd kl_http_comp_quiesce_accepts returning
 \*   CloseBegin      kl_event_close_builtin :691 -> iocp_quiesce_port_for_close :1936
@@ -102,7 +105,7 @@ ReapRun(o) ==
            /\ LET disp == ~dropKind /\ ~(connDrop /\ Bug # "ConnAbortDispatched")
                   h    == IF disp /\ ~(squiesce /\ K(o) # "acc") THEN "emit" ELSE "drop"
               IN /\ Retire({o}, h, "done", "freed", TRUE, 1)
-                 /\ ev' = ev \cup (IF disp /\ connDrop /\ wdead[o] THEN {"dispDeadWatcher"} ELSE {})
+                 /\ ev' = ev \cup (IF h = "emit" /\ K(o) = "conn" /\ wdead[o] THEN {"dispDeadWatcher"} ELSE {})
                              \cup (IF dropKind /\ K(o) # "watch" THEN {"iocpDrop"} ELSE {})
                              \cup (IF h = "emit" /\ lp # "run" THEN {"dispAfterClose"} ELSE {})
                  /\ oev' = [oev EXCEPT ![o] = @ \cup (IF h = "emit" /\ o \in ConnOps /\ Gen(o) = 1 /\ crel
@@ -124,12 +127,10 @@ StaleReap(o) ==
    once (the acknowledgement). It reaches only an op still in the kernel; a self-queued or already
    completed op's packet is on the port and completes it regardless. ReclaimOnAck: the op record is
    freed as soon as CancelIoEx reports it found the I/O, before its packet is dequeued. *)
-Cancel(o) ==
-  /\ lp \in {"run", "prefree"} /\ trk[o] = "yes" /\ ~abort[o] /\ K(o) # "watch"
+CancelEffects(o) ==
   /\ abort' = [abort EXCEPT ![o] = TRUE]
   /\ creqg' = [creqg EXCEPT ![o] = TRUE]
   /\ cans' = [cans EXCEPT ![o] = "ack"]
-  /\ wdead' = IF K(o) = "conn" THEN [wdead EXCEPT ![o] = TRUE] ELSE wdead
   /\ kill' = IF kst[o] = "run" THEN [kill EXCEPT ![o] = TRUE] ELSE kill
   /\ IF Bug = "ReclaimOnAck" /\ kst[o] = "run"
        THEN /\ rec' = [rec EXCEPT ![o] = "freed"]
@@ -139,6 +140,23 @@ Cancel(o) ==
   /\ UNCHANGED lv /\ UNCHANGED pv /\ UNCHANGED gv
   /\ UNCHANGED <<tdown, cqd, freeing, ctd, ccl, crel>>
   /\ UNCHANGED <<exposed, ocomp, raddr, selfq>>
+
+Cancel(o) ==
+  /\ lp \in {"run", "prefree"} /\ trk[o] = "yes" /\ ~abort[o] /\ K(o) # "watch"
+  /\ CancelEffects(o)
+  /\ UNCHANGED wdead
+
+(* kl_watcher_del on the watcher a connect was posted with, while the connect is posted (tracked:
+   its packet not yet dequeued, its watcher still marked connect_posted). The delete cancels it
+   first unless already cancelled (Cancel's effects: watcher_removed and CancelIoEx), then frees the
+   watcher. DelNoCancel: the delete without the cancel. *)
+WatcherDel(o) ==
+  /\ K(o) = "conn" /\ lp \in {"run", "prefree"} /\ trk[o] = "yes" /\ ~wdead[o]
+  /\ wdead' = [wdead EXCEPT ![o] = TRUE]
+  /\ IF ~abort[o] /\ Bug # "DelNoCancel"
+       THEN CancelEffects(o)
+       ELSE /\ UNCHANGED kv /\ UNCHANGED <<trk, rec, nret, how, parts, holds>>
+            /\ UNCHANGED <<lv, pv, gv, tv, xv>>
 
 ShutdownAccepts ==
   /\ lp = "run" /\ ~squiesce /\ Server
@@ -228,7 +246,7 @@ CloseRetain ==
   /\ UNCHANGED <<exposed, ocomp, creqg, raddr, selfq>>
 
 OpStep(o) ==
-  \/ Post(o) \/ Complete(o) \/ Foreign(o) \/ ReapRun(o) \/ StaleReap(o) \/ Cancel(o)
+  \/ Post(o) \/ Complete(o) \/ Foreign(o) \/ ReapRun(o) \/ StaleReap(o) \/ Cancel(o) \/ WatcherDel(o)
   \/ CloseReap(o) \/ CloseFreeQueued(o)
 
 Next ==

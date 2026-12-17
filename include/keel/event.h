@@ -74,7 +74,8 @@ struct KlEventOps {
     int  (*mod)(KlEventLoop *loop, KlSocketHandle fd, KlEventMask mask, void *udata);
     /** Provider requirement, stated at kl_event_del: once it returns, no later wait or drain
      *  reports the udata of the registration add/mod made; -1 only when none was held or one may
-     *  survive. A posted connect is covered by the completion cancel requirement instead. */
+     *  survive. A posted connect is covered by the completion cancel requirement instead, which
+     *  kl_watcher_del invokes before it calls del. */
     int  (*del)(KlEventLoop *loop, KlSocketHandle fd);
     int  (*wait)(KlEventLoop *loop, KlEvent *out, int max, int timeout_ms);
     void (*close)(KlEventLoop *loop);
@@ -148,8 +149,11 @@ int  kl_event_mod(KlEventLoop *loop, KlSocketHandle fd, KlEventMask mask, void *
  * Provider requirement (KlEventOps.del): once del returns, no later wait, and on a completion
  * backend no later drain, reports the udata of the registration that add/mod made for @p fd. It
  * does not cover an operation posted on @p fd: a connect posted on a completion backend
- * (KlCompletionOps.post_connect) still reports its watcher's udata after del unless it was
- * cancelled first (the cancel requirement in src/completion.h). A backend that cannot remove a
+ * (KlCompletionOps.post_connect) is ended by the completion cancel instead, which kl_watcher_del
+ * invokes itself, before this del, for a connect that has not reported (the cancel requirement in
+ * src/completion.h). There a completion provider is also assumed (A-d1-1) to invoke no callback
+ * and not to re-enter the event context from its cancel, and (A-d1-2) to have no other op posted on
+ * a handle while a connect is posted on it. A backend that cannot remove a
  * registration synchronously (a kernel poll or an overlapped probe still in flight) neutralises it
  * and retires it itself, dropping its final completion unreported, and returns 0 (io_uring: a poll
  * remove, and the drain frees a removed watch's completion; IOCP: CancelIoEx, and the drain frees

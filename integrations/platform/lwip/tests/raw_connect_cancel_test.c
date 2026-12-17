@@ -16,6 +16,12 @@
  *       failure owed; cancel, drive: never called.
  *   G3  control. The same connect, not cancelled, is reported exactly once (so G1 and G2 observe
  *       the path they claim to).
+ *   G4  a connect posted on a deleted watcher. Post a connect to the listener, delete its watcher
+ *       at once (no cancel by the caller, no tick between), add a watcher on another socket that
+ *       takes the freed node's address (a LIFO allocator for watcher nodes), drive the loop: no
+ *       report to either watcher, and the provider surfaces no KL_COMP_CONNECT at all, because
+ *       kl_watcher_del cancelled the posted connect itself. The context runs the lwIP-raw provider
+ *       behind a forwarding provider that counts the cancels and the drained CONNECTs.
  *
  * Everything runs on this thread over a standalone KlEventCtx on the lwIP-raw provider (NO_SYS=1).
  * Must be ASan+UBSan+LSan-clean.
@@ -31,6 +37,9 @@
 #include "lwip_raw_glue.h"     /* kl_lwr_active_ctx, kl_lwr_lwip_tick, kl_lwr_tcp_*: the glue */
 #include "completion_io.h"     /* kl_comp_post_connect, kl_comp_cancel: the completion seam */
 #include "watcher_internal.h"  /* kl_watcher_add_detached: the connect's watcher */
+#include "completion.h"        /* KlCompletionOps: the forwarding provider */
+
+#include <stdlib.h>
 
 #include <stdint.h>
 #include <stdio.h>
@@ -51,6 +60,45 @@ static int g_fail;
 
 static KlEventCtx g_ev;
 static void *g_lwr;             /* the provider's glue ctx */
+
+/* Watcher nodes come from a LIFO free list, so a freed node is the next watcher's; every other
+ * size is plain malloc. The node's size is learned from the first watcher the test creates (the
+ * only allocation kl_watcher_add_detached makes), so the opaque layout is never needed. */
+static struct { void *lifo[64]; int n; void *last; size_t wsz; int learn; } g_fa;
+#define WSZ (g_fa.wsz)
+static void *fa_malloc(void *c, size_t sz) {
+    (void)c;
+    if (g_fa.learn) { g_fa.wsz = sz; g_fa.learn = 0; }
+    void *p = (WSZ && sz == WSZ && g_fa.n > 0) ? g_fa.lifo[--g_fa.n] : malloc(sz);
+    if (WSZ && sz == WSZ) g_fa.last = p;
+    return p;
+}
+static void *fa_realloc(void *c, void *p, size_t o, size_t n) { (void)c; (void)o; return realloc(p, n); }
+static void fa_free(void *c, void *p, size_t sz) {
+    (void)c;
+    if (!p) return;
+    if (WSZ && sz == WSZ && g_fa.n < 64) { g_fa.lifo[g_fa.n++] = p; return; }
+    free(p);
+}
+static void fa_drain(void) { while (g_fa.n > 0) free(g_fa.lifo[--g_fa.n]); }
+
+/* The forwarding provider: the lwIP-raw provider's ops, with cancel and drain counted. */
+static KlEventOps      g_fwd_ops;
+static KlCompletionOps g_fwd_comp;
+static const KlCompletionOps *g_raw_comp;
+static KlSocketHandle g_count_fd = KL_INVALID_SOCKET;
+static int g_cancels;           /* cancels of g_count_fd */
+static int g_connects_drained;  /* KL_COMP_CONNECT events the provider's drain returned */
+static void fwd_cancel(struct KlEventCtx *ctx, KlSocketHandle fd) {
+    if (fd == g_count_fd) g_cancels++;
+    g_raw_comp->cancel(ctx, fd);
+}
+static int fwd_drain(struct KlEventCtx *ctx, KlCompletionEvent *out, int max, int timeout_ms) {
+    int n = g_raw_comp->drain(ctx, out, max, timeout_ms);
+    for (int i = 0; i < n; i++)
+        if (out[i].kind == KL_COMP_CONNECT) g_connects_drained++;
+    return n;
+}
 
 /* The connect's watcher: counts every report it receives and records the last mask. The report
  * re-arms it (the dispatch's re-arm records a WRITE watch on the slot), so it clears its interest:
@@ -120,6 +168,55 @@ static int tick_until_owed(KlSocketHandle fd, void *tag, int refused) {
     return 0;
 }
 
+/* G4: see the file comment. */
+static int g_old_calls, g_new_calls;
+static void dw_old_cb(KlSocketHandle fd, KlEventMask r, void *ud) { (void)fd; (void)r; (void)ud; g_old_calls++; }
+static void dw_new_cb(KlSocketHandle fd, KlEventMask r, void *ud) { (void)fd; (void)r; (void)ud; g_new_calls++; }
+static void case_deleted_watcher(void) {
+    const char *name = "G4 connect posted on a deleted watcher";
+    printf("-- %s --\n", name);
+    g_old_calls = g_new_calls = 0;
+    void *h = kl_lwr_tcp_new();
+    CHECK(h != NULL, "%s: socket", name);
+    if (!h) return;
+    KlSocketHandle fd = (KlSocketHandle)h;
+    g_count_fd = fd;
+    g_cancels = 0;
+    g_connects_drained = 0;
+    g_fa.learn = (WSZ == 0);   /* the first watcher of the test teaches the node size */
+    void *tag = kl_watcher_add_detached(&g_ev, fd, dw_old_cb, NULL);
+    g_fa.learn = 0;
+    if (tag) g_fa.last = (void *)((uintptr_t)tag & ~(uintptr_t)1);
+    void *node = (void *)((uintptr_t)tag & ~(uintptr_t)1);
+    KlSockAddr to;
+    int posted = tag && kl_sockaddr_from_ipv4(&to, LO, CC_LISTEN_PORT) == 0 &&
+                 kl_comp_post_connect(&g_ev, fd, &to, tag) == 0;
+    CHECK(posted, "%s: connect posted", name);
+
+    kl_watcher_del(&g_ev, fd);                 /* no kl_comp_cancel, no tick before it */
+    int cancels_by_del = g_cancels;
+
+    void *h2 = kl_lwr_tcp_new();               /* another socket, never connected: quiet */
+    CHECK(h2 != NULL, "%s: second socket", name);
+    int added = h2 && kl_watcher_add(&g_ev, (KlSocketHandle)h2, KL_EVENT_READ, dw_new_cb, NULL) == 0;
+    CHECK(added && g_fa.last == node, "%s: the new watcher took the freed node", name);
+
+    drive(32);                                 /* a live connect on the loopback netif settles in a few */
+    CHECK(cancels_by_del == 1, "%s: kl_watcher_del cancelled the posted connect once (got %d)",
+          name, cancels_by_del);
+    CHECK(g_old_calls == 0, "%s: no CONNECT callback (got %d)", name, g_old_calls);
+    CHECK(g_new_calls == 0, "%s: no spurious readiness to the new watcher (got %d)", name,
+          g_new_calls);
+    CHECK(g_connects_drained == 0, "%s: the provider surfaced no CONNECT (got %d)", name,
+          g_connects_drained);
+
+    if (added) kl_watcher_del(&g_ev, (KlSocketHandle)h2);
+    if (h2) kl_lwr_tcp_close(g_lwr, h2);
+    kl_lwr_tcp_close(g_lwr, h);
+    g_count_fd = KL_INVALID_SOCKET;
+    drive(4);
+}
+
 static void case_owed(const char *name, uint16_t port, int refused, int cancel) {
     printf("-- %s --\n", name);
     g_reports = 0;
@@ -146,8 +243,22 @@ static void case_owed(const char *name, uint16_t port, int refused, int cancel) 
 }
 
 int main(void) {
-    KlAllocator alloc = kl_allocator_default();
-    if (kl_event_ctx_init_ex(&g_ev, &alloc, kl_event_provider_lwip_raw()) != 0) {
+    KlAllocator alloc;
+    memset(&alloc, 0, sizeof(alloc));
+    alloc.malloc = fa_malloc;
+    alloc.realloc = fa_realloc;
+    alloc.free = fa_free;
+    const KlEventProvider *raw = kl_event_provider_lwip_raw();
+    g_fwd_ops = *raw->ops;
+    g_raw_comp = raw->ops->completion;
+    g_fwd_comp = *g_raw_comp;
+    g_fwd_comp.cancel = fwd_cancel;
+    g_fwd_comp.drain = fwd_drain;
+    g_fwd_ops.completion = &g_fwd_comp;
+    static KlEventProvider fwd;
+    fwd.ops = &g_fwd_ops;
+    fwd.name = "lwip-raw-counted";
+    if (kl_event_ctx_init_ex(&g_ev, &alloc, &fwd) != 0) {
         printf("FAIL ctx init\n");
         return 1;
     }
@@ -165,10 +276,12 @@ int main(void) {
     case_owed("G2 owed failure, cancelled", CC_REFUSED_PORT, 1, 1);
     case_owed("G3a control: owed success, not cancelled", CC_LISTEN_PORT, 0, 0);
     case_owed("G3b control: owed failure, not cancelled", CC_REFUSED_PORT, 1, 0);
+    case_deleted_watcher();
 
     kl_lwr_tcp_close(g_lwr, lp);
     drive(4);
     kl_event_ctx_free(&g_ev);
+    fa_drain();
 
     if (g_fail) { printf("raw_connect_cancel_test: %d FAILED\n", g_fail); return 1; }
     printf("raw_connect_cancel_test: ALL PASS\n");

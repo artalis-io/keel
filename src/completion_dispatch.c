@@ -19,6 +19,7 @@
 #include <keel/stream_detail.h>   /* KlStream layout (stream->ctx->loop in the raw routers) */
 #include "completion.h"
 #include "completion_io.h"        /* kl_completion_axis_available */
+#include "watcher_internal.h"     /* keel__watcher_connect_posted: a posted connect marks its watcher */
 
 /* The completion axis IS compiled in this build (completion_absent.c returns 0). */
 int kl_completion_axis_available(void) { return 1; }
@@ -124,8 +125,17 @@ KlDgramRetireResult kl_comp_retire_dgram(struct KlEventCtx *ctx, struct KlCompLi
     return KL_DGRAM_RETIRE_RETIRED;
 }
 
+/* A posted connect is the substrate's to cancel: the watcher its tag names is marked, so
+ * kl_watcher_del cancels the connect before it unlinks that watcher, and the completion tick clears
+ * the mark when the connect reports (keel__event_dispatch_connect). Marked only when the backend
+ * accepted the post: a refused one owes no completion. */
 int kl_comp_post_connect(struct KlEventCtx *ctx, KlSocketHandle fd,
                          const KlSockAddr *addr, void *watcher_udata) {
     const KlCompletionOps *ops = kl_comp_ops(&ctx->loop);
-    return (ops && ops->post_connect) ? ops->post_connect(ctx, fd, addr, watcher_udata) : -1;
+    if (!ops || !ops->post_connect)
+        return -1;
+    int r = ops->post_connect(ctx, fd, addr, watcher_udata);
+    if (r == 0)
+        keel__watcher_connect_posted(ctx, watcher_udata);
+    return r;
 }

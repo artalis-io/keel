@@ -8,8 +8,9 @@
 \*
 \* Models:
 \*   src/completion_life.c: kl_comp_life_create kl_comp_life_retain kl_comp_life_release kl_comp_life_mark_dead refs on_final
-\*   src/completion_core.c: kl_comp_run kl_comp_drain comp_conn_dispatch kl_comp_life_dispatch kl_comp_life_release retain_life
-\*   src/event_ctx.c: kl_event_ctx_teardown_begin kl_event_ctx_free kl_event_del kl_event_close dispatch_depth
+\*   src/completion_core.c: kl_comp_run kl_comp_drain comp_conn_dispatch kl_comp_life_dispatch kl_comp_life_release retain_life KL_COMP_CONNECT keel__event_dispatch_connect
+\*   src/event_ctx.c: kl_event_ctx_teardown_begin kl_event_ctx_free kl_event_del kl_event_close dispatch_depth kl_watcher_del connect_posted kl_comp_cancel keel__event_dispatch_connect keel__watcher_connect_posted
+\*   src/completion_dispatch.c: kl_comp_post_connect keel__watcher_connect_posted
 \*   src/protocols/http/http_server_core.c: kl_event_ctx_teardown_begin kl_http_server_free kl_http_comp_quiesce_accepts kl_event_ctx_free listen_fd kl_http_server_sweep_conn_timeouts comp_ops kl_http_server_conn_release carry_due kl_http_conn_carry_clear
 \*   src/protocols/http/completion_http_server.c: kl_http_comp_quiesce_accepts kl_comp_shutdown_accepts KL_COMP_ACCEPT kl_comp_life_release kl_comp_post_recv comp_recv_posted comp_on_read comp_on_write comp_closing kl_http_conn_carry_mark kl_http_conn_resumed_this_iteration
 \*   include/keel/http_server.h: kl_http_server_free
@@ -76,7 +77,8 @@ VARIABLES
   kst, neut, inval, abort, kill, csq, ccq,
   \* the user-space record: trk "no" | "yes" (tracked) | "done" (retired) | "kept" (retained);
   \* rec backend storage "none" | "live" | "freed" | "kept"; nret retirements; how the last terminal
-  \* outcome; parts re-posts used; holds a KlCompLife reference; wdead (connect) watcher freed
+  \* outcome; parts re-posts used; holds a KlCompLife reference; wdead (connect) the watcher the
+  \* connect was posted with was deleted (kl_watcher_del: WatcherDel, in each backend)
   trk, rec, nret, how, parts, holds, wdead,
   \* KlCompLife: refs of the token now at the address, its owner's reference, on_final runs, the
   \* caller buffers; tgen the logical token at the address (0: freed), otok the token an op retained
@@ -285,8 +287,15 @@ LifeBalance ==
   /\ tgen = 0 => finals >= 1
   /\ \A o \in DRecv : cbuf[o] = "freed" => (Gen(o) # tgen \/ tgen = 0)
 
-\* An aborted connect is never dispatched to the watcher its client freed.
+\* A connect's completion is never dispatched to the watcher deleted under it (whose node a later
+\* watcher may take).
 NoDispatchToDetached == "dispDeadWatcher" \notin ev
+
+\* A delete of a connect's watcher, while the connect is posted, cancels it (kl_watcher_del cancels
+\* when it finds the watcher's connect_posted mark, which the successful post set and only the
+\* connect's dispatch clears; event_ctx.c). Every backend's WatcherDel is checked against it;
+\* DelNoCancel is the delete without the cancel.
+DelImpliesCancel == \A o \in Ops : K(o) = "conn" /\ wdead[o] => abort[o]
 
 \* Maintainer property: the teardown hook precedes every teardown callback.
 OwnershipBeforeCallbacks == "cbBeforeHook" \notin ev

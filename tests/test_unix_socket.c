@@ -5,6 +5,8 @@
 #include "completion.h"      /* KlCompletionOps, kl_comp_ops_builtin: the recording provider */
 #include "event_builtin.h"   /* the compiled-in backend's ops, forwarded by that provider */
 #include "event_caps.h"      /* kl_event_caps: whether the compiled-in backend is a completion one */
+#include "completion_io.h"    /* kl_comp_post_connect: the posted-connect cases */
+#include "watcher_internal.h" /* kl_watcher_add_detached: the connect's watcher */
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1191,11 +1193,13 @@ UTEST(unix_socket, request_failing_while_connecting_leaves_next_request_its_own_
 }
 
 #ifndef KEEL_NO_COMPLETION   /* kl_comp_ops_builtin exists only with the completion axis */
-/* The order of a connecting request's release: client_release_transport cancels the connect still
- * posted on the request's descriptor BEFORE it closes that descriptor, the contract its comment
- * states (no connect operation may outlive the descriptor it names). The opposite order is not known
- * to be observable on any shipped provider today (on io_uring the cancel neuters the queued SQE
- * before the next submit either way); this pins the contract. The loop here is the compiled-in
+/* The order of a connecting request's release: the connect still posted on the request's
+ * descriptor is cancelled BEFORE that descriptor is closed (no connect operation may outlive the
+ * descriptor it names). client_release_transport does not cancel it itself: it deletes the
+ * watcher first, and kl_watcher_del cancels a connect posted on the descriptor that has not
+ * reported, once, before it unlinks the watcher. The opposite order is not known to be observable on
+ * any shipped provider today (on io_uring the cancel neuters the queued SQE before the next submit
+ * either way); this pins the contract. The loop here is the compiled-in
  * completion backend behind a forwarding event provider whose completion table records, at each
  * cancel of the connect's descriptor, whether that descriptor still names the socket the connect
  * was posted on. Readiness backends post no connect and skip; a KEEL_NO_COMPLETION build, which has
@@ -1382,6 +1386,198 @@ UTEST(unix_socket, request_failing_while_connecting_cancels_its_connect_before_c
     ASSERT_EQ(1, g_ord.cancels);
     ASSERT_EQ(1, g_ord.cancel_live);
     ASSERT_EQ(0, g_ord.cancel_gone);
+}
+
+/* Which deletes cancel a posted connect. kl_comp_post_connect marks the connect's watcher; the
+ * connect's report clears the mark before the watcher's callback runs, and only a delete that finds
+ * the mark cancels (once). So a delete after the report cancels nothing: from outside, from inside
+ * the report's own callback, after kl_watcher_mod armed the connected socket's readiness watch, and
+ * when a pooled request ends and offers its connection back to the pool; a delete while the connect
+ * is posted cancels exactly once, on the open descriptor. The recording provider above counts. */
+static struct {
+    KlEventCtx *ev;
+    int         reports;
+    KlEventMask mask;
+    int         del_in_cb;   /* the report's callback deletes its own watcher */
+} g_fl;
+
+static void fl_cb(KlSocketHandle fd, KlEventMask ready, void *ud) {
+    (void)ud;
+    g_fl.reports++;
+    g_fl.mask = ready;
+    if (g_fl.del_in_cb)
+        kl_watcher_del(g_fl.ev, fd);
+}
+
+/* A nonblocking AF_UNIX socket with its connect to `path` posted under a detached watcher. */
+static int fl_post(KlEventCtx *ev, const char *path) {
+    int s = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (s < 0)
+        return -1;
+    fcntl(s, F_SETFL, fcntl(s, F_GETFL) | O_NONBLOCK);
+    fcntl(s, F_SETFD, FD_CLOEXEC);
+    KlSockAddr to;
+    void *tag = kl_watcher_add_detached(ev, s, fl_cb, NULL);
+    if (!tag || kl_sockaddr_from_unix(&to, path) != 0 || kl_comp_post_connect(ev, s, &to, tag) != 0) {
+        if (tag)
+            kl_watcher_del(ev, s);
+        close(s);
+        return -1;
+    }
+    return s;
+}
+
+static void fl_reset_counts(void) {
+    g_ord.cancels = g_ord.cancel_live = g_ord.cancel_gone = 0;
+    g_fl.reports = 0;
+    g_fl.mask = 0;
+    g_fl.del_in_cb = 0;
+}
+
+static void fl_run_until_reported(KlEventCtx *ev) {
+    uint64_t t0 = rel_now_ms();
+    while (g_fl.reports == 0 && rel_now_ms() - t0 < 3000)
+        kl_event_ctx_run(ev, 16, 5);
+}
+
+UTEST(unix_socket, posted_connect_is_cancelled_only_by_a_delete_before_its_report) {
+    char pa[108];
+    test_sock_path(pa, sizeof(pa), "flag");
+    int lfd = rel_listen(pa);
+    ASSERT_TRUE(lfd >= 0);
+
+    KlAllocator a = kl_allocator_default();
+    KlEventCtx ev;
+    int r = ord_ctx_init(&ev, &a);
+    if (r != 1) {
+        close(lfd);
+        unlink(pa);
+        ASSERT_EQ(0, r);
+        UTEST_SKIP("a readiness backend posts no connect");
+    }
+    memset(&g_fl, 0, sizeof(g_fl));
+    g_fl.ev = &ev;
+
+    /* 1. Deleted after its report, from outside. */
+    fl_reset_counts();
+    int s1 = fl_post(&ev, pa);
+    fl_run_until_reported(&ev);
+    int rep1 = g_fl.reports;
+    KlEventMask mask1 = g_fl.mask;
+    kl_watcher_del(&ev, s1);
+    int can1 = g_ord.cancels;
+    close(s1);
+
+    /* 2. Deleted inside the report's own callback. */
+    fl_reset_counts();
+    g_fl.del_in_cb = 1;
+    int s2 = fl_post(&ev, pa);
+    fl_run_until_reported(&ev);
+    int rep2 = g_fl.reports;
+    int can2 = g_ord.cancels;
+    close(s2);
+
+    /* 3. Re-armed with kl_watcher_mod after the report (as the client does once connected), then
+     *    deleted. */
+    fl_reset_counts();
+    int s3 = fl_post(&ev, pa);
+    fl_run_until_reported(&ev);
+    int rep3 = g_fl.reports;
+    int mod3 = kl_watcher_mod(&ev, s3, KL_EVENT_READ);
+    for (int i = 0; i < 3; i++)
+        kl_event_ctx_run(&ev, 16, 5);
+    kl_watcher_del(&ev, s3);
+    int can3 = g_ord.cancels;
+    close(s3);
+
+    /* 4. Deleted while the connect is posted: cancelled once, on the open descriptor, and the
+     *    connect never reports. */
+    fl_reset_counts();
+    int s4 = fl_post(&ev, pa);
+    kl_watcher_del(&ev, s4);
+    int can4 = g_ord.cancels, live4 = g_ord.cancel_live, gone4 = g_ord.cancel_gone;
+    close(s4);
+    for (int i = 0; i < 20; i++)
+        kl_event_ctx_run(&ev, 16, 5);
+    int rep4 = g_fl.reports;
+
+    kl_event_ctx_free(&ev);
+    close(lfd);
+    unlink(pa);
+
+    ASSERT_TRUE(s1 >= 0 && s2 >= 0 && s3 >= 0 && s4 >= 0);
+    ASSERT_EQ(4, g_ord.connects);
+    ASSERT_EQ(1, rep1);
+    ASSERT_EQ((int)KL_EVENT_WRITE, (int)mask1);   /* connected */
+    ASSERT_EQ(0, can1);
+    ASSERT_EQ(1, rep2);
+    ASSERT_EQ(0, can2);
+    ASSERT_EQ(1, rep3);
+    ASSERT_EQ(0, mod3);
+    ASSERT_EQ(0, can3);
+    ASSERT_EQ(1, can4);
+    ASSERT_EQ(1, live4);
+    ASSERT_EQ(0, gone4);
+    ASSERT_EQ(0, rep4);
+}
+
+/* 5. A pooled request over TCP that completes: its connect reported, its connection goes back to
+ *    the pool (client_release_transport with reuse) and then out of it at the pool's free; no
+ *    delete on the way cancels anything. */
+UTEST(unix_socket, pooled_request_released_to_its_pool_cancels_no_connect) {
+    KlHttpServer srv;
+    KlHttpServerConfig scfg = { .port = 0, .bind_addr = "127.0.0.1", .max_connections = 4 };
+    ASSERT_EQ(0, kl_http_server_init(&srv, &scfg));
+    kl_http_server_route(&srv, "GET", "/hello", unix_handle_hello, NULL, NULL);
+    pthread_t tid;
+    ASSERT_EQ(0, pthread_create(&tid, NULL, unix_server_thread, &srv));
+    int port = 0;
+    for (int i = 0; i < 200 && (port = kl_http_server_bound_port(&srv)) <= 0; i++)
+        usleep(5000);
+
+    KlAllocator a = kl_allocator_default();
+    KlEventCtx ev;
+    int r = ord_ctx_init(&ev, &a);
+    if (r != 1) {
+        kl_http_server_stop(&srv);
+        pthread_join(tid, NULL);
+        kl_http_server_free(&srv);
+        ASSERT_EQ(0, r);
+        UTEST_SKIP("a readiness backend posts no connect");
+    }
+    char url[64];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/hello", port);
+
+    KlHttpClientPool pool;
+    int pool_ok = kl_http_client_pool_init(&pool, NULL, &a, &ev) == 0;
+    UnixAsyncCtx pctx;
+    memset(&pctx, 0, sizeof(pctx));
+    KlHttpClient *pc = pool_ok ? kl_http_client_start_pooled(&pool, &ev, &a, NULL, "GET", url,
+                                                             NULL, 0, NULL, 0, unix_async_done, &pctx)
+                               : NULL;
+    int done = pc ? unix_run_until_done(&ev, &pctx, 3000) : -1;
+    int cancels_at_release = g_ord.cancels;
+    if (pc)
+        kl_http_client_free(pc);
+    if (pool_ok)
+        kl_http_client_pool_free(&pool);
+    for (int i = 0; i < 3; i++)
+        kl_event_ctx_run(&ev, 16, 5);
+    int cancels_after_pool = g_ord.cancels;
+    kl_event_ctx_free(&ev);
+    kl_http_server_stop(&srv);
+    pthread_join(tid, NULL);
+    kl_http_server_free(&srv);
+
+    ASSERT_TRUE(port > 0);
+    ASSERT_TRUE(pool_ok);
+    ASSERT_TRUE(pc != NULL);
+    ASSERT_EQ(0, done);
+    ASSERT_EQ(0, pctx.error);
+    ASSERT_EQ(200, pctx.status);
+    ASSERT_EQ(1, g_ord.connects);
+    ASSERT_EQ(0, cancels_at_release);
+    ASSERT_EQ(0, cancels_after_pool);
 }
 
 #endif /* !KEEL_NO_COMPLETION */

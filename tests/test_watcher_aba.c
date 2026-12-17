@@ -29,6 +29,11 @@
 #include <keel/event_ctx.h>
 #include <keel/event.h>
 #include "../src/completion.h"   /* KlCompletionOps, KlCompletionEvent, KL_COMP_WATCHER */
+#include "../src/completion_io.h"     /* kl_comp_post_connect: the deleted-watcher connect cases below */
+#include "../src/watcher_internal.h"  /* kl_watcher_add_detached: the connect's watcher */
+#include "../src/event_builtin.h"     /* the compiled-in backend's ops, forwarded by the deleted-watcher recorder */
+#include "../src/socket.h"            /* kl_sockdef_*: the listener and the connecting socket */
+#include "../src/event_caps.h"        /* kl_event_caps */
 #include "net_compat.h"
 #include <string.h>
 #include <limits.h>
@@ -337,6 +342,218 @@ UTEST(watcher_aba, server_loop_no_misdelivery) {
 
     kl_http_server_free(&g_srv);
     fa_reset();
+}
+
+/* ── a connect posted on a deleted watcher: the substrate cancels it ──────────────────────────
+ * A completion connect reports to the tagged watcher it was posted with. kl_watcher_del cancels a
+ * connect still posted on the watcher's fd before it unlinks the watcher (no caller cancel), so the
+ * connect can never report to a later watcher that takes the freed node's address. The loop here is
+ * the compiled-in COMPLETION backend (pollcomp, io_uring, IOCP) behind a forwarding provider that
+ * counts the cancels of the connect's fd and every KL_COMP_CONNECT the backend's drain surfaces; a
+ * readiness build posts no connect and skips. The fixture allocator hands the freed node to the
+ * next watcher, which watches another, quiet socket. */
+static struct {
+    KlSocketHandle fd;      /* the connecting socket */
+    int cancels;            /* cancels of fd */
+    int connects_drained;   /* KL_COMP_CONNECT events the backend's drain returned */
+    int old_calls;          /* the connect's (deleted) watcher */
+    int new_calls;          /* the watcher at the freed node's address */
+} g_dw;
+
+static KlEventOps      g_dw_ops;
+static KlCompletionOps g_dw_comp;
+
+static void dw_cancel(struct KlEventCtx *ctx, KlSocketHandle fd) {
+    if (fd == g_dw.fd) g_dw.cancels++;
+    kl_comp_ops_builtin()->cancel(ctx, fd);
+}
+static int dw_drain(struct KlEventCtx *ctx, KlCompletionEvent *out, int max, int timeout_ms) {
+    int n = kl_comp_ops_builtin()->drain(ctx, out, max, timeout_ms);
+    for (int i = 0; i < n; i++)
+        if (out[i].kind == KL_COMP_CONNECT) g_dw.connects_drained++;
+    return n;
+}
+static void dw_old_cb(KlSocketHandle fd, KlEventMask r, void *ud) { (void)fd; (void)r; (void)ud; g_dw.old_calls++; }
+static void dw_new_cb(KlSocketHandle fd, KlEventMask r, void *ud) { (void)fd; (void)r; (void)ud; g_dw.new_calls++; }
+
+/* 1: `ev` is up on the compiled-in completion backend behind the recorder; 0: a readiness backend
+ * (nothing left initialised); -1: error. */
+static int dw_ctx_init(KlEventCtx *ev, KlAllocator *a) {
+    KlEventCtx probe;
+    if (kl_event_ctx_init(&probe, a) != 0)
+        return -1;
+    int completion = (kl_event_caps(&probe.loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    kl_event_ctx_free(&probe);
+    if (!completion)
+        return 0;
+    memset(&g_dw, 0, sizeof(g_dw));
+    g_dw.fd = KL_INVALID_SOCKET;
+    g_dw_comp = *kl_comp_ops_builtin();
+    g_dw_comp.cancel = dw_cancel;
+    g_dw_comp.drain = dw_drain;
+    memset(&g_dw_ops, 0, sizeof(g_dw_ops));
+    g_dw_ops.init = kl_event_init_builtin;
+    g_dw_ops.add = kl_event_add_builtin;
+    g_dw_ops.mod = kl_event_mod_builtin;
+    g_dw_ops.del = kl_event_del_builtin;
+    g_dw_ops.wait = kl_event_wait_builtin;
+    g_dw_ops.close = kl_event_close_builtin;
+    g_dw_ops.caps = kl_event_caps_builtin;
+    g_dw_ops.native_provider = kl_event_native_provider_builtin;
+    g_dw_ops.completion = &g_dw_comp;
+    static KlEventProvider prov;
+    prov.ops = &g_dw_ops;
+    prov.name = "dw-recorder";
+    return kl_event_ctx_init_ex(ev, a, &prov) == 0 ? 1 : -1;
+}
+
+/* A loopback listener; *to is its address. */
+static KlSocketHandle dw_listen(KlSockAddr *to) {
+    static const uint8_t lo[4] = { 127, 0, 0, 1 };
+    KlSockAddr any;
+    KlSocketHandle l = kl_sockdef_socket(AF_INET, SOCK_STREAM, 0);
+    if (!kl_handle_valid(l)) return l;
+    kl_sockaddr_from_ipv4(&any, lo, 0);
+    if (kl_sockdef_bind(l, &any) != 0 || kl_sockdef_listen(l, 8) != 0 ||
+        kl_sockdef_get_local_addr(l, to) != 0) {
+        kl_sockdef_close(l);
+        return KL_INVALID_SOCKET;
+    }
+    return l;
+}
+
+static void dw_drive(KlEventCtx *ev, int ticks) {
+    for (int i = 0; i < ticks; i++) {
+        (void)kl_event_ctx_run(ev, 16, 5);
+        kl_test_sleep_ms(2);
+    }
+}
+
+/* Post, delete (no cancel by the caller, no tick between), re-add at the freed address,
+ * drive: the connect reports nowhere and the backend surfaces no CONNECT for it. */
+UTEST(watcher_aba, connect_posted_on_a_deleted_watcher_is_cancelled_by_the_delete) {
+    fa_reset();
+    KlAllocator a = fa_alloc();
+    KlEventCtx ev;
+    int r = dw_ctx_init(&ev, &a);
+    if (r != 1) {
+        fa_reset();
+        ASSERT_EQ(0, r);
+        UTEST_SKIP("a readiness backend posts no connect");
+    }
+    KlSockAddr to;
+    KlSocketHandle lis = dw_listen(&to);
+    ASSERT_TRUE(kl_handle_valid(lis));
+    KlSocketHandle cs = kl_sockdef_socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_TRUE(kl_handle_valid(cs));
+    ASSERT_EQ(0, kl_sockdef_set_nonblocking(cs));
+    g_dw.fd = cs;
+
+    void *tagp = kl_watcher_add_detached(&ev, cs, dw_old_cb, NULL);
+    ASSERT_TRUE(tagp != NULL);
+    void *node = (void *)((uintptr_t)tagp & ~(uintptr_t)1);
+    ASSERT_EQ(0, kl_comp_post_connect(&ev, cs, &to, tagp));
+
+    kl_watcher_del(&ev, cs);                 /* no kl_comp_cancel here, and no tick before it */
+    int cancels_by_del = g_dw.cancels;
+
+    int sv[2];
+    ASSERT_EQ(0, kl_test_socketpair(sv));    /* quiet: nothing is ever written to it */
+    ASSERT_EQ(0, kl_watcher_add(&ev, (KlSocketHandle)sv[0], KL_EVENT_READ, dw_new_cb, NULL));
+    void *new_node = g_fa.last;
+
+    dw_drive(&ev, 40);                       /* a live connect to the listener settles well within */
+
+    int old_calls = g_dw.old_calls, new_calls = g_dw.new_calls, drained = g_dw.connects_drained;
+    kl_watcher_del(&ev, (KlSocketHandle)sv[0]);
+    kl_test_closesock((KlSocketHandle)sv[0]);
+    kl_test_closesock((KlSocketHandle)sv[1]);
+    kl_sockdef_close(cs);
+    kl_sockdef_close(lis);
+    dw_drive(&ev, 3);
+    kl_event_ctx_free(&ev);
+    fa_reset();
+
+    ASSERT_EQ((uintptr_t)node, (uintptr_t)new_node);   /* the new watcher took the freed node */
+    EXPECT_EQ(1, cancels_by_del);   /* kl_watcher_del cancelled the posted connect, once */
+    EXPECT_EQ(0, old_calls);        /* no CONNECT callback */
+    EXPECT_EQ(0, new_calls);        /* no spurious readiness to the new watcher */
+    EXPECT_EQ(0, drained);          /* the backend surfaced no CONNECT: it holds no connect op */
+}
+
+/* Control: the same connect, its watcher kept, reports exactly once through the same recorder, and
+ * a delete after that report cancels nothing (so the case above observes the path it claims to). */
+UTEST(watcher_aba, connect_posted_reports_once_and_its_later_delete_cancels_nothing) {
+    fa_reset();
+    KlAllocator a = fa_alloc();
+    KlEventCtx ev;
+    int r = dw_ctx_init(&ev, &a);
+    if (r != 1) {
+        fa_reset();
+        ASSERT_EQ(0, r);
+        UTEST_SKIP("a readiness backend posts no connect");
+    }
+    KlSockAddr to;
+    KlSocketHandle lis = dw_listen(&to);
+    ASSERT_TRUE(kl_handle_valid(lis));
+    KlSocketHandle cs = kl_sockdef_socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_TRUE(kl_handle_valid(cs));
+    ASSERT_EQ(0, kl_sockdef_set_nonblocking(cs));
+    g_dw.fd = cs;
+
+    void *tagp = kl_watcher_add_detached(&ev, cs, dw_old_cb, NULL);
+    ASSERT_TRUE(tagp != NULL);
+    ASSERT_EQ(0, kl_comp_post_connect(&ev, cs, &to, tagp));
+    for (int i = 0; i < 200 && g_dw.old_calls == 0; i++)
+        dw_drive(&ev, 1);
+    int calls = g_dw.old_calls, drained = g_dw.connects_drained;
+    kl_watcher_del(&ev, cs);
+    int cancels = g_dw.cancels;
+    kl_sockdef_close(cs);
+    kl_sockdef_close(lis);
+    dw_drive(&ev, 3);
+    kl_event_ctx_free(&ev);
+    fa_reset();
+
+    ASSERT_EQ(1, calls);
+    ASSERT_EQ(1, drained);
+    ASSERT_EQ(0, cancels);
+}
+
+/* A refused post marks nothing: a connect the backend did not accept (here an unspecified address,
+ * which pollcomp, io_uring and IOCP refuse) owes no completion, so the delete of its watcher cancels
+ * nothing. */
+UTEST(watcher_aba, refused_connect_post_leaves_nothing_for_the_delete_to_cancel) {
+    fa_reset();
+    KlAllocator a = fa_alloc();
+    KlEventCtx ev;
+    int r = dw_ctx_init(&ev, &a);
+    if (r != 1) {
+        fa_reset();
+        ASSERT_EQ(0, r);
+        UTEST_SKIP("a readiness backend posts no connect");
+    }
+    KlSocketHandle cs = kl_sockdef_socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_TRUE(kl_handle_valid(cs));
+    ASSERT_EQ(0, kl_sockdef_set_nonblocking(cs));
+    g_dw.fd = cs;
+
+    void *tagp = kl_watcher_add_detached(&ev, cs, dw_old_cb, NULL);
+    ASSERT_TRUE(tagp != NULL);
+    KlSockAddr none;
+    memset(&none, 0, sizeof(none));   /* KL_AF_UNSPEC */
+    int posted = kl_comp_post_connect(&ev, cs, &none, tagp);
+    kl_watcher_del(&ev, cs);
+    int cancels = g_dw.cancels;
+    dw_drive(&ev, 3);
+    kl_sockdef_close(cs);
+    kl_event_ctx_free(&ev);
+    fa_reset();
+
+    ASSERT_NE(0, posted);        /* refused */
+    ASSERT_EQ(0, cancels);       /* the delete found no posted connect */
+    ASSERT_EQ(0, g_dw.old_calls);
+    ASSERT_EQ(0, g_dw.connects_drained);
 }
 
 UTEST_MAIN();
