@@ -529,6 +529,68 @@ Enforcing code for each transition the spec forbids: a setter on a committed res
 begin), each before it changes anything; nothing clears `headers_sent`, `send_offset` or
 `head_committed` but `kl_http_response_reset`, `kl_http_response_free` and `kl_http_response_init`.
 
+**A send that fails on its transport.** `docs/contracts/streaming.md` ("A send that fails on its
+transport is terminal") asks that a buffered or file response whose send fails on its transport is
+failed for the rest of its lifetime, never completed, never logged as sent and never followed by a
+reuse, that its connection end with no close_notify on a failed TLS session, and that the slot still
+retires. The `Commit` values `"failmain"`, `"failnosticky"`, `"failnotify"` and `"failnomark"` are
+`"main"` plus this step (`SendFail` is `"off"` for every other value, with `fe`, `tf`, `pf` and `ss`
+constant, so no other config's state space changes).
+
+- *The failure* (`AppSendFail`): the application's own `kl_http_response_send` of a buffered or file
+  response fails on its transport (over TLS on any session failure or a WANT_WRITE spin given up,
+  over plaintext part way), from a frame or not, while the response is bound to the wire (BODY,
+  SENDING, SUSP, DRAIN; no stream begun), on readiness only. It commits (`Mark`) and records the
+  failure (`tf`: `res_send_failed` in `http_response.c` sets `stream_error`, and on TLS
+  `kl_http_conn_res_tls_failed` marks the connection with `kl_http_conn_tls_failed`); `fe` is the
+  ghost that the failure happened. Over TLS it also marks the connection (`ss`: the
+  `kl_http_conn_tls_failed` mark, `tls_failed` and `tls_shutdown_sent`, kept per connection until the
+  release). A completion loop refuses the application's send, and its own
+  driver closes the connection on a failed encryption, so it has no later send to guard; a failure of
+  the server driver's own send is `Die` (the connection ends, nothing logged), as before.
+- *The driver after it*: a send of a failed response returns -1 (`stream_error` checked first in
+  every branch of `kl_http_response_send_driven`) and the connection closes
+  (`kl_http_conn_on_writable`: CLOSED): `FailEnd` in `Drive` and `SendProgress`, never `Finish`
+  (`conn_send_complete`, which logs the response and decides reuse). No begin is taken on a failed
+  response (`Answers`, `ExtStream`: it is committed, so `kl_http_response_stream_can_begin` refuses).
+- *Close_notify*: a release (`Release`, `FreeEnd`) sends it when the connection is not marked
+  (`SendsNotify`: `~ss`, as `kl_http_conn_release` and `kl_http_conn_pool_free` call `tls->shutdown`
+  only if `tls_shutdown_sent` is clear or the alert is pending); `Notify` tags it when the session's
+  write failed (`fe`). So the property depends on the failure marking the connection: the
+  `"failnomark"` regression (the mark dropped, as a path that fails the session without
+  `kl_http_conn_tls_failed`) and `"failnotify"` (the release ignoring the mark) both reach it.
+- *The lifetime boundaries* (`Reuse`, `Release`) clear `fe` and `tf`; `Release` records `pf`.
+
+| Property | Invariant | Holds in | Non-vacuity (expected violated) |
+|---|---|---|---|
+| terminal failure is sticky for the response lifetime | `FailSticky` (`fe => tf`) | `MC_Main_SendFail_RT`, `MC_Main_SendFail_RP` | `MC_Buggy_SendFailNoSticky_FailSticky` |
+| a failed response is committed | `FailCommitted` (`tf => com`) | the same | not a separate control: `AppSendFail` applies `Mark` by construction; `tf` is reached (`MC_Witness_FailRetired`), so the invariant is not vacuous |
+| a failed response never completes or is logged as delivered | `FailNotDelivered` (no `failed_delivered`: `Finish` with `fe`) | the same | `MC_Buggy_SendFailNoSticky_FailNotDelivered`: the failure is not kept and the driver resumes the response |
+| a terminal transport failure prevents reuse | `FailNoReuse` (no `failed_reused`: `Reuse` with `fe`) | the same | `MC_Buggy_SendFailNoSticky_FailNoReuse` |
+| no close_notify on a failed session | `FailNoNotify` (a release with `SendsNotify` after `fe`) | the same | `MC_Buggy_SendFailNoMark_FailNoNotify` (the failure does not mark the connection), `MC_Buggy_SendFailNotify_FailNoNotify` (the release ignores the mark) |
+| retirement stays possible after the failure | witness `W_FailRetired` (failed, released, the slot's next connection) | `MC_Witness_FailRetired` (expected violated: reachable) | |
+
+Which properties carry content. `FailNotDelivered`, `FailNoReuse` and `FailNoNotify` are
+consequences checked over every interleaving of the failure with the rest of the connection's life
+(a frame, a suspension, a resume, a timeout, the release and the next connection): each depends on a
+separate mechanism (the driver refusing a failed response, `Finish` never reached; the reuse
+decision only in `Finish`; the connection mark checked at the release), and each has a control that
+removes that mechanism. `FailSticky` and `FailCommitted` restate the mechanism itself (`AppSendFail`
+sets `tf` and applies `Mark`; nothing clears them inside a lifetime): they guard the model against
+an edit that would clear them, and their controls show they are not vacuous, but they add no
+consequence of their own.
+
+Assume-guarantee. The model assumes what the code's tests establish: that a TLS session which failed
+a write takes no further write and sends nothing on shutdown (the `KlTls` write contract in
+`include/keel/tls.h`, enforced by the adapters' sticky failure and tested with real mbedTLS and
+OpenSSL sessions in `integrations/tls/*/tests/tls_e2e.c`); the model guarantees on top of it that
+Keel itself issues no later send, completion, log or reuse for the failed response. The byte-level
+consequences (what the peer decrypts, a file body's `file_offset` equal to what the transport took)
+are the tests' (`send_fail` in `test_http_response_commit.c`, `test_tls_integration.c`, the adapters'
+`tls_e2e.c`). Limits: the failure is the application's direct send on readiness; HEAD
+(`HeadReq = FALSE`) and a stream's failure are not part of this extension (a begin's failure is the
+commit section above).
+
 **What the other models cover.** None of them models the response's configuration:
 
 - `server_teardown` models an HTTP/2 stream's close notification (`streaming`, `stream_ended`,

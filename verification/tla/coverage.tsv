@@ -325,6 +325,11 @@ http1_reuse	MC_Buggy_Parse_NotifyOnce	subset	invariant NotifyOnce	Spec	Model=R,T
 http1_reuse	MC_Buggy_Parse_OneDispatch	subset	invariant OneDispatch	Spec	Model=R,Tls=FALSE	OneDispatch	-	ReadEvent
 http1_reuse	MC_Buggy_PlainAwait_PlainNotParked	subset	invariant PlainNotParked	Spec	Model=R,Tls=FALSE	PlainNotParked	-	ReadEvent Resume
 http1_reuse	MC_Buggy_SelfOwedNoMark_C	subset	invariant OwedNotLost	Spec	Model=C,Tls=TRUE	OwedNotLost	-	(RecvDone|Carry|Redrive|ReadEvent)
+http1_reuse	MC_Buggy_SendFailNoMark_FailNoNotify	subset	invariant FailNoNotify	Spec	Model=R,Tls=TRUE	FailNoNotify	-	AppSendFail Release
+http1_reuse	MC_Buggy_SendFailNoSticky_FailNoReuse	subset	invariant FailNoReuse	Spec	Model=R,Tls=TRUE	FailNoReuse	-	AppSendFail
+http1_reuse	MC_Buggy_SendFailNoSticky_FailNotDelivered	subset	invariant FailNotDelivered	Spec	Model=R,Tls=TRUE	FailNotDelivered	-	AppSendFail
+http1_reuse	MC_Buggy_SendFailNoSticky_FailSticky	subset	invariant FailSticky	Spec	Model=R,Tls=TRUE	FailSticky	-	AppSendFail
+http1_reuse	MC_Buggy_SendFailNotify_FailNoNotify	subset	invariant FailNoNotify	Spec	Model=R,Tls=TRUE	FailNoNotify	-	AppSendFail Release
 http1_reuse	MC_Buggy_TokenBySlot_TokenOwn	subset	invariant TokenOwn	Spec	Model=R,Tls=FALSE	TokenOwn	-	Resume
 http1_reuse	MC_Defect_AcquireInFrame	dropped	invariant AcquireInFrame	Spec	Model=R,Tls=FALSE	AcquireInFrame	-	(ExtSend|ExtSuspend)
 http1_reuse	MC_Defect_Answer_C	dropped	temporal SendEnds	FairSpec	Model=C,Tls=FALSE	SendEnds	-	ExtSend
@@ -436,6 +441,8 @@ http1_reuse	MC_Main_RecvOwn_ext	full	ok	Spec	Model=C,Tls=FALSE	RecvOwn	-	-
 http1_reuse	MC_Main_RecvOwn_feed	full	ok	Spec	Model=C,Tls=FALSE	RecvOwn	-	-
 http1_reuse	MC_Main_ReuseFramed_C	full	ok	Spec	Model=C,Tls=FALSE	ReuseFramed	-	-
 http1_reuse	MC_Main_ReuseFramed_R	subset	ok	Spec	Model=R,Tls=FALSE	ReuseFramed	-	-
+http1_reuse	MC_Main_SendFail_RP	subset	ok	Spec	Model=R,Tls=FALSE	CommitMonotone ConfigFrozen FailCommitted FailNoNotify FailNoReuse FailNotDelivered FailSticky HandoffCommitted OneTerminal OwnershipKept ReuseFramed TypeOK	-	-
+http1_reuse	MC_Main_SendFail_RT	full	ok	Spec	Model=R,Tls=TRUE	CommitMonotone ConfigFrozen FailCommitted FailNoNotify FailNoReuse FailNotDelivered FailSticky HandoffCommitted OneTerminal OwnershipKept ReuseFramed TypeOK	-	-
 http1_reuse	MC_Main_TokenOwn	full	ok	Spec	Model=C,Tls=FALSE	TokenOwn	-	-
 http1_reuse	MC_Witness_AgainAstream	full	invariant W_AgainAstream	Spec	Model=R,Tls=FALSE	W_AgainAstream	-	ReadEvent
 http1_reuse	MC_Witness_AgainAsync	full	invariant W_AgainAsync	Spec	Model=R,Tls=FALSE	W_AgainAsync	-	ReadEvent
@@ -455,6 +462,7 @@ http1_reuse	MC_Witness_Discard	full	invariant W_Discard	Spec	Model=C,Tls=FALSE	W
 http1_reuse	MC_Witness_DoneStream	full	invariant W_DoneStream	Spec	Model=C,Tls=FALSE	W_DoneStream	-	RecvDone
 http1_reuse	MC_Witness_DrainAnswered	full	invariant W_DrainAnswered	Spec	Model=R,Tls=FALSE	W_DrainAnswered	-	ReadEvent
 http1_reuse	MC_Witness_Ended	subset	invariant W_Ended	Spec	Model=R,Tls=FALSE	W_Ended	-	ReadEvent
+http1_reuse	MC_Witness_FailRetired	subset	invariant W_FailRetired	Spec	Model=R,Tls=TRUE	W_FailRetired	-	AppSendFail Release
 http1_reuse	MC_Witness_FreeAnswered	full	invariant W_FreeAnswered	Spec	Model=R,Tls=FALSE	W_FreeAnswered	-	FreeBegin
 http1_reuse	MC_Witness_FreeHeld	full	invariant W_FreeHeld	Spec	Model=C,Tls=TRUE	W_FreeHeld	-	FreeBegin
 http1_reuse	MC_Witness_FreeSusp	full	invariant W_FreeSusp	Spec	Model=C,Tls=FALSE	W_FreeSusp	-	FreeBegin

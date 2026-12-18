@@ -3,13 +3,13 @@
 \* terminal, and the single transition that makes the connection eligible for the next request.
 \*
 \* Models:
-\*   src/protocols/http/http_connection.c: conn_dispatch_request_body conn_invoke_streaming_handler conn_process conn_run_post_middleware_and_handle conn_ingest_body kl_http_conn_resume_body kl_http_conn_parse_headers kl_http_conn_on_readable kl_http_conn_on_writable conn_send_complete conn_keepalive_reset conn_end_keepalive conn_note_overrun conn_body_framing_complete kl_http_conn_begin_drain kl_http_conn_reject_final kl_http_conn_tls_body_pending conn_stream_given_up conn_stream_handed_over kl_http_conn_stray_input request_body_complete request_body_received request_overrun body_kept dispatch_depth conn_body_feed_stop conn_keep_body conn_body_complete conn_deliver_owed kl_http_request_body_complete body_complete_owed
-\*   src/protocols/http/http_conn_internal.h: kl_http_conn_body_done kl_http_conn_body_read_stopped kl_http_conn_in_driving_frame request_body_complete request_body_received request_overrun body_kept comp_recv_posted comp_ops comp_tlsq_resp_pending async_op async_gen dispatch_depth reject_discard comp_gen body_complete_owed
+\*   src/protocols/http/http_connection.c: kl_http_conn_release kl_http_conn_tls_failed kl_http_conn_res_tls_failed conn_dispatch_request_body conn_invoke_streaming_handler conn_process conn_run_post_middleware_and_handle conn_ingest_body kl_http_conn_resume_body kl_http_conn_parse_headers kl_http_conn_on_readable kl_http_conn_on_writable conn_send_complete conn_keepalive_reset conn_end_keepalive conn_note_overrun conn_body_framing_complete kl_http_conn_begin_drain kl_http_conn_reject_final kl_http_conn_tls_body_pending conn_stream_given_up conn_stream_handed_over kl_http_conn_stray_input request_body_complete request_body_received request_overrun body_kept dispatch_depth conn_body_feed_stop conn_keep_body conn_body_complete conn_deliver_owed kl_http_request_body_complete body_complete_owed
+\*   src/protocols/http/http_conn_internal.h: kl_http_conn_tls_failed tls_shutdown_sent tls_shutdown_abandoned kl_http_conn_body_done kl_http_conn_body_read_stopped kl_http_conn_in_driving_frame request_body_complete request_body_received request_overrun body_kept comp_recv_posted comp_ops comp_tlsq_resp_pending async_op async_gen dispatch_depth reject_discard comp_gen body_complete_owed
 \*   src/protocols/http/completion_http_server.c: comp_on_read comp_on_write comp_tls_on_write comp_after_state comp_after_send_complete comp_drive_reading comp_try_reading comp_drive_body comp_start_body_read comp_tls_drive comp_tls_drive_once comp_tls_send_stream kl_comp_post_recv kl_http_comp_resume kl_http_comp_post_read kl_http_comp_carry_drive kl_http_comp_quiesce_accepts comp_drain_receive comp_drive_head kl_http_comp_owns_output
 \*   src/protocols/http/async.c: kl_async_suspend kl_async_complete async_lookup async_retire async_cancel_close kl_async_cancel_all kl_async_sweep_deadlines kl_async_drive_readiness
 \*   src/protocols/http/http_server_core.c: request_handling_conn kl_http_request_await_body kl_http_request_send_response kl_http_request_pause_body kl_http_request_resume_body kl_http_server_sweep_conn_timeouts kl_http_server_free kl_http_server_conn_release kl_http_server_run_completion_loop kl_http_server_carry kl_http_conn_carry_mark kl_http_conn_carry_mark_held kl_http_conn_carry_drivable
 \*   src/protocols/http/http_server.c: server_run server_conn_transition server_carry_drive kl_http_conn_on_readable kl_http_conn_on_writable
-\*   src/protocols/http/http_response.c: kl_http_response_reset kl_http_response_begin_stream kl_http_response_end_stream kl_http_response_stream_open stream_ended kl_http_response_committed head_committed kl_http_response_build_iovec kl_http_response_send_driven kl_http_response_status kl_http_response_header kl_http_response_file kl_http_response_free kl_http_response_init kl_http_response_send res_has_wire headers_sent
+\*   src/protocols/http/http_response.c: kl_http_response_reset kl_http_response_begin_stream kl_http_response_end_stream kl_http_response_stream_open stream_ended kl_http_response_committed head_committed kl_http_response_build_iovec kl_http_response_send_driven kl_http_response_status kl_http_response_header kl_http_response_file kl_http_response_free kl_http_response_init kl_http_response_send res_has_wire headers_sent res_send_failed stream_error
 \*   include/keel/http_response.h: kl_http_response_committed head_committed
 \*   src/protocols/http/http1_chunked.c: kl_http1_chunked_decode_used KL_HTTP1_CHUNK_DONE KL_HTTP1_CHUNKED_STOPPED
 \*   src/protocols/http/http1_parser_llhttp.c: on_headers_complete on_message_complete llhttp_parse kl_http_request_body_complete
@@ -119,14 +119,24 @@ LateAwait,     \* awaiting the body is refused outside a frame once the answer i
                  \* "nogate" (a setter ignores the commit), "release" (a refused file setter closes the
                  \* response's descriptor), "transfer" (a refused file setter takes the offered one),
                  \* "unmark" (the connection's end clears the commit), "nomark" (an application's own
-                 \* kl_http_response_send writes the head without marking it committed)
+                 \* kl_http_response_send writes the head without marking it committed). The "fail*"
+                 \* values are "main" plus a terminal send failure (SendFail below): "failmain" (the
+                 \* code), "failnosticky" (the failure is not kept: the driver resumes the response),
+                 \* "failnotify" (the release ignores the connection's mark and sends close_notify on
+                 \* the failed session), "failnomark" (the failed send does not mark the connection)
   Owe            \* the end of a body reached by the on_data that stopped delivery: "defer" (main: on_complete
                  \* owed, delivered by the resume), "now" (on_complete at once), "drop" (owed, never delivered),
                  \* "selfnomark" (as defer, but an on_data that completes its own suspension leaves the owed
                  \* on_complete without the carry mark)
 
 ASSUME Owe \in {"defer", "now", "drop", "selfnomark"}
-ASSUME Commit \in {"off", "main", "nogate", "release", "transfer", "unmark", "nomark"}
+ASSUME Commit \in {"off", "main", "nogate", "release", "transfer", "unmark", "nomark",
+                   "failmain", "failnosticky", "failnotify", "failnomark"}
+(* The terminal send failure (kl_http_response_send_driven: res_send_failed): "off" unless Commit
+ * names one of the fail* variants, so every other config's state space is unchanged. *)
+SendFail == CASE Commit = "failmain" -> "main" [] Commit = "failnosticky" -> "nosticky"
+              [] Commit = "failnotify" -> "notify" [] Commit = "failnomark" -> "nomark"
+              [] OTHER -> "off"
 
 Predicates == {"framing", "parsed", "flag", "count", "noover", "kept", "nodisc", "op", "frame", "recv",
                "recvp", "send", "eng", "live", "livefree", "never"}
@@ -183,7 +193,14 @@ Init ==
           \* caller), cs and os (cv and <<fo, rel, tk>> when it committed), rf (a setter was refused),
           \* pc (the previous lifetime ended committed).
           com |-> FALSE, wasc |-> FALSE, cv |-> 0, cs |-> 0, fo |-> 0, rel |-> 0, tk |-> 0,
-          os |-> <<0, 0, 0>>, rf |-> FALSE, pc |-> FALSE]
+          os |-> <<0, 0, 0>>, rf |-> FALSE, pc |-> FALSE,
+          \* The terminal send failure (constant unless SendFail # "off"): fe (ghost: a send of this
+          \* response failed on its transport in this lifetime), tf (the response records it:
+          \* stream_error, and the connection's kl_http_conn_tls_failed mark), pf (ghost: the slot's
+          \* previous lifetime ended failed), ss (the connection's mark: kl_http_conn_tls_failed set
+          \* tls_failed, tls_shutdown_sent and tls_shutdown_abandoned; per connection, cleared at the
+          \* release).
+          fe |-> FALSE, tf |-> FALSE, pf |-> FALSE, ss |-> FALSE]
 
 (* ---------------- the guard of the one transition into the next request ---------------- *)
 GuardOK(x) ==
@@ -236,14 +253,15 @@ Reuse(x) ==
       t3 == TagIf(t2, x.rq # <<>>,             "recv_posted")
       t4 == TagIf(t3, x.sg # 0,                "send_posted")
       t5 == TagIf(t4, pos > EndOf(x.cm),       "input_lost")
-      t6 == TagIf(TagIf(t5, x.rem > 0, x.org), x.gen \in x.eg, "reused_after_end")
+      t6 == TagIf(TagIf(TagIf(t5, x.rem > 0, x.org), x.gen \in x.eg, "reused_after_end"),
+                  x.fe, "failed_reused")
       y  == [t6 EXCEPT !.st = "READING", !.gen = @ + 1, !.rem = 0, !.keep = FALSE, !.cur = pos,
                        !.kept = 0, !.raw = 0, !.rbc = FALSE, !.rbr = 0, !.ovr = FALSE, !.disc = FALSE,
                        !.paused = FALSE, !.ow = FALSE, !.resp = "none", !.org = "none",
                        !.lr = x.resp, !.pd = FALSE, !.hn = Tls /\ x.eng > 0,
                        \* conn_keepalive_reset -> kl_http_response_reset: a fresh response lifetime
                        !.pc = x.com, !.com = FALSE, !.wasc = FALSE, !.cv = 0, !.cs = 0, !.fo = 0,
-                       !.rel = 0, !.tk = 0, !.os = <<0, 0, 0>>]
+                       !.rel = 0, !.tk = 0, !.os = <<0, 0, 0>>, !.fe = FALSE, !.tf = FALSE]
   IN \* The next request may be held in the TLS engine: marked for the carry pass (readiness: pending(),
      \* completion: after every kept-alive TLS answer), never read on in this frame.
      IF CarryPass /\ Tls /\ (y.eng > 0 \/ Model = "C") THEN [y EXCEPT !.carry = TRUE, !.fr = "none"]
@@ -263,14 +281,20 @@ EndConn(x) ==
                       !.rq = IF Model = "C" /\ @ = <<>> THEN <<x.gen>> ELSE @]
        ELSE Closed(y)
 
+(* conn_send_complete: the response's send returned 0, the access log reports it sent. A response
+ * whose send failed reaching it is a failed response reported as delivered. *)
 Finish(x) ==
-  LET y == [x EXCEPT !.ans[x.gen] = @ + 1, !.sg = 0, !.sf = FALSE]
+  LET y == [TagIf(x, x.fe, "failed_delivered") EXCEPT !.ans[x.gen] = @ + 1, !.sg = 0, !.sf = FALSE]
   IN IF y.keep /\ ~y.drn /\ (y.resp # "open" \/ (HeadReq /\ y.cm = 1)) /\ y.gen < 4 /\ GuardOK(y) /\ ~GuardNever(y) THEN Reuse(y) ELSE EndConn(y)
+
+(* A failed response's send: kl_http_response_send_driven refuses it (stream_error, -1), and the
+ * driver closes the connection (kl_http_conn_on_writable: CLOSED); no access-log entry. *)
+FailEnd(x) == [Closed(x) EXCEPT !.died = TRUE]
 
 (* The connection is SENDING and a frame drives it. *)
 Drive(x0) ==
   LET x == Mark([x0 EXCEPT !.st = "SENDING", !.fr = "none"]) IN
-  IF Model = "R" THEN {Finish(x), x}
+  IF Model = "R" THEN IF x.tf THEN {FailEnd(x)} ELSE {Finish(x), x}
   ELSE IF EarlyReuse THEN {[Finish(x) EXCEPT !.sg = x.gen, !.sf = TRUE]}
   ELSE IF x.resp # "none" /\ x.sg = 0 THEN {Finish(x)}     \* a stream already out (comp_tls_send_stream)
   ELSE {[x EXCEPT !.sg = IF @ = 0 THEN x.gen ELSE @, !.sf = TRUE,
@@ -279,7 +303,8 @@ Drive(x0) ==
 StreamSend(x) == IF Model = "C" /\ x.sg = 0 THEN [x EXCEPT !.sg = x.gen, !.sf = FALSE] ELSE x
 Resp(x, r) == IF r = x.resp THEN x ELSE StreamSend(Mark([x EXCEPT !.resp = r]))   \* a begin commits
 (* The answers a callback can leave: buffered, or streamed (its stream ended, or not). *)
-Answers(x) == {Resp(x, r) : r \in IF x.resp = "none" THEN {"none", "open", "ended"}
+Answers(x) == IF x.tf THEN {x} ELSE   \* a failed response is committed: no begin is taken
+              {Resp(x, r) : r \in IF x.resp = "none" THEN {"none", "open", "ended"}
                                   ELSE IF x.resp = "open" THEN {"open", "ended"} ELSE {"ended"}}
 Answer(x) == UNION {Drive(y) : y \in Answers(x)}
 
@@ -523,7 +548,8 @@ Redrive ==
               LET x == [c EXCEPT !.eng = @ - n] IN
               IF c.st = "READING" THEN Step(HeadIn(x, n - 1)) ELSE Step(BodyIn(x, n))
 
-SendProgress == Running /\ Model = "R" /\ c.st = "SENDING" /\ Step({Finish(NewFrame(c))})
+SendProgress == Running /\ Model = "R" /\ c.st = "SENDING"
+                /\ Step({IF c.tf THEN FailEnd(NewFrame(c)) ELSE Finish(NewFrame(c))})
 
 (* comp_on_write: the posted send is out. Its response ends only if it carried the response's end. *)
 SendDoneC ==
@@ -614,7 +640,7 @@ ExtResume(g) ==
                   ELSE IF Tls /\ c.eng > 0 /\ Model = "C" /\ c.rq = <<>> THEN [x EXCEPT !.fr = "drive"]
                   ELSE IF Model = "C" /\ c.rq = <<>> THEN [x EXCEPT !.rq = <<c.gen>>] ELSE x)})
 ExtStream(g) ==
-  /\ Callable /\ May(g) /\ c.st \in {"SUSP", "BODY"} /\ c.resp # "ended"
+  /\ Callable /\ May(g) /\ c.st \in {"SUSP", "BODY"} /\ c.resp # "ended" /\ ~c.tf
   /\ Step({Ext(g, Resp(c, r)) : r \in IF c.resp = "none" THEN {"open", "ended"} ELSE {"ended"}})
 
 (* The call from outside any frame, through request g's pointer. "main" refuses it (no step: -1,
@@ -661,21 +687,45 @@ AppSend ==
   /\ c' = IF Commit = "nomark" THEN Tag(c, "handed_uncommitted") ELSE Mark(c)
   /\ UNCHANGED msg
 
+(* The release ends the session: close_notify (tls->shutdown) unless the connection is marked
+ * (ss: kl_http_conn_tls_failed set tls_shutdown_sent; kl_http_conn_release and the pool's teardown
+ * call it only if never sent or still pending). Sent on a session whose write failed (the ghost fe)
+ * it is the violation. "failnotify" ignores the mark; "failnomark" never sets it. *)
+SendsNotify(x) == Tls /\ (~x.ss \/ SendFail = "notify")
+Notify(x) == TagIf(x, SendsNotify(x) /\ x.fe, "notify_after_fail")
+
+(* The application's own kl_http_response_send of a buffered or file response fails on its
+ * transport: over TLS the session failed (or a WANT_WRITE spin gave up), whatever it took; over
+ * plaintext part way. The response is committed and failed (res_send_failed: headers_sent and
+ * stream_error; on TLS the connection is marked, kl_http_conn_tls_failed), from a frame or from
+ * outside one, while the response is bound to the wire, as AppSend. Readiness only: a completion
+ * loop refuses the direct send, and its own driver closes on a failed encryption (no later send).
+ * A failure of the driver's own send is Die (the connection ends, nothing logged).
+ * Over TLS the connection is marked too (ss). "failnosticky" records nothing on the response: the
+ * driver later resumes it on the failed session. "failnomark" leaves the connection unmarked. *)
+AppSendFail ==
+  /\ SendFail # "off" /\ Model = "R" /\ c.ph # "done" /\ ~Frozen /\ ~c.fe
+  /\ c.st \in {"BODY", "SENDING", "SUSP", "DRAIN"} /\ c.disp[c.gen] > 0 /\ c.resp = "none"
+  /\ c' = [Mark(c) EXCEPT !.fe = TRUE, !.tf = SendFail # "nosticky",
+                          !.ss = @ \/ (Tls /\ SendFail # "nomark")]
+  /\ UNCHANGED msg
+
 Release ==
   /\ SlotReuse /\ Running /\ c.st = "CLOSED" /\ c.rq = <<>> /\ c.sg = 0 /\ c.cid = 1
-  /\ Step({[c EXCEPT !.st = "READING", !.cid = 2, !.gen = @ + 1, !.g2 = c.gen + 1, !.closing = FALSE, !.cm = 3, !.rem = 0,
+  /\ Step({[Notify(c) EXCEPT !.st = "READING", !.cid = 2, !.gen = @ + 1, !.g2 = c.gen + 1, !.closing = FALSE, !.cm = 3, !.rem = 0,
                      !.cur = Len1, !.kept = 0, !.raw = 0, !.eng = 0, !.keep = FALSE, !.rbc = FALSE, !.rbr = 0,
                      !.ovr = FALSE, !.disc = FALSE, !.paused = FALSE, !.ow = FALSE, !.resp = "none", !.org = "none",
                      !.carry = FALSE,
                      \* kl_http_response_free, then kl_http_response_init: a fresh response lifetime
                      !.pc = c.com, !.com = FALSE, !.wasc = FALSE, !.cv = 0, !.cs = 0, !.fo = 0,
                      !.rel = 0, !.tk = 0, !.os = <<0, 0, 0>>,
+                     !.pf = c.fe, !.fe = FALSE, !.tf = FALSE, !.ss = FALSE,
                      !.rq = IF Model = "C" THEN <<c.gen + 1>> ELSE <<>>]})
 DrainBegin == Drain /\ Running /\ ~c.drn /\ Step({[c EXCEPT !.drn = TRUE]})
 StopRun   == Teardown /\ Running /\ Step({[c EXCEPT !.ph = "stopped"]})
 FreeBegin == c.ph = "stopped" /\ Callable /\ Step({[c EXCEPT !.ph = "cancel"]})
 FreeEnd   == c.ph = "cancel" /\ Callable
-             /\ Step({[c EXCEPT !.ph = "done", !.op = 0, !.rq = <<>>, !.sg = 0]})
+             /\ Step({[Notify(c) EXCEPT !.ph = "done", !.op = 0, !.rq = <<>>, !.sg = 0]})
 
 Gens == 1..4
 Next ==
@@ -685,7 +735,7 @@ Next ==
   \/ \E g \in Gens : ExtSend(g) \/ ExtAwait(g) \/ ExtSuspend(g) \/ ExtResume(g) \/ ExtStream(g) \/ ExtEnd(g)
   \/ BodyTimeout \/ BodyError \/ Die \/ Release \/ StopRun \/ FreeBegin \/ FreeEnd
   \/ \E k \in {"cfg", "file"} : AppSet(k)
-  \/ AppSend
+  \/ AppSend \/ AppSendFail
 Spec == Init /\ [][Next]_vars
 
 (* The sweep bounds READING_BODY (body deadline) and SENDING (idle timeout); both end the wait. A
@@ -770,6 +820,14 @@ NextRead == (c.st = "READING" /\ c.gen = 2 /\ c.cid = 1 /\ Avail(c) + c.eng > 0)
 
 BodyEnds == (c.st = "BODY" /\ c.ph = "run") ~> (c.st # "BODY" \/ c.ph # "run" \/ Frozen)
 SendEnds == (c.st = "SENDING" /\ c.ph = "run") ~> (c.st # "SENDING" \/ c.ph # "run" \/ Frozen)
+
+(* The terminal send failure, within one response lifetime (Reuse and Release start a new one). *)
+FailSticky       == c.fe => c.tf                               \* a failed send stays failed
+FailCommitted    == c.tf => c.com                              \* and committed
+FailNotDelivered == "failed_delivered" \notin c.e              \* never completed, never logged as sent
+FailNoReuse      == "failed_reused" \notin c.e                 \* never followed by the next request
+FailNoNotify     == "notify_after_fail" \notin c.e             \* no close_notify on the failed session
+W_FailRetired    == ~(c.pf /\ c.cid = 2)                       \* failed, released, the slot reused
 
 (* Reachability witnesses: each is EXPECTED to be violated (the state exists). *)
 (* The response commit, within one response lifetime (the boundaries: Reuse, kl_http_response_reset;

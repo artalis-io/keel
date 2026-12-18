@@ -214,16 +214,49 @@ and `kl_http_response_file` return nothing: they change nothing), and it:
 
 The access log therefore reports the status that was sent. The calls that carry a committed response
 to its end stay accepted: the stream writes, `kl_http_response_end_stream`, the stream control calls,
-and on a readiness loop a further `kl_http_response_send`, which resumes it. HTTP/1.x has no
+and on a readiness loop a further `kl_http_response_send`, which resumes it unless it failed (below). HTTP/1.x has no
 trailers: a header after the commit is refused, not sent after the body. `kl_http_response_reset` and
 `kl_http_response_free` are object lifecycle, not configuration: the contract does not refuse them,
 and their ownership preconditions still apply (a server connection's response is reset and freed by
 the server). The connection's own keep-alive guard (`conn_head_committed`, `http_connection.c`) is a
 narrower duplicate of the predicate (the head markers without `head_committed`); unifying them is
-deferred. Also deferred: a buffered or file head sent over TLS by `kl_http_response_send` that fails
-part way counts only the bytes the session accepted, not a record it left partly out. That cannot
-put a second head on the wire (the head is already committed when assembled, and a retry rebuilds
-the same bytes); the proposed change is to mark it failed on any TLS failure, as a failed begin is. The suite `tests/protocols/http/test_http_response_commit.c` holds the call-by-state matrix
+deferred.
+
+**A send that fails on its transport is terminal.** A buffered, empty or file response whose
+`kl_http_response_send` fails on its transport is committed and failed (`headers_sent` and
+`stream_error`, as a begin that fails after part of its head may have left): over TLS on any failure
+(the session returned an error, or a WANT_WRITE spin on a file head gave up), whether or not the
+session took a byte, since a record may be partly out and a failed session takes no further write;
+over plaintext once any byte of it is out. A file body's `file_offset` then counts exactly the bytes
+the transport took (the TLS branch and the plaintext fallback for a provider without sendfile; a
+sendfile moves the offset itself, and its failure, or a file that ends short, fails the response
+too), so nothing is read again and resent. The failure is sticky for the response's lifetime: every later
+send returns -1 and writes nothing (a handler's direct send followed by the server's driver, a
+writable event), the response is never reported as delivered, and the connection closes instead of
+being reused. A WANT_WRITE (0) alone fails nothing: the send yields and a later one resumes. Only
+retirement (`kl_http_response_reset` for a kept-alive connection's next request, which a failed
+response's connection never reaches, or `kl_http_response_free`) ends it. A server connection whose
+TLS session failed a write (a response's send, a stream write, a 100 Continue or rejection answer, a
+WebSocket or HTTP/2 frame, a completion loop's encryption) gets no further TLS I/O from the core:
+no `close_notify` (it is recorded as abandoned), no write through the connection (a WebSocket close
+frame or an HTTP/2 GOAWAY is refused before the session sees it), and no drain or linger, which
+would read the session (the connection closes instead). Its session is still reset and freed and its
+socket closed. The drain's refusal is what closes a connection whose rejection answer failed; the
+refusals in the linger, in a completion loop's discard of a rejected body and in its encryption of
+a response are defensive second guards that no tested path reaches with a marked connection (it
+closes first), kept so a later path cannot do TLS I/O on the session. The core does not depend on the
+adapter for this; the `KlTls.write` contract in
+`include/keel/tls.h` (a write error is terminal for the session and the adapter latches it) is a
+second, independent guarantee for any other caller. Transport acceptance is not delivery: a send that returned 0
+means every byte was accepted by the socket or the TLS session, not that the peer received it.
+
+The access log follows the same line. For a buffered, empty or file response it is called once the
+send returned 0 (every byte accepted by the transport, which does not mean the peer received them);
+a response whose send failed is not logged, so a failed response is never logged as delivered. A
+streamed response is logged when the server finishes or closes it, with the status of the head that
+went out, also when the stream failed after that head: its entry says the head was sent, not that
+the body was complete. `KlHttpAccessLogFn` carries no failure field; adding one would change the
+callback's signature (an ABI break for every embedder), so it is left as is. The suite `tests/protocols/http/test_http_response_commit.c` holds the call-by-state matrix
 (the four refusal properties for every refused call, monotonicity, a fresh lifetime after a reset)
 and the access log and wire checks over a server; `tests/protocols/http2/test_http2.c` the HTTP/2
 cases; `verification/tla/http1_reuse/README.md` ("Response commit") states what the TLA+ models

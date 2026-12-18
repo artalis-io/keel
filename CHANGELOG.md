@@ -653,6 +653,13 @@ eligible: a released response, and the one-body rule, still refuse.
 
 ### Fixed
 
+- **Preserve terminal failure after TLS response write errors.** Failed TLS response transmissions
+  can no longer resume or permit connection reuse. TLS providers consistently reject further writes
+  after terminal errors, and connection cleanup avoids further TLS protocol I/O on failed sessions.
+  The same applies to a plaintext file body, whether sent with sendfile or through a socket provider
+  without it: a send that fails part way, or a file that ends before its declared size, fails the
+  response, with its progress counting exactly what the transport accepted.
+
 - **OpenSSL 3.0: a TLS 1.3 handshake no longer fails on a server connection reused after a clean
   close.** The OpenSSL adapter (`integrations/tls/openssl`, shared by the BoringSSL and LibreSSL
   builds) reset a connection slot's session with `SSL_clear`, which keeps the closed connection's
