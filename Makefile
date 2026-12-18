@@ -643,8 +643,10 @@ TEST_COMPAT_OBJ = $(TEST_COMPAT_SRC:%.c=$(OBJDIR)/%.o)
 .SECONDARY: $(TEST_COMPAT_OBJ)
 
 # A test may need to know that its loop is io_uring, which shares its caps and provider ops with other
-# completion backends. Test objects only: the library is compiled without it.
-TEST_BACKEND_DEF := $(if $(filter src/event_iouring.c,$(EVENT_SRC)),-DKEEL_TEST_BACKEND_IOURING)
+# completion backends, or kqueue, which shares them with the other readiness backends. Test objects
+# only: the library is compiled without it.
+TEST_BACKEND_DEF := $(if $(filter src/event_iouring.c,$(EVENT_SRC)),-DKEEL_TEST_BACKEND_IOURING) \
+                    $(if $(filter src/event_kqueue.c,$(EVENT_SRC)),-DKEEL_TEST_BACKEND_KQUEUE)
 
 tests/%: tests/%.c $(KEEL_LIB) $(TEST_COMPAT_OBJ)
 	$(CC) $(CFLAGS) $(TEST_BACKEND_DEF) -Wno-pedantic -Wno-sign-compare -Wno-unused-result -Itests -Ivendor -Isrc -Isrc/protocols/http -Isrc/protocols/http2 -Isrc/protocols/websocket -o $@ $< $(LD_SEP) $(TEST_COMPAT_OBJ) $(LD_KEEL) $(LDFLAGS)

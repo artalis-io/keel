@@ -35,6 +35,10 @@
 #include "net_compat.h"
 #include <string.h>
 #include <stdlib.h>
+#if defined(KEEL_TEST_BACKEND_KQUEUE)
+#include <sys/event.h>
+#include <unistd.h>
+#endif
 
 /* ── fixture allocator ─────────────────────────────────────────────────────────────────────────── */
 #define WSZ (sizeof(KlWatcher))
@@ -298,5 +302,178 @@ UTEST(watcher_failure, mod_with_a_backend_allocation_failure) {
     kl_test_closesock(a); kl_test_closesock(b);
     fa_reset();
 }
+
+#if defined(KEEL_TEST_BACKEND_KQUEUE)
+/* ── kqueue: a change list that fails part-way ─────────────────────────────────────────────────────
+ * A kqueue descriptor supports EVFILT_READ (readable when its own queue has an event) but not
+ * EVFILT_WRITE. An inner kqueue with a user event is made readable on demand. */
+static int inner_kq(void) {
+    int k = kqueue();
+    struct kevent ev;
+    EV_SET(&ev, 1, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    (void)kevent(k, &ev, 1, NULL, 0, NULL);
+    return k;
+}
+static void kq_fire(int k) {
+    struct kevent ev, out[4];
+    struct timespec z = { 0, 0 };
+    (void)kevent(k, NULL, 0, out, 4, &z);   /* consume, so it can become readable again */
+    EV_SET(&ev, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+    (void)kevent(k, &ev, 1, NULL, 0, NULL);
+}
+
+/* T4. READ|WRITE add on a kqueue descriptor: the read filter is accepted, the write filter refused.
+ * The read filter is deleted again, so the watcher that next takes the freed node's storage receives
+ * nothing when the kqueue descriptor becomes readable. Kills: a kevent without EV_RECEIPT and
+ * rollback (the read filter stayed with the freed node's tag). */
+UTEST(watcher_failure, kqueue_refused_add_rolls_back) {
+    KlEventCtx ctx;
+    ASSERT_EQ(ctx_open(&ctx, 0), 0);
+    rec_reset();
+    int k = inner_kq();
+    ASSERT_GE(k, 0);
+    KlSocketHandle c, d;
+    ASSERT_EQ(pair(&c, &d), 0);
+
+    EXPECT_EQ(kl_watcher_add(&ctx, k, KL_EVENT_READ | KL_EVENT_WRITE, cb, &r1), -1);
+    void *refused_node = g_fa.last;
+    EXPECT_TRUE(ctx.watchers == NULL);
+    ASSERT_EQ(kl_watcher_add(&ctx, c, KL_EVENT_READ, cb, &r2), 0);
+    EXPECT_TRUE(g_fa.last == refused_node);
+    kq_fire(k);
+    ticks(&ctx, 3);
+    EXPECT_EQ(r1.calls, 0);
+    EXPECT_EQ(r2.calls, 0);
+
+    /* The rollback deleted exactly what it created: a READ watch of the kqueue descriptor works. */
+    ASSERT_EQ(kl_watcher_add(&ctx, k, KL_EVENT_READ, cb, &r1), 0);
+    kq_fire(k);
+    ticks(&ctx, 3);
+    EXPECT_GE(r1.calls, 1);
+    EXPECT_EQ(r2.calls, 0);
+
+    kl_watcher_del(&ctx, k);
+    kl_watcher_del(&ctx, c);
+    kl_event_ctx_free(&ctx);
+    close(k); kl_test_closesock(c); kl_test_closesock(d);
+    fa_reset();
+}
+
+/* T5. READ to WRITE (and to READ|WRITE) on a kqueue descriptor: refused, READ stays armed. Kills:
+ * the single change list [READ disable, WRITE add] that disabled READ and then failed on WRITE,
+ * leaving nothing armed. A mod that needs no new filter (READ to READ) now succeeds; it used to add a
+ * disabled write filter and fail. */
+UTEST(watcher_failure, kqueue_refused_mod_keeps_read) {
+    KlEventCtx ctx;
+    ASSERT_EQ(ctx_open(&ctx, 0), 0);
+    rec_reset();
+    int k = inner_kq();
+    ASSERT_GE(k, 0);
+
+    ASSERT_EQ(kl_watcher_add(&ctx, k, KL_EVENT_READ, cb, &r1), 0);
+    kq_fire(k);
+    ticks(&ctx, 2);
+    EXPECT_GE(r1.calls, 1);
+
+    EXPECT_EQ(kl_watcher_mod(&ctx, k, KL_EVENT_WRITE), -1);
+    EXPECT_EQ((int)node_of(&ctx, k)->mask, (int)KL_EVENT_READ);
+    rec_reset();
+    kq_fire(k);
+    ticks(&ctx, 2);
+    EXPECT_GE(r1.calls, 1);
+    EXPECT_TRUE(r1.ready_or & KL_EVENT_READ);
+
+    EXPECT_EQ(kl_watcher_mod(&ctx, k, KL_EVENT_READ | KL_EVENT_WRITE), -1);
+    rec_reset();
+    kq_fire(k);
+    ticks(&ctx, 2);
+    EXPECT_GE(r1.calls, 1);
+
+    EXPECT_EQ(kl_watcher_mod(&ctx, k, KL_EVENT_READ), 0);
+    rec_reset();
+    kq_fire(k);
+    ticks(&ctx, 2);
+    EXPECT_GE(r1.calls, 1);
+
+    kl_watcher_del(&ctx, k);
+    kl_event_ctx_free(&ctx);
+    close(k);
+    fa_reset();
+}
+
+/* T6. A refused mod keeps the hang-up mark. A hang-up registration reports only EV_EOF and swallows a
+ * report for data; the refused HANGUP to WRITE change must not clear the mark (with READ still
+ * registered, a cleared mark would report the kqueue descriptor's readability as READ to a watcher
+ * that asked for hang-ups only). Kills: setting the mark before the kernel accepted the change. */
+UTEST(watcher_failure, kqueue_refused_mod_keeps_the_hangup_mark) {
+    KlEventCtx ctx;
+    ASSERT_EQ(ctx_open(&ctx, 0), 0);
+    rec_reset();
+    int k = inner_kq();
+    ASSERT_GE(k, 0);
+
+    ASSERT_EQ(kl_watcher_add(&ctx, k, KL_EVENT_HANGUP, cb, &r1), 0);
+    kq_fire(k);
+    ticks(&ctx, 2);
+    EXPECT_EQ(r1.calls, 0);                                       /* data alone: swallowed */
+
+    EXPECT_EQ(kl_watcher_mod(&ctx, k, KL_EVENT_WRITE), -1);
+    EXPECT_EQ((int)node_of(&ctx, k)->mask, (int)KL_EVENT_HANGUP);
+    kq_fire(k);
+    ticks(&ctx, 2);
+    EXPECT_EQ(r1.calls, 0);                                       /* still a hang-up registration */
+
+    kl_watcher_del(&ctx, k);
+    kl_event_ctx_free(&ctx);
+    close(k);
+    fa_reset();
+}
+/* T10 (K1). A refused READ|WRITE add leaves nothing in the per-descriptor record either: a READ add
+ * and then a READ mod of the same kqueue descriptor succeed and report. Kills: the record updated
+ * before the kernel accepted the change (it would claim a write filter, and the mod would try to
+ * disable a filter the descriptor does not have, and fail). */
+UTEST(watcher_failure, kqueue_refused_add_leaves_the_record_unchanged) {
+    KlEventCtx ctx;
+    ASSERT_EQ(ctx_open(&ctx, 0), 0);
+    rec_reset();
+    int k = inner_kq();
+    ASSERT_GE(k, 0);
+    EXPECT_EQ(kl_watcher_add(&ctx, k, KL_EVENT_READ | KL_EVENT_WRITE, cb, &r1), -1);
+    ASSERT_EQ(kl_watcher_add(&ctx, k, KL_EVENT_READ, cb, &r1), 0);
+    EXPECT_EQ(kl_watcher_mod(&ctx, k, KL_EVENT_READ), 0);
+    kq_fire(k);
+    ticks(&ctx, 2);
+    EXPECT_GE(r1.calls, 1);
+    kl_watcher_del(&ctx, k);
+    kl_event_ctx_free(&ctx);
+    close(k);
+    fa_reset();
+}
+
+/* T11 (K2). A mod from an empty interest that would create READ and WRITE, refused on WRITE, leaves
+ * the registration empty: nothing reports, and a later READ mod creates READ and reports. Kills: a
+ * single change list without receipts (READ enabled, then the refusal) and a mod that ignores the
+ * receipts. */
+UTEST(watcher_failure, kqueue_refused_mod_from_an_empty_interest) {
+    KlEventCtx ctx;
+    ASSERT_EQ(ctx_open(&ctx, 0), 0);
+    rec_reset();
+    int k = inner_kq();
+    ASSERT_GE(k, 0);
+    ASSERT_EQ(kl_watcher_add(&ctx, k, 0, cb, &r1), 0);
+    EXPECT_EQ(kl_watcher_mod(&ctx, k, KL_EVENT_READ | KL_EVENT_WRITE), -1);
+    kq_fire(k);
+    ticks(&ctx, 2);
+    EXPECT_EQ(r1.calls, 0);
+    EXPECT_EQ(kl_watcher_mod(&ctx, k, KL_EVENT_READ), 0);
+    kq_fire(k);
+    ticks(&ctx, 2);
+    EXPECT_GE(r1.calls, 1);
+    kl_watcher_del(&ctx, k);
+    kl_event_ctx_free(&ctx);
+    close(k);
+    fa_reset();
+}
+#endif /* KEEL_TEST_BACKEND_KQUEUE */
 
 UTEST_MAIN()
