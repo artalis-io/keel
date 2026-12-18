@@ -190,15 +190,20 @@ struct KlHttpConn {
 
     KlTls *tls;
     int tls_shutdown_sent;      /* close_notify attempted by a drain, before its half-close (the
-                                 * release does not repeat it); delivered unless abandoned */
+                                 * release does not repeat it); delivered unless abandoned. Also
+                                 * set, with abandoned, when a write on the session failed
+                                 * (kl_http_conn_tls_failed): then it was never attempted */
     int tls_shutdown_abandoned; /* ... but not delivered: the engine refused it for good or
-                                 * returned KL_TLS_ERROR; the FIN went without it (never a clean
-                                 * TLS shutdown). The shipped OpenSSL and mbedTLS adapters map a
-                                 * shutdown error to KL_TLS_OK, so with them this records only a
-                                 * refusal given up on. */
+                                 * returned KL_TLS_ERROR, or a write failed before it and it was
+                                 * never attempted; the FIN went without it (never a clean TLS
+                                 * shutdown). The shipped OpenSSL and mbedTLS adapters map a
+                                 * shutdown error on a working session to KL_TLS_OK, so with them
+                                 * this records a refusal given up on or a failed session. */
     int tls_shutdown_pending;   /* readiness: close_notify refused by a full socket; the half-close
                                  * waits for it (kl_http_conn_drain_on_writable) */
     int tls_shutdown_tries;     /* writable events that close_notify was refused on (capped) */
+    int tls_failed;             /* a write on the session failed (kl_http_conn_tls_failed): no
+                                 * further TLS I/O, read or write, by the core; cleared at release */
     int tls_want;               /* KL_EVENT_READ or KL_EVENT_WRITE during handshake */
     char *comp_cipher;          /* Completion-mode TLS ciphertext scratch (driver-owned) */
     size_t comp_cipher_cap;
@@ -392,6 +397,17 @@ void kl_http_conn_stray_input(KlHttpConn *c, size_t n);
  * the connection's last (req.keep_alive 0; while the head is uncommitted, res.keep_alive 0 and the
  * Connection: close notice), and neither upgrade is taken for the request (keepalive_ended). */
 void kl_http_conn_end_keepalive_request(KlHttpConn *c);
+
+/* A write on the connection's TLS session failed: tls->write returned an error (-1, KL_TLS_ERROR),
+ * terminal for the session by the KlTls contract, or a WANT_WRITE spin was given up with a record
+ * possibly left partly out. The core does no further TLS I/O on the session (tls_failed): conn_write
+ * refuses (a WebSocket close frame, an HTTP/2 GOAWAY, a rejection answer), a completion loop's
+ * encryption refuses, a drain or linger is not entered (it would read the session), and close_notify
+ * is recorded as never sent (tls_shutdown_sent and tls_shutdown_abandoned set, nothing pending), so
+ * neither a drain's half-close, its writable retry, the release nor the pool's teardown calls
+ * tls->shutdown on it. The session is still reset and destroyed and the socket closed as usual.
+ * Only stores; idempotent. */
+void kl_http_conn_tls_failed(KlHttpConn *c);
 
 /* READING_BODY, but no input may be read for the body: it is paused (kl_http_request_pause_body), or
  * it is over and the connection only waits for the application's answer. What the client sends

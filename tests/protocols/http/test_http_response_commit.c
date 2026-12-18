@@ -47,6 +47,12 @@
  *     buffer, and its fallback is byte for byte the response sent without the begin; readiness,
  *     completion and TLS.
  *
+ *   - unit: a buffered or file response whose send fails on its transport part way (a TLS session
+ *     that fails, or whose WANT_WRITE spin gives up; a plaintext socket with no sendfile that fails
+ *     in the body) is committed and failed for good: no later send writes to the session or socket,
+ *     and a file body's progress counts exactly the bytes the transport took. A session that only
+ *     blocks part way does not fail the response: a later send completes it.
+ *
  * Not covered: a completion loop's committed buffered and file states are tested at unit level only
  * (a direct kl_http_response_build_iovec call), never at server level after the driver has posted
  * the send, because that would need a hook into the completion driver.
@@ -65,6 +71,8 @@
 #include "kl_atomic.h"
 #include "atomic_flags.h"
 #include "http_response_internal.h"   /* build_iovec (a completion send's assembly), the sink */
+#include "http_conn_internal.h"       /* white box: a response embedded in its connection */
+#include "http_internal.h"            /* white box: conn_write / conn_write_all on a marked session */
 #include <keel/tls.h>                 /* a bounded transport for a partly sent response */
 
 #if defined(_WIN32)
@@ -1457,6 +1465,263 @@ UTEST(send_fail, tls_a_file_body_cut_off_by_a_session_failure_is_failed) {
     size_t head = sf_file_head_len();
     ASSERT_GT(head, (size_t)0);
     sf_tls_case(utest_result, SF_FILE, head + 5, 1);  /* the head and 5 body bytes, then -1 */
+}
+
+/* The file body's progress after a failure counts what the transport accepted, no more and no less:
+ * file_offset is the body bytes the session (or socket) took before it failed, so nothing is read
+ * again and resent behind them. Over TLS (the session takes the head and 5 body bytes, then fails),
+ * and over a plaintext provider with no sendfile (the pread fallback: the socket takes the head and 5
+ * body bytes, then fails for good), where a provider whose failure is not sticky would otherwise
+ * take a later send's re-read of the chunk: the 5 bytes on the wire twice. */
+static char g_sp_wire[4096];
+static size_t g_sp_wn, g_sp_budget;
+static int g_sp_calls;
+static KlIoStatus g_sp_last;
+static kl_ssize_t sp_send(void *ctx, KlSocketHandle fd, const void *d, size_t n) {
+    (void)ctx; (void)fd;
+    g_sp_calls++;
+    if (g_sp_budget == 0) { g_sp_last = KL_IO_FATAL; return -1; }
+    size_t k = n < g_sp_budget ? n : g_sp_budget;
+    if (k > sizeof g_sp_wire - g_sp_wn) k = sizeof g_sp_wire - g_sp_wn;
+    memcpy(g_sp_wire + g_sp_wn, d, k);
+    g_sp_wn += k;
+    g_sp_budget -= k;
+    return (kl_ssize_t)k;
+}
+static KlIoStatus sp_io_status(void *ctx) { (void)ctx; return g_sp_last; }
+static const KlSocketOps g_sp_ops = { .send = sp_send, .io_status = sp_io_status, .name = "no-sendfile" };
+
+UTEST(send_fail, a_file_body_cut_off_counts_what_the_transport_took) {
+    ASSERT_EQ(0, rc_files());
+    size_t head = sf_file_head_len();
+    ASSERT_GT(head, (size_t)0);
+    for (int plain = 0; plain < 2; plain++) {
+        static KlTls tls;
+        memset(&tls, 0, sizeof tls);
+        tls.write = bf_tls_write;
+        KlSocketProvider prov = { .ops = &g_sp_ops, .context = NULL };
+        KlEventCtx ev;
+        memset(&ev, 0, sizeof ev);
+        ev.sockets = &prov;
+        g_bf_wn = g_sp_wn = 0;
+        g_bf_budget = g_sp_budget = head + 5;
+        g_bf_then_fail = 1;
+        g_bf_tls_calls = g_sp_calls = 0;
+        KlHttpResponse r;
+        ASSERT_EQ(0, kl_http_response_init(&r, &g_ca));
+        if (plain) {
+            r.conn_fd = (KlSocketHandle)1;            /* the provider ignores it */
+            r.ctx = &ev;
+        } else {
+            r.tls = &tls;
+        }
+        int fd = RC_OPEN(g_rc_file);
+        ASSERT_TRUE(fd >= 0);
+        kl_http_response_file(&r, fd, sizeof RC_FILE_BODY - 1);
+        int rc, sends = 0;
+        do { rc = kl_http_response_send(&r); } while (rc == 1 && ++sends < 64);
+        size_t on_wire = plain ? g_sp_wn : g_bf_wn;
+        uint64_t off = r.file_offset;
+        int failed = r.stream_error, calls = plain ? g_sp_calls : g_bf_tls_calls;
+        g_bf_budget = g_sp_budget = sizeof g_sp_wire;  /* the transport would take anything now */
+        int later = kl_http_response_send(&r);
+        int later_calls = (plain ? g_sp_calls : g_bf_tls_calls) - calls;
+        size_t later_wn = plain ? g_sp_wn : g_bf_wn;
+        printf("  %s file body: send %d, on wire %zu (head %zu), file_offset %llu, failed %d; "
+               "later send %d, %d writes, on wire %zu\n", plain ? "plaintext (pread)" : "tls", rc,
+               on_wire, head, (unsigned long long)off, failed, later, later_calls, later_wn);
+        kl_http_response_free(&r);
+        ASSERT_EQ(-1, rc);
+        ASSERT_EQ(head + 5, on_wire);
+        ASSERT_EQ((uint64_t)5, off);                  /* was 0: the 5 accepted bytes not counted */
+        ASSERT_EQ(1, failed);
+        ASSERT_EQ(-1, later);
+        ASSERT_EQ(0, later_calls);
+        ASSERT_EQ(on_wire, later_wn);                 /* was head + 10: the 5 bytes again */
+    }
+    rc_files_remove();
+}
+
+/* The plaintext sendfile branch: the head goes out through the provider's send, then its sendfile
+ * fails for good (KL_IO_FATAL) after moving 5 bytes of the body. The response is failed as every
+ * other file body branch fails it: no later send calls the provider again. Before: the send
+ * returned -1 and left the response unfailed, so a later send went back to sendfile. */
+static int g_sp_sendfiles;
+static kl_ssize_t sp_sendfile(void *ctx, KlSocketHandle out_fd, int in_fd, uint64_t *offset,
+                              size_t count) {
+    (void)ctx; (void)out_fd; (void)in_fd; (void)count;
+    if (g_sp_sendfiles++ == 0) { *offset += 5; return 5; }
+    g_sp_last = KL_IO_FATAL;
+    return -1;
+}
+static const KlSocketOps g_spf_ops = { .send = sp_send, .io_status = sp_io_status,
+                                       .sendfile = sp_sendfile, .name = "sendfile-fails" };
+
+UTEST(send_fail, a_plaintext_sendfile_body_that_fails_is_failed) {
+    ASSERT_EQ(0, rc_files());
+    KlSocketProvider prov = { .ops = &g_spf_ops, .context = NULL };
+    KlEventCtx ev;
+    memset(&ev, 0, sizeof ev);
+    ev.sockets = &prov;
+    g_sp_wn = 0;
+    g_sp_budget = sizeof g_sp_wire;
+    g_sp_calls = g_sp_sendfiles = 0;
+    KlHttpResponse r;
+    ASSERT_EQ(0, kl_http_response_init(&r, &g_ca));
+    r.conn_fd = (KlSocketHandle)1;
+    r.ctx = &ev;
+    int fd = RC_OPEN(g_rc_file);
+    ASSERT_TRUE(fd >= 0);
+    kl_http_response_file(&r, fd, sizeof RC_FILE_BODY - 1);
+    int rc, sends = 0;
+    do { rc = kl_http_response_send(&r); } while (rc == 1 && ++sends < 64);
+    int failed = r.stream_error, calls = g_sp_calls + g_sp_sendfiles;
+    uint64_t off = r.file_offset;
+    int later = kl_http_response_send(&r);
+    int later_calls = g_sp_calls + g_sp_sendfiles - calls;
+    printf("  plaintext sendfile body: send %d, file_offset %llu, failed %d; later send %d, %d calls\n",
+           rc, (unsigned long long)off, failed, later, later_calls);
+    kl_http_response_free(&r);
+    rc_files_remove();
+    ASSERT_EQ(-1, rc);
+    ASSERT_EQ((uint64_t)5, off);
+    ASSERT_EQ(1, failed);                             /* was 0 */
+    ASSERT_EQ(-1, later);
+    ASSERT_EQ(0, later_calls);                        /* was 1: sendfile again */
+}
+
+/* White box: the stream paths that write to the session directly mark the connection too. A server
+ * connection's stream always runs through its outbound buffer (kl_http_response_begin_stream enables
+ * it whenever the response has an allocator, and the drain writer marks the connection), so the
+ * direct paths run only for a response with no outbound buffer. Here one is embedded in a
+ * KlHttpConn, as a pooled connection's is (stream_inflight), with its allocator cleared so no
+ * buffer is enabled: a begin whose head fails, a chunk that fails and an end that fails each fail
+ * the response and mark the connection (kl_http_conn_res_tls_failed: tls_failed, close_notify
+ * recorded as sent and abandoned). */
+enum { IM_BEGIN, IM_CHUNK, IM_END };
+static void im_case(int *utest_result, int which) {
+    static KlTls tls;
+    memset(&tls, 0, sizeof tls);
+    tls.write = bf_tls_write;
+    KlHttpConn *c = calloc(1, sizeof *c);
+    ASSERT_TRUE(c != NULL);
+    ASSERT_EQ(0, kl_http_response_init(&c->res, &g_ca));
+    c->tls = &tls;
+    c->res.tls = &tls;
+    c->res.stream_inflight = 1;                       /* the connection's own response */
+    KlAllocator *alloc = c->res.alloc;
+    c->res.alloc = NULL;                              /* no outbound buffer: the direct paths */
+    g_bf_wn = 0;
+    g_bf_budget = which == IM_BEGIN ? 0 : sizeof g_bf_wire;
+    g_bf_then_fail = 1;
+    g_bf_tls_calls = 0;
+    KlHttpResponseWriteFn w = NULL;
+    void *wc = NULL;
+    int rb = kl_http_response_begin_stream(&c->res, 200, &w, &wc);
+    int rw = 0, re = 0;
+    if (which == IM_CHUNK) {
+        g_bf_budget = 0;                              /* the session fails from here */
+        rw = w ? w(wc, "chunk", 5) : -2;
+    } else if (which == IM_END) {
+        rw = w ? w(wc, "chunk", 5) : -2;
+        g_bf_budget = 0;
+        re = kl_http_response_end_stream(&c->res);
+    }
+    int failed = c->res.stream_error, marked = c->tls_failed;
+    int notify_skipped = c->tls_shutdown_sent && c->tls_shutdown_abandoned;
+    printf("  direct %s: begin %d, write %d, end %d; failed %d, connection marked %d, close_notify "
+           "skipped %d\n", which == IM_BEGIN ? "begin" : which == IM_CHUNK ? "chunk" : "end",
+           rb, rw, re, failed, marked, notify_skipped);
+    c->res.alloc = alloc;
+    c->res.stream_inflight = 0;
+    kl_http_response_free(&c->res);
+    free(c);
+    ASSERT_EQ(which == IM_BEGIN ? -1 : 0, rb);
+    if (which == IM_CHUNK) ASSERT_EQ(-1, rw);
+    if (which == IM_END) { ASSERT_EQ(0, rw); ASSERT_EQ(-1, re); }
+    ASSERT_EQ(1, failed);
+    ASSERT_EQ(1, marked);                             /* was 0 with the path's mark dropped */
+    ASSERT_EQ(1, notify_skipped);
+}
+UTEST(send_fail, tls_a_direct_begin_that_fails_marks_its_connection) { im_case(utest_result, IM_BEGIN); }
+UTEST(send_fail, tls_a_direct_chunk_that_fails_marks_its_connection) { im_case(utest_result, IM_CHUNK); }
+UTEST(send_fail, tls_a_direct_end_that_fails_marks_its_connection) { im_case(utest_result, IM_END); }
+
+/* White box: the connection-level writes. conn_write (a WebSocket or HTTP/2 frame, a rejection
+ * answer) refuses a session the connection marked failed without calling it, and conn_write_all that
+ * gives up a refused (WANT_WRITE) readiness write marks the session, as a record of those bytes may
+ * be left partly out. */
+static int g_cw_calls;
+static kl_ssize_t cw_write(KlTls *tls, KlSocketHandle fd, const void *d, size_t n) {
+    (void)tls; (void)fd; (void)d; (void)n;
+    g_cw_calls++;
+    return 0;                                         /* WANT_WRITE, always */
+}
+UTEST(send_fail, tls_conn_write_refuses_a_marked_session_and_a_given_up_write_marks_it) {
+    static KlTls tls;
+    memset(&tls, 0, sizeof tls);
+    tls.write = cw_write;
+    KlHttpConn *c = calloc(1, sizeof *c);
+    ASSERT_TRUE(c != NULL);
+    c->tls = &tls;
+    g_cw_calls = 0;
+    int spun = conn_write_all(c, "x", 1);              /* never taken: given up */
+    int calls = g_cw_calls, marked = c->tls_failed;
+    g_cw_calls = 0;
+    kl_ssize_t after = conn_write(c, "y", 1);          /* the marked session */
+    int after_calls = g_cw_calls;
+    printf("  conn_write_all gave up %d after %d writes, marked %d; conn_write then %zd, %d writes\n",
+           spun, calls, marked, (ssize_t)after, after_calls);
+    free(c);
+    ASSERT_EQ(-1, spun);
+    ASSERT_GT(calls, 1);
+    ASSERT_EQ(1, marked);                             /* was 0: the spin gave up unmarked */
+    ASSERT_EQ(-1, (int)after);
+    ASSERT_EQ(0, after_calls);                        /* was 1: the failed session written */
+}
+
+/* The other side of the contract: a TLS session that only defers (WANT_WRITE, 0) part way through a
+ * buffered response does not fail it. The session takes exactly the status line (the first segment,
+ * 17 bytes), so the next send's write is answered 0 at a segment boundary: the send yields (1) with
+ * nothing taken, nothing is marked, and a later send with room resumes at send_offset and completes
+ * it (0), every byte once. */
+UTEST(send_fail, tls_a_buffered_response_whose_session_blocks_part_way_resumes) {
+    static KlTls tls;
+    memset(&tls, 0, sizeof tls);
+    tls.write = bf_tls_write;
+    g_bf_wn = 0;
+    g_bf_budget = 17;                                 /* "HTTP/1.1 200 OK\r\n", the first segment */
+    g_bf_then_fail = 0;                               /* then blocks: WANT_WRITE */
+    g_bf_tls_calls = 0;
+    KlHttpResponse r;
+    ASSERT_EQ(0, kl_http_response_init(&r, &g_ca));
+    r.tls = &tls;
+    ASSERT_EQ(0, kl_http_response_body_copy(&r, RC_BODY, sizeof RC_BODY - 1));
+    int first = kl_http_response_send(&r);           /* takes the status line, 17 */
+    int calls1 = g_bf_tls_calls;
+    size_t wn1 = g_bf_wn;
+    int second = kl_http_response_send(&r);          /* the session answers 0: WANT_WRITE */
+    int blocked_write = g_bf_tls_calls == calls1 + 1 && g_bf_wn == wn1;
+    int failed = r.stream_error;
+    g_bf_budget = sizeof g_bf_wire;
+    int rc, sends = 0;
+    do { rc = kl_http_response_send(&r); } while (rc == 1 && ++sends < 64);
+    char cl[48];
+    KlIoVec iov[7];
+    size_t total = 0;
+    ASSERT_GT(kl_http_response_build_iovec(&r, iov, 7, cl, sizeof cl, &total), 0);
+    printf("  tls blocks part way: %d then %d (failed %d), then %d; on wire %zu of %zu\n", first,
+           second, failed, rc, g_bf_wn, total);
+    int whole = g_bf_wn == total && memcmp(g_bf_wire + g_bf_wn - (sizeof RC_BODY - 1), RC_BODY,
+                                           sizeof RC_BODY - 1) == 0;
+    kl_http_response_free(&r);
+    ASSERT_EQ(1, first);
+    ASSERT_EQ((size_t)17, wn1);
+    ASSERT_TRUE(blocked_write);                       /* the session was asked and took nothing */
+    ASSERT_EQ(1, second);                             /* yields: not -1 */
+    ASSERT_EQ(0, failed);
+    ASSERT_EQ(0, rc);
+    ASSERT_TRUE(whole);
 }
 
 /* A begin with no write target at all (a response bound to no socket, TLS session or stream sink):

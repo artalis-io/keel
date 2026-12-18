@@ -206,4 +206,11 @@ void kl_http_response_stream_closed(KlHttpResponse *res, int completed);
  * inside it. Without a sink (HTTP/1.x) it sets the flag and nothing else. */
 void kl_http_response_stream_error(KlHttpResponse *res);
 
+/* A write of the response on its TLS session failed (http_response.c): the session returned an
+ * error, or a WANT_WRITE spin on it was given up on. When the response is a pooled server
+ * connection's own (stream_inflight), marks that connection's session failed
+ * (kl_http_conn_tls_failed): it ends with no further TLS output, no close_notify. Any other
+ * response (a standalone one, an HTTP/2 stream's): nothing. Only stores; no I/O, no callback. */
+void kl_http_conn_res_tls_failed(KlHttpResponse *res);
+
 #endif /* KEEL_SRC_HTTP_RESPONSE_INTERNAL_H */

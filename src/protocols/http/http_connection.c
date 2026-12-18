@@ -21,6 +21,7 @@
 #include "kl_atomic.h"        /* the server's draining flag */
 /* Would-block / EINTR classified via the kl_sock_io_status seam (KlIoStatus), not
  * raw errno, so this TU carries no errno symbol into the freestanding archive. */
+#include <stddef.h>   /* offsetof: a pooled connection's embedded response */
 #include <stdint.h>
 #include "http_internal.h"
 #include "http2_internal.h"
@@ -338,6 +339,7 @@ void kl_http_conn_release(KlHttpConnPool *pool, KlHttpConn *c) {
     }
     c->tls_shutdown_sent = c->tls_shutdown_pending = c->tls_shutdown_tries = 0;
     c->tls_shutdown_abandoned = 0;
+    c->tls_failed = 0;
     if (kl_handle_valid(c->stream.fd)) {
         kl_sock_close(conn_sp(c), c->stream.fd);
         c->stream.fd = KL_INVALID_SOCKET;
@@ -517,6 +519,26 @@ static void conn_end_keepalive_answered(KlHttpConn *c) {
 void kl_http_conn_end_keepalive_request(KlHttpConn *c) {
     conn_end_keepalive_answered(c);
     c->keepalive_ended = 1;
+}
+
+void kl_http_conn_tls_failed(KlHttpConn *c) {
+    c->tls_failed = 1;                 /* no further TLS I/O by the core */
+    c->tls_shutdown_sent = 1;          /* the release, a drain and the pool's teardown skip it */
+    c->tls_shutdown_abandoned = 1;     /* never a clean TLS shutdown */
+    c->tls_shutdown_pending = 0;       /* nothing for a drain's writable retry to finish */
+}
+
+/* http_response_internal.h: a pooled connection's own response (stream_inflight) is embedded in it,
+ * as kl_http_comp_owns_output finds it, and this writes to that connection. Only the embedded
+ * response may carry the mark: stream_inflight is set on it by conn_init_response and kept by
+ * kl_http_response_reset. A copy of a KlHttpResponse made by the application (its fields copied out
+ * of the connection) is not supported by the response API at all; such a copy would carry the mark
+ * and make this write into memory that is not a connection. The session check (c->tls == res->tls)
+ * is a consistency guard, not a defence against that. */
+void kl_http_conn_res_tls_failed(KlHttpResponse *res) {
+    if (!res || !res->stream_inflight) return;
+    KlHttpConn *c = (KlHttpConn *)((char *)res - offsetof(KlHttpConn, res));
+    if (c->tls && c->tls == res->tls) kl_http_conn_tls_failed(c);
 }
 
 /*
@@ -2094,6 +2116,19 @@ KlHttpConnState kl_http_conn_begin_drain(KlHttpConn *c) {
     /* Terminating the request: the connection cannot be reused either way. */
     conn_end_keepalive(c);
 
+    /* A TLS session that failed a write takes no further I/O from the core: a completion loop's drain
+     * would decrypt what arrives through it (the readiness drain reads the socket's bytes raw, but
+     * would still wait on the failed connection). Close instead. A failed rejection answer reaches
+     * this (it is what closes that connection). The linger below, the completion loop's
+     * rejected-body discard and its encryption (completion_http_server.c) refuse a marked session
+     * too, as defensive second guards: no tested path reaches them with a marked connection, which
+     * closes first. */
+    if (c->tls && c->tls_failed) {
+        DRAIN_TRACE(c, "skip-tls-failed");
+        c->state = KL_HTTP_CONN_CLOSED;
+        return c->state;
+    }
+
     /* Body bytes kept across a suspend that the resume never fed (it answered without awaiting the
      * body) are already accounted, but the chunked decoder has not seen them: feed them first, so
      * the drain's framing oracle continues from where the wire is rather than from a chunk-size
@@ -2204,8 +2239,9 @@ KlHttpConnState kl_http_conn_begin_linger(KlHttpConn *c, KlHttpLingerKind kind) 
     uint32_t ms = c->reject_drain_timeout_ms;
     /* The drain disabled (reject_drain_disable zeroes both), or the fd already gone: close as
      * before the linger existed. */
-    if (cap == 0 || ms == 0 || !kl_handle_valid(c->stream.fd)) {
-        c->state = KL_HTTP_CONN_CLOSED;
+    if (cap == 0 || ms == 0 || !kl_handle_valid(c->stream.fd) || (c->tls && c->tls_failed)) {
+        c->state = KL_HTTP_CONN_CLOSED;    /* a failed TLS session: no linger read on it (a second
+                                            * guard: no tested path lingers a marked connection) */
         return c->state;
     }
     /* What follows on the wire is no request: no framing, no completion signal (a request's
