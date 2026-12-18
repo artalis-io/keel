@@ -224,8 +224,9 @@ watcher:
 #### Provider assumptions (assume-guarantee)
 
 What the substrate's connect cancel assumes of a completion provider, and what it guarantees in
-return. The TLA+ model `verification/tla/completion_retire` carries the same entries in its
-assume-guarantee table.
+return (A-d1-1 to A-d1-4; the TLA+ model `verification/tla/completion_retire` carries the same
+entries in its assume-guarantee table), and what `kl_watcher_add` assumes of every event provider
+when an add is refused (A-W7; carried by `verification/tla/watcher_lifecycle`).
 
 | # | Assumption | Relied on by | Per backend |
 |---|---|---|---|
@@ -233,6 +234,7 @@ assume-guarantee table.
 | A-d1-2 | While a connect is posted on a handle, it is the only op posted on that handle | the cancel ends every op on the handle, so nothing else is cancelled with the connect | the async client posts nothing else on a connecting socket and arms its readiness watch only after the connect has reported |
 | A-d1-3 | The connect cancel is strict: once it returns, no `KL_COMP_CONNECT` for the connect is surfaced by a later drain, a queued completion included | the guarantee below | pollcomp frees the op; io_uring and IOCP mark it aborted and drop its completion; lwIP raw aborts and clears an owed result; EFI drops the queued op |
 | A-d1-4 | `KlCompletionOps.cancel` is idempotent: a second cancel of the same handle changes nothing the first did not | `kl_comp_cancel` does not clear the watcher's mark, so a delete after an explicit cancel cancels again | io_uring skips an op already aborted; pollcomp has nothing left (the connect was freed by the first); IOCP sets the same mark again and a second `CancelIoEx` finds nothing or the same op; lwIP raw: the abort is a no-op on a dead slot and the drop of the owed result is idempotent; EFI: the queued op is already dropped |
+| A-W7 | A refused `kl_event_add` leaves no registration that can report (the provider requirement on `kl_event_add`, event.h) | `kl_watcher_add` frees the node of a refused add at once, also inside a dispatch bracket, without the quarantine | epoll: one syscall; kqueue: `EV_RECEIPT` and the created filters deleted again; poll, Windows select(), lwIP sockets: arrays grown first; pollcomp, EFI: one record, allocated or refused first; io_uring: a new watch with no SQE freed before anything is queued; IOCP: a probe already posted is cancelled with `watcher_removed` and retired unreported; lwIP raw: never refuses. TLA+: `watcher_lifecycle` (`AddFail`, control `MC_Buggy_AddFailLeak`) |
 
 Guarantee: under these, once `kl_watcher_del` returns, no `KL_COMP_CONNECT` for a connect posted on
 the handle is surfaced, to any watcher (A-d1-3 is the cancel requirement stated on
@@ -246,12 +248,46 @@ op was freed or untracked at the drain); on lwIP raw it aborts a connected loser
 own cancel did before. The drained event itself is discarded by the dispatch's liveness scan (the
 node is quarantined until the batch ends).
 
-Open items, not decided here:
+#### Failure atomicity of `kl_watcher_add` / `kl_watcher_mod`
 
-- **`kl_watcher_add` / `kl_watcher_mod` on backend failure.** Both change the watcher node before the
-  backend call and keep the change when it fails: a failed `kl_watcher_mod` keeps the new mask, and
-  a failed upsert through `kl_watcher_add` keeps the new callback and user_data. Whether they should
-  be atomic on failure is a separate design question.
+The contract text is on `kl_watcher_add` and `kl_watcher_mod` in
+[event_ctx.h](../../include/keel/event_ctx.h), with the provider requirements on `kl_event_add` and
+`kl_event_mod` in [event.h](../../include/keel/event.h). In short:
+
+| Operation | Guarantee on failure (-1) |
+|---|---|
+| Add of a new watcher | No watcher remains, and no registration made by the call can report (A-W7). |
+| Modify, and add on an already watched FD (upsert) | The previous registration is kept: the node's callback, user_data and mask unchanged, and the backend in its previous state. |
+| Ownership | The user_data passed to a failed call is not retained; the caller may free it at once. |
+| Dispatch | No callback observes a partly applied change: the node is written only after the backend accepted the change, and the dispatch re-arm re-installs the node's mask. |
+
+Success means accepted, not that the backend can report on the FD. A descriptor that is not open
+is reported nothing for on poll, io_uring (its poll request fails when processed) and lwIP sockets,
+and with an empty ready mask on pollcomp; Windows select() accepts any valid handle value, and lwIP
+raw and UEFI record any handle. On io_uring a change may be accepted and armed later (a DEFERRED
+arm, distinct from success and from a terminal failure), and an interest change on a watch whose
+poll is in flight is applied asynchronously (kernel 5.13 and later; an older kernel keeps the old
+interest until the poll fires). See `kl_watcher_mod`.
+
+Per backend (the runtime evidence is the analysis probe at f97bcc95, its rerun at this change, and
+`tests/test_watcher_failure.c` plus the io_uring cases in `tests/test_iouring_sqe_fail.c`):
+
+| Backend | Add | Modify / upsert | Residual |
+|---|---|---|---|
+| epoll | atomic syscall | atomic syscall | none |
+| kqueue | change list with `EV_RECEIPT`, created filters deleted again | two phases: create the missing filters disabled (refused: deleted again), then enable/disable (no allocation); hang-up mark set only after success | breach only. FD closed DURING the call: no filter of the closed file survives, but an upsert or change fails with the registration gone. FD closed EARLIER without a delete and its number reused: the per-descriptor record is stale, and a refused change may leave a filter on the new file reporting to the previous binding |
+| poll, lwIP sockets | arrays grown before any change | no allocation; refused only for an unregistered FD | phantom success for a descriptor that is not open (nothing reported) |
+| Windows select() | arrays grown before any change | no allocation; refused only for an unregistered handle | any valid handle value accepted |
+| pollcomp | one allocation | no allocation (an unwatched FD is added) | a descriptor that is not open is reported with an empty ready mask |
+| io_uring | a new watch with no SQE is freed | idle: armed, or DEFERRED (0) to the first drain that obtains an SQE, posted once before that drain waits; poll in flight: the poll update (applied asynchronously) or -1 with nothing changed | after `kl_event_ctx_teardown_begin` an idle arm with no SQE fails, and a deferred arm still pending is dropped (the watch reports nothing until deleted); a poll update an older kernel refuses leaves the old interest until the poll fires; in a fork()ed child an add fails and a change or re-arm returns 0 with no effect |
+| IOCP | a probe already posted is cancelled and retired unreported | pending: a new probe or -1 with the old probe and udata kept; idle: re-armed | an idle re-arm returns 0 also when its post is retried by a later drain, when the handle names no socket (orphaned: a breach), or when the socket is in error (reported on every drain); a handle this loop cannot show is still its socket is refused and its watch orphaned |
+| lwIP raw | never refuses | never refuses | phantom success for an unknown handle |
+| UEFI | a full table refuses before recording | the same | any handle recorded |
+
+Before this contract a refused upsert left the old registration delivering to the new callback and
+user_data, a refused mod's mask was installed by the next dispatch re-arm, a refused kqueue
+READ|WRITE add kept its read filter under a freed node's tag, a refused kqueue mod could leave
+nothing armed, and an io_uring re-arm with no SQE left the watch silently dead.
 
 ### I6: Platform backends are transport-mechanical, not protocol-aware
 

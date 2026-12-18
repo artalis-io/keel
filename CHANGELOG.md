@@ -559,6 +559,21 @@ eligible: a released response, and the one-body rule, still refuse.
 
 ### Changed
 
+- **The failure contract of `kl_watcher_add` and `kl_watcher_mod` is documented** (event_ctx.h), with
+  the provider requirements on `kl_event_add` and `kl_event_mod` (event.h): a refused add of a new
+  watcher leaves no watcher and no registration that can report; a refused change or upsert keeps
+  the previous registration whole; success means the change was accepted, not that the backend can
+  report on the descriptor (poll, io_uring and lwIP sockets accept a descriptor that is not open and
+  report nothing for it; pollcomp reports it with an empty ready mask; Windows select() accepts any
+  valid handle value; lwIP raw and UEFI record any handle; an io_uring interest change on a watcher
+  whose poll is in flight is applied asynchronously). The residual limitations are listed there:
+  on kqueue a descriptor closed during the call leaves nothing of the closed file, while one closed
+  earlier without a delete and its number reused can leave a filter on the new file reporting to the
+  previous binding; io_uring defers an arm to the first drain that obtains a submission slot, drops a
+  deferred arm when teardown begins, and in a fork()ed child fails an add and ignores a change; IOCP
+  reports success for an idle re-arm whose post is retried later, that finds no socket, or that hits
+  a socket in error. A `KEEL_DEBUG` build reports a dispatch re-arm the backend refused.
+
 - **Execution order: `kl_async_complete` may still invoke the resume callback within the call, but
   further request dispatch and processing of body input awaiting the resumed request are deferred
   to a subsequent server-loop iteration.** `kl_http_request_resume_body` never runs the body's
@@ -637,6 +652,33 @@ eligible: a released response, and the one-body rule, still refuse.
   change.
 
 ### Fixed
+
+- **A refused `kl_watcher_add` or `kl_watcher_mod` keeps the previous registration.** An upsert
+  (`kl_watcher_add` of a descriptor already watched) that the event backend refused kept the new
+  callback and user_data, so the old registration delivered its events to the new callback with the
+  new user_data; a refused `kl_watcher_mod` kept the new mask, which the re-arm after the next
+  callback then installed. Both now change the watcher only once the backend has accepted the change,
+  and a refused call leaves callback, user_data and interest as they were; the user_data passed to a
+  failed call is not retained. Keel's own callers (the anonymous pipe stream, the datagram, the DNS
+  resolver's TCP connection, a suspended streamed response) already assumed this. On IOCP, a refused
+  change of interest on a watcher whose probe is pending no longer updates the stored udata first.
+
+- **kqueue: a refused registration change no longer leaves part of it applied.** A READ|WRITE add of a
+  descriptor without a write filter (a kqueue descriptor, for one) kept the read filter, registered
+  for a watcher the caller then freed: the watcher that next took its storage received its events. A
+  refused change of interest could disable READ and arm nothing, and the hang-up mark was set before
+  the kernel accepted the change. Changes are now applied with `EV_RECEIPT`, a refused add deletes
+  the filters it created, and a change of interest creates any missing filter (the step that can
+  fail) before it enables or disables anything. A change of interest no longer creates a filter it
+  does not want, so a kqueue descriptor's watcher can now be changed to READ.
+
+- **io_uring: a watcher whose re-arm finds the submission queue full is armed later, not lost.** The
+  re-arm after a callback, or a `kl_watcher_mod` made in it, failed when no submission slot was free;
+  the watcher stayed registered and never reported again, and the dispatch ignored the failure. Such
+  an arm is now accepted and posted, once, by the first drain that obtains a slot, before it waits. A change of interest that
+  finds no slot while the watcher's poll is in flight still fails, now with nothing changed (it used
+  to record the new mask, so repeating the change was taken for "unchanged" and never sent). After
+  `kl_event_ctx_teardown_begin` an arm that finds no slot fails, and a deferred one is dropped.
 
 - **A file response's last bytes no longer wait on macOS.** On a readiness loop (kqueue, poll), a
   file response sends its head, then its body with sendfile under the socket provider's cork, then

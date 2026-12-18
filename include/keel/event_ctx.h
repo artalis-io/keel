@@ -230,6 +230,43 @@ void kl_event_ctx_teardown_begin(KlEventCtx *ctx);
  * called on the event loop thread.  The watcher is heap-allocated and
  * owned by the context; call kl_watcher_del to remove and free.
  *
+ * If the FD is already watched on @p ctx, the existing watcher is updated in place (an upsert): its
+ * interest becomes @p mask and its callback and user_data become @p on_ready and @p user_data. No
+ * second watcher is created.
+ *
+ * On failure (-1):
+ *   - a new watcher: none remains. No watcher is linked (a kl_watcher_del of the FD is a no-op), and
+ *     the backend keeps no registration that can report: none at all, or, on IOCP, at most a probe
+ *     already marked removed, which is retired without being reported.
+ *   - an upsert: the previous registration is kept whole. The watcher keeps its old callback,
+ *     user_data and interest, and the backend its previous interest; the next event goes to the old
+ *     callback with the old user_data.
+ *   - @p user_data is not retained either way: the caller still owns it and may free it at once.
+ * No callback ever observes a partly applied change.
+ *
+ * Success (0) means the registration was accepted, not that the backend can report on the FD. A
+ * descriptor that is not open, or that the backend cannot poll, is refused by epoll and kqueue but
+ * accepted by others:
+ *   - poll, lwIP sockets: nothing is reported for it;
+ *   - io_uring: its poll request fails when the kernel processes it, and nothing is reported;
+ *   - pollcomp: it is reported with an empty ready mask;
+ *   - Windows select(): any valid handle value is accepted; a handle that is not a socket is found
+ *     only by a later wait;
+ *   - lwIP raw, UEFI: any handle is recorded.
+ * On io_uring an accepted interest may also be armed later (see kl_watcher_mod).
+ *
+ * Residual limitations (the guarantees above assume the caller's side of kl_watcher_del: the FD
+ * stays open while it is watched, and is deleted before it is closed):
+ *   - kqueue, FD closed by another thread DURING the call: part of the change may fail, but closing
+ *     a descriptor removes every filter on it, so no filter of the closed file survives; an upsert
+ *     then fails with the registration gone rather than kept.
+ *   - kqueue, FD closed EARLIER without kl_watcher_del and its number reused by another open file:
+ *     the backend's record of which filters it registered no longer matches the kernel, so a
+ *     refused change may leave a filter on the new file, reporting to the previous binding (the
+ *     watcher's old callback and user_data).
+ *   - io_uring in a child created with fork() (no exec): an add fails; a change or re-arm returns 0
+ *     and has no effect (the ring is the parent's; see kl_event_ctx_teardown_begin).
+ *
  * @return 0 on success, -1 on failure.
  */
 int  kl_watcher_add(KlEventCtx *ctx, KlSocketHandle fd, KlEventMask mask,
@@ -237,7 +274,28 @@ int  kl_watcher_add(KlEventCtx *ctx, KlSocketHandle fd, KlEventMask mask,
 
 /**
  * @brief Change the event interest mask for a registered watcher.
- * @return 0 on success, -1 if fd not found or event_mod fails.
+ *
+ * On failure (-1) the previous interest is kept, in the watcher and in the backend: the watcher goes
+ * on reporting what it reported before the call, and the re-arm after its callback re-installs that
+ * interest, never the refused one. Callback and user_data are untouched.
+ *
+ * Success (0) means the change was accepted, not always that it is in effect:
+ *   - io_uring, watcher with no poll in flight (inside its own callback, typically), no submission
+ *     slot free: the arm is DEFERRED. The first later drain that obtains a slot posts it, once,
+ *     before that drain waits; the watcher reports nothing in between. The re-arm after a callback
+ *     (kl_watcher_rearm) is deferred the same way. Once kl_event_ctx_teardown_begin has run, such a
+ *     change fails instead (-1, previous interest kept), and an arm still deferred is dropped: the
+ *     watcher stays linked and reports nothing until it is deleted.
+ *   - io_uring, watcher with a poll in flight: the change is a poll update, applied asynchronously
+ *     when the kernel processes it (kernel 5.13 and later). An older kernel refuses the update after
+ *     the call has returned 0, and the poll keeps its old interest until it fires.
+ *   - IOCP, watcher with no probe in flight: 0 also when its probe could not be posted and will be
+ *     retried by a later drain (no buffers or memory for now), when the handle names no socket (the
+ *     watch is orphaned and reports nothing: a close-before-delete breach), or when the socket is in
+ *     error (reported on every drain).
+ *   - the same residual limitations as kl_watcher_add (kqueue breaches, io_uring after fork()).
+ *
+ * @return 0 on success, -1 if the FD is not watched or the backend refused the change.
  */
 int  kl_watcher_mod(KlEventCtx *ctx, KlSocketHandle fd, KlEventMask mask);
 
@@ -291,7 +349,14 @@ void kl_watcher_del(KlEventCtx *ctx, KlSocketHandle fd);
  *
  * Required for one-shot backends (io_uring POLL_ADD).  Safe no-op if
  * the watcher was removed during the callback.  On persistent backends
- * (epoll, kqueue) this is a harmless re-register.
+ * (epoll, kqueue) this is a harmless re-register.  It re-arms the watcher's current interest; on
+ * io_uring a re-arm that finds no submission slot is deferred to a later drain and returns 0 (see
+ * kl_watcher_mod).  -1 means the backend refused. Through the public API:
+ *   - a FD closed before its watcher was deleted (a caller breach);
+ *   - an allocation failure on the first arm of a completion connect's watcher (pollcomp, IOCP,
+ *     io_uring);
+ *   - io_uring: that first arm finding no submission slot (a new watch is not deferred), or a re-arm
+ *     with no slot once kl_event_ctx_teardown_begin has run.
  */
 int  kl_watcher_rearm(KlEventCtx *ctx, KlSocketHandle fd);
 

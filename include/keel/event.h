@@ -124,10 +124,39 @@ int  kl_event_init(KlEventLoop *loop);
  *  event_provider is configured (e.g. lwIP). */
 int  kl_event_init_provider(KlEventLoop *loop, const KlEventProvider *provider);
 
-/** @brief Register a file descriptor for events. */
+/**
+ * @brief Register a file descriptor for events.
+ *
+ * Provider requirement (KlEventOps.add), which kl_watcher_add relies on: a call that fails leaves no
+ * registration made by it that can report (none at all, or one already neutralised and retired by
+ * the backend unreported, as kl_event_del describes). Every shipped backend meets it; kqueue by
+ * deleting again the filters a refused change list created, which it knows from its own record of
+ * the filters it registered per descriptor: that record matches the kernel only while the caller
+ * deletes before it closes (a descriptor closed earlier without kl_event_del and its number reused
+ * leaves the record stale, and a refused call may then leave a filter on the new file). Not covered:
+ * a repeat add of a @p fd that is already registered on this loop (an upsert), where a refused call
+ * may have updated the udata of what was registered (kl_watcher_add upserts through kl_event_mod,
+ * never this).
+ */
 int  kl_event_add(KlEventLoop *loop, KlSocketHandle fd, KlEventMask mask, void *udata);
 
-/** @brief Modify the event mask for a registered fd. */
+/**
+ * @brief Modify the event mask for a registered fd.
+ *
+ * Provider requirement (KlEventOps.mod), which kl_watcher_mod and the kl_watcher_add upsert rely on:
+ * a call that fails leaves the registration of @p fd as it was (its interest and udata, armed or
+ * not). A completion backend may accept a change it cannot arm yet and arm it later (io_uring, when
+ * no submission slot is free: the first drain that obtains one posts it before it waits; see
+ * kl_watcher_mod in event_ctx.h, which also lists what a 0 does not promise). Only a caller breach
+ * can leave less:
+ *   - kqueue, descriptor closed during the call: the close removes every filter of the descriptor,
+ *     so nothing of the closed file survives, and the registration is gone rather than kept;
+ *   - kqueue, descriptor closed earlier without kl_event_del and its number reused: the backend's
+ *     per-descriptor record is stale, and a refused change may leave a filter on the new file that
+ *     reports with the registration's udata;
+ *   - IOCP: a refused re-registration of a handle this loop cannot show is still its socket orphans
+ *     the watch, as described for IOCP at kl_event_del.
+ */
 int  kl_event_mod(KlEventLoop *loop, KlSocketHandle fd, KlEventMask mask, void *udata);
 
 /**

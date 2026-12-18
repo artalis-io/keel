@@ -28,8 +28,8 @@
 (*     the registration is marked removed; a report may still be produced  *)
 (*     or queued for it (a poll that fires, an aborted probe's completion) *)
 (*     and the drain drops it unreported and retires the registration      *)
-(*     (io_uring: removed, event_iouring.c:1650; IOCP: watcher_removed,    *)
-(*     event_iocp.c:1804); with nothing in flight it is retired at once.   *)
+(*     (io_uring: removed, event_iouring.c:1698; IOCP: watcher_removed,    *)
+(*     event_iocp.c:1805); with nothing in flight it is retired at once.   *)
 (* Both meet the dispatch contract G_del: no wait or drain after del       *)
 (* returns hands the dispatcher a report of that lifetime. A config that   *)
 (* keeps a mode ASSUMES it: GDel and DetachConfirmed holding there check   *)
@@ -51,40 +51,42 @@
 \*         when one no longer exists in its file, and when a file changes without this spec or a
 \*         recorded "model unchanged" note; see verification/tla/README.md)
 \*   src/event_ctx.c: kl_watcher_add kl_watcher_del kl_event_ctx_dispatch_begin kl_event_ctx_dispatch_end kl_ctx_reclaim_retired dispatch_watcher keel__event_dispatch_watcher kl_event_ctx_run watcher_tag retired dispatch_depth
-\*   include/keel/event_ctx.h: kl_watcher_del kl_event_dispatch keel__event_dispatch_watcher kl_event_ctx_dispatch_begin kl_event_ctx_dispatch_end
-\*   include/keel/event.h: kl_event_del KlEventOps
+\*   include/keel/event_ctx.h: kl_watcher_del kl_watcher_add kl_event_dispatch keel__event_dispatch_watcher kl_event_ctx_dispatch_begin kl_event_ctx_dispatch_end
+\*   include/keel/event.h: kl_event_del KlEventOps kl_event_add
 \*   src/completion_core.c: kl_comp_run kl_comp_drain KL_COMP_WATCHER kl_event_ctx_dispatch_begin kl_event_ctx_dispatch_end
 \*   src/protocols/http/http_server.c: kl_event_ctx_dispatch_begin kl_event_ctx_dispatch_end kl_event_wait kl_event_dispatch
-\*   src/event_epoll.c: kl_event_del_builtin EPOLL_CTL_DEL
-\*   src/event_kqueue.c: kl_event_del_builtin EV_DELETE
-\*   src/event_poll.c: kl_event_del_builtin fd_to_idx
-\*   src/event_winselect.c: kl_event_del_builtin find_slot
-\*   src/event_pollcomp.c: kl_pollcomp_ev_del KL_COMP_WATCHER
-\*   src/event_iouring.c: kl_event_del_builtin removed io_uring_prep_poll_remove IOU_WATCH
-\*   src/event_iocp.c: kl_event_del_builtin watcher_removed watch_rearm CancelIoEx KL_IOCP_WATCHER
-\*   integrations/platform/lwip/event_lwip.c: lwev_del
-\*   integrations/platform/lwip/event_lwip_raw.c: lwr_ev_del kl_lwr_client_unwatch kl_lwr_next_client_ready
+\*   src/event_epoll.c: kl_event_del_builtin EPOLL_CTL_DEL kl_event_add_builtin
+\*   src/event_kqueue.c: kl_event_del_builtin EV_DELETE kl_event_add_builtin kq_rollback EV_RECEIPT
+\*   src/event_poll.c: kl_event_del_builtin fd_to_idx kl_event_add_builtin
+\*   src/event_winselect.c: kl_event_del_builtin find_slot kl_event_add_builtin
+\*   src/event_pollcomp.c: kl_pollcomp_ev_del KL_COMP_WATCHER kl_pollcomp_ev_add
+\*   src/event_iouring.c: kl_event_del_builtin removed io_uring_prep_poll_remove IOU_WATCH kl_event_add_builtin iou_arm_watch
+\*   src/event_iocp.c: kl_event_del_builtin watcher_removed watch_rearm CancelIoEx KL_IOCP_WATCHER kl_event_add_builtin
+\*   integrations/platform/lwip/event_lwip.c: lwev_del lwev_add
+\*   integrations/platform/lwip/event_lwip_raw.c: lwr_ev_del kl_lwr_client_unwatch kl_lwr_next_client_ready lwr_ev_add
 \*   integrations/platform/lwip/lwip_raw_glue.c: kl_lwr_client_unwatch kl_lwr_next_client_ready watcher_mask
-\*   integrations/platform/uefi/event_efi.c: el_del in_use KL_COMP_WATCHER
+\*   integrations/platform/uefi/event_efi.c: el_del in_use KL_COMP_WATCHER el_add
 \* End of models.
 \*
-\* Action map (lines at main e0270ea7 (the integrated d1 change); one line each; README.md has the full table):
-\*   Add       kl_watcher_add, a new node (event_ctx.c:160-200): kl_malloc, push on ctx->watchers
-\*             (:189-191), kl_event_add with watcher_tag (:193)
-\*   Del       kl_watcher_del (event_ctx.c:293-328): unlink (:310), kl_event_del whatever it
-\*             returns (:311), quarantine on ctx->retired at depth > 0 (:313-320) else kl_free
-\*             (:322); the backend's del per Backend (README.md, per-backend table)
+\* Action map (lines at the failure-atomicity change on 4de163fa; one line each; README.md has the full table):
+\*   Add       kl_watcher_add, a new node (event_ctx.c:160-207): kl_malloc, push on ctx->watchers
+\*             (:196-198), kl_event_add with watcher_tag (:200)
+\*   AddFail   the same, kl_event_add refused: unlinked and freed at once (:200-207), at any depth;
+\*             the backend left no registration that reports (A-W7)
+\*   Del       kl_watcher_del (event_ctx.c:326-361): unlink (:343), kl_event_del whatever it
+\*             returns (:344), quarantine on ctx->retired at depth > 0 (:346-353) else kl_free
+\*             (:355); the backend's del per Backend (README.md, per-backend table)
 \*   Fire      the backend produces a report (kernel / provider state; not Keel code)
-\*   Begin     kl_event_ctx_dispatch_begin (event_ctx.c:345-350), at kl_event_ctx_run :387,
+\*   Begin     kl_event_ctx_dispatch_begin (event_ctx.c:378-383), at kl_event_ctx_run :420,
 \*             kl_comp_run (completion_core.c:41), the server loop (http_server.c:755); nested:
 \*             a callback that runs its own tick
-\*   Drain     kl_event_wait (event_ctx.c:393, http_server.c:761) / kl_comp_drain
+\*   Drain     kl_event_wait (event_ctx.c:426, http_server.c:761) / kl_comp_drain
 \*             (completion_core.c:43): a batch of reports carrying watcher_tag
 \*   Dispatch  kl_event_dispatch -> keel__event_dispatch_watcher -> dispatch_watcher
-\*             (event_ctx.c:420-451): the membership scan by address (:424-428), then on_ready
-\*             (:437); from event_ctx.c:396, completion_core.c:96, http_server.c:812
-\*   End       kl_event_ctx_dispatch_end (event_ctx.c:352-356): depth - 1, and at 0
-\*             kl_ctx_reclaim_retired (:334-340); at event_ctx.c:402, completion_core.c:101,
+\*             (event_ctx.c:453-486): the membership scan by address (:457-461), then on_ready
+\*             (:470); from event_ctx.c:429, completion_core.c:96, http_server.c:812
+\*   End       kl_event_ctx_dispatch_end (event_ctx.c:385-389): depth - 1, and at 0
+\*             kl_ctx_reclaim_retired (:367-373); at event_ctx.c:435, completion_core.c:101,
 \*             http_server.c:1016
 EXTENDS Naturals, FiniteSets, Sequences
 
@@ -95,15 +97,18 @@ CONSTANTS
   Backend,    \* "Detach" | "Suppress": the backend assumption mode (both meet G_del)
   Bugs,       \* regressions: subset of BugNames
   Breach,     \* TRUE: the caller closes the handle before kl_watcher_del (out of contract)
-  Track       \* witnesses whose ghost flag is kept (others stay FALSE; smaller state space)
+  Track,      \* witnesses whose ghost flag is kept (others stay FALSE; smaller state space)
+  AddFails    \* TRUE: a refused kl_watcher_add (AddFail) is a step. FALSE only in the configs whose
+              \* recorded trace pins the delete path (an AddFail would otherwise shorten it)
 
-BugNames == {"NoQuarantine", "InnerReclaim", "IgnoreRemoved", "NoMembershipCheck"}
-WitNames == {"reuse", "nested", "nested2", "dropped", "late", "legit"}
+BugNames == {"NoQuarantine", "InnerReclaim", "IgnoreRemoved", "NoMembershipCheck", "AddFailLeak"}
+WitNames == {"reuse", "nested", "nested2", "dropped", "late", "legit", "addfail", "addfailsup"}
 
 ASSUME Backend \in {"Detach", "Suppress"}
 ASSUME Bugs \subseteq BugNames
 ASSUME Breach \in BOOLEAN
 ASSUME Track \subseteq WitNames
+ASSUME AddFails \in BOOLEAN
 ASSUME MaxDepth \in Nat \ {0} /\ MaxLife \in Nat
 
 Lives == 1..MaxLife
@@ -181,8 +186,8 @@ Init ==
 
 (* kl_watcher_add of a handle not yet watched: a new lifetime in a node from the allocator (any  *)
 (* free block: the allocator may return a block just freed), linked at the head of               *)
-(* ctx->watchers, and the backend registration made with its tag. A failed kl_event_add frees    *)
-(* the node again before anything can name it (:193-197), so it is not a step here.              *)
+(* ctx->watchers, and the backend registration made with its tag. A refused kl_event_add is      *)
+(* AddFail below.                                                                                *)
 Add(s) ==
   /\ nextLife < MaxLife
   /\ alloc[s] = "free"
@@ -197,6 +202,38 @@ Add(s) ==
   /\ reused' = IF "legit" \in Track /\ occupant[s] # 0 THEN reused \cup {s} ELSE reused \ {s}
   /\ last' = NoDelivery
   /\ UNCHANGED <<depth, stack, pending, deleted, qdel, deep>>
+
+(* kl_watcher_add of a handle not yet watched, kl_event_add refused (event_ctx.c:200-207): the  *)
+(* node is taken from the allocator, unlinked and freed again in the same call, at any depth (no  *)
+(* quarantine), so no batch can hold an event that names it. Its lifetime ends at once. What the  *)
+(* backend keeps is A-W7: nothing (every backend; kqueue by its rollback), or, in the Suppress    *)
+(* mode, a registration already marked removed (IOCP: the probe posted before the watch record's  *)
+(* allocation failed, then cancelled with watcher_removed set), whose report is dropped at the    *)
+(* drain. AddFailLeak drops A-W7: the registration survives unremoved (kqueue before its rollback: *)
+(* a READ|WRITE add whose write filter was refused kept the read filter).                         *)
+AddFail(s) ==
+  /\ AddFails
+  /\ nextLife < MaxLife
+  /\ alloc[s] = "free"
+  /\ LET l == nextLife + 1
+         leak == [tag |-> s, life |-> l, removed |-> FALSE]
+         sup == [tag |-> s, life |-> l, removed |-> TRUE]
+     IN /\ nextLife' = l
+        /\ occupant' = [occupant EXCEPT ![s] = l]
+        /\ deleted' = deleted \cup {l}
+        /\ \/ /\ "AddFailLeak" \in Bugs
+              /\ regs' = regs \cup {leak}
+              /\ UNCHANGED wf
+           \/ /\ "AddFailLeak" \notin Bugs
+              /\ UNCHANGED regs
+              /\ wf' = Flag("addfail", depth > 0)
+           \/ /\ "AddFailLeak" \notin Bugs
+              /\ Backend = "Suppress"
+              /\ regs' = regs \cup {sup}
+              /\ wf' = Flag("addfailsup", TRUE)
+  /\ reclaimed' = reclaimed \ {s}
+  /\ last' = NoDelivery
+  /\ UNCHANGED <<alloc, linked, depth, stack, pending, qdel, reused, deep>>
 
 (* The backend's half of kl_watcher_del: kl_event_del on lifetime l's registration.             *)
 (* Detach: gone, with any report it held. Suppress: marked removed (a report held or produced     *)
@@ -297,7 +334,7 @@ Dispatch(e) ==
 
 (* kl_event_ctx_dispatch_end once the innermost batch is dispatched: the outermost one frees      *)
 (* every quarantined node (kl_ctx_reclaim_retired); an inner one frees nothing. InnerReclaim      *)
-(* reclaims at every End (the depth test at event_ctx.c:354 dropped).                            *)
+(* reclaims at every End (the depth test at event_ctx.c:387 dropped).                            *)
 End ==
   /\ depth > 0
   /\ Top.drained
@@ -320,6 +357,7 @@ End ==
 
 Next ==
   \/ \E s \in Slots : Add(s)
+  \/ \E s \in Slots : AddFail(s)
   \/ \E s \in Slots : Del(s)
   \/ Fire
   \/ Begin
@@ -375,4 +413,9 @@ W_StaleDropped == ~wf["dropped"]
 W_LateSuppressed == ~wf["late"]
 \* A legitimate dispatch: an event delivered to its own lifetime in a reused slot.
 W_LegitOnReuse == ~wf["legit"]
+\* A refused kl_watcher_add inside a bracket: a node allocated and freed again in the same call, at
+\* depth > 0 (no quarantine), with no registration left.
+W_AddFail == ~wf["addfail"]
+\* Suppress: a refused kl_watcher_add that leaves a registration already marked removed (IOCP).
+W_AddFailSuppress == ~wf["addfailsup"]
 =============================================================================
