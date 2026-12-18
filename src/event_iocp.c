@@ -554,13 +554,13 @@ static int iocp_watch_update(KlIocpState *st, KlIocpWatch *w, KlEventMask mask, 
      * since that post is caught by the old probe's own completion (it ends with the close). */
     if (st->ctx && st->ctx->rearming && mask == op->watch_mask && udata == op->watcher_udata)
         return 0;
-    op->watcher_udata = udata;
-    /* PENDING. A fresh association succeeding proves the handle now names a NEW socket: the one the
-     * probe sits on (associated with this port) was closed without kl_event_del, and the close's
-     * completion has not been dequeued yet. The owner is registering the new socket: post a probe on
-     * it and retire the old op, whose completion (it arrives here) frees it instead of orphaning the
-     * watch. Otherwise (ERROR_INVALID_PARAMETER) it is the same socket, and only an interest change
-     * acts. */
+    /* PENDING. The stored udata changes only with a change that succeeds (below and in
+     * iocp_watch_reinterest): a refused one leaves the registration as it was. A fresh association
+     * succeeding proves the handle now names a NEW socket: the one the probe sits on (associated
+     * with this port) was closed without kl_event_del, and the close's completion has not been
+     * dequeued yet. The owner is registering the new socket: post a probe on it and retire the old
+     * op, whose completion (it arrives here) frees it instead of orphaning the watch. Otherwise
+     * (ERROR_INVALID_PARAMETER) it is the same socket, and only an interest change acts. */
     uint64_t serial = 0;
     const int fr = iocp_try_fresh(st, w->fd, (ULONG_PTR)udata, &serial);
     if (fr < 0) return -1;
@@ -568,6 +568,7 @@ static int iocp_watch_update(KlIocpState *st, KlIocpWatch *w, KlEventMask mask, 
         KlIocpOp *fresh = st->quiescing ? NULL : iocp_watch_new_op(st, w->fd, mask, udata, serial);
         if (!fresh) return -1;
         w->op = fresh;
+        op->watcher_udata = udata;
         op->watcher_removed = 1;   /* its socket is gone; the pending completion frees it */
         return 0;
     }
@@ -623,9 +624,8 @@ int kl_event_add_builtin(KlEventLoop *loop, KlSocketHandle fd, KlEventMask mask,
  * watch never gets here: iocp_watch_update retargets it in place.) */
 static int iocp_watch_reinterest(KlIocpState *st, KlIocpWatch *w, KlEventMask mask, void *udata) {
     KlIocpOp *old = w->op;
-    old->watcher_udata = udata;
-    if (old->watch_mask == mask) return 0;
-    if (st->quiescing) return -1;
+    if (old->watch_mask == mask) { old->watcher_udata = udata; return 0; }
+    if (st->quiescing) return -1;   /* refused: the old probe and its udata stay as they were */
     /* The same socket, as far as anything can tell (the association attempt just said "some port"):
      * post on it only while this port's record still holds the handle. */
     const uint64_t serial = assoc_find(st, w->fd);
@@ -635,6 +635,7 @@ static int iocp_watch_reinterest(KlIocpState *st, KlIocpWatch *w, KlEventMask ma
     /* Retarget the watch BEFORE cancelling, so the aborted completion cannot match this watch
      * and unlink it during teardown. */
     w->op = op;
+    old->watcher_udata = udata;
     old->watcher_removed = 1;
     CancelIoEx((HANDLE)(uintptr_t)w->fd, &old->ov);
     return 0;

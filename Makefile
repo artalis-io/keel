@@ -749,7 +749,7 @@ WIN_TEST_SUITES = allocator allocator_validate alpn anon_pipe async atomic_lock_
                    dns_ns_select proxy_protocol read_flow_control reject_drain resolver_cache resolver_vtable sockaddr \
                    socket_provider socket_provider_vtable socket_runtime socket_runtime_first_use stream stream_close stream_close_live stream_read stream_transport stream_writable \
                    thread_pool timeout timer tls tls_client_split tls_integration tls_vtable transport_public \
-                   unix_socket_node_win url version wakeup watcher_aba websocket websocket_client \
+                   unix_socket_node_win url version wakeup watcher_aba watcher_failure websocket websocket_client \
                    websocket_client_hostname_fail websocket_overflow websocket_client_peer websocket_split_frames ws_server_close
 WIN_TEST_BIN = $(foreach s,$(WIN_TEST_SUITES),$(call test_bin_for,$(s)))
 
@@ -788,7 +788,7 @@ WIN_IOCP_TEST_SUITES = allocator allocator_validate alpn anon_pipe async atomic_
                         kl_cstr_builtin listener loop_teardown peer_addr peer_cert pipe_stream proxy_protocol read_flow_control \
                         reject_drain resolver_cache resolver_vtable sockaddr socket_provider_vtable socket_runtime socket_runtime_first_use stream \
                         stream_close stream_close_live stream_read stream_single_shot stream_writable thread_pool timeout timer tls \
-                        tls_integration tls_vtable transport_public url version wakeup watcher_aba websocket \
+                        tls_integration tls_vtable transport_public url version wakeup watcher_aba watcher_failure websocket \
                         websocket_client websocket_client_hostname_fail websocket_overflow websocket_client_peer websocket_split_frames ws_server_close
 WIN_IOCP_TEST_BIN = $(foreach s,$(WIN_IOCP_TEST_SUITES),$(call test_bin_for,$(s)))
 
@@ -1174,7 +1174,7 @@ IOURING_TEST_SUITES = allocator alpn anon_pipe async cloexec completion_output h
                           http_response http_router http_router_sealed http_server_integration http_server_stats http_split_request http_body_complete http_request_frame http_body_truncated http_dispatch_carry http_end_keepalive http_sse http_suspend_hangup http_stream_begin_suspended http_response_commit http_tls \
                           iouring_retire iouring_sqe_fail peer_addr peer_cert proxy_protocol read_flow_control reject_drain \
                           resolver_cache sockaddr stream_single_shot stream_transport thread_pool timeout timer tls \
-                          tls_integration udp_cmsg unix_socket url version wakeup watcher_aba websocket websocket_client \
+                          tls_integration udp_cmsg unix_socket url version wakeup watcher_aba watcher_failure websocket websocket_client \
                           websocket_overflow websocket_client_peer websocket_split_frames
 IOURING_TEST_BIN = $(foreach s,$(IOURING_TEST_SUITES),$(call test_bin_for,$(s)))
 # Suites that need a FRESH PROCESS PER TEST rather than sharing one (#307).
@@ -1229,7 +1229,7 @@ POLLCOMP_ELIGIBLE ?= allocator alpn anon_pipe async cloexec completion_output ht
                         http_request http_response http_router http_router_sealed http_server_integration http_server_stats \
                         http_split_request http_body_complete http_request_frame http_body_truncated http_dispatch_carry http_end_keepalive http_sse http_suspend_hangup http_stream_begin_suspended http_response_commit http_tls peer_addr peer_cert proxy_protocol read_flow_control \
                         reject_drain resolver_cache sockaddr stream_single_shot thread_pool timeout \
-                        timer tls tls_integration url version wakeup watcher_aba websocket websocket_client \
+                        timer tls tls_integration url version wakeup watcher_aba watcher_failure websocket websocket_client \
                         websocket_overflow websocket_client_peer websocket_split_frames
 POLLCOMP_TEST_SUITES = $(filter-out $(COMPLETION_EXCLUDE),$(POLLCOMP_ELIGIBLE))
 POLLCOMP_TEST_BIN = $(foreach s,$(POLLCOMP_TEST_SUITES),$(call test_bin_for,$(s)))

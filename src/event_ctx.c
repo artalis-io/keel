@@ -169,11 +169,18 @@ int kl_watcher_add(KlEventCtx *ctx, KlSocketHandle fd, KlEventMask mask,
      * upsert semantics. */
     for (KlWatcher *e = ctx->watchers; e; e = e->next) {
         if (e->fd == fd) {
+            ctx->dispatch_dirty = 1;  /* suppress auto-rearm if in a callback */
+            /* The node takes the new binding only once the backend has accepted the new interest. A
+             * refused upsert leaves the previous registration whole: callback, user_data and mask in
+             * the node, and the backend's interest as it was (each backend's kl_event_mod changes
+             * nothing when it fails; event_ctx.h). The new user_data is not retained. The backend
+             * cannot call back into the ctx, so nothing observes the node between the two steps. */
+            if (kl_event_mod(&ctx->loop, fd, mask, watcher_tag(e)) < 0)
+                return -1;
             e->mask = mask;
             e->on_ready = on_ready;
             e->user_data = user_data;
-            ctx->dispatch_dirty = 1;  /* suppress auto-rearm if in a callback */
-            return kl_event_mod(&ctx->loop, fd, mask, watcher_tag(e));
+            return 0;
         }
     }
 
@@ -191,6 +198,9 @@ int kl_watcher_add(KlEventCtx *ctx, KlSocketHandle fd, KlEventMask mask,
     ctx->watchers = w;
 
     if (kl_event_add(&ctx->loop, fd, mask, watcher_tag(w)) < 0) {
+        /* A refused add leaves no registration in any backend (kqueue rolls back the filters it
+         * created; IOCP leaves at most a probe marked removed, which is never reported), so no event
+         * can name this node, and it is freed at once even inside a dispatch bracket. */
         ctx->watchers = w->next;
         kl_free(a, w, sizeof(KlWatcher));
         return -1;
@@ -240,9 +250,14 @@ int kl_watcher_mod(KlEventCtx *ctx, KlSocketHandle fd, KlEventMask mask) {
     while (w && w->fd != fd) w = w->next;
     if (!w) return -1;
 
-    w->mask = mask;
     ctx->dispatch_dirty = 1;  /* suppress auto-rearm in kl_event_dispatch */
-    return kl_event_mod(&ctx->loop, fd, mask, watcher_tag(w));
+    /* The node's mask changes only once the backend has accepted it. A refused change keeps the
+     * previous interest in the node and in the backend, so the dispatch re-arm after a callback (which
+     * re-arms w->mask) re-installs the interest that is still registered, never the refused one. */
+    if (kl_event_mod(&ctx->loop, fd, mask, watcher_tag(w)) < 0)
+        return -1;
+    w->mask = mask;
+    return 0;
 }
 
 int kl_watcher_rearm(KlEventCtx *ctx, KlSocketHandle fd) {
@@ -286,8 +301,29 @@ static void watcher_del_failed(KlSocketHandle fd, KlEventMask mask) {
             (long long)fd, (int)mask);
 }
 #define WATCHER_DEL_FAILED(fd, mask) watcher_del_failed((fd), (mask))
+/* The dispatch re-arm after a callback, refused by the backend: the watcher stays linked but its
+ * interest may no longer be armed. Through the public API this is:
+ *  - a caller breach (the descriptor was closed in the callback without kl_watcher_del);
+ *  - an allocation failure on the first arm of a detached watcher's relay (pollcomp, IOCP, io_uring);
+ *  - on io_uring, a detached watcher's first arm that finds no SQE (a new watch is not deferred), or
+ *    an idle arm with no SQE once kl_event_ctx_teardown_begin has run. Any other io_uring re-arm that
+ *    finds no SQE is deferred to a later drain, not failed (event_iouring.c).
+ * Reported and counted like a refused removal; not fatal. */
+static int watcher_rearm_failures;
+int keel__watcher_rearm_failures(void) { return kl_atomic_load_int(&watcher_rearm_failures); }
+static void watcher_rearm_failed(KlSocketHandle fd, KlEventMask mask) {
+    int n;
+    do {
+        n = kl_atomic_load_int(&watcher_rearm_failures);
+    } while (n < INT_MAX && !kl_atomic_cas_int(&watcher_rearm_failures, n, n + 1));
+    fprintf(stderr, "keel: KEEL_DEBUG: the event backend refused to re-arm handle %lld (interest %d) "
+                    "after its watcher's callback; the watcher stays linked and may not be armed.\n",
+            (long long)fd, (int)mask);
+}
+#define WATCHER_REARM_FAILED(fd, mask) watcher_rearm_failed((fd), (mask))
 #else
 #define WATCHER_DEL_FAILED(fd, mask) ((void)0)
+#define WATCHER_REARM_FAILED(fd, mask) ((void)0)
 #endif
 
 void kl_watcher_del(KlEventCtx *ctx, KlSocketHandle fd) {
@@ -446,8 +482,10 @@ static void dispatch_watcher(KlEventCtx *ctx, KlWatcher *w, KlEventMask ready, i
     const KlWatcher *same = NULL;
     for (const KlWatcher *it = ctx->watchers; it; it = it->next)
         if (it == w) { same = it; break; }
-    if (same && same->gen == gen && same->mask == mask_before)
-        kl_watcher_rearm(ctx, wfd);
+    /* A refused re-arm is not silent in a KEEL_DEBUG build. Release builds have nothing to recover
+     * with: what can refuse it is listed at WATCHER_REARM_FAILED. */
+    if (same && same->gen == gen && same->mask == mask_before && kl_watcher_rearm(ctx, wfd) < 0)
+        WATCHER_REARM_FAILED(wfd, mask_before);
 }
 
 void keel__event_dispatch_watcher(KlEventCtx *ctx, void *watcher, KlEventMask ready) {

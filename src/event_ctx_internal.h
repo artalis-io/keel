@@ -47,8 +47,10 @@ struct KlTimerEntry {
 #if defined(KEEL_DEBUG) && !defined(KEEL_FREESTANDING)
 /* KEEL_DEBUG only (event_ctx.c): how many times, process-wide, kl_watcher_del found that the event
  * backend did not confirm its removal (kl_event_del returned -1). Each one is also reported on
- * stderr. For tests; absent from a release build. */
+ * stderr. For tests; absent from a release build. keel__watcher_rearm_failures counts the same for
+ * the dispatch re-arm after a watcher's callback (kl_watcher_rearm returned -1). */
 int keel__watcher_del_failures(void);
+int keel__watcher_rearm_failures(void);
 #endif
 
 #endif /* KEEL_SRC_EVENT_CTX_INTERNAL_H */
