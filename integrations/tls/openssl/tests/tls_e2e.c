@@ -942,6 +942,456 @@ static void test_second_handshake_after_reset(KlAllocator *alloc, PemPair *ca,
     kl_tls_openssl_ctx_destroy(cctx);
 }
 
+/* ── reset() after a clean close: each connection on a fresh SSL object ─────────────────────── */
+
+/* A server connection slot ends its connection with shutdown() (close_notify sent) and reset(), as
+ * kl_http_conn_release does, and the next peer handshakes on the same KlTls. The SSL_clear() reset
+ * kept the closed connection's SSL_SESSION, and an OpenSSL 3.0 server before 3.0.17 took it as
+ * resumed by the next TLS 1.3 ClientHello: the ServerHello carried a pre_shared_key extension the
+ * client never offered, and the client aborted. Each round below is a new peer. */
+static int g_reuse_fail;
+#define REUSE_CHECK(cond, ...) do { if (!(cond)) { printf("  FAIL: "); printf(__VA_ARGS__); \
+        printf("\n"); ERR_print_errors_fp(stdout); g_reuse_fail++; } } while (0)
+
+static void raw_ctx_use_pem(SSL_CTX *ctx, const PemPair *p)
+{
+    BIO *b = BIO_new_mem_buf(p->cert_pem, -1);
+    X509 *x = PEM_read_bio_X509(b, NULL, NULL, NULL);
+    BIO_free(b);
+    b = BIO_new_mem_buf(p->key_pem, -1);
+    EVP_PKEY *k = PEM_read_bio_PrivateKey(b, NULL, NULL, NULL);
+    BIO_free(b);
+    assert(x && k);
+    assert(SSL_CTX_use_certificate(ctx, x) == 1);
+    assert(SSL_CTX_use_PrivateKey(ctx, k) == 1);
+    X509_free(x);
+    EVP_PKEY_free(k);
+}
+
+static void raw_ctx_trust(SSL_CTX *ctx, const PemPair *ca)
+{
+    BIO *b = BIO_new_mem_buf(ca->cert_pem, -1);
+    X509 *x = PEM_read_bio_X509(b, NULL, NULL, NULL);
+    BIO_free(b);
+    assert(x);
+    assert(X509_STORE_add_cert(SSL_CTX_get_cert_store(ctx), x) == 1);
+    X509_free(x);
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+}
+
+/* Handshake a raw OpenSSL peer `raw` (on its own fd) against the adapter session `kt` on `kfd`.
+ * 0 when both complete, -1 when either fails. */
+static int drive_raw(SSL *raw, KlTls *kt, int kfd)
+{
+    int rdone = 0, kdone = 0;
+    for (int iter = 0; iter < 400 && (!rdone || !kdone); iter++) {
+        if (!rdone) {
+            int r = SSL_do_handshake(raw);
+            if (r == 1) {
+                rdone = 1;
+            } else {
+                int e = SSL_get_error(raw, r);
+                if (e != SSL_ERROR_WANT_READ && e != SSL_ERROR_WANT_WRITE)
+                    return -1;
+            }
+        }
+        if (!kdone) {
+            KlTlsResult r = kt->handshake(kt, kfd);
+            if (r == KL_TLS_OK) kdone = 1;
+            else if (r == KL_TLS_ERROR) return -1;
+        }
+    }
+    return (rdone && kdone) ? 0 : -1;
+}
+
+/* Read `want` bytes of application data on a raw SSL (non-blocking fd). */
+static int raw_read_all(SSL *raw, char *buf, int want)
+{
+    int got = 0;
+    for (int i = 0; i < 400 && got < want; i++) {
+        int n = SSL_read(raw, buf + got, want - got);
+        if (n > 0) { got += n; continue; }
+        int e = SSL_get_error(raw, n);
+        if (e != SSL_ERROR_WANT_READ && e != SSL_ERROR_WANT_WRITE)
+            return -1;
+    }
+    return got;
+}
+
+/* The checks every round makes on the server session once it has handshaken: the negotiated ALPN,
+ * the verified client certificate, and a DER that stays put across a repeat call. */
+static void reuse_check_server_session(KlTls *srv, int round)
+{
+    const char *alpn = srv->alpn_protocol(srv);
+    REUSE_CHECK(alpn && strcmp(alpn, "h2") == 0, "round %d: server ALPN %s, expected h2", round,
+                alpn ? alpn : "(none)");
+    KlPeerCert pc, pc2;
+    REUSE_CHECK(srv->peer_cert(srv, &pc) == 0, "round %d: no peer certificate", round);
+    REUSE_CHECK(pc.verified == 1 && strcmp(pc.subject_cn, "client.local") == 0,
+                "round %d: peer certificate verified %d cn %s", round, pc.verified, pc.subject_cn);
+    REUSE_CHECK(pc.der && pc.der_len > 0, "round %d: no peer certificate DER", round);
+    REUSE_CHECK(srv->peer_cert(srv, &pc2) == 0 && pc2.der == pc.der && pc2.der_len == pc.der_len,
+                "round %d: peer certificate DER moved within the session", round);
+}
+
+static void reuse_check_after_reset(KlTls *srv, int round)
+{
+    KlPeerCert pc;
+    REUSE_CHECK(srv->alpn_protocol(srv) == NULL, "round %d: ALPN survived reset()", round);
+    REUSE_CHECK(srv->peer_cert(srv, &pc) == -1, "round %d: peer certificate survived reset()", round);
+}
+
+static void test_server_reuse_after_clean_close(KlAllocator *alloc, PemPair *ca, PemPair *server,
+                                                PemPair *client)
+{
+    printf("== reset() after a clean close: the next handshake on the same server session ==\n");
+    int f0 = g_reuse_fail;
+    KlTlsCtx *sctx = kl_tls_openssl_ctx_create_from_buf(
+        (const unsigned char *)server->cert_pem, strlen(server->cert_pem),
+        (const unsigned char *)server->key_pem, strlen(server->key_pem),
+        (const unsigned char *)ca->cert_pem, strlen(ca->cert_pem),
+        KL_MTLS_REQUIRED, alloc);
+    assert(sctx);
+    const char *sp[] = {"h2", "http/1.1", NULL};
+    assert(kl_tls_openssl_ctx_set_alpn(sctx, sp) == 0);
+
+    /* Socket BIO: raw OpenSSL clients pin the protocol version. The order covers every pair of
+     * consecutive versions after a clean close: TLS 1.3 after 1.3 (the OpenSSL 3.0 failure: a kept
+     * 1.2 session does not trigger it), 1.2 after 1.3, 1.3 after 1.2 (LibreSSL negotiated 1.2
+     * there) and 1.2 after 1.2; and two TLS 1.2 connections released WITHOUT shutdown(), as an
+     * abortive release (no close_notify), followed by 1.3 and 1.2 (LibreSSL failed the next
+     * handshake after one). */
+    static const int vers[] = { TLS1_3_VERSION, TLS1_3_VERSION, TLS1_3_VERSION, TLS1_2_VERSION,
+                                TLS1_3_VERSION, TLS1_2_VERSION, TLS1_2_VERSION, TLS1_3_VERSION,
+                                TLS1_2_VERSION, TLS1_2_VERSION, TLS1_3_VERSION };
+    static const int noshut[] = { 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0 };
+    enum { ROUNDS = (int)(sizeof(vers) / sizeof(vers[0])) };
+    SSL_CTX *rc = SSL_CTX_new(TLS_client_method());
+    assert(rc);
+    raw_ctx_trust(rc, ca);
+    raw_ctx_use_pem(rc, client);
+    static const unsigned char alpn_wire[] = "\x02h2\x08http/1.1";
+    assert(SSL_CTX_set_alpn_protos(rc, alpn_wire, sizeof(alpn_wire) - 1) == 0);
+
+    KlTls *srv = kl_tls_openssl_create(sctx, alloc);
+    assert(srv);
+    for (int round = 1; round <= ROUNDS; round++) {
+        int ver = vers[round - 1];
+        int fds[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        assert(nonblock(fds[0]) == 0 && nonblock(fds[1]) == 0);
+        int cfd = fds[0], sfd = fds[1];
+        SSL *c = SSL_new(rc);
+        assert(c);
+        SSL_set_fd(c, cfd);
+        SSL_set_connect_state(c);
+        assert(SSL_set_min_proto_version(c, ver) == 1 && SSL_set_max_proto_version(c, ver) == 1);
+        assert(SSL_set_tlsext_host_name(c, "server.local") == 1);
+
+        int hs = drive_raw(c, srv, sfd);
+        REUSE_CHECK(hs == 0, "round %d (%s): handshake on a server session reset after %s", round,
+                    ver == TLS1_3_VERSION ? "TLS 1.3" : "TLS 1.2",
+                    round == 1 ? "creation"
+                               : noshut[round - 2] ? "a close without close_notify" : "a clean close");
+        if (hs != 0) {
+            SSL_free(c);
+            close(cfd);
+            close(sfd);
+            break;
+        }
+        REUSE_CHECK(SSL_version(c) == ver, "round %d: negotiated version %x", round, SSL_version(c));
+        REUSE_CHECK(!SSL_session_reused(c), "round %d: a new client resumed", round);
+        reuse_check_server_session(srv, round);
+
+        /* Application data, then the server's clean close (close_notify), as a slot release. */
+        static const char reply[] = "reply";
+        size_t sent = 0;
+        for (int i = 0; i < 200 && sent < 5; i++) {
+            kl_ssize_t n = srv->write(srv, sfd, reply + sent, 5 - sent);
+            REUSE_CHECK(n >= 0, "round %d: server write failed", round);
+            sent += (size_t)n;
+        }
+        char buf[8];
+        REUSE_CHECK(raw_read_all(c, buf, 5) == 5 && memcmp(buf, "reply", 5) == 0,
+                    "round %d: client did not read the reply", round);
+        if (!noshut[round - 1]) {
+            REUSE_CHECK(srv->shutdown(srv, sfd) == KL_TLS_OK, "round %d: close_notify not sent",
+                        round);
+            int z = SSL_read(c, buf, sizeof(buf));
+            REUSE_CHECK(z <= 0 && SSL_get_error(c, z) == SSL_ERROR_ZERO_RETURN,
+                        "round %d: client did not see close_notify", round);
+        }
+        srv->reset(srv);
+        reuse_check_after_reset(srv, round);
+        SSL_free(c);
+        close(cfd);
+        close(sfd);
+    }
+    if (g_reuse_fail == f0)
+        printf("  PASS: socket BIO, %d connections (TLS 1.3 and 1.2 in every order), each after "
+               "reset(), with and without shutdown()\n", ROUNDS);
+    srv->destroy(srv);
+    SSL_CTX_free(rc);
+
+    /* Memory BIO (completion mode): adapter clients, a new one per round. */
+    KlTlsCtx *cctx = kl_tls_openssl_client_ctx_create_from_buf(
+        (const unsigned char *)ca->cert_pem, strlen(ca->cert_pem), alloc);
+    assert(cctx);
+    assert(kl_tls_openssl_client_ctx_set_cert(cctx,
+        (const unsigned char *)client->cert_pem, strlen(client->cert_pem),
+        (const unsigned char *)client->key_pem, strlen(client->key_pem)) == 0);
+    const char *cp[] = {"h2", NULL};
+    assert(kl_tls_openssl_ctx_set_alpn(cctx, cp) == 0);
+    srv = kl_tls_openssl_create(sctx, alloc);
+    assert(srv);
+    f0 = g_reuse_fail;
+    for (int round = 1; round <= 4; round++) {
+        KlTls *cli = kl_tls_openssl_create(cctx, alloc);
+        assert(cli);
+        assert(kl_tls_openssl_set_hostname(cli, "server.local") == 0);
+        assert(cli->feed_input(cli, NULL, 0) == 0);
+        assert(srv->feed_input(srv, NULL, 0) == 0);
+        int cdone = 0, sdone = 0, failed = 0;
+        for (int iter = 0; iter < 200 && (!cdone || !sdone) && !failed; iter++) {
+            if (!cdone) {
+                KlTlsResult r = cli->handshake(cli, KL_INVALID_SOCKET);
+                if (r == KL_TLS_OK) cdone = 1; else if (r == KL_TLS_ERROR) failed = 1;
+            }
+            if (!sdone) {
+                KlTlsResult r = srv->handshake(srv, KL_INVALID_SOCKET);
+                if (r == KL_TLS_OK) sdone = 1; else if (r == KL_TLS_ERROR) failed = 1;
+            }
+            pump(cli, srv);
+            pump(srv, cli);
+        }
+        REUSE_CHECK(cdone && sdone && !failed,
+                    "memory BIO round %d: handshake on a server session reset after a clean close",
+                    round);
+        if (!cdone || !sdone || failed) {
+            cli->destroy(cli);
+            break;
+        }
+        reuse_check_server_session(srv, round);
+        REUSE_CHECK(srv->shutdown(srv, KL_INVALID_SOCKET) == KL_TLS_OK,
+                    "memory BIO round %d: close_notify not sent", round);
+        pump(srv, cli);
+        char buf[8];
+        REUSE_CHECK(cli->read(cli, KL_INVALID_SOCKET, buf, sizeof(buf)) == -1 && cli->at_eof(cli),
+                    "memory BIO round %d: client did not see close_notify", round);
+        srv->reset(srv);
+        reuse_check_after_reset(srv, round);
+        cli->destroy(cli);
+    }
+    if (g_reuse_fail == f0)
+        printf("  PASS: memory BIO, 4 connections, each after shutdown() + reset()\n");
+    srv->destroy(srv);
+    kl_tls_openssl_ctx_destroy(cctx);
+    kl_tls_openssl_ctx_destroy(sctx);
+}
+
+/* A client session reset after a clean close: the next connection is a full handshake (no session
+ * of the previous connection is offered), and the expected server name set before the reset still
+ * applies: SNI and verification, without a second set_hostname(). */
+static void test_client_reset_after_clean_close(KlAllocator *alloc, PemPair *ca, PemPair *server,
+                                                PemPair *other)
+{
+    printf("== reset() after a clean close: a client session's next connection ==\n");
+    int f0 = g_reuse_fail;
+    SSL_CTX *rs = SSL_CTX_new(TLS_server_method());   /* issues session tickets (the default) */
+    SSL_CTX *ro = SSL_CTX_new(TLS_server_method());   /* a server whose certificate names other.local */
+    assert(rs && ro);
+    raw_ctx_use_pem(rs, server);
+    raw_ctx_use_pem(ro, other);
+    assert(SSL_CTX_set_session_id_context(rs, (const unsigned char *)"keel", 4) == 1);
+
+    KlTlsCtx *cctx = kl_tls_openssl_client_ctx_create_from_buf(
+        (const unsigned char *)ca->cert_pem, strlen(ca->cert_pem), alloc);
+    assert(cctx);
+    KlTls *cli = kl_tls_openssl_create(cctx, alloc);
+    assert(cli);
+    assert(kl_tls_openssl_set_hostname(cli, "server.local") == 0);
+
+    for (int round = 1; round <= 3; round++) {
+        int fds[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        assert(nonblock(fds[0]) == 0 && nonblock(fds[1]) == 0);
+        int cfd = fds[0], sfd = fds[1];
+        SSL *s = SSL_new(round < 3 ? rs : ro);
+        assert(s);
+        SSL_set_fd(s, sfd);
+        SSL_set_accept_state(s);
+        int hs = drive_raw(s, cli, cfd);
+        if (round == 3) {
+            /* The name set before the resets is still checked: other.local is refused. */
+            REUSE_CHECK(hs != 0, "client accepted other.local after reset(): the expected name was lost");
+            ERR_clear_error();
+        } else {
+            REUSE_CHECK(hs == 0, "client round %d: handshake after reset()", round);
+            if (hs != 0) {
+                SSL_free(s);
+                close(cfd);
+                close(sfd);
+                break;
+            }
+            const char *sni = SSL_get_servername(s, TLSEXT_NAMETYPE_host_name);
+            REUSE_CHECK(sni && strcmp(sni, "server.local") == 0, "client round %d: SNI %s", round,
+                        sni ? sni : "(none)");
+            REUSE_CHECK(!SSL_session_reused(s),
+                        "client round %d: the previous connection's session was offered and resumed",
+                        round);
+            /* Server data (and, in TLS 1.3, its session tickets) reach the client, then the client
+             * closes cleanly: the case where SSL_clear keeps the session. */
+            assert(SSL_write(s, "hi", 2) == 2);
+            char buf[4];
+            int got = 0;
+            for (int i = 0; i < 200 && got < 2; i++) {
+                kl_ssize_t n = cli->read(cli, cfd, buf + got, sizeof(buf) - (size_t)got);
+                REUSE_CHECK(n >= 0, "client round %d: read failed", round);
+                got += (int)n;
+            }
+            REUSE_CHECK(got == 2 && memcmp(buf, "hi", 2) == 0, "client round %d: no data", round);
+            REUSE_CHECK(cli->shutdown(cli, cfd) == KL_TLS_OK, "client round %d: close_notify", round);
+        }
+        cli->reset(cli);
+        SSL_free(s);
+        close(cfd);
+        close(sfd);
+    }
+    if (g_reuse_fail == f0)
+        printf("  PASS: full handshake after reset(), server name kept for SNI and verification\n");
+    cli->destroy(cli);
+    kl_tls_openssl_ctx_destroy(cctx);
+    SSL_CTX_free(rs);
+    SSL_CTX_free(ro);
+}
+
+/* reset() under a failed allocation inside the library (OpenSSL 3 only: the allocation hook
+ * CRYPTO_set_mem_functions is installed first thing in main, a pass-through until armed). Each
+ * allocation of one reset() fails in turn. The session must then refuse its next handshake, or, if
+ * the library tolerated that failure, work in full (on a client: still checking the server name);
+ * a refused session must not write over the previous connection; and the next reset() recovers. */
+#if !defined(OPENSSL_IS_BORINGSSL) && !defined(LIBRESSL_VERSION_NUMBER) && \
+    defined(OPENSSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x30000000L
+#define KL_E2E_OSSL_ALLOC_HOOK 1
+static int g_oom_hooked, g_oom_armed, g_oom_count, g_oom_target;
+static void *oom_malloc(size_t n, const char *file, int line)
+{
+    (void)file; (void)line;
+    if (g_oom_armed && ++g_oom_count == g_oom_target)
+        return NULL;
+    return malloc(n);
+}
+static void *oom_realloc(void *p, size_t n, const char *file, int line)
+{
+    (void)file; (void)line;
+    if (g_oom_armed && ++g_oom_count == g_oom_target)
+        return NULL;
+    return realloc(p, n);
+}
+static void oom_free(void *p, const char *file, int line)
+{
+    (void)file; (void)line;
+    free(p);
+}
+#endif
+
+static void test_reset_alloc_failure(KlAllocator *alloc, PemPair *ca, PemPair *server,
+                                     PemPair *other)
+{
+#if !defined(KL_E2E_OSSL_ALLOC_HOOK)
+    (void)alloc; (void)ca; (void)server; (void)other;
+    printf("== reset() under a failed library allocation: OpenSSL 3 only, skipped ==\n");
+#else
+    if (!g_oom_hooked) {
+        printf("== reset() under a failed library allocation: allocation hook refused, skipped ==\n");
+        return;
+    }
+    printf("== reset() under a failed library allocation: refused or whole, then recovered ==\n");
+    KlTlsCtx *sctx = kl_tls_openssl_ctx_create_from_buf(
+        (const unsigned char *)server->cert_pem, strlen(server->cert_pem),
+        (const unsigned char *)server->key_pem, strlen(server->key_pem),
+        NULL, 0, KL_MTLS_NONE, alloc);
+    KlTlsCtx *cctx = kl_tls_openssl_client_ctx_create_from_buf(
+        (const unsigned char *)ca->cert_pem, strlen(ca->cert_pem), alloc);
+    SSL_CTX *rc = SSL_CTX_new(TLS_client_method());   /* raw peer of the server session */
+    SSL_CTX *rs = SSL_CTX_new(TLS_server_method());   /* raw peers of the client session */
+    SSL_CTX *ro = SSL_CTX_new(TLS_server_method());
+    assert(sctx && cctx && rc && rs && ro);
+    raw_ctx_trust(rc, ca);
+    raw_ctx_use_pem(rs, server);
+    raw_ctx_use_pem(ro, other);
+
+    for (int side = 0; side < 2; side++) {   /* 0: server session; 1: client session with a name */
+        int f0 = g_reuse_fail, points = 0, refused = 0;
+        KlTls *t = kl_tls_openssl_create(side ? cctx : sctx, alloc);
+        assert(t);
+        if (side)
+            assert(kl_tls_openssl_set_hostname(t, "server.local") == 0);
+        for (int n = 0; n < 2000; n++) {
+            /* n == 0: no failure, the connection every armed reset follows (established). */
+            if (n > 0) {
+                g_oom_count = 0;
+                g_oom_target = n;
+                g_oom_armed = 1;
+                t->reset(t);
+                g_oom_armed = 0;
+                ERR_clear_error();
+                if (g_oom_count < n)
+                    break;   /* past the last allocation of a reset */
+                points++;
+            }
+            for (int pass = (n > 0 ? 0 : 1); pass < 2; pass++) {
+                /* pass 0: the session the failed reset left; pass 1: after a plain reset(). */
+                if (pass == 1 && n > 0)
+                    t->reset(t);
+                int fds[2];
+                assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+                assert(nonblock(fds[0]) == 0 && nonblock(fds[1]) == 0);
+                int kfd = side ? fds[0] : fds[1], pfd = side ? fds[1] : fds[0];
+                SSL *peer = SSL_new(side ? (pass ? rs : ro) : rc);
+                assert(peer);
+                SSL_set_fd(peer, pfd);
+                if (side)
+                    SSL_set_accept_state(peer);
+                else
+                    SSL_set_connect_state(peer);
+                int hs;
+                if (pass == 0 && t->handshake(t, kfd) == KL_TLS_ERROR) {
+                    refused++;
+                    REUSE_CHECK(t->write(t, kfd, "x", 1) <= 0,
+                                "%s, allocation %d: a refused session wrote application data",
+                                side ? "client" : "server", n);
+                } else if (pass == 0 && side) {
+                    hs = drive_raw(peer, t, kfd);
+                    REUSE_CHECK(hs != 0, "client, allocation %d: reset() went on without the "
+                                "server name (other.local accepted)", n);
+                } else {
+                    hs = drive_raw(peer, t, kfd);
+                    REUSE_CHECK(hs == 0, "%s, allocation %d: handshake after %s",
+                                side ? "client" : "server", n,
+                                pass ? "the recovering reset()" : "a reset() that reported success");
+                }
+                ERR_clear_error();
+                SSL_free(peer);
+                close(fds[0]);
+                close(fds[1]);
+            }
+        }
+        REUSE_CHECK(points > 0 && refused > 0, "%s: %d allocation points, %d refused",
+                    side ? "client" : "server", points, refused);
+        if (g_reuse_fail == f0)
+            printf("  PASS: %s session, %d allocation points in reset(): %d refused, the rest whole; "
+                   "each recovered\n", side ? "client" : "server", points, refused);
+        t->destroy(t);
+    }
+    SSL_CTX_free(rc);
+    SSL_CTX_free(rs);
+    SSL_CTX_free(ro);
+    kl_tls_openssl_ctx_destroy(cctx);
+    kl_tls_openssl_ctx_destroy(sctx);
+#endif
+}
+
 /* Numeric-IP SAN: matching IP verifies, wrong IP fails. */
 static void test_ip_san(KlAllocator *alloc, EVP_PKEY *ca_key, X509 *ca_crt,
                         PemPair *ca)
@@ -2006,6 +2456,10 @@ static void test_provider_io_status_classifies(KlAllocator *alloc, PemPair *ca, 
 }
 
 int main(void) {
+#if defined(KL_E2E_OSSL_ALLOC_HOOK)
+    /* Before any OpenSSL allocation: the hook test_reset_alloc_failure arms (a pass-through). */
+    g_oom_hooked = CRYPTO_set_mem_functions(oom_malloc, oom_realloc, oom_free);
+#endif
     srand(1234);
     KlAllocator alloc = kl_allocator_default();
 
@@ -2015,6 +2469,8 @@ int main(void) {
     gen_cert("Keel Test CA", 1, NULL, NULL, &ca, &ca_key, &ca_crt);
     gen_cert("server.local", 0, ca_key, ca_crt, &server, NULL, NULL);
     gen_cert("client.local", 0, ca_key, ca_crt, &client, NULL, NULL);
+    PemPair other = {0};
+    gen_cert("other.local", 0, ca_key, ca_crt, &other, NULL, NULL);
 
     axis1_socket_bio(&alloc, &ca, &server, &client);
     axis2_memory_bio(&alloc, &ca, &server);
@@ -2033,6 +2489,9 @@ int main(void) {
     /* Truncation / allocation-failure / protocol-floor coverage additions. */
     test_peer_cert_null(&alloc, &ca, &server, &client);
     test_second_handshake_after_reset(&alloc, &ca, &server);
+    test_server_reuse_after_clean_close(&alloc, &ca, &server, &client);
+    test_client_reset_after_clean_close(&alloc, &ca, &server, &other);
+    test_reset_alloc_failure(&alloc, &ca, &server, &other);
     test_ip_san(&alloc, ca_key, ca_crt, &ca);
     test_truncation_modes(&alloc, &ca, &server);
     test_alloc_failure_injection(&ca, &server, &client);
@@ -2051,7 +2510,9 @@ int main(void) {
     pem_pair_free(&ca);
     pem_pair_free(&server);
     pem_pair_free(&client);
+    pem_pair_free(&other);
 
+    if (g_reuse_fail) { printf("\nFAIL: %d reset-after-close check(s)\n", g_reuse_fail); return 1; }
     if (g_a18_fail) { printf("\nFAIL: %d audit-18 check(s)\n", g_a18_fail); return 1; }
     printf("\nALL PASS: both KlTls transport axes + hardening suite verified\n");
     return 0;
