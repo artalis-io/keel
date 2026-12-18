@@ -5,6 +5,23 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ## [Unreleased]
 
+### Fixed
+
+- **OpenSSL 3.0: a TLS 1.3 handshake no longer fails on a server connection reused after a clean
+  close.** The OpenSSL adapter (`integrations/tls/openssl`, shared by the BoringSSL and LibreSSL
+  builds) reset a connection slot's session with `SSL_clear`, which keeps the closed connection's
+  TLS session when that connection ended with close_notify, as a connection release normally does. An
+  OpenSSL 3.0 server older than 3.0.17 (Ubuntu 22.04 and 24.04, Debian 12, RHEL 9, among others)
+  then treated the next TLS 1.3 ClientHello as resuming it and answered with a `pre_shared_key`
+  extension the client had not offered, so the client aborted with "unsolicited extension": only
+  the first TLS 1.3 connection on each slot succeeded. With LibreSSL, a slot whose previous
+  connection was TLS 1.2 negotiated TLS 1.2 with the next client, or failed with a TLS 1.3-only
+  client, and failed the next handshake when that connection had ended without close_notify.
+  `reset()` now gives the next connection a fresh SSL object from the same context. A
+  client session reset after a clean close no longer offers the previous connection's session to
+  the next server; the expected server name set with `set_hostname()` still applies after
+  `reset()`, as before. No public type, signature or layout change.
+
 ## [3.6.7]
 
 Patch release. Upgrade: rebuild against 3.6.7 (`libkeel.a` and the public headers). No public type,

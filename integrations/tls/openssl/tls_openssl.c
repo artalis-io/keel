@@ -87,7 +87,7 @@ typedef struct {
     const KlSocketProvider *sp;    /* socket provider for BIO I/O (NULL = host default) */
     int                 handshake_done;
     int                 eof_seen;  /* set when read() hit a clean close_notify/EOF */
-    int                 reset_failed;  /* SSL_clear() failed → refuse the next handshake */
+    int                 reset_failed;  /* reset() could not make a fresh SSL → refuse the next handshake */
     int                 allow_truncation;  /* inherited from ctx (strict EOF policy) */
     /* Completion (memory-BIO) mode. Active once feed_input() is first called:
      * the BIO reads ciphertext from in_buf (fed by the caller) and appends
@@ -104,6 +104,9 @@ typedef struct {
     /* Session-owned NUL-terminated negotiated ALPN name (alpn_protocol()); an
      * ALPN protocol name is <= 255 bytes by the wire format. */
     char                alpn[256];
+    /* The expected peer name from the last successful set_hostname(), NUL-terminated (NULL or
+     * empty until one); each fresh SSL that reset() makes gets it again, as SSL_clear() kept it. */
+    char               *hostname; size_t hostname_cap;
 } KlOpensslTls;
 
 /* Cap on either completion ciphertext ring (a TLS record is <= ~16 KiB; cert-
@@ -444,14 +447,70 @@ static kl_ssize_t tls_drain_output(KlTls *self, void *buf, size_t cap)
     return (ssize_t)n;
 }
 
+static int ssl_apply_hostname(SSL *ssl, const char *hostname);
+
+/* A new SSL object for this session from its context: the connect or accept state, the session's
+ * custom BIO (data = t; SSL owns it, freed by SSL_free) and the expected peer name, if one was set.
+ * Everything else per connection (verify mode and store, ALPN, options, modes, protocol floor,
+ * session id context) SSL_new copies from the SSL_CTX. NULL on failure, nothing leaked. */
+static SSL *ssl_session_new(KlOpensslTls *t)
+{
+    ERR_clear_error();   /* the check after the state calls reads the queue */
+    SSL *ssl = SSL_new(t->ctx->ssl_ctx);
+    if (!ssl)
+        return NULL;
+    if (t->ctx->is_server)
+        SSL_set_accept_state(ssl);
+    else
+        SSL_set_connect_state(ssl);
+    /* Both return void, and on OpenSSL 3.x they allocate (the record layer): a failure there is
+     * reported only through the error queue and leaves an object that SSL_set_bio would crash on. */
+    if (ERR_peek_error() != 0) {
+        SSL_free(ssl);
+        ERR_clear_error();
+        return NULL;
+    }
+
+    /* One custom BIO for both read and write; SSL takes ownership (freed by
+     * SSL_free). BIO_up_ref not needed for the single-BIO case per OpenSSL docs;
+     * but SSL_set_bio with the same rbio==wbio consumes exactly one ref. */
+    BIO *bio = BIO_new(t->ctx->bio_method);
+    if (!bio) {
+        SSL_free(ssl);
+        return NULL;
+    }
+    BIO_set_data(bio, t);
+    BIO_set_init(bio, 1);
+    SSL_set_bio(ssl, bio, bio);
+
+    if (t->hostname && t->hostname[0] && ssl_apply_hostname(ssl, t->hostname) != 0) {
+        SSL_free(ssl);
+        return NULL;
+    }
+    return ssl;
+}
+
 static void tls_reset(KlTls *self)
 {
     KlOpensslTls *t = (KlOpensslTls *)self;
-    /* SSL_clear resets the session for reuse; the BIO stays attached. reset() is
-     * void, so on failure we latch a flag and fail the next handshake closed rather
-     * than reuse a half-reset SSL that could carry state across connections. */
-    if (SSL_clear(t->ssl) != 1)
+    /* The next connection gets a fresh SSL object, not the old one through SSL_clear. SSL_clear
+     * keeps the SSL_SESSION of a connection that ended with a clean shutdown (close_notify sent),
+     * and an OpenSSL 3.0 server (fixed upstream in 3.0.17, 3.2.5, 3.3.4, 3.4.2 and 3.5.1, never in
+     * 3.1) then takes that kept session as resumed by the next TLS 1.3 ClientHello that offers no
+     * PSK: its ServerHello carries a pre_shared_key extension the client never asked for, and the
+     * client aborts the handshake. A client SSL kept the same way offers the old session to the
+     * next server. SSL_clear(3) also advises against reusing an object for another peer.
+     * reset() is void: when no fresh object can be made, the old one is cleared, kept, and the
+     * next handshake refused (reset_failed); a later reset that succeeds lifts that. */
+    SSL *fresh = ssl_session_new(t);
+    if (fresh) {
+        SSL_free(t->ssl);   /* frees the old BIO too */
+        t->ssl = fresh;
+        t->reset_failed = 0;
+    } else {
+        (void)SSL_clear(t->ssl);
         t->reset_failed = 1;
+    }
     t->handshake_done = 0;
     t->eof_seen = 0;
     t->fd = KL_INVALID_SOCKET;
@@ -471,6 +530,7 @@ static void tls_destroy(KlTls *self)
     kl_free(t->alloc, t->in_buf, t->in_cap);
     kl_free(t->alloc, t->out_buf, t->out_cap);
     kl_free(t->alloc, t->der_buf, t->der_cap);
+    kl_free(t->alloc, t->hostname, t->hostname_cap);
     kl_free(t->alloc, t, sizeof(*t));
 }
 
@@ -815,29 +875,11 @@ KlTls *kl_tls_openssl_create(KlTlsCtx *ctx, KlAllocator *alloc)
 
     t->comp_mode = 0;
 
-    t->ssl = SSL_new(octx->ssl_ctx);
+    t->ssl = ssl_session_new(t);
     if (!t->ssl) {
         kl_free(alloc, t, sizeof(*t));
         return NULL;
     }
-
-    if (octx->is_server)
-        SSL_set_accept_state(t->ssl);
-    else
-        SSL_set_connect_state(t->ssl);
-
-    /* One custom BIO for both read and write; SSL takes ownership (freed by
-     * SSL_free). BIO_up_ref not needed for the single-BIO case per OpenSSL docs;
-     * but SSL_set_bio with the same rbio==wbio consumes exactly one ref. */
-    BIO *bio = BIO_new(meth);
-    if (!bio) {
-        SSL_free(t->ssl);
-        kl_free(alloc, t, sizeof(*t));
-        return NULL;
-    }
-    BIO_set_data(bio, t);
-    BIO_set_init(bio, 1);
-    SSL_set_bio(t->ssl, bio, bio);
 
     return &t->base;
 }
@@ -857,33 +899,59 @@ static int hostname_is_ip_literal(const char *s)
     return 0;
 }
 
-int kl_tls_openssl_set_hostname(KlTls *tls, const char *hostname)
+/* Set the expected peer name on one SSL object: SNI + verification (see below). */
+static int ssl_apply_hostname(SSL *ssl, const char *hostname)
 {
-    if (!tls || !hostname)
-        return -1;
-    KlOpensslTls *t = (KlOpensslTls *)tls;
-
     if (hostname_is_ip_literal(hostname)) {
         /* Numeric IP literal: RFC 6066 forbids an IP in the SNI server_name, so
          * DON'T set SNI. Verify against iPAddress SANs via the IP param:
          * SSL_set1_host does DNS-name matching only and won't match IP SANs on
          * all versions. */
-        X509_VERIFY_PARAM *vp = SSL_get0_param(t->ssl);
+        X509_VERIFY_PARAM *vp = SSL_get0_param(ssl);
         if (!vp || X509_VERIFY_PARAM_set1_ip_asc(vp, hostname) != 1)
             return -1;
         return 0;
     }
 
     /* DNS name: SNI server_name extension. */
-    if (SSL_set_tlsext_host_name(t->ssl, hostname) != 1)
+    if (SSL_set_tlsext_host_name(ssl, hostname) != 1)
         return -1;
 
     /* Enable hostname verification against the peer cert. Harmless when the ctx
      * is verify-none (no chain is checked, so the host param is simply unused).
      * SSL_set1_host both sets the expected name and turns on the check. */
-    if (SSL_set1_host(t->ssl, hostname) != 1)
+    if (SSL_set1_host(ssl, hostname) != 1)
         return -1;
 
+    return 0;
+}
+
+int kl_tls_openssl_set_hostname(KlTls *tls, const char *hostname)
+{
+    if (!tls || !hostname)
+        return -1;
+    KlOpensslTls *t = (KlOpensslTls *)tls;
+
+    /* The name is kept for the fresh SSL objects reset() makes (it replaces any earlier one). Its
+     * storage is grown first, so a failed allocation leaves the session's SSL unchanged; the copy
+     * is written only once the name is applied. */
+    size_t n = strlen(hostname);
+    if (n >= SIZE_MAX / 2)
+        return -1;
+    n += 1;
+    if (n > t->hostname_cap) {
+        char *nb = kl_realloc(t->alloc, t->hostname, t->hostname_cap, n);
+        if (!nb)
+            return -1;
+        if (!t->hostname)
+            nb[0] = '\0';   /* still no name: the stored one is empty until the write below */
+        t->hostname = nb;
+        t->hostname_cap = n;
+    }
+
+    if (ssl_apply_hostname(t->ssl, hostname) != 0)
+        return -1;
+    memcpy(t->hostname, hostname, n);
     return 0;
 }
 
