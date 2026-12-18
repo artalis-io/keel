@@ -37,6 +37,8 @@
 #include <mbedtls/x509_crt.h>
 #include <mbedtls/x509.h>
 #include <mbedtls/oid.h>
+#include <mbedtls/ssl.h>
+#include <mbedtls/net_sockets.h>   /* the max_fragment_length client */
 
 #include <keel/event_ctx.h>
 #include <keel/http_client.h>
@@ -55,6 +57,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 /* ── tiny cert factory (mbedTLS library API) ─────────────────────── */
@@ -1484,7 +1487,562 @@ static void test_provider_io_status_classifies(KlAllocator *alloc, PemPair *ca, 
     kl_tls_mbedtls_ctx_destroy(cctx);
 }
 
+/* ── A write error is terminal for the session (the KlTls write contract) ───────────────────────
+ * The socket under the server's session is a provider wrapping the host one: it can make the next
+ * send would-block once, or take 10 bytes of a record and then fail the send after it for good
+ * (KL_IO_FATAL, errno EPIPE: the peer reset) once, then pass through again, as a transport that does
+ * not latch its own failure would. Retryable outcomes stay retryable: a would-block write answers 0
+ * and its retry with the same bytes goes out whole; a write larger than one record makes progress
+ * and every byte arrives in order. A write that fails part way answers -1, and from then on the
+ * session is failed: a later write (other bytes, or the same again) answers -1 and sends nothing,
+ * shutdown sends nothing and answers KL_TLS_ERROR, and the peer sees neither application data after
+ * the failure nor a close_notify (its read fails, at_eof 0). Before: the library kept the rest of
+ * the cut record, and the next write, with any buffer, flushed it and was acknowledged for its own
+ * bytes; shutdown then sent close_notify on the failed session. A reset session is usable again
+ * (the session object a server slot keeps for its next connection). */
+static int g_wf_fail;
+#define WF_CHECK(cond, what) do { if (!(cond)) { printf("  FAIL: %s\n", what); g_wf_fail++; } } while (0)
+
+enum { WF_PASS, WF_BLOCK_ONCE, WF_SHORT_THEN_FATAL, WF_FATAL_NEXT };
+static KlSocketOps        g_wf_ops;
+static KlSocketProvider   g_wf_prov;
+static const KlSocketProvider *g_wf_real;
+static int        g_wf_mode;
+static int        g_wf_injected;     /* the status of the send just failed is this wrapper's */
+static KlIoStatus g_wf_last;
+static size_t     g_wf_sent;         /* bytes the wrapper handed to the socket */
+static unsigned   g_wf_injections;
+static int        g_wf_skip_big;     /* WF_SHORT_THEN_FATAL: sends of 1000 bytes or more let through
+                                      * first (a record of a chunk before the one cut off) */
+
+static kl_ssize_t wf_send(void *ctx, KlSocketHandle fd, const void *buf, size_t len) {
+    g_wf_injected = 0;
+    if (g_wf_mode == WF_BLOCK_ONCE) {
+        g_wf_mode = WF_PASS;
+        g_wf_injected = 1; g_wf_last = KL_IO_WOULD_BLOCK; g_wf_injections++;
+        errno = EAGAIN;
+        return -1;
+    }
+    if (g_wf_mode == WF_FATAL_NEXT) {
+        g_wf_mode = WF_PASS;
+        g_wf_injected = 1; g_wf_last = KL_IO_FATAL; g_wf_injections++;
+        errno = EPIPE;
+        return -1;
+    }
+    if (g_wf_mode == WF_SHORT_THEN_FATAL && len >= 1000 && g_wf_skip_big > 0) {
+        g_wf_skip_big--;
+    } else if (g_wf_mode == WF_SHORT_THEN_FATAL) {    /* 10 bytes of this record, then the failure */
+        if (len > 10) len = 10;
+        g_wf_mode = WF_FATAL_NEXT;
+    }
+    kl_ssize_t r = g_wf_real->ops->send(ctx, fd, buf, len);
+    if (r > 0) g_wf_sent += (size_t)r;
+    return r;
+}
+static KlIoStatus wf_io_status(void *ctx) {
+    if (g_wf_injected) {                       /* the injected send's status, asked for once */
+        g_wf_injected = 0;
+        return g_wf_last;
+    }
+    if (g_wf_real->ops->io_status) return g_wf_real->ops->io_status(ctx);
+    return (errno == EAGAIN || errno == EWOULDBLOCK) ? KL_IO_WOULD_BLOCK
+         : errno == EINTR ? KL_IO_INTERRUPTED : KL_IO_FATAL;
+}
+static const KlSocketProvider *wf_provider(void) {
+    g_wf_real = kl_socket_provider_posix();
+    g_wf_ops = *g_wf_real->ops;
+    g_wf_ops.send = wf_send;
+    g_wf_ops.io_status = wf_io_status;
+    g_wf_prov = *g_wf_real;
+    g_wf_prov.ops = &g_wf_ops;
+    g_wf_mode = WF_PASS;
+    return &g_wf_prov;
+}
+
+/* Read what `t` yields on `fd` into buf (up to cap), until want bytes, an error, or `idle` reads
+ * that yield nothing in a row. Returns the bytes read; *err is 1 when the read failed. */
+static size_t wf_read(KlTls *t, int fd, unsigned char *buf, size_t cap, size_t want, int idle,
+                      int *err) {
+    size_t got = 0;
+    int quiet = 0;
+    *err = 0;
+    while (got < want && got < cap && quiet < idle) {
+        kl_ssize_t n = t->read(t, fd, buf + got, cap - got);
+        if (n > 0) { got += (size_t)n; quiet = 0; continue; }
+        if (n < 0) { *err = 1; break; }
+        quiet++;
+        (void)poll(NULL, 0, 2);
+    }
+    return got;
+}
+
+static void test_write_failure_is_terminal(KlAllocator *alloc, PemPair *ca, PemPair *server)
+{
+    printf("== a write error is terminal for the session; would-block and short writes are not ==\n");
+    KlTlsCtx *sctx = kl_tls_mbedtls_ctx_create_from_buf(
+        (const unsigned char *)server->cert_pem, pemlen(server->cert_pem),
+        (const unsigned char *)server->key_pem, pemlen(server->key_pem),
+        NULL, 0, KL_MTLS_NONE, alloc);
+    KlTlsCtx *cctx = kl_tls_mbedtls_client_ctx_create_from_buf(
+        (const unsigned char *)ca->cert_pem, pemlen(ca->cert_pem), alloc);
+    assert(sctx && cctx);
+    KlTls *srv = kl_tls_mbedtls_create(sctx, alloc);
+    KlTls *cli = kl_tls_mbedtls_create(cctx, alloc);
+    assert(srv && cli);
+    assert(kl_tls_mbedtls_set_hostname(cli, "server.local") == 0);
+    assert(srv->set_socket_provider);
+    srv->set_socket_provider(srv, wf_provider());
+    int fds[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    assert(nonblock(fds[0]) == 0 && nonblock(fds[1]) == 0);
+    int cfd = fds[0], sfd = fds[1];
+    assert(drive_handshake(cli, cfd, srv, sfd) == 0);
+    roundtrip(srv, sfd, cli, cfd, "before any failure");
+
+    static unsigned char rbuf[64 * 1024];
+    int err = 0;
+    /* A zero-length write is a no-op (0) and leaves the session usable: the next write goes out. */
+    kl_ssize_t zw = srv->write(srv, sfd, "", 0);
+    kl_ssize_t zw2 = srv->write(srv, sfd, "after", 5);
+    size_t zgot = wf_read(cli, cfd, rbuf, sizeof rbuf, 5, 200, &err);
+    printf("  zero-length write %zd, then %zd, peer read %zu\n", (ssize_t)zw, (ssize_t)zw2, zgot);
+    WF_CHECK(zw == 0, "a zero-length write did not answer 0");
+    WF_CHECK(zw2 == 5 && zgot == 5 && memcmp(rbuf, "after", 5) == 0,
+             "a zero-length write failed the session");
+    /* Would-block once: 0, then the retry with the same bytes goes out whole. */
+    g_wf_mode = WF_BLOCK_ONCE;
+    kl_ssize_t wb = srv->write(srv, sfd, "would block once", 16);
+    kl_ssize_t wb2 = srv->write(srv, sfd, "would block once", 16);
+    size_t got = wf_read(cli, cfd, rbuf, sizeof rbuf, 16, 200, &err);
+    printf("  would-block: write %zd, retry %zd, peer read %zu\n", (ssize_t)wb, (ssize_t)wb2, got);
+    WF_CHECK(wb == 0, "a would-block write did not answer 0 (WANT_WRITE)");
+    WF_CHECK(wb2 == 16, "the retry of a would-block write did not go out whole");
+    WF_CHECK(got == 16 && memcmp(rbuf, "would block once", 16) == 0, "the retried bytes did not arrive");
+
+    /* Larger than one record: progress (possibly short), every byte in order. */
+    enum { BIG = 40000 };
+    static unsigned char big[BIG];
+    for (size_t i = 0; i < BIG; i++) big[i] = (unsigned char)('a' + (i * 7) % 26);
+    size_t off = 0, rd = 0;
+    int shorts = 0, failed = 0;
+    for (int i = 0; i < 100000 && (off < BIG || rd < BIG) && !failed; i++) {
+        if (off < BIG) {
+            kl_ssize_t n = srv->write(srv, sfd, big + off, BIG - off);
+            if (n < 0) failed = 1;
+            else if (n > 0) { if ((size_t)n < BIG - off) shorts++; off += (size_t)n; }
+        }
+        kl_ssize_t r = cli->read(cli, cfd, rbuf + rd, sizeof rbuf - rd);
+        if (r > 0) rd += (size_t)r;
+        else if (r < 0) failed = 1;
+    }
+    printf("  large write: %zu written (%d short returns), %zu read, failed %d\n", off, shorts, rd,
+           failed);
+    WF_CHECK(!failed && off == BIG && rd == BIG && memcmp(rbuf, big, BIG) == 0,
+             "a write larger than a record lost, reordered or failed");
+
+    /* The failure: 10 bytes of the record, then the transport fails once, then takes bytes again. */
+    static unsigned char d1[1000], d2[1000];
+    memset(d1, 'A', sizeof d1);
+    memset(d2, 'B', sizeof d2);
+    g_wf_mode = WF_SHORT_THEN_FATAL;
+    kl_ssize_t f = srv->write(srv, sfd, d1, sizeof d1);
+    size_t sent_at_failure = g_wf_sent;
+    kl_ssize_t later = srv->write(srv, sfd, d2, sizeof d2);     /* other bytes */
+    kl_ssize_t again = srv->write(srv, sfd, d1, sizeof d1);     /* the same bytes again */
+    KlTlsResult sr = srv->shutdown(srv, sfd);
+    size_t sent_after = g_wf_sent - sent_at_failure;
+    shutdown(sfd, SHUT_WR);                                     /* the FIN, after whatever was sent */
+    got = wf_read(cli, cfd, rbuf, sizeof rbuf, sizeof rbuf, 200, &err);
+    int clean = cli->at_eof ? cli->at_eof(cli) : -1;
+    printf("  failed write %zd; later write %zd, same again %zd, shutdown %d, %zu bytes sent after; "
+           "peer read %zu bytes, read failed %d, at_eof %d\n", (ssize_t)f, (ssize_t)later,
+           (ssize_t)again, (int)sr, sent_after, got, err, clean);
+    WF_CHECK(f == -1, "the write cut off by a transport failure did not answer -1");
+    WF_CHECK(later == -1, "a later write on the failed session was accepted (a stale record acked)");
+    WF_CHECK(again == -1, "the failed write, repeated, was accepted");
+    WF_CHECK(sr == KL_TLS_ERROR, "shutdown on the failed session did not answer KL_TLS_ERROR");
+    WF_CHECK(sent_after == 0, "bytes went to the socket after the session failed");
+    WF_CHECK(got == 0, "the peer read application data after the failure");
+    WF_CHECK(err == 1 && clean == 0, "the peer saw a clean close (close_notify) of a failed session");
+    close(fds[0]);
+    close(fds[1]);
+
+    /* Retired and reused: reset clears the failure; a new connection works both ways. */
+    srv->reset(srv);
+    cli->destroy(cli);
+    cli = kl_tls_mbedtls_create(cctx, alloc);
+    assert(cli);
+    assert(kl_tls_mbedtls_set_hostname(cli, "server.local") == 0);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    assert(nonblock(fds[0]) == 0 && nonblock(fds[1]) == 0);
+    g_wf_mode = WF_PASS;
+    int hs = drive_handshake(cli, fds[0], srv, fds[1]);
+    WF_CHECK(hs == 0, "a reset session did not handshake again");
+    if (hs == 0) {
+        roundtrip(srv, fds[1], cli, fds[0], "after reset, server to client");
+        roundtrip(cli, fds[0], srv, fds[1], "after reset, client to server");
+    }
+    printf("  after reset: handshake %d, round trips done\n", hs);
+    cli->destroy(cli);
+    srv->destroy(srv);
+    close(fds[0]);
+    close(fds[1]);
+    kl_tls_mbedtls_ctx_destroy(sctx);
+    kl_tls_mbedtls_ctx_destroy(cctx);
+    if (!g_wf_fail) printf("  PASS: the failure is sticky and silent; retryable outcomes are not\n");
+}
+
+/* ── Server over the real adapter: a response whose TLS send failed is not delivered ──────────────
+ * A Keel server (readiness loop) whose socket provider is the wrapper above; the client is a real
+ * session of the same library on a blocking socket. One server and one connection per scenario:
+ *   0. control: a Connection: close request; the response arrives whole, is logged, and the server's
+ *      close_notify follows (the client's read ends cleanly, at_eof 1);
+ *   1. the server's own send of a buffered response is cut off: 10 bytes of its first record, then
+ *      the transport fails once (EPIPE) and would take bytes again;
+ *   2. a handler sends its buffered response itself and that send is cut off the same way; the
+ *      server's driver then comes to send the response;
+ *   3. as 2 for a file response: the handler's first send puts out the head and the first 8 KiB
+ *      chunk, its second is cut off in the next chunk's record;
+ *   4. the client resets the TCP connection (SO_LINGER 0) once the head is in while the handler
+ *      sends a 4 MiB buffered response itself: a failure the kernel keeps (EPIPE / ECONNRESET).
+ * In 1 to 3 the response is failed: the peer decrypts only a correct prefix of it (nothing for a
+ * buffered response cut off in its first record), gets no close_notify (its read fails, at_eof 0),
+ * nothing is logged and the connection is not reused (a second request is not answered). In 4 the
+ * handler's send ends -1 and nothing is logged. Before (the core and this adapter unchanged): in 2
+ * and 3 the driver resumed on the failed session, the library flushed the cut record, the whole
+ * response arrived, was logged, and the connection answered the next request; in 1 the release sent
+ * close_notify after the flushed remnant. */
+static KlHttpServer g_sf_srv;
+static int g_sf_scenario, g_sf_logged, g_sf_hrc = -9;
+static char g_sf_body[3000];
+static char *g_sf_big;                   /* scenario 4's body */
+enum { SF_BIG = 4 << 20, SF_FILE_LEN = 40000 };
+static char g_sf_path[512];
+static unsigned char g_sf_file[SF_FILE_LEN];
+
+static void sf_access_log(const KlHttpRequest *req, int status, size_t bytes, double ms, void *ud)
+{
+    (void)req; (void)status; (void)bytes; (void)ms; (void)ud;
+    g_sf_logged++;
+}
+static void sf_handler(KlHttpRequest *req, KlHttpResponse *res, void *ud)
+{
+    (void)req; (void)ud;
+    if (g_sf_scenario == 3 || g_sf_scenario == 5) {
+        int fd = open(g_sf_path, O_RDONLY);
+        if (fd < 0) return;
+        kl_http_response_file(res, fd, SF_FILE_LEN);
+    } else if (g_sf_scenario == 4) {
+        (void)kl_http_response_body_borrow(res, g_sf_big, SF_BIG);
+    } else {
+        (void)kl_http_response_body_copy(res, g_sf_body, sizeof g_sf_body);
+    }
+    switch (g_sf_scenario) {
+    case 1:
+        g_wf_mode = WF_SHORT_THEN_FATAL;                /* the server's send meets it */
+        break;
+    case 2:
+        g_wf_mode = WF_SHORT_THEN_FATAL;
+        g_sf_hrc = kl_http_response_send(res);          /* cut off: -1 */
+        break;
+    case 3:
+    case 5:                                             /* 5: the head, chunk 0; then chunk 1 cut */
+        g_sf_hrc = kl_http_response_send(res);          /* the head and the first chunk: 1 */
+        if (g_sf_hrc != 1) break;
+        g_wf_mode = WF_SHORT_THEN_FATAL;
+        g_wf_skip_big = g_sf_scenario == 5 ? 1 : 0;     /* 5: the chunk's second record is cut */
+        g_sf_hrc = kl_http_response_send(res);          /* cut off: -1 */
+        g_wf_skip_big = 0;
+        break;
+    case 4:
+        for (int i = 0; i < 300; i++) {                 /* until the reset ends it */
+            g_sf_hrc = kl_http_response_send(res);
+            if (g_sf_hrc != 1) break;
+            (void)poll(NULL, 0, 20);
+        }
+        break;
+    default:
+        break;
+    }
+}
+static void *sf_srv_main(void *arg) { (void)arg; kl_http_server_run(&g_sf_srv); return NULL; }
+
+static int sf_connect(void)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = htons((uint16_t)kl_http_server_bound_port(&g_sf_srv));
+    if (fd < 0 || connect(fd, (struct sockaddr *)&a, sizeof a) != 0) {
+        if (fd >= 0) close(fd);
+        return -1;
+    }
+    struct timeval tv = { 0, 200 * 1000 };              /* a read that waits longer yields nothing */
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    return fd;
+}
+
+/* The prefix of a response in buf[0..n): 1 when its head is a 200 and every body byte present
+ * matches `body`; *whole is 1 when all body_len bytes are there. */
+static int sf_prefix_ok(const unsigned char *buf, size_t n, const void *body, size_t body_len,
+                        int *whole)
+{
+    *whole = 0;
+    if (n == 0) return 1;                                /* nothing decrypted: a correct prefix */
+    if (n < 12 || memcmp(buf, "HTTP/1.1 200", 12) != 0) return 0;
+    const unsigned char *e = NULL;
+    for (size_t i = 0; i + 4 <= n; i++)
+        if (memcmp(buf + i, "\r\n\r\n", 4) == 0) { e = buf + i + 4; break; }
+    if (!e) return 1;                                    /* the head in part */
+    size_t got = n - (size_t)(e - buf);
+    if (got > body_len) return 0;                        /* bytes past the body: desynchronised */
+    *whole = got == body_len;
+    return memcmp(e, body, got) == 0;
+}
+
+/* One request on a fresh connection; returns the plaintext read (up to cap) and how it ended. */
+static size_t sf_request(KlTlsCtx *cctx, KlAllocator *alloc, const char *rq, unsigned char *buf,
+                         size_t cap, int rst, int *err, int *clean, int *second)
+{
+    *err = *clean = *second = -1;
+    int fd = sf_connect();
+    if (fd < 0) return 0;
+    KlTls *t = kl_tls_mbedtls_create(cctx, alloc);
+    KlTlsResult hr = KL_TLS_ERROR;
+    int spins = 0;
+    while (t && (hr = t->handshake(t, (KlSocketHandle)fd)) != KL_TLS_OK && hr != KL_TLS_ERROR &&
+           ++spins < 1000) {}
+    size_t got = 0;
+    if (hr == KL_TLS_OK && t->write(t, (KlSocketHandle)fd, rq, strlen(rq)) == (kl_ssize_t)strlen(rq)) {
+        if (rst) {                                       /* the head, then a TCP reset */
+            got = wf_read(t, fd, buf, cap, 12, 50, err);
+            struct linger lg = { 1, 0 };
+            (void)setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
+        } else {
+            got = wf_read(t, fd, buf, cap, cap, 10, err);
+            /* The response arrived and the connection stayed up: is it reused? */
+            const char *ka = "GET /sf HTTP/1.1\r\nHost: server.local\r\n\r\n";
+            if (!*err && got > 0 && strstr(rq, "close") == NULL) {
+                unsigned char b2[256];
+                int e2 = 0;
+                *second = 0;
+                if (t->write(t, (KlSocketHandle)fd, ka, strlen(ka)) == (kl_ssize_t)strlen(ka) &&
+                    wf_read(t, fd, b2, sizeof b2, 12, 10, &e2) >= 12 &&
+                    memcmp(b2, "HTTP/1.1 200", 12) == 0)
+                    *second = 1;
+            }
+            *clean = t->at_eof ? t->at_eof(t) : -1;
+        }
+    }
+    if (t) t->destroy(t);
+    close(fd);
+    return got;
+}
+
+static int sf_file_create(void)
+{
+    static unsigned seq;                       /* mkstemp is hidden by -std=c11 on glibc */
+    const char *dir = getenv("TMPDIR");
+    int fd = -1;
+    for (int i = 0; i < 100 && fd < 0; i++) {
+        snprintf(g_sf_path, sizeof g_sf_path, "%s/keel_sf_%ld_%u", dir && *dir ? dir : ".",
+                 (long)getpid(), seq++);
+        fd = open(g_sf_path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    }
+    if (fd < 0) return -1;
+    for (size_t i = 0; i + 9 <= SF_FILE_LEN; i += 9) {
+        char tmp[16];
+        snprintf(tmp, sizeof tmp, "%08zu\n", i / 9);
+        memcpy(g_sf_file + i, tmp, 9);
+    }
+    for (size_t i = SF_FILE_LEN - SF_FILE_LEN % 9; i < SF_FILE_LEN; i++) g_sf_file[i] = '#';
+    int ok = write(fd, g_sf_file, SF_FILE_LEN) == SF_FILE_LEN;
+    close(fd);
+    return ok ? 0 : -1;
+}
+
+static void sf_server_start(KlTlsConfig *tc)
+{
+    KlHttpServerConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.bind_addr = "127.0.0.1";
+    cfg.tls = tc;
+    cfg.sockets = wf_provider();
+    cfg.access_log = sf_access_log;
+    assert(kl_http_server_init(&g_sf_srv, &cfg) == 0);
+    kl_http_server_route(&g_sf_srv, "GET", "/sf", sf_handler, NULL, NULL);
+}
+
+static void test_server_tls_send_failure(KlAllocator *alloc, PemPair *server)
+{
+    printf("== Server: a response whose TLS send failed is not delivered (real sessions) ==\n");
+    KlTlsCtx *sctx = kl_tls_mbedtls_ctx_create_from_buf(
+        (const unsigned char *)server->cert_pem, pemlen(server->cert_pem),
+        (const unsigned char *)server->key_pem, pemlen(server->key_pem),
+        NULL, 0, KL_MTLS_NONE, alloc);
+    KlTlsCtx *cctx = kl_tls_mbedtls_client_ctx_create_insecure(alloc);
+    assert(sctx && cctx);
+    memset(g_sf_body, 'x', sizeof g_sf_body);
+    g_sf_big = malloc(SF_BIG);
+    assert(g_sf_big);
+    memset(g_sf_big, 'y', SF_BIG);
+    assert(sf_file_create() == 0);
+    KlTlsConfig tc = { .ctx = sctx, .factory = kl_tls_mbedtls_create, .ctx_destroy = NULL };
+
+    static const char *const rq_close = "GET /sf HTTP/1.1\r\nHost: server.local\r\nConnection: close\r\n\r\n";
+    static const char *const rq_ka = "GET /sf HTTP/1.1\r\nHost: server.local\r\n\r\n";
+    static unsigned char buf[64 * 1024];
+    for (int s = 0; s <= 4; s++) {
+        /* A server of its own per scenario: no case depends on the slot state an earlier one
+         * left (a reused slot's session reset is the adapter's reset test's subject). */
+        sf_server_start(&tc);
+        pthread_t tid;
+        assert(pthread_create(&tid, NULL, sf_srv_main, NULL) == 0);
+        for (int i = 0; i < 300 && kl_http_server_bound_port(&g_sf_srv) == 0; i++) (void)poll(NULL, 0, 10);
+        int before = g_sf_logged, err, clean, second, whole = 0;
+        g_sf_scenario = s;
+        g_sf_hrc = -9;
+        size_t got = sf_request(cctx, alloc, s == 0 ? rq_close : rq_ka, buf, sizeof buf, s == 4,
+                                &err, &clean, &second);
+        (void)poll(NULL, 0, s == 4 ? 300 : 50);          /* the handler's loop, the release */
+        g_sf_scenario = 0;
+        kl_http_server_stop(&g_sf_srv);
+        pthread_join(tid, NULL);
+        kl_http_server_free(&g_sf_srv);
+        int logged = g_sf_logged - before;
+        int prefix = s == 3 ? sf_prefix_ok(buf, got, g_sf_file, SF_FILE_LEN, &whole)
+                   : s == 4 ? 1 : sf_prefix_ok(buf, got, g_sf_body, sizeof g_sf_body, &whole);
+        printf("  scenario %d: plaintext %zu bytes (prefix correct %d, whole %d), read failed %d, "
+               "at_eof %d, logged %d, reused %d, handler send %d\n", s, got, prefix, whole, err,
+               clean, logged, second, g_sf_hrc);
+        WF_CHECK(prefix, "the peer decrypted bytes that are not the response");
+        if (s == 0) {
+            WF_CHECK(whole && logged == 1, "the control response did not arrive whole and logged");
+            WF_CHECK(err == 1 && clean == 1, "the control connection did not end with close_notify");
+        } else if (s <= 3) {
+            WF_CHECK(!whole, "a failed response arrived whole");
+            WF_CHECK(s != 1 && s != 2 ? 1 : got == 0, "the peer decrypted part of a failed response");
+            WF_CHECK(err == 1 && clean == 0, "a failed response's connection ended with close_notify");
+            WF_CHECK(logged == 0, "a failed response was logged");
+            WF_CHECK(second != 1, "the connection of a failed response was reused");
+            WF_CHECK(s == 1 || g_sf_hrc == -1, "the handler's cut-off send did not answer -1");
+        } else {
+            WF_CHECK(g_sf_hrc == -1, "the handler's send after the reset did not end -1");
+            WF_CHECK(logged == 0, "a response cut off by a reset was logged");
+        }
+    }
+    kl_tls_mbedtls_ctx_destroy(sctx);
+    kl_tls_mbedtls_ctx_destroy(cctx);
+    free(g_sf_big);
+    (void)remove(g_sf_path);
+    if (!g_wf_fail) printf("  PASS: a failed response is not delivered, logged, reused or closed cleanly\n");
+}
+
+/* ── Server over mbedTLS, a client that negotiates max_fragment_length 4096 ───────────────────────
+ * A TLS file body goes out in 8 KiB chunks, each one tls->write loop; with a 4096-byte fragment limit
+ * a chunk is two records, and mbedtls_ssl_write takes one record per call. Here the second record of
+ * the body's second chunk is cut off (10 bytes, then the transport fails once and would take bytes
+ * again) under a handler's direct send; the server's driver then comes to send the response. The
+ * failed send counts the chunk's first record (file_offset) and fails the response: the client
+ * decrypts the head, the first chunk and the first half of the second, a correct prefix, then its
+ * read fails with no close_notify; nothing is logged; the connection is not reused. Before (core and
+ * adapter unchanged): the accepted record was not counted, the driver re-read the chunk from its start
+ * and mbedTLS flushed the cut record and acknowledged the new call for it, so the body desynchronised
+ * (bytes of the second half where the first half was due, the Content-Length then exceeded by what
+ * came after), was logged as sent, and the connection was kept. The client is the mbedTLS library
+ * itself (TLS 1.2; the adapter has no fragment-length setter). */
+static void test_server_tls_mfl_file_failure(KlAllocator *alloc, PemPair *server, Rng *rng)
+{
+    printf("== Server: a TLS file body cut off in a chunk's second record (max_fragment_length 4096) ==\n");
+    KlTlsCtx *sctx = kl_tls_mbedtls_ctx_create_from_buf(
+        (const unsigned char *)server->cert_pem, pemlen(server->cert_pem),
+        (const unsigned char *)server->key_pem, pemlen(server->key_pem),
+        NULL, 0, KL_MTLS_NONE, alloc);
+    assert(sctx);
+    assert(sf_file_create() == 0);
+    KlTlsConfig tc = { .ctx = sctx, .factory = kl_tls_mbedtls_create, .ctx_destroy = NULL };
+    sf_server_start(&tc);
+    pthread_t tid;
+    assert(pthread_create(&tid, NULL, sf_srv_main, NULL) == 0);
+    for (int i = 0; i < 300 && kl_http_server_bound_port(&g_sf_srv) == 0; i++) (void)poll(NULL, 0, 10);
+
+    mbedtls_ssl_config conf;
+    mbedtls_ssl_context ssl;
+    mbedtls_net_context net;
+    mbedtls_ssl_config_init(&conf);
+    mbedtls_ssl_init(&ssl);
+    mbedtls_net_init(&net);
+    assert(mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM,
+                                       MBEDTLS_SSL_PRESET_DEFAULT) == 0);
+    mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_NONE);
+    mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &rng->drbg);
+    mbedtls_ssl_conf_max_tls_version(&conf, MBEDTLS_SSL_VERSION_TLS1_2);
+    assert(mbedtls_ssl_conf_max_frag_len(&conf, MBEDTLS_SSL_MAX_FRAG_LEN_4096) == 0);
+    mbedtls_ssl_conf_read_timeout(&conf, 200);
+    assert(mbedtls_ssl_setup(&ssl, &conf) == 0);
+    int fd = sf_connect();
+    assert(fd >= 0);
+    net.fd = fd;
+    mbedtls_ssl_set_bio(&ssl, &net, mbedtls_net_send, NULL, mbedtls_net_recv_timeout);
+    g_sf_scenario = 5;
+    g_sf_hrc = -9;
+    int before = g_sf_logged;
+    int hs;
+    while ((hs = mbedtls_ssl_handshake(&ssl)) == MBEDTLS_ERR_SSL_WANT_READ ||
+           hs == MBEDTLS_ERR_SSL_WANT_WRITE) {}
+    size_t mfl = hs == 0 ? mbedtls_ssl_get_max_in_record_payload(&ssl) : 0;
+    static unsigned char buf[64 * 1024];
+    size_t got = 0;
+    int rerr = 0, clean = 0, second = -1, quiet = 0;
+    static const char rq[] = "GET /sf HTTP/1.1\r\nHost: server.local\r\n\r\n";
+    if (hs == 0 && mbedtls_ssl_write(&ssl, (const unsigned char *)rq, sizeof rq - 1) == (int)(sizeof rq - 1)) {
+        while (got < sizeof buf && quiet < 10) {
+            int n = mbedtls_ssl_read(&ssl, buf + got, sizeof buf - got);
+            if (n > 0) { got += (size_t)n; quiet = 0; continue; }
+            if (n == MBEDTLS_ERR_SSL_TIMEOUT || n == MBEDTLS_ERR_SSL_WANT_READ) { quiet++; continue; }
+            if (n == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) clean = 1;
+            rerr = 1;
+            break;
+        }
+        if (!rerr) {                                     /* still up: is the connection reused? */
+            second = 0;
+            unsigned char b2[256];
+            int n2 = -1;
+            if (mbedtls_ssl_write(&ssl, (const unsigned char *)rq, sizeof rq - 1) == (int)(sizeof rq - 1))
+                for (int i = 0; i < 10 && (n2 = mbedtls_ssl_read(&ssl, b2, sizeof b2)) ==
+                                              MBEDTLS_ERR_SSL_TIMEOUT; i++) {}
+            if (n2 >= 12 && memcmp(b2, "HTTP/1.1 200", 12) == 0) second = 1;
+        }
+    }
+    mbedtls_ssl_free(&ssl);
+    mbedtls_ssl_config_free(&conf);
+    mbedtls_net_free(&net);
+    (void)poll(NULL, 0, 50);
+    int logged = g_sf_logged - before, whole = 0;
+    int prefix = sf_prefix_ok(buf, got, g_sf_file, SF_FILE_LEN, &whole);
+    printf("  handshake %d, max fragment %zu; plaintext %zu bytes (prefix correct %d, whole %d), "
+           "read failed %d, close_notify %d, logged %d, reused %d, handler send %d\n", hs, mfl, got,
+           prefix, whole, rerr, clean, logged, second, g_sf_hrc);
+    WF_CHECK(hs == 0 && mfl == 4096, "the client did not negotiate a 4096-byte fragment limit");
+    WF_CHECK(g_sf_hrc == -1, "the handler's cut-off send did not answer -1");
+    WF_CHECK(prefix, "the body desynchronised: the peer decrypted bytes that are not the file's");
+    WF_CHECK(!whole, "a failed response arrived whole");
+    WF_CHECK(rerr == 1 && clean == 0, "a failed response's connection ended with close_notify");
+    WF_CHECK(logged == 0, "a failed response was logged");
+    WF_CHECK(second != 1, "the connection of a failed response was reused");
+    g_sf_scenario = 0;
+    kl_http_server_stop(&g_sf_srv);
+    pthread_join(tid, NULL);
+    kl_http_server_free(&g_sf_srv);
+    kl_tls_mbedtls_ctx_destroy(sctx);
+    (void)remove(g_sf_path);
+    if (!g_wf_fail) printf("  PASS: the body stays a correct prefix; the failed response is not delivered\n");
+}
+
 int main(void) {
+    setvbuf(stdout, NULL, _IOLBF, 0);   /* progress is visible in a log, also if a case hangs */
     KlAllocator alloc = kl_allocator_default();
     Rng rng;
     rng_init(&rng);
@@ -1517,6 +2075,9 @@ int main(void) {
     test_null_ca_fails_closed(&alloc);
     test_client_pause_drains_tls_pending(&alloc, &server);
     test_server_tls_hangup_while_suspended(&alloc, &server);
+    test_write_failure_is_terminal(&alloc, &ca, &server);
+    test_server_tls_send_failure(&alloc, &server);
+    test_server_tls_mfl_file_failure(&alloc, &server, &rng);
 
     /* Scenarios omitted because the mbedTLS adapter's public API cannot express
      * them (documented rather than faked):
@@ -1536,6 +2097,7 @@ int main(void) {
     if (g_short_retry_fail) { printf("\nFAIL: shorter write retry check\n"); return 1; }
     if (g_pause_fail) { printf("\nFAIL: %d client pause/resume check(s)\n", g_pause_fail); return 1; }
     if (g_hup_fail) { printf("\nFAIL: %d server hang-up check(s)\n", g_hup_fail); return 1; }
+    if (g_wf_fail) { printf("\nFAIL: %d write-failure check(s)\n", g_wf_fail); return 1; }
     printf("\nALL PASS: both KlTls transport axes + hardening suite verified\n");
     return 0;
 }

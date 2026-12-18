@@ -135,6 +135,16 @@ proves:
 2. **Axis 2 (memory-BIO)**: NO sockets; ciphertext is shuttled purely via
    `feed_input`/`drain_output`; handshake + app-data round-trip both ways; a
    clean `shutdown()` surfaces on the peer as `read()==-1` with `at_eof()==1`.
+3. **Write failure** (a socket provider that takes part of a record, then fails the
+   send once and would take bytes again): the write answers -1 and the session stays
+   failed, as the `KlTls` write contract requires: later writes answer -1 and send
+   nothing, `shutdown()` sends no close_notify and answers `KL_TLS_ERROR`, and the peer
+   reads neither data after the failure nor a clean close; a would-block write and a
+   write larger than a record still complete; `reset()` makes the session usable again.
+   OpenSSL does not latch a transport write failure itself (`SSL_get_error(3)` leaves it
+   to the caller), so the adapter does. A Keel server over the adapter then delivers no
+   response whose TLS send failed, logs none, reuses no such connection and sends it no
+   close_notify.
 
 ## Compatibility promise
 

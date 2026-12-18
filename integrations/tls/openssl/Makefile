@@ -70,7 +70,7 @@ E2E_CFLAGS = -std=c11 -g -O1 -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Werro
 e2e: $(OBJ)
 	@test -f $(KEEL_ROOT)/libkeel.a || { echo "build core first: (cd $(KEEL_ROOT) && make)"; exit 1; }
 	$(CC) $(E2E_CFLAGS) -o tests/tls_e2e tests/tls_e2e.c tls_openssl.c \
-	  -L$(KEEL_ROOT) -lkeel $(OPENSSL_LDPATH) -lssl -lcrypto
+	  -L$(KEEL_ROOT) -lkeel $(OPENSSL_LDPATH) -lssl -lcrypto -lpthread
 	./tests/tls_e2e
 
 clean:

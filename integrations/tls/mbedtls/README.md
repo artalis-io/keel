@@ -80,7 +80,17 @@ KlHttpServerConfig config = {
 make integration-mbedtls MBEDTLS_DIR=... && \
   (cd integrations/tls/mbedtls && make test MBEDTLS_DIR=...)   # link/relocation smoke
 make KEEL_TLS=mbedtls MBEDTLS_DIR=... smoke-tls            # real loopback handshake
+(cd integrations/tls/mbedtls && make e2e MBEDTLS_DIR=...)    # both transport axes, ASan+UBSan
 ```
+
+A write that fails (anything but `MBEDTLS_ERR_SSL_WANT_READ`/`_WANT_WRITE`) leaves the
+session failed, as the `KlTls` write contract requires: every later write answers -1
+and `shutdown()` sends nothing (`KL_TLS_ERROR`) until `reset()`. mbedTLS does not
+latch it itself: a send that failed part way through a record keeps the rest of the
+record, and the next `mbedtls_ssl_write`, with any buffer, would flush it and be
+acknowledged for its own bytes. `tests/tls_e2e.c` covers the adapter and a Keel server
+over it, including a client that negotiates a 4096-byte max_fragment_length, where a
+file body's chunk spans two records.
 
 ## Compatibility promise
 
