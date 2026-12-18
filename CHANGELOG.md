@@ -414,6 +414,21 @@ eligible: a released response, and the one-body rule, still refuse.
 
 ### Added
 
+- **`kl_http_server_set_max_body_size()` sets the server-wide body limit after init (4.0).**
+  `KlHttpServerConfig.max_body_size` can now be set between a successful `kl_http_server_init` and
+  the start of serving, for example once the routes that need a larger limit are known. It updates
+  the configuration and every connection slot, so HTTP/1.x and HTTP/2 enforce the new value; 0
+  selects the default (`KL_HTTP_SERVER_DEFAULT_MAX_BODY_SIZE`), as at init. It returns -1 with
+  nothing changed (last_error `KL_ERR_INVALID_ARG`) for a NULL server, a failed init on zeroed storage
+  (or one that failed after clearing the struct; `kl_http_server_init(s, NULL)` on never-initialised
+  storage is not detectable), a freed server, and a server that has started serving: from inside its
+  run, and after a run that has returned or failed to start, since a server that ran and stopped is
+  not back in its configuration phase. The limit stays an
+  absolute, server-wide ceiling with no per-route override; route readers can only lower it. Raising
+  it raises the potential resource consumption of every route, ordinary buffered routes included,
+  which neither reader limits nor `reject_drain_max_bytes` remove: an embedder that raises it must
+  account for that in its own memory and admission policy.
+
 - **`kl_http_response_committed` (4.0).** Public: 1 once the response's configuration (status,
   headers, framing, body configuration) is immutable, the same point on readiness, completion and
   HTTP/2: its head assembled for a send, begun as a stream or submitted, or a begin that failed after

@@ -159,7 +159,13 @@ typedef struct KlHttpServerConfig {
                                  *   SIZE_MAX removes the request-body byte limit, leaving the bound
                                  *   to the readers. It is a body limit only: it never bounds what
                                  *   the server discards after answering, which the independent
-                                 *   reject_drain_max_bytes caps (below) whatever this is */
+                                 *   reject_drain_max_bytes caps (below) whatever this is.
+                                 *   It is an absolute ceiling, and it is server-wide: there is no
+                                 *   per-route override, and raising it (for multipart uploads, say)
+                                 *   raises what EVERY route may consume, ordinary buffered routes
+                                 *   included; route readers can only impose lower limits. It can
+                                 *   also be set after kl_http_server_init, until the server starts
+                                 *   serving (kl_http_server_set_max_body_size) */
     /* Post-rejection drain (see docs: early-response teardown). When the server answers a request
      * EARLY, while the client is still uploading, the request body is left unread. Closing a socket
      * with unread received data makes TCP send RST, and the peer then discards the response it had
@@ -412,7 +418,8 @@ typedef struct KlHttpServer {
     int     drain_listener_closed; /**< 1 = this drain has stopped listening (http_server_core.c) */
     /* Appended after 3.5.0: run-once enforcement. INTERNAL. */
     int     run_started;           /**< 1 = kl_http_server_run (or a freestanding completion loop tick)
-                                        has been entered since init: registration is closed (atomic) */
+                                        has been entered since init: registration and the configuration
+                                        setters are closed (atomic) */
     int     stop_requested;        /**< nonzero = kl_http_server_stop was called (atomic; honoured by a later run) */
     /* Suspension identity (async.c). INTERNAL. */
     uint64_t async_gen_last;       /**< the last KlAsyncToken generation issued (0 = none yet) */
@@ -528,6 +535,41 @@ void kl_http_server_exec_transfer_out(KlHttpServer *s, KlHttpServerExecOwner pre
  * @return 0 on success, -1 on failure.
  */
 int  kl_http_server_init(KlHttpServer *s, const KlHttpServerConfig *config);
+
+/**
+ * @brief Set the server-wide request-body limit (KlHttpServerConfig.max_body_size) after init.
+ *
+ * A configuration step, valid only in the server's configuration phase: after a successful
+ * kl_http_server_init and before the server starts serving. Serving starts when kl_http_server_run
+ * is entered (a freestanding server that drives its completion loop itself: at that loop's first
+ * tick), and stays started for the life of the server: after the run returns (stopped,
+ * drained, or failed to start) the server is not back in its configuration phase, and the call is
+ * refused. There is no live reconfiguration of a server that is serving or has served. Call it from
+ * the thread that will run the server (or one that happens-before the run); it is not thread-safe.
+ *
+ * On success the limit takes the place of the configured one everywhere it applies: on every
+ * connection the server will accept, HTTP/1.x and HTTP/2 alike, as if it had been given to
+ * kl_http_server_init. @p n 0 selects the default, KL_HTTP_SERVER_DEFAULT_MAX_BODY_SIZE, as init does.
+ *
+ * The limit is an absolute ceiling for every route; a route's body reader may impose a lower limit
+ * of its own, never a higher one, and there is no per-route override. Raising it, for example so
+ * that a multipart upload route can accept large files, therefore raises the potential resource
+ * consumption of EVERY route, ordinary buffered routes included. Neither reader-specific limits nor
+ * the post-rejection discard cap (reject_drain_max_bytes) remove that exposure; an embedder that
+ * raises the limit must account for it in its own memory and admission policy.
+ *
+ * @param s Server instance (initialised, not yet serving).
+ * @param n The new limit in bytes; 0 = KL_HTTP_SERVER_DEFAULT_MAX_BODY_SIZE; SIZE_MAX = no byte
+ *          limit of the server's own (the readers' limits still apply).
+ * @return 0 on success. -1, changing nothing but last_error, when @p s is NULL, its
+ *         kl_http_server_init failed, it has been freed, or it has started serving; those set last_error
+ *         KL_ERR_INVALID_ARG (a NULL @p s has none), and a refusal because the server has started
+ *         serving is logged at KL_HTTP_SERVER_LOG_ERROR. A failed init is detected only when the
+ *         storage was zeroed (static or zero-initialised) or the init failed after clearing it: a
+ *         kl_http_server_init(s, NULL) returns before it touches @p s, so on storage that was never
+ *         initialised that failure is not detectable, and calling this on such storage is undefined.
+ */
+int  kl_http_server_set_max_body_size(KlHttpServer *s, size_t n);
 
 /**
  * @brief Register a route on the server.

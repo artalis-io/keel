@@ -225,6 +225,7 @@ kl_http_server_route	http_server.h
 kl_http_server_route_streaming	http_server.h
 kl_http_server_route_streaming_async	http_server.h
 kl_http_server_run	http_server.h
+kl_http_server_set_max_body_size	http_server.h
 kl_http_server_stats	http_server.h
 kl_http_server_stop	http_server.h
 kl_http_server_use	http_server.h

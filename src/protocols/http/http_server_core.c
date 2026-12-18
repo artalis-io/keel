@@ -1535,3 +1535,47 @@ int kl_http_server_bound_port(const KlHttpServer *s) {
 
 /* Every object type this file places in memory obtained from a KlAllocator. */
 KL_STATIC_ASSERT_ALLOC_ALIGN(KlCidr);
+
+/* ── Configuration-phase setters ─────────────────────────────────────────────
+ * The configuration phase is the span from a successful kl_http_server_init to the first serving
+ * entry. Its end is the same run_started claim that closes route registration
+ * (kl_http_server_open_run, from kl_http_server_run and from the first tick of
+ * kl_http_server_run_completion_loop); nothing clears it again short of a new init, so a server that
+ * ran and stopped is not back in its configuration phase. `running` is not that phase: it is
+ * cleared by a stop and is still 0 for a run that returned at once.
+ *
+ * An initialised server owns its connection pool until kl_http_server_free releases it (pool.conns
+ * NULL, capacity 0), and a failed init leaves none (its unwind frees the pool, or the init failed
+ * before allocating it, after zeroing the struct); `freeing` covers the free's own callbacks. */
+static int server_config_phase(KlHttpServer *s, const char *fn) {
+    if (!s->pool.conns || s->freeing) {
+        s->last_error = KL_ERR_INVALID_ARG;
+        return 0;
+    }
+    if (kl_atomic_load_int(&s->run_started)) {
+        s->last_error = KL_ERR_INVALID_ARG;
+#ifndef KEEL_FREESTANDING
+        kl_http_server_log(s, KL_HTTP_SERVER_LOG_ERROR,
+                           "%s: refused, the server's configuration is fixed once it has started "
+                           "serving (set it before running the server)", fn);
+#else
+        (void)fn;
+#endif
+        return 0;
+    }
+    return 1;
+}
+
+/* Every copy of the limit: the configuration (what kl_http_server_init normalised) and each
+ * connection slot's, which the HTTP/1.x paths read per request and the HTTP/2 path reads through the
+ * stream's connection (h2c->conn). No slot is in use before the first serving entry, so every
+ * connection the server ever accepts sees the new value. */
+int kl_http_server_set_max_body_size(KlHttpServer *s, size_t n) {
+    if (!s) return -1;
+    if (!server_config_phase(s, "kl_http_server_set_max_body_size")) return -1;
+    const size_t v = n ? n : KL_HTTP_SERVER_DEFAULT_MAX_BODY_SIZE;
+    s->config.max_body_size = v;
+    for (int i = 0; i < s->pool.capacity; i++)
+        s->pool.conns[i].max_body_size = v;
+    return 0;
+}
