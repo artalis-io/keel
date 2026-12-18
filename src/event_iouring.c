@@ -156,6 +156,10 @@ typedef struct KlIouWatch {
     int                armed;             /* a POLL_ADD is outstanding for this watch */
     int                removed;           /* kl_event_del pending: free on its CQE */
     int                remove_unsent;     /* the POLL_REMOVE found no SQE: posted at the next drain */
+    int                arm_unsent;        /* a DEFERRED arm: the registration is accepted but its POLL_ADD
+                                           * found no SQE; the first drain that obtains an SQE posts it,
+                                           * once, before it waits (iou_post_unsent_arms), or teardown
+                                           * drops it */
     int                retire_cancel;     /* loop close: an ASYNC_CANCEL for it is still to be queued */
 } KlIouWatch;
 
@@ -222,6 +226,10 @@ static void iou_teardown_begin(struct KlEventCtx *ctx) {
     KlIouState *st = ctx->loop._backend;
     if (!st || iou_forked_copy(st)) return;
     st->teardown = 1;
+    /* A deferred arm names its descriptor by number, and teardown may close that descriptor before the
+     * next drain; it is dropped, not posted (the watch stays registered and unarmed until it is
+     * deleted). A fork()ed child never posts one: its drain refuses before it gets there. */
+    for (KlIouWatch *w = st->watches; w; w = w->next) w->arm_unsent = 0;
 }
 
 /* ── SQE helper: flush the SQ if it is full, then retry once. ─────────── */
@@ -391,8 +399,25 @@ static int iou_arm_watch(KlIouState *st, KlIouWatch *w) {
     io_uring_prep_poll_add(sqe, w->fd, iou_poll_mask(w->mask));
     io_uring_sqe_set_data(sqe, w);
     w->armed = 1;
+    w->arm_unsent = 0;
     return 0;
 }
+
+/* Three outcomes of a registration on this backend, kept distinct (the contract on kl_watcher_add /
+ * kl_watcher_mod, event_ctx.h):
+ *  - SUCCESS: the POLL_ADD (or the poll update) is queued; the watch reports from the next drain.
+ *    A poll update (an interest change on a watch whose poll is in flight, kernel 5.13 and later) is
+ *    applied when the kernel processes it, asynchronously; on an older kernel it is refused there
+ *    and the poll keeps its old mask until it fires.
+ *  - DEFERRED: a registered watch with no poll in flight (the one-shot poll was consumed: inside its
+ *    callback, or the dispatch re-arm after it) whose arm found no SQE. The change is accepted (0),
+ *    recorded (arm_unsent), and the first drain that obtains an SQE for it posts the poll, once,
+ *    before that drain waits, as it does a POLL_REMOVE that found no SQE (remove_unsent). Failing it instead left the watch linked and
+ *    never armed: a dead watcher, and the dispatch re-arm's failure was not even reported.
+ *  - TERMINAL failure (-1, nothing changed): a NEW watch whose first arm finds no SQE (it is freed
+ *    again), an interest change on a watch whose poll is in flight with no SQE for the update (the
+ *    poll and the record keep the old mask), an idle arm with no SQE once teardown has begun, or an
+ *    allocation failure. A deferred arm still pending at teardown is dropped (iou_teardown_begin). */
 
 int kl_event_add_builtin(KlEventLoop *loop, KlSocketHandle fd, KlEventMask mask, void *udata) {
     if (!((uintptr_t)udata & 1)) return 0;   /* connection: posted ops, no readiness watch */
@@ -419,12 +444,23 @@ int kl_event_mod_builtin(KlEventLoop *loop, KlSocketHandle fd, KlEventMask mask,
     if (iou_forked_copy(st)) return 0;        /* a fork()ed child: the parent's poll stays as it is */
     for (KlIouWatch *w = st->watches; w; w = w->next)
         if (w->fd == fd && !w->removed) {
-            KlEventMask old = w->mask;
-            w->mask = mask; w->udata = udata;
-            if (!w->armed)                       /* no poll in flight: just arm the new mask */
-                return iou_arm_watch(st, w);
-            if (old == mask)                     /* mask unchanged: nothing to re-arm */
+            if (!w->armed) {
+                /* No poll in flight: arm the new mask now, or defer the arm to a later drain when no
+                 * SQE is free (accepted: see "Three outcomes" above). Once teardown has begun a
+                 * deferred arm would be dropped, so that is a terminal failure, with the record as
+                 * it was. */
+                const KlEventMask old_mask = w->mask;
+                void *const old_udata = w->udata;
+                w->mask = mask; w->udata = udata;
+                if (iou_arm_watch(st, w) == 0) return 0;
+                if (st->teardown) { w->mask = old_mask; w->udata = old_udata; return -1; }
+                w->arm_unsent = 1;
                 return 0;
+            }
+            if (w->mask == mask) {               /* mask unchanged: nothing to re-arm */
+                w->udata = udata;
+                return 0;
+            }
             /* An in-flight single-shot poll carries the OLD mask; iou_arm_watch() would
              * no-op (its `if (w->armed) return 0`), leaving the new interest inert until
              * the old condition happens to fire, which for e.g. READ→WRITE on a
@@ -435,7 +471,10 @@ int kl_event_mod_builtin(KlEventLoop *loop, KlSocketHandle fd, KlEventMask mask,
              * NULL-data (ignored) CQE and the poll keeps its old mask: the prior behaviour,
              * no regression. */
             struct io_uring_sqe *sqe = iou_sqe(st);
+            /* No SQE: nothing changed. The record keeps the mask of the poll in flight, so a repeat
+             * of this change is not mistaken for "unchanged" above and does issue the update. */
             if (!sqe) return -1;
+            w->mask = mask; w->udata = udata;
             io_uring_prep_poll_update(sqe, (__u64)(uintptr_t)w, 0,
                                       iou_poll_mask(mask), IORING_POLL_UPDATE_EVENTS);
             io_uring_sqe_set_data(sqe, NULL);    /* sentinel: ignore the update's completion */
@@ -1590,6 +1629,18 @@ static void iou_post_unsent_cancels(KlIouState *st) {
     }
 }
 
+/* Post the arms deferred for want of an SQE (kl_event_mod_builtin), before the drain waits, each once.
+ * A removed or already armed watch needs none; one still without an SQE waits for a later drain. Once teardown
+ * has begun none is posted (iou_teardown_begin dropped them; this keeps a later one from being
+ * posted either). */
+static void iou_post_unsent_arms(KlIouState *st) {
+    for (KlIouWatch *w = st->watches; w; w = w->next) {
+        if (!w->arm_unsent) continue;
+        if (w->removed || w->armed || st->teardown) { w->arm_unsent = 0; continue; }
+        if (iou_arm_watch(st, w) < 0) return;
+    }
+}
+
 static int iou_comp_drain(struct KlEventCtx *ctx, KlCompletionEvent *out, int max, int timeout_ms) {
     KlIouState *st = ctx->loop._backend;
     /* A fork()ed child: submitting or reaping here would take the parent's completions. A loop error
@@ -1601,6 +1652,7 @@ static int iou_comp_drain(struct KlEventCtx *ctx, KlCompletionEvent *out, int ma
      * it can and keeps the rest. */
     if (st->cq_dropped) return -1;
     iou_post_unsent_cancels(st);
+    iou_post_unsent_arms(st);
 
     struct __kernel_timespec ts, *tsp = NULL;
     if (timeout_ms >= 0) {

@@ -32,6 +32,7 @@
 #include "../src/completion.h"
 #include "../src/event_caps.h"
 #include "../src/completion_io.h"   /* kl_comp_cancel: the idle-sweep cancel */
+#include "../src/event_ctx_internal.h"   /* KlWatcher: the watcher's mask after a refused change */
 #include "net_compat.h"
 #include <string.h>
 #include <stdlib.h>
@@ -274,6 +275,232 @@ UTEST(iouring_sqe_fail, watcher_remove_without_an_sqe_is_retried) {
     kl_event_ctx_free(&ctx);
     ASSERT_EQ(n, 0L);                                    /* EOF; was: -1 (the file stayed open) */
     ASSERT_EQ(live, base);                               /* the watch was freed */
+}
+
+/* ── A watch whose arm or interest change finds no SQE ──────────────────────────────────────────
+ * Three outcomes, kept apart (event_iouring.c, "Three outcomes"): a registered watch with no poll in
+ * flight whose arm finds no SQE is DEFERRED (accepted, armed by the next drain); an interest change
+ * on a watch whose poll is in flight with no SQE for the update FAILS with nothing changed; and once
+ * teardown has begun the deferred arm is a failure, and one still pending is dropped. */
+typedef struct {
+    KlEventCtx *ctx;
+    int calls;
+    KlEventMask ready_or;
+    int fail_in_cb;     /* 1: fail the next SQE and change the interest to READ|WRITE in the callback;
+                         * 2: fail the next SQE only (the dispatch re-arm after the callback finds none);
+                         * 3: begin teardown, fail the next SQE and change the interest */
+    int mod_rc;
+} SqeWatch;
+static void sqe_watch_cb(KlSocketHandle fd, KlEventMask ready, void *ud) {
+    SqeWatch *s = ud;
+    s->calls++;
+    s->ready_or |= ready;
+    char b[64];
+    if (ready & KL_EVENT_READ) while (kl_sockdef_recv(fd, b, sizeof b) > 0) {}
+    const int mode = s->fail_in_cb;
+    s->fail_in_cb = 0;
+    if (mode == 3) kl_event_ctx_teardown_begin(s->ctx);
+    if (mode) kl_iou_test_fail_next_sqe(s->ctx, 1);
+    if (mode == 1 || mode == 3)
+        s->mod_rc = kl_watcher_mod(s->ctx, fd, (KlEventMask)(KL_EVENT_READ | KL_EVENT_WRITE));
+}
+static KlEventMask node_mask(const KlEventCtx *ctx, KlSocketHandle fd) {
+    for (const KlWatcher *w = ctx->watchers; w; w = w->next) if (w->fd == fd) return w->mask;
+    return 0;
+}
+
+/* T7a. An interest change inside the callback (the one-shot poll is consumed: no poll in flight)
+ * finds no SQE: accepted (0) and armed by the next drain, so the new WRITE interest reports (the
+ * socket is writable). Kills: failing the idle arm (it returned -1 and the watch was never armed
+ * again: linked, silent). */
+UTEST(iouring_sqe_fail, mod_in_the_callback_without_an_sqe_is_deferred) {
+    KlAllocator a = { lc_malloc, lc_realloc, lc_free, NULL };   /* outlives ctx */
+    KlEventCtx ctx;
+    ASSERT_EQ(kl_event_ctx_init(&ctx, &a), 0);
+    if (!(kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
+    KlSocketHandle end, peer;
+    ASSERT_EQ(make_pair(&end, &peer), 0);
+    ASSERT_EQ(kl_sockdef_set_nonblocking(end), 0);
+    SqeWatch s = { .ctx = &ctx, .fail_in_cb = 1, .mod_rc = 99 };
+    ASSERT_EQ(kl_watcher_add(&ctx, end, KL_EVENT_READ, sqe_watch_cb, &s), 0);
+    (void)kl_sockdef_send(peer, "x", 1);
+    for (int i = 0; i < 20 && s.calls == 0; i++) ASSERT_TRUE(kl_event_ctx_run(&ctx, 16, 10) >= 0);
+    ASSERT_EQ(s.calls, 1);
+    EXPECT_EQ(s.mod_rc, 0);                                        /* deferred, not refused */
+    EXPECT_EQ((int)node_mask(&ctx, end), (int)(KL_EVENT_READ | KL_EVENT_WRITE));
+    s.calls = 0; s.ready_or = 0;
+    for (int i = 0; i < 20 && s.calls == 0; i++) ASSERT_TRUE(kl_event_ctx_run(&ctx, 16, 10) >= 0);
+    EXPECT_GE(s.calls, 1);
+    EXPECT_TRUE(s.ready_or & KL_EVENT_WRITE);                      /* armed by the next drain */
+    kl_watcher_del(&ctx, end);
+    for (int i = 0; i < 4; i++) (void)kl_event_ctx_run(&ctx, 16, 5);
+    kl_sockdef_close(end); kl_sockdef_close(peer);
+    kl_event_ctx_free(&ctx);
+}
+
+/* T7b. The dispatch re-arm after the callback finds no SQE: deferred, and the next drain arms it,
+ * so the next readiness is reported. Kills: the re-arm failing (its result was ignored, and the
+ * watch was silently dead). */
+UTEST(iouring_sqe_fail, dispatch_rearm_without_an_sqe_is_deferred) {
+    KlAllocator a = { lc_malloc, lc_realloc, lc_free, NULL };   /* outlives ctx */
+    KlEventCtx ctx;
+    ASSERT_EQ(kl_event_ctx_init(&ctx, &a), 0);
+    if (!(kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
+    KlSocketHandle end, peer;
+    ASSERT_EQ(make_pair(&end, &peer), 0);
+    ASSERT_EQ(kl_sockdef_set_nonblocking(end), 0);
+    SqeWatch s = { .ctx = &ctx, .fail_in_cb = 2 };
+    ASSERT_EQ(kl_watcher_add(&ctx, end, KL_EVENT_READ, sqe_watch_cb, &s), 0);
+    (void)kl_sockdef_send(peer, "x", 1);
+    for (int i = 0; i < 20 && s.calls == 0; i++) ASSERT_TRUE(kl_event_ctx_run(&ctx, 16, 10) >= 0);
+    ASSERT_EQ(s.calls, 1);
+    (void)kl_sockdef_send(peer, "y", 1);
+    s.calls = 0;
+    for (int i = 0; i < 20 && s.calls == 0; i++) ASSERT_TRUE(kl_event_ctx_run(&ctx, 16, 10) >= 0);
+    EXPECT_EQ(s.calls, 1);                                          /* the deferred re-arm reported */
+    kl_watcher_del(&ctx, end);
+    for (int i = 0; i < 4; i++) (void)kl_event_ctx_run(&ctx, 16, 5);
+    kl_sockdef_close(end); kl_sockdef_close(peer);
+    kl_event_ctx_free(&ctx);
+}
+
+/* T7c. Once teardown has begun an idle arm with no SQE is a terminal failure: -1, and the watcher
+ * keeps its old interest. Kills: deferring it then (a deferred arm names its descriptor by number,
+ * which teardown may close before the next drain). */
+UTEST(iouring_sqe_fail, idle_arm_without_an_sqe_fails_after_teardown_begins) {
+    KlAllocator a = { lc_malloc, lc_realloc, lc_free, NULL };   /* outlives ctx */
+    KlEventCtx ctx;
+    ASSERT_EQ(kl_event_ctx_init(&ctx, &a), 0);
+    if (!(kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
+    KlSocketHandle end, peer;
+    ASSERT_EQ(make_pair(&end, &peer), 0);
+    ASSERT_EQ(kl_sockdef_set_nonblocking(end), 0);
+    SqeWatch s = { .ctx = &ctx, .fail_in_cb = 3, .mod_rc = 99 };
+    ASSERT_EQ(kl_watcher_add(&ctx, end, KL_EVENT_READ, sqe_watch_cb, &s), 0);
+    (void)kl_sockdef_send(peer, "x", 1);
+    for (int i = 0; i < 20 && s.calls == 0; i++) ASSERT_TRUE(kl_event_ctx_run(&ctx, 16, 10) >= 0);
+    ASSERT_EQ(s.calls, 1);
+    EXPECT_EQ(s.mod_rc, -1);
+    EXPECT_EQ((int)node_mask(&ctx, end), (int)KL_EVENT_READ);
+    kl_watcher_del(&ctx, end);
+    for (int i = 0; i < 4; i++) (void)kl_event_ctx_run(&ctx, 16, 5);
+    kl_sockdef_close(end); kl_sockdef_close(peer);
+    kl_event_ctx_free(&ctx);
+}
+
+/* T8. An interest change on a watch whose poll is in flight, with no SQE for the poll update: -1,
+ * and the backend record keeps the in-flight poll's mask. A repeat of the same change must then issue
+ * the update: the socket is writable, so WRITE reports. Kills: writing the record's mask before the
+ * SQE (the repeat then saw "mask unchanged", returned 0, and the poll kept watching READ only). */
+UTEST(iouring_sqe_fail, armed_mod_without_an_sqe_keeps_the_old_mask) {
+    KlAllocator a = { lc_malloc, lc_realloc, lc_free, NULL };   /* outlives ctx */
+    KlEventCtx ctx;
+    ASSERT_EQ(kl_event_ctx_init(&ctx, &a), 0);
+    if (!(kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
+    KlSocketHandle end, peer;
+    ASSERT_EQ(make_pair(&end, &peer), 0);
+    ASSERT_EQ(kl_sockdef_set_nonblocking(end), 0);
+    SqeWatch s = { .ctx = &ctx };
+    ASSERT_EQ(kl_watcher_add(&ctx, end, KL_EVENT_READ, sqe_watch_cb, &s), 0);
+    for (int i = 0; i < 3; i++) ASSERT_TRUE(kl_event_ctx_run(&ctx, 16, 5) >= 0);   /* the poll is in flight */
+    ASSERT_EQ(s.calls, 0);
+    kl_iou_test_fail_next_sqe(&ctx, 1);
+    EXPECT_EQ(kl_watcher_mod(&ctx, end, KL_EVENT_WRITE), -1);
+    EXPECT_EQ((int)node_mask(&ctx, end), (int)KL_EVENT_READ);
+    for (int i = 0; i < 3; i++) ASSERT_TRUE(kl_event_ctx_run(&ctx, 16, 5) >= 0);
+    EXPECT_EQ(s.calls, 0);                                          /* READ only: nothing to read */
+    EXPECT_EQ(kl_watcher_mod(&ctx, end, KL_EVENT_WRITE), 0);
+    for (int i = 0; i < 20 && s.calls == 0; i++) ASSERT_TRUE(kl_event_ctx_run(&ctx, 16, 10) >= 0);
+    EXPECT_GE(s.calls, 1);
+    EXPECT_TRUE(s.ready_or & KL_EVENT_WRITE);
+    kl_watcher_del(&ctx, end);
+    for (int i = 0; i < 4; i++) (void)kl_event_ctx_run(&ctx, 16, 5);
+    kl_sockdef_close(end); kl_sockdef_close(peer);
+    kl_event_ctx_free(&ctx);
+}
+
+/* R1. A deferred arm is posted before the drain waits: one run with a long timeout reports the
+ * deferred WRITE promptly. Kills: posting the deferred arms after the wait (the run would wait its
+ * whole timeout first). */
+UTEST(iouring_sqe_fail, deferred_arm_is_posted_before_the_wait) {
+    KlAllocator a = { lc_malloc, lc_realloc, lc_free, NULL };   /* outlives ctx */
+    KlEventCtx ctx;
+    ASSERT_EQ(kl_event_ctx_init(&ctx, &a), 0);
+    if (!(kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
+    KlSocketHandle end, peer;
+    ASSERT_EQ(make_pair(&end, &peer), 0);
+    ASSERT_EQ(kl_sockdef_set_nonblocking(end), 0);
+    SqeWatch s = { .ctx = &ctx, .fail_in_cb = 1, .mod_rc = 99 };
+    ASSERT_EQ(kl_watcher_add(&ctx, end, KL_EVENT_READ, sqe_watch_cb, &s), 0);
+    (void)kl_sockdef_send(peer, "x", 1);
+    for (int i = 0; i < 20 && s.calls == 0; i++) ASSERT_TRUE(kl_event_ctx_run(&ctx, 16, 10) >= 0);
+    ASSERT_EQ(s.calls, 1);
+    ASSERT_EQ(s.mod_rc, 0);
+    s.calls = 0; s.ready_or = 0;
+    const uint64_t t0 = kl_monotonic_ms();
+    ASSERT_TRUE(kl_event_ctx_run(&ctx, 16, 3000) >= 0);
+    const uint64_t elapsed = kl_monotonic_ms() - t0;
+    EXPECT_GE(s.calls, 1);
+    EXPECT_TRUE(s.ready_or & KL_EVENT_WRITE);
+    EXPECT_LT(elapsed, (uint64_t)1000);
+    kl_watcher_del(&ctx, end);
+    for (int i = 0; i < 4; i++) (void)kl_event_ctx_run(&ctx, 16, 5);
+    kl_sockdef_close(end); kl_sockdef_close(peer);
+    kl_event_ctx_free(&ctx);
+}
+
+/* R2. A deferred arm still pending when teardown begins is dropped: no poll is posted for it, so a
+ * later readiness is not reported. Kills: a deferred arm kept, and posted, after teardown began. */
+UTEST(iouring_sqe_fail, deferred_arm_pending_at_teardown_is_dropped) {
+    KlAllocator a = { lc_malloc, lc_realloc, lc_free, NULL };   /* outlives ctx */
+    KlEventCtx ctx;
+    ASSERT_EQ(kl_event_ctx_init(&ctx, &a), 0);
+    if (!(kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
+    KlSocketHandle end, peer;
+    ASSERT_EQ(make_pair(&end, &peer), 0);
+    ASSERT_EQ(kl_sockdef_set_nonblocking(end), 0);
+    SqeWatch s = { .ctx = &ctx, .fail_in_cb = 2 };
+    ASSERT_EQ(kl_watcher_add(&ctx, end, KL_EVENT_READ, sqe_watch_cb, &s), 0);
+    (void)kl_sockdef_send(peer, "x", 1);
+    for (int i = 0; i < 20 && s.calls == 0; i++) ASSERT_TRUE(kl_event_ctx_run(&ctx, 16, 10) >= 0);
+    ASSERT_EQ(s.calls, 1);                                          /* the dispatch re-arm was deferred */
+    kl_event_ctx_teardown_begin(&ctx);
+    (void)kl_sockdef_send(peer, "y", 1);
+    for (int i = 0; i < 6; i++) (void)kl_event_ctx_run(&ctx, 16, 10);
+    EXPECT_EQ(s.calls, 1);                                          /* dropped: nothing reported */
+    kl_watcher_del(&ctx, end);
+    for (int i = 0; i < 4; i++) (void)kl_event_ctx_run(&ctx, 16, 5);
+    kl_sockdef_close(end); kl_sockdef_close(peer);
+    kl_event_ctx_free(&ctx);
+}
+
+/* R3. A deferred arm is posted once: one readiness, one report, across several drains, and the
+ * watch is freed after its delete. Kills: a deferred arm posted again by every drain (several polls
+ * on one watch, each reporting the same readiness). */
+UTEST(iouring_sqe_fail, deferred_arm_is_posted_once) {
+    KlAllocator a = { lc_malloc, lc_realloc, lc_free, NULL };   /* outlives ctx */
+    KlEventCtx ctx;
+    ASSERT_EQ(kl_event_ctx_init(&ctx, &a), 0);
+    if (!(kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
+    KlSocketHandle end, peer;
+    ASSERT_EQ(make_pair(&end, &peer), 0);
+    ASSERT_EQ(kl_sockdef_set_nonblocking(end), 0);
+    SqeWatch s = { .ctx = &ctx, .fail_in_cb = 2 };
+    const long base = g_live;
+    ASSERT_EQ(kl_watcher_add(&ctx, end, KL_EVENT_READ, sqe_watch_cb, &s), 0);
+    (void)kl_sockdef_send(peer, "x", 1);
+    for (int i = 0; i < 20 && s.calls == 0; i++) ASSERT_TRUE(kl_event_ctx_run(&ctx, 16, 10) >= 0);
+    ASSERT_EQ(s.calls, 1);
+    for (int i = 0; i < 4; i++) (void)kl_event_ctx_run(&ctx, 16, 5);   /* several drains, no data */
+    s.calls = 0;
+    (void)kl_sockdef_send(peer, "y", 1);
+    for (int i = 0; i < 6; i++) (void)kl_event_ctx_run(&ctx, 16, 10);
+    EXPECT_EQ(s.calls, 1);
+    kl_watcher_del(&ctx, end);
+    for (int i = 0; i < 6; i++) (void)kl_event_ctx_run(&ctx, 16, 5);
+    EXPECT_EQ(g_live, base);
+    kl_sockdef_close(end); kl_sockdef_close(peer);
+    kl_event_ctx_free(&ctx);
 }
 
 /* Shared setup for the send-length and submit-return tests: a completion loop, a loopback pair and
