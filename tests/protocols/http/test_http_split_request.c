@@ -90,9 +90,14 @@ static KlSocketHandle connect_to(int port) {
     return fd;
 }
 
+/* The socket calls below go through kl_test_sockwrite / kl_test_sockread, which retry EINTR. This
+ * thread creates and frees each io_uring server, which ties it to that server's ring, and the
+ * kernel's teardown of the ring later interrupts this thread with task_work: a blocking read on a
+ * socket with SO_RCVTIMEO then returns EINTR instead of restarting, which a plain recv() misread as
+ * the server closing the next test's connection. */
 static int send_all(KlSocketHandle fd, const char *p, size_t n) {
     while (n > 0) {
-        int k = (int)send(fd, p, (int)n, 0);
+        int k = (int)kl_test_sockwrite(fd, p, n);
         if (k <= 0) return -1;
         p += k; n -= (size_t)k;
     }
@@ -107,7 +112,7 @@ static int read_response(KlSocketHandle fd, int *status, char *body, size_t body
     char *eoh = NULL;
     while (!eoh) {
         if (len + 1 >= sizeof buf) return -1;
-        int k = (int)recv(fd, buf + len, (int)(sizeof buf - 1 - len), 0);
+        int k = (int)kl_test_sockread(fd, buf + len, sizeof buf - 1 - len);
         if (k <= 0) return -1;
         len += (size_t)k;
         buf[len] = '\0';
@@ -121,7 +126,7 @@ static int read_response(KlSocketHandle fd, int *status, char *body, size_t body
     if (want >= body_cap) return -1;
     memcpy(body, eoh + 4, have < want ? have : want);
     while (have < want) {
-        int k = (int)recv(fd, body + have, (int)(want - have), 0);
+        int k = (int)kl_test_sockread(fd, body + have, want - have);
         if (k <= 0) return -1;
         have += (size_t)k;
     }

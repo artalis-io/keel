@@ -663,7 +663,9 @@ UTEST(iouring_retire, accept_completed_during_retirement_is_closed_once) {
     EXPECT_EQ(closed, 1);                            /* the accepted descriptor, closed once */
     EXPECT_TRUE(last_fd > 0);
     EXPECT_TRUE(last_fd > 0 && fcntl(last_fd, F_GETFD) == -1 && errno == EBADF);   /* not leaked */
-    /* The peer sees the server side go away. */
+    /* The peer sees the server side go away. A raw recv is safe from the EINTR a freed ring's
+     * teardown can deliver to this thread: the free closed the accepted descriptor before it
+     * returned, so the FIN is already queued and the read returns without waiting. */
     char b;
     struct timeval tv = { 1, 0 };
     setsockopt((int)cli, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);

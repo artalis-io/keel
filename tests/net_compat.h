@@ -62,7 +62,12 @@ int kl_test_closesock(KlSocketHandle fd);
 int kl_test_set_nonblock(KlSocketHandle fd);
 
 /* write()/read() over a socket fd (send/recv on Windows, read/write don't work
- * on Winsock sockets). Return value matches the POSIX ssize_t contract. */
+ * on Winsock sockets). Return value matches the POSIX ssize_t contract. On POSIX an
+ * interrupted call (EINTR) is retried within the socket's SO_SNDTIMEO / SO_RCVTIMEO,
+ * kept as one deadline from the first attempt (EAGAIN once it passes), at most
+ * 1000 times in a row; every other result is returned unchanged. The narrowed option
+ * is restored best-effort after a retry. Not for two threads blocking in reads (or in
+ * writes) on the same socket at once: the narrow and restore of its option would race. */
 long kl_test_sockwrite(KlSocketHandle fd, const void *buf, size_t len);
 long kl_test_sockread(KlSocketHandle fd, void *buf, size_t len);
 

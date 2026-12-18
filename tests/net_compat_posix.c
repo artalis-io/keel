@@ -8,6 +8,7 @@
 #include "net_compat.h"
 #include <errno.h>
 #include <time.h>      /* nanosleep, struct timespec */
+#include <sys/time.h>  /* struct timeval: SO_RCVTIMEO / SO_SNDTIMEO */
 #include <pthread.h>   /* pthread_self: harness thread identity only */
 #include "../src/socket.h"   /* kl_socket_provider_* */
 
@@ -20,26 +21,76 @@ int kl_test_set_nonblock(KlSocketHandle fd) {
     return fl < 0 ? -1 : fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 }
 
-/* Each helper retries a call that a signal or task_work interrupted (EINTR). A test thread that has
- * driven an io_uring loop (a client, or kl_http_server_free reaping its accepts) can be interrupted
- * that way after the loop is gone; a blocking read on a socket with SO_RCVTIMEO then returns EINTR
- * rather than restarting, and the test misread it as the peer failing. */
-long kl_test_sockwrite(KlSocketHandle fd, const void *buf, size_t len) {
-    long r;
-    do r = (long)write(fd, buf, len); while (r < 0 && errno == EINTR);
-    return r;
-}
-
-long kl_test_sockread(KlSocketHandle fd, void *buf, size_t len) {
-    long r;
-    do r = (long)read(fd, buf, len); while (r < 0 && errno == EINTR);
-    return r;
-}
-
 static long long test_now_ms(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+static long long test_now_us(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long long)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+}
+
+/* Consecutive interruptions one call absorbs before it reports EINTR: a bound on the retry loop
+ * even when the socket has no timeout. Real interruptions come in ones and twos. */
+#define KL_TEST_EINTR_RETRIES 1000
+
+/* A write when wbuf is set, else a read into rbuf. */
+static long sock_io(KlSocketHandle fd, const void *wbuf, void *rbuf, size_t len) {
+    return wbuf ? (long)write(fd, wbuf, len) : (long)read(fd, rbuf, len);
+}
+
+/* One read or write, retried when a signal or task_work interrupted it (EINTR). A test thread that
+ * has created, driven or freed an io_uring loop can be interrupted that way after the loop is gone;
+ * a blocking call on a socket with SO_RCVTIMEO / SO_SNDTIMEO then returns EINTR rather than
+ * restarting, and the test misread it as the peer failing.
+ *
+ * The retries keep the socket's timeout as one deadline from the first attempt: a retry waits only
+ * for what is left of it, and once it has passed the call fails with EAGAIN, as the timeout itself
+ * would. The option is narrowed for that retry and then restored, best-effort: macOS refuses the
+ * setsockopt with EINVAL on a socket already shut down both ways (as after ECONNRESET), where the
+ * option no longer matters. Every other result (data, 0 at end of stream, ECONNRESET, EAGAIN, any
+ * error) is returned as the call made it. */
+static long sock_io_retry(KlSocketHandle fd, const void *wbuf, void *rbuf, size_t len) {
+    long long start = test_now_us();
+    long r = sock_io(fd, wbuf, rbuf, len);
+    if (r >= 0 || errno != EINTR) return r;
+
+    int opt = wbuf ? SO_SNDTIMEO : SO_RCVTIMEO;
+    struct timeval orig;
+    socklen_t olen = sizeof orig;
+    long long timeo_us = 0;
+    if (getsockopt(fd, SOL_SOCKET, opt, &orig, &olen) == 0)
+        timeo_us = (long long)orig.tv_sec * 1000000 + orig.tv_usec;
+    for (int tries = 0; tries < KL_TEST_EINTR_RETRIES; tries++) {
+        if (timeo_us <= 0) {
+            r = sock_io(fd, wbuf, rbuf, len);
+        } else {
+            long long left = start + timeo_us - test_now_us();
+            if (left <= 0) { errno = EAGAIN; return -1; }   /* the timeout, as the call reports it */
+            struct timeval tv;
+            tv.tv_sec = (time_t)(left / 1000000);
+            tv.tv_usec = (suseconds_t)(left % 1000000);
+            (void)setsockopt(fd, SOL_SOCKET, opt, &tv, sizeof tv);
+            r = sock_io(fd, wbuf, rbuf, len);
+            int e = errno;
+            (void)setsockopt(fd, SOL_SOCKET, opt, &orig, sizeof orig);
+            errno = e;
+        }
+        if (r >= 0 || errno != EINTR) return r;
+    }
+    errno = EINTR;
+    return -1;
+}
+
+long kl_test_sockwrite(KlSocketHandle fd, const void *buf, size_t len) {
+    return sock_io_retry(fd, buf, NULL, len);
+}
+
+long kl_test_sockread(KlSocketHandle fd, void *buf, size_t len) {
+    return sock_io_retry(fd, NULL, buf, len);
 }
 
 int kl_test_poll1(KlSocketHandle fd, int for_write, int timeout_ms) {

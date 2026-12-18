@@ -116,6 +116,7 @@ UTEST(server_stats, accessors) {
 }
 
 #ifndef _WIN32
+#include "net_compat.h"   /* kl_test_sockread / kl_test_sockwrite: EINTR-safe within the timeout */
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -211,8 +212,10 @@ UTEST(server_stats, accept_descriptor_exhaustion_backs_off) {
         struct timeval tv = { 5, 0 };
         (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         const char *req = "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
-        if (send(cfd, req, strlen(req), 0) == (long)strlen(req)) {
-            got = (long)recv(cfd, buf, sizeof(buf) - 1, 0);
+        /* Through the helpers: this thread created and freed io_uring servers, whose ring teardown
+         * can interrupt a timed read here with EINTR (docs/operations/platform_support.md). */
+        if (kl_test_sockwrite(cfd, req, strlen(req)) == (long)strlen(req)) {
+            got = kl_test_sockread(cfd, buf, sizeof(buf) - 1);
             timed_out = got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
         }
     }

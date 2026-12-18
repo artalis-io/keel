@@ -64,6 +64,20 @@ ABI-stable in either language.
 | IOCP (Windows) | completion | Standing-CI tested | job `Windows (IOCP)` (`make OS=windows BACKEND=iocp CC=gcc`) |
 | pollcomp (portable poll()-based completion double) | completion (test) | Standing-CI tested | job `Completion (poll)` (`make BACKEND=pollcomp`); a CI/ASan double, never a production backend |
 
+### io_uring: EINTR on an application thread after a loop is freed
+
+A thread that creates or frees an io_uring-backed loop (a `KlEventCtx`, or a `KlHttpServer`, whose
+init creates the ring and whose free submits the ring's final cancels) becomes known to that ring in
+the kernel. After the ring is closed, the kernel finishes tearing it down asynchronously and notifies
+each such thread with task_work. Observed on Linux `7.2.15-76070215-generic` (x86_64): that
+notification, arriving later while the thread was blocked in `recv()` on its own socket with
+`SO_RCVTIMEO` set, made the call fail with `EINTR` instead of restarting it. No signal was delivered.
+The same test failure was also seen once on a GitHub Actions `ubuntu-latest` runner, whose kernel
+version was not recorded. Other kernels and configurations were not examined.
+
+Applications that make blocking socket calls on such a thread should handle `EINTR` (retry, keeping
+their own deadline). Keel does not conceal interruptions of calls the application owns.
+
 ## Socket and platform providers
 
 | Provider | Level | Evidence |

@@ -139,25 +139,12 @@ static KlSocketHandle raw_connect(int port) {
     kl_test_set_rcvtimeo(fd, 3000);
     return fd;
 }
-/* recv / send, retried when interrupted (EINTR): a test thread that drove an io_uring loop (the
- * client test, or kl_http_server_free reaping its accepts) can be interrupted by that ring's late
- * task_work, and a socket with SO_RCVTIMEO then reports EINTR instead of restarting. */
-#if !defined(_WIN32)
-#include <errno.h>
-static int raw_recv(KlSocketHandle fd, void *b, int n) {
-    int k;
-    do k = (int)recv(fd, b, (size_t)n, 0); while (k < 0 && errno == EINTR);
-    return k;
-}
-static int raw_send(KlSocketHandle fd, const void *b, int n) {
-    int k;
-    do k = (int)send(fd, b, (size_t)n, 0); while (k < 0 && errno == EINTR);
-    return k;
-}
-#else
-static int raw_recv(KlSocketHandle fd, void *b, int n) { return (int)recv(fd, b, n, 0); }
-static int raw_send(KlSocketHandle fd, const void *b, int n) { return (int)send(fd, b, n, 0); }
-#endif
+/* recv / send through the net_compat helpers, which retry an interrupted call (EINTR) within the
+ * socket's timeout: a test thread that drove an io_uring loop (the client test, or
+ * kl_http_server_free reaping its accepts) can be interrupted by that ring's late task_work, and a
+ * socket with SO_RCVTIMEO then reports EINTR instead of restarting. */
+static int raw_recv(KlSocketHandle fd, void *b, int n) { return (int)kl_test_sockread(fd, b, (size_t)n); }
+static int raw_send(KlSocketHandle fd, const void *b, int n) { return (int)kl_test_sockwrite(fd, b, (size_t)n); }
 
 static int send_all(KlSocketHandle fd, const void *p, size_t n) {
     const char *b = p;
