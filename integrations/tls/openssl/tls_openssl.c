@@ -88,6 +88,9 @@ typedef struct {
     int                 handshake_done;
     int                 eof_seen;  /* set when read() hit a clean close_notify/EOF */
     int                 reset_failed;  /* reset() could not make a fresh SSL → refuse the next handshake */
+    int                 wfail;     /* a write failed (not WANT_*): every later write fails and
+                                    * shutdown sends nothing (the KlTls write contract; cleared by
+                                    * reset) */
     int                 allow_truncation;  /* inherited from ctx (strict EOF policy) */
     /* Completion (memory-BIO) mode. Active once feed_input() is first called:
      * the BIO reads ciphertext from in_buf (fed by the caller) and appends
@@ -366,6 +369,8 @@ static kl_ssize_t tls_write(KlTls *self, KlSocketHandle fd, const void *buf, siz
 {
     KlOpensslTls *t = (KlOpensslTls *)self;
     t->fd = fd;
+    if (t->wfail)
+        return -1;
     if (len == 0)
         return 0;
 
@@ -378,6 +383,19 @@ static kl_ssize_t tls_write(KlTls *self, KlSocketHandle fd, const void *buf, siz
     int err = SSL_get_error(t->ssl, ret);
     if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)
         return 0;   /* retry */
+    /* Anything else is fatal: after SSL_ERROR_SYSCALL or SSL_ERROR_SSL the library documents that
+     * no further I/O may be performed on the connection and SSL_shutdown must not be called
+     * (SSL_get_error(3)). The remaining retryable codes (WANT_X509_LOOKUP, WANT_ASYNC,
+     * WANT_ASYNC_JOB, WANT_CLIENT_HELLO_CB, WANT_RETRY_VERIFY; with BoringSSL also
+     * PENDING_SESSION, PENDING_CERTIFICATE, WANT_PRIVATE_KEY_OPERATION, PENDING_TICKET,
+     * EARLY_DATA_REJECTED, WANT_CERTIFICATE_VERIFY, HANDOFF, HANDBACK, WANT_RENEGOTIATE and
+     * HANDSHAKE_HINTS_READY) need callbacks, modes or features this adapter never sets (session or
+     * certificate callbacks, async private keys, ticket decryption callbacks, early data, handoff,
+     * renegotiation, handshake hints), so they are unreachable with this configuration. The library does not enforce it for a transport failure: the record it was
+     * sending stays pending, and with SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER (set, for KlDrain) a later
+     * SSL_write with other bytes would flush that record and count it as written from the new
+     * buffer. Latch it here, so every later write fails and shutdown sends nothing. */
+    t->wfail = 1;
     return -1;   /* error */
 }
 
@@ -385,6 +403,9 @@ static KlTlsResult tls_shutdown(KlTls *self, KlSocketHandle fd)
 {
     KlOpensslTls *t = (KlOpensslTls *)self;
     t->fd = fd;
+
+    if (t->wfail)        /* a failed session: SSL_shutdown must not be called (see tls_write) */
+        return KL_TLS_ERROR;
 
     ERR_clear_error();   /* empty the error queue before the op (see tls_handshake) */
     int ret = SSL_shutdown(t->ssl);
@@ -513,6 +534,7 @@ static void tls_reset(KlTls *self)
     }
     t->handshake_done = 0;
     t->eof_seen = 0;
+    t->wfail = 0;
     t->fd = KL_INVALID_SOCKET;
     /* Drop buffered ciphertext; keep transport mode + allocated rings. */
     t->in_len = t->in_pos = t->out_len = 0;

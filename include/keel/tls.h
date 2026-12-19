@@ -89,12 +89,30 @@ struct KlTls {
     /**
      * @brief Encrypt: write up to len bytes of plaintext from buf.
      * @return Bytes written (>0), 0 for WANT_WRITE, -1 for error.
+     *
+     * Retryable outcomes leave the session usable. 0 (WANT_WRITE, or an engine that must read
+     * first) is retried later with the same bytes: the same data from the same first byte, and at
+     * least the blocked write's length (KEEL's outbound buffer retries from its own copy and may
+     * have appended more; the engine acknowledges no more than the blocked write's length). A
+     * positive return below len (one record's worth, or a partial write) is progress, and the
+     * caller continues with the rest.
+     *
+     * An error (-1) is terminal for the session. The adapter latches it: every later write returns
+     * -1 until reset(), whatever buffer and length it is called with, and never reports bytes
+     * written on the strength of a record an earlier call built or partly sent. The caller writes
+     * nothing more to the session and does not call shutdown() on it: what reached the peer is
+     * unknown, and the engine's own contract forbids further I/O after a fatal error (KEEL's server
+     * then ends the connection with no close_notify; the session is still reset or destroyed and
+     * the socket closed). An adapter's shutdown() on such a session sends nothing and returns
+     * KL_TLS_ERROR, for a caller that calls it anyway.
      */
     kl_ssize_t (*write)(KlTls *self, KlSocketHandle fd, const void *buf, size_t len);
 
     /**
      * @brief Initiate TLS shutdown (close_notify).
-     * @return KlTlsResult indicating completion or need for more I/O.
+     * @return KlTlsResult indicating completion or need for more I/O. On a session whose write
+     *         failed (write() returned -1) nothing is sent and the result is KL_TLS_ERROR; KEEL's
+     *         server does not call it there.
      */
     KlTlsResult (*shutdown)(KlTls *self, KlSocketHandle fd);
 
@@ -108,7 +126,8 @@ struct KlTls {
     size_t (*pending)(KlTls *self);
 
     /**
-     * @brief Reset for connection reuse (keep-alive). TLS session persists.
+     * @brief Reset for connection reuse (keep-alive). TLS session persists. Clears a latched write
+     *        failure (write()) along with the rest of the session's state.
      */
     void (*reset)(KlTls *self);
 
