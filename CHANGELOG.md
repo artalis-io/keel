@@ -5,6 +5,13 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ## [Unreleased]
 
+## [3.6.8]
+
+Patch release. Upgrade: rebuild against 3.6.8 (`libkeel.a`, the public headers and, if you build
+them, the TLS adapters under `integrations/tls/`). No public type, signature or layout change:
+ABI-compatible with 3.6.0-3.6.7. No migration is needed. 2.x has been end-of-life since 2026-12-11
+and receives no fix; 2.x users should upgrade to 3.6.8.
+
 ### Fixed
 
 - **Preserve terminal failure after TLS response write errors.** Failed TLS response transmissions
