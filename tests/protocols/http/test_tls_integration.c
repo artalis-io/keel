@@ -1032,6 +1032,8 @@ static void hdl_reset_mock(void) {
     mock_tls_comp_record = 0;
     mock_tls_comp_record_after = 0;
     mock_tls_handshake_bytes = 0;
+    mock_tls_noapp_bytes = 0;
+    mock_tls_noapp_after = 0;
 }
 
 static int hdl_start(int read_timeout_ms, KlPlatThread *tid) {
@@ -1129,10 +1131,11 @@ UTEST(tls_integration, idle_keepalive_closes_without_a_response) {
     EXPECT_EQ(n, (kl_ssize_t)0);
 }
 
-/* Not idle over TLS: the next request's first record has partly arrived (the engine holds its
- * bytes and decrypts nothing, so no plaintext and nothing pending). Part of a request was received,
- * so its timeout is a request timing out: the 408, as before. */
-UTEST(tls_integration, a_partly_received_record_is_not_idle) {
+/* Transport bytes alone do not make a connection busy. The next record has partly arrived (the
+ * engine holds its bytes and decrypts nothing): no plaintext of a request exists, so the connection
+ * is still idle. Its bytes start the header deadline (a dripped record is bounded), and at that
+ * deadline it is closed quietly, without a 408. */
+UTEST(tls_integration, a_partly_received_record_closes_quietly) {
     KlPlatThread tid;
     int port = hdl_start(300, &tid);
     ASSERT_TRUE(port > 0);
@@ -1151,8 +1154,56 @@ UTEST(tls_integration, a_partly_received_record_is_not_idle) {
     kl_ssize_t n = read_until_eof(fd, buf, sizeof buf, 3000);
     kl_test_closesock(fd);
     hdl_stop(&tid);
-    EXPECT_TRUE(n > 0);
-    EXPECT_TRUE(strncmp(buf, "HTTP/1.1 408 ", 13) == 0);
+    EXPECT_EQ(n, (kl_ssize_t)0);
+}
+
+/* A complete record that yields no plaintext (a post-handshake, non-application record) on a
+ * kept-alive connection, then nothing: no request is outstanding, so the read timeout closes it
+ * quietly. */
+UTEST(tls_integration, a_non_application_record_then_idle_closes_quietly) {
+    KlPlatThread tid;
+    int port = hdl_start(300, &tid);
+    ASSERT_TRUE(port > 0);
+    const char *req = "GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    mock_tls_noapp_after = strlen(req);
+    mock_tls_noapp_bytes = 8;
+    int fd = connect_to(port);
+    ASSERT_TRUE(fd >= 0);
+    static char buf[4096];
+    ASSERT_EQ(kl_test_sockwrite(fd, req, strlen(req)), (long)strlen(req));
+    ASSERT_TRUE(read_one_response(fd, buf, sizeof buf, 3000) > 0);
+    EXPECT_TRUE(strstr(buf, "200 OK") != NULL);
+    ASSERT_EQ(kl_test_sockwrite(fd, "nnnnnnnn", 8), 8L);   /* the whole record */
+    kl_ssize_t n = read_until_eof(fd, buf, sizeof buf, 3000);
+    kl_test_closesock(fd);
+    hdl_stop(&tid);
+    EXPECT_EQ(n, (kl_ssize_t)0);
+}
+
+/* A handshake and nothing else, then idle: quiet. The handshake's last bytes arriving together with
+ * the start of the first request (one segment): the decrypted bytes are a request, so its timeout is
+ * a 408. */
+UTEST(tls_integration, handshake_alone_is_idle_with_request_bytes_it_is_not) {
+    for (int with_req = 0; with_req < 2; with_req++) {
+        KlPlatThread tid;
+        int port = hdl_start(300, &tid);
+        ASSERT_TRUE(port > 0);
+        mock_tls_handshake_bytes = 8;
+        int fd = connect_to(port);
+        ASSERT_TRUE(fd >= 0);
+        static char buf[4096];
+        const char *out = with_req ? "hhhhhhhhGET /hel" : "hhhhhhhh";
+        ASSERT_EQ(kl_test_sockwrite(fd, out, strlen(out)), (long)strlen(out));
+        kl_ssize_t n = read_until_eof(fd, buf, sizeof buf, 3000);
+        kl_test_closesock(fd);
+        hdl_stop(&tid);
+        if (with_req) {
+            EXPECT_TRUE(n > 0);
+            EXPECT_TRUE(strncmp(buf, "HTTP/1.1 408 ", 13) == 0);
+        } else {
+            EXPECT_EQ(n, (kl_ssize_t)0);
+        }
+    }
 }
 
 UTEST(tls_integration, header_deadline_covers_a_dripped_handshake) {

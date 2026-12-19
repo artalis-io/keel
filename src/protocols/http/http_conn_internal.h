@@ -285,10 +285,11 @@ struct KlHttpConn {
     /* 1 once a request on this connection has been answered and it waits for the next (a keep-alive
      * reset); 0 for a connection accepted but not yet sent a request. A drain closes only the first. */
     int served_request;
-    /* 1 once a byte of the request this READING connection waits for has arrived (counted on
-     * receipt, before decryption: kl_http_conn_note_head_bytes); 0 from the accept and from each
-     * keep-alive reset, and again when the one empty line RFC 9112 2.2 ignores is all that came.
-     * With it, kl_http_conn_idle tells an idle connection from a request still arriving. */
+    /* 1 once plaintext of the request this READING connection waits for has landed in read_buf
+     * (kl_http_conn_note_head_plaintext: decrypted with TLS, so a handshake or another
+     * non-application record never sets it, nor does PROXY metadata); 0 from the accept and from
+     * each keep-alive reset, and again when the one empty line RFC 9112 2.2 ignores is all that
+     * came. With it, kl_http_conn_idle tells an idle connection from a request still arriving. */
     int head_rx;
     /* Frames on the stack that drive this connection (the route handler, a body reader's on_data,
      * kl_async_complete's on_resume). An op ended inside one is left to that frame to drive or close,
@@ -384,13 +385,20 @@ KlHttpConnState kl_http_conn_on_file_complete(KlHttpConn *c, kl_ssize_t result, 
  * block (the start of the body, if any). */
 KlHttp1ParseResult kl_http_conn_parse_headers(KlHttpConn *c, const char **rest, size_t *rest_len);
 /* Bytes arrived on a READING connection (any transport, before decryption): start the header
- * deadline of the request they begin, if it has not started. */
+ * deadline of the request they begin, if it has not started. Ciphertext counts here, so a dripped
+ * record is bounded by the deadline; it does not make the connection busy (head_rx). */
 void kl_http_conn_note_head_bytes(KlHttpConn *c, uint64_t now);
-/* 1 if the connection is idle: READING with no byte of a request received since the accept or the
- * previous response's completion (nothing in read_buf but the one empty line a keep-alive client may
- * send, nothing taken by the TLS engine, no input held for the carry pass). Nothing is outstanding,
- * so nothing is owed: its read timeout and a graceful drain close it without a response. Any byte of
- * a request makes it not idle, and its timeout is a request timing out (408). */
+/* Plaintext of a request landed in read_buf on a READING connection (decrypted with TLS): it is no
+ * longer idle (head_rx). */
+void kl_http_conn_note_head_plaintext(KlHttpConn *c);
+/* 1 if the connection is idle: READING with no plaintext of a request received since the accept or
+ * the previous response's completion (nothing in read_buf but the one empty line RFC 9112 2.2 lets
+ * a client send before a request-line, no plaintext pending in the TLS engine, no input held for the
+ * carry pass). Transport bytes alone (a TLS handshake or non-application record, ciphertext of a
+ * record not yet complete, PROXY metadata) do not make it busy. Nothing is outstanding, so nothing
+ * is owed: its read timeout (or header deadline) and a graceful drain close it without a response.
+ * A byte of a request in plaintext makes it not idle, and its timeout is a request timing out
+ * (408). */
 int kl_http_conn_idle(const KlHttpConn *c);
 
 KlHttpConnState kl_http_conn_dispatch_request(KlHttpConn *c, KlHttpRouter *router,

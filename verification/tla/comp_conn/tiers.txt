@@ -27,6 +27,7 @@ subset MC_Buggy_ClosingNeverReleases 4 control: the last completion of a closing
 subset MC_Buggy_CountDeferred 1 control: kl_comp_post_recv counts a deferred receive (comp_ops++ before the carry check): comp_ops no longer matches the posted ops
 subset MC_Buggy_DeferNoMark 1 control: kl_comp_post_recv defers without kl_http_conn_carry_mark: a connection waits for input with nothing posted and nothing marked
 subset MC_Buggy_DeferNoMarkDrain 3 control: the same mutation against F4's liveness: in a drain the keep-alive close cancels nothing on every sweep, and nothing ends the connection
+subset MC_Buggy_DrainPartQuiet 1 control: the drain's keep-alive close without kl_http_conn_idle's head_rx test: it ends quietly a kept-alive connection holding part of its next request
 subset MC_Buggy_IdleSends408 1 control: the sweep without its idle close: an idle connection's timeout writes the 408 a request that never started is not owed
 subset MC_Buggy_IdleTlsKeepAliveNoMark 1 control: a kept-alive TLS connection posts its receive instead of being marked: the idle close ends it over a request its engine holds
 subset MC_Buggy_NoCarryGuard 1 control: site 2 without its !carry_due condition: it cancels a connection whose receive is deferred, with no op outstanding
@@ -99,7 +100,7 @@ subset MC_Witness_SlotReused 1 witness: the slot's next connection is served and
 #     fails  subset: Buggy_CountDeferred | full tier only: -
 #   PartialAnswered
 #     holds  subset: Main_Safety Main_Safety_Tls | full tier only: Main_Deep Main_Deep_Tls
-#     fails  subset: Buggy_PartialQuiet | full tier only: -
+#     fails  subset: Buggy_DrainPartQuiet Buggy_PartialQuiet | full tier only: -
 #   QuietCloseHoldsNothing
 #     holds  subset: Hyp_NoCarryGuard Main_Safety Main_Safety_Tls | full tier only: Main_Deep Main_Deep_Tls
 #     fails  subset: Buggy_TlsKeepAliveNoMark | full tier only: -

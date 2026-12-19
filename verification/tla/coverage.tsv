@@ -28,6 +28,7 @@ comp_conn	MC_Buggy_ClosingNeverReleases	subset	temporal Ends	FairSpec	Tls=FALSE	
 comp_conn	MC_Buggy_CountDeferred	subset	invariant OpsAccounted	Spec	Tls=FALSE	OpsAccounted	-	Resume
 comp_conn	MC_Buggy_DeferNoMark	subset	invariant NoOrphanRead	Spec	Tls=FALSE	NoOrphanRead	-	Resume
 comp_conn	MC_Buggy_DeferNoMarkDrain	subset	temporal DrainEndsIdle	DrainSpec	Tls=FALSE	DrainEndsIdle	-	Resume SweepSite2
+comp_conn	MC_Buggy_DrainPartQuiet	subset	invariant PartialAnswered	Spec	Tls=FALSE	PartialAnswered	-	ReapRecv Stop SweepSite2
 comp_conn	MC_Buggy_IdleSends408	subset	invariant IdleNo408	Spec	Tls=FALSE	IdleNo408	-	Tick SweepRest
 comp_conn	MC_Buggy_IdleTlsKeepAliveNoMark	subset	invariant IdleCloseHoldsNothing	Spec	Tls=TRUE	IdleCloseHoldsNothing	-	Tick SweepRest
 comp_conn	MC_Buggy_NoCarryGuard	subset	invariant CancelOnlyHasOp	Spec	Tls=FALSE	CancelOnlyHasOp	-	Resume Stop SweepSite2

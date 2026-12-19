@@ -23,7 +23,7 @@ One module, three variables:
 | --- | --- |
 | `phase` | the server loop's iteration (`kl_http_server_run_completion_loop`): the carry pass, the batch (`kl_http_comp_run` -> `kl_comp_run`), the timeout sweep |
 | `draining` | `s->draining` (a graceful stop) |
-| `c` | the slot: `state` (`c->state`, with `FREE` for the pool's free list), `served` (`served_request`), `driven` (`comp_driven`), `ops` (`comp_ops`), `rposted` (`comp_recv_posted`), `closing` (`comp_closing`), `carry` (`carry_due`), `resumed` (`kl_http_conn_resumed_this_iteration`), `held` (the TLS engine holds the client's next request), `part` (part of the next request was received: `head_rx`, or bytes in `read_buf` beyond the one ignored empty line), `thenClose` / `thenRecv` (`comp_tlsq_then_close` / `_then_recv`), `expired` (the slot's current deadline passed), `op` (the provider's op of each kind: `none`, `live`, `canc`, or its completion waiting to be reaped), the tenant count, the client, and ghosts |
+| `c` | the slot: `state` (`c->state`, with `FREE` for the pool's free list), `served` (`served_request`), `driven` (`comp_driven`), `ops` (`comp_ops`), `rposted` (`comp_recv_posted`), `closing` (`comp_closing`), `carry` (`carry_due`), `resumed` (`kl_http_conn_resumed_this_iteration`), `held` (the TLS engine holds the client's next request), `part` (plaintext of the next request was received: `head_rx`, set only when plaintext lands in `read_buf`, or bytes there beyond the one ignored empty line; transport bytes such as a record's ciphertext, a handshake or non-application record are not a receive of this model), `thenClose` / `thenRecv` (`comp_tlsq_then_close` / `_then_recv`), `expired` (the slot's current deadline passed), `op` (the provider's op of each kind: `none`, `live`, `canc`, or its completion waiting to be reaped), the tenant count, the client, and ghosts |
 
 Loop actions are one step of the loop thread each, atomic because the loop owns the connection:
 `Accept` (`comp_setup_accepted`), `CarryPass` (`kl_http_server_carry` + `kl_http_comp_carry_drive`),
@@ -53,7 +53,7 @@ writes to a connection being released (`AppWrite`).
 | `CancelOnlyHasOp` | invariant | no cancel-only site (:977, :1045) runs on a connection with no op outstanding | `MC_Buggy_NoCarryGuard` (site 2), `MC_Buggy_UndrivenWsNoRecv` (site 1) | `MC_Witness_Site2Op` |
 | `QuietCloseHoldsNothing` | invariant | the drain's quiet keep-alive close never cancels (and so ends) a connection whose TLS engine holds a request | `MC_Buggy_TlsKeepAliveNoMark` | `MC_Witness_HeldCarried` |
 | `IdleNo408` | invariant | an expired idle slot (no byte of a request received since the accept or the previous response, not marked) is closed with no 408 | `MC_Buggy_IdleSends408` | `MC_Witness_IdleQuiet` |
-| `PartialAnswered` | invariant | a slot holding part of its request is never closed quietly: its timeout is answered 408 | `MC_Buggy_PartialQuiet` | `MC_Witness_Part408` |
+| `PartialAnswered` | invariant | a slot holding part of its request (plaintext in `read_buf`) is never released by the idle close or by the drain's keep-alive close; its timeout takes the 408 path (queued, best effort) | `MC_Buggy_PartialQuiet` (idle close), `MC_Buggy_DrainPartQuiet` (drain) | `MC_Witness_Part408` |
 | `IdleCloseHoldsNothing` | invariant | the idle close never ends a connection whose TLS engine holds a request (its carry mark keeps it from being idle) | `MC_Buggy_IdleTlsKeepAliveNoMark` | `MC_Witness_HeldCarried` |
 | `DrivenOnCompletion` | invariant | every connection a completion loop holds is driven by it (`comp_driven`) | `MC_Buggy_UndrivenAccept` | |
 | `WsHasOp` | invariant | a WebSocket connection that is not closing always has an op posted | `MC_Buggy_WsNoThenRecv` | |
@@ -186,7 +186,7 @@ Every file the `Models:` block names was reviewed against the spec at `d15a0b23`
 | `KlPostRecv` | a deferred receive is marked and not counted | :105-110 (`MC_Buggy_DeferNoMark`, `MC_Buggy_CountDeferred`) |
 | `SweepSite2` | not on a marked connection | :1029 (`MC_Buggy_NoCarryGuard`: an empty cancel; liveness and held input are kept by the mark, see F4) |
 | `SweepSite2` | cancel only: never releases | :1031-1032 (`MC_Buggy_Site2FreesSlot`) |
-| `SweepSite2` | not on a slot holding part of its next request | `kl_http_conn_idle` (http_connection.c): `head_rx`, set by `kl_http_conn_note_head_bytes` on every receipt of a READING connection, and `read_len` |
+| `SweepSite2` | not on a slot holding part of its next request | `kl_http_conn_idle` (http_connection.c): `head_rx`, set by `kl_http_conn_note_head_plaintext` when plaintext lands in `read_buf` of a READING connection (readiness: a read that returned bytes; completion: a plaintext receive, or `comp_tls_drive`'s decrypted append), and `read_len` (`MC_Buggy_DrainPartQuiet`) |
 | `SweepRest` (`IdleClose`) | an expired idle slot is released, never sent a 408 | the sweep's `timed_out` branch tests `kl_http_conn_idle` before the 408 (`MC_Buggy_IdleSends408`) |
 | `SweepRest` (`IdleClose`) | a slot holding part of its request is not idle (its timeout is the 408) | `kl_http_conn_idle`'s `head_rx` and `read_len` tests (`MC_Buggy_PartialQuiet`) |
 | `SweepRest` (`IdleClose`) | a slot whose TLS engine holds a request is not idle | its carry mark (`kl_http_conn_idle` tests `carry_due`), as for site 2 (`MC_Buggy_IdleTlsKeepAliveNoMark`) |
@@ -303,8 +303,8 @@ the `server_integration.a_drain*` cases passed on both (5 of 5 each).
 
 ## Tiers and timing
 
-See [`tiers.txt`](tiers.txt): 35 configs in the subset, 4 more in the full tier (the deep bounds).
-The idle-close configs (three controls, two witnesses) and the `part` outcome of a READING receive
+See [`tiers.txt`](tiers.txt): 36 configs in the subset, 4 more in the full tier (the deep bounds).
+The idle-close configs (four controls, two witnesses) and the `part` outcome of a READING receive
 were added after the timings below; the full tier then ran in about 49 s on an Apple M-series host
 at 6 jobs (JDK 27), so the timings below are a lower bound.
 Every claim a full-only config makes is made by a subset config under the same `Tls` setting.

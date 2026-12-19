@@ -25,7 +25,7 @@
 \*         recorded "model unchanged" note; see verification/tla/README.md)
 \*   src/protocols/http/completion_http_server.c: kl_comp_post_recv kl_comp_post_send kl_comp_post_sendfile comp_post_recv_buf comp_send_response comp_start_body_read comp_drain_receive comp_after_send_complete comp_tlsq_kick comp_tlsq_idle comp_tlsq_settle kl_comp_tls_flush kl_comp_queue_write kl_comp_close kl_comp_close_after_output kl_comp_recv_after_output kl_http_comp_tls_finish kl_http_comp_linger comp_after_state comp_try_reading comp_drive_reading comp_drive_body comp_tls_drive comp_tls_drive_once comp_setup_accepted comp_on_read comp_tls_on_write comp_on_write comp_server_conn_dispatch kl_http_comp_resume kl_http_comp_post_read kl_http_comp_carry_drive kl_http_comp_run
 \*   src/protocols/http/http_server_core.c: kl_http_server_carry kl_http_server_carry_due kl_http_conn_carry_mark kl_http_conn_carry_clear kl_http_conn_carry_resumed kl_http_conn_resumed_this_iteration kl_http_conn_carry_drivable kl_http_server_run_completion_loop kl_http_server_conn_release kl_http_server_sweep_conn_timeouts kl_408_response
-\*   src/protocols/http/http_connection.c: kl_http_conn_acquire kl_http_conn_release conn_comp_tlsq_reset conn_keepalive_reset conn_send_complete kl_http_conn_begin_drain kl_http_conn_reject_final kl_http_conn_idle kl_http_conn_note_head_bytes
+\*   src/protocols/http/http_connection.c: kl_http_conn_acquire kl_http_conn_release conn_comp_tlsq_reset conn_keepalive_reset conn_send_complete kl_http_conn_begin_drain kl_http_conn_reject_final kl_http_conn_idle kl_http_conn_note_head_bytes kl_http_conn_note_head_plaintext
 \*   src/protocols/http/http_conn_internal.h: comp_ops comp_closing comp_recv_posted comp_driven carry_due carry_resume_iter served_request comp_tlsq_then_close comp_tlsq_then_recv comp_gen head_rx
 \*   src/protocols/http/http_server.c: kl_http_server_run completion_loop server_accept_listener_start server_accept_on_accept
 \*   src/protocols/http/async.c: kl_async_complete kl_async_suspend kl_async_cancel_detached async_cancel_close async_on_hangup kl_async_cancel
@@ -44,7 +44,8 @@
 \*                   drivable slot (completion_http_server.c:1747), the mark cleared first
 \*   ReapRecv        comp_on_read (:1306) via comp_server_conn_dispatch, inside kl_comp_run's batch;
 \*                   on a READING slot the bytes are a whole head (the dispatch) or only part of one
-\*                   (kl_http_conn_note_head_bytes sets head_rx: part, and a receive is posted again)
+\*                   (kl_http_conn_note_head_plaintext sets head_rx: part, and a receive is posted
+\*                   again; with TLS the mark is taken where comp_tls_drive appends plaintext)
 \*   ReapSend        comp_on_write (:1584), comp_tls_on_write (:1470)
 \*   Resume          kl_async_complete (async.c:474): kl_http_conn_carry_resumed (:487), on_resume,
 \*                   then kl_http_comp_resume (completion_http_server.c:1636)
@@ -107,7 +108,7 @@ Phases  == {"carry", "run", "sweep"}
 
 BugNames == {"CountDeferred", "DeferNoMark", "Site2FreesSlot", "ReleaseIgnoresOps", "PostIgnoresClosing",
              "NoCarryGuard", "TlsKeepAliveNoMark", "UndrivenAccept", "WsNoThenRecv",
-             "ClosingNeverReleases", "IdleSends408", "PartialQuiet"}
+             "ClosingNeverReleases", "IdleSends408", "PartialQuiet", "DrainPartQuiet"}
 
 ASSUME Tls \in BOOLEAN /\ MaxReq \in Nat /\ MaxTenants \in Nat \ {0}
 ASSUME Outcomes \subseteq {"answer", "close", "suspend", "body", "ws"} /\ Outcomes # {}
@@ -132,8 +133,11 @@ vars == <<phase, draining, c>>
      carry           c->carry_due
      resumed         kl_http_conn_resumed_this_iteration(c)
      held            the TLS engine holds the client's next request (pending() may not report it)
-     part            part of the next request has been received and is held (c->head_rx, or
-                     read_len > 0 beyond the one ignored empty line): the slot is not idle
+     part            plaintext of the next request has been received and is held (c->head_rx, set
+                     only when plaintext lands in read_buf, or read_len > 0 beyond the one ignored
+                     empty line): the slot is not idle. Transport bytes (ciphertext of a record
+                     not yet complete, a handshake or non-application record) are not modelled as
+                     a receive: they neither set part nor reach this model's READING receive
      thenClose       c->comp_tlsq_then_close
      thenRecv        c->comp_tlsq_then_recv
      expired         the slot's current deadline has passed (Tick); progress restarts it
@@ -297,12 +301,14 @@ DoResume(x, r) ==
 
 \* The sweep's two cancel-only sites (F4).
 Site1Cond(x) == x.state = "WS" /\ x.expired /\ ~x.driven
-Site2Cond(x) == draining /\ x.state = "READING" /\ x.served /\ ~x.part /\ (~x.carry \/ "NoCarryGuard" \in Bugs)
+Site2Cond(x) == draining /\ x.state = "READING" /\ x.served /\ (~x.part \/ "DrainPartQuiet" \in Bugs) /\
+                (~x.carry \/ "NoCarryGuard" \in Bugs)
 
 Site1(x) == Cancel([x EXCEPT !.gEmpty = @ \/ NoOp(x), !.w1a = @ \/ ~NoOp(x)])
 
 Site2(x) ==
-  LET y == [x EXCEPT !.gEmpty = @ \/ NoOp(x), !.gHeld = @ \/ (x.held /\ ~NoOp(x)), !.w2a = @ \/ ~NoOp(x)] IN
+  LET y == [x EXCEPT !.gEmpty = @ \/ NoOp(x), !.gHeld = @ \/ (x.held /\ ~NoOp(x)), !.w2a = @ \/ ~NoOp(x),
+                     !.gPartQuiet = @ \/ x.part] IN
   IF "Site2FreesSlot" \in Bugs THEN FreeSlot(Cancel(y)) ELSE Cancel(y)
 
 \* The 408 (http_server_core.c:1096-1130): reject_head / reject_final writes it, then the drive.
@@ -533,8 +539,9 @@ QuietCloseHoldsNothing == ~c.gHeld
 \* The idle close: an expired idle slot (no byte of a request received) is closed with no 408.
 IdleNo408 == ~c.gIdle408
 
-\* A request that has started arriving (part of its head held) is never closed quietly: its timeout
-\* is a request timing out, answered 408.
+\* A request that has started arriving (part of its head held as plaintext) is never released by the
+\* idle close nor by the drain's keep-alive close; its timeout takes the 408 path (queued, best
+\* effort).
 PartialAnswered == ~c.gPartQuiet
 
 \* The idle close never ends a connection whose TLS engine holds a request (its carry mark keeps it

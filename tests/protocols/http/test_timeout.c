@@ -482,6 +482,38 @@ UTEST(timeout, keepalive_lone_empty_line_is_still_idle) {
     kl_http_server_free(&timeout_server);
 }
 
+/* RFC 9112 2.2 lets a server ignore at least one empty line before a request-line on any
+ * connection: a fresh connection that sent only "\r\n" (or a bare "\n") is still idle and is
+ * closed quietly; a second empty line, or a request byte, starts a request (408). */
+UTEST(timeout, fresh_lone_empty_line_is_idle) {
+    static const struct { const char *send; int expect_408; } cases[] = {
+        { "\r\n", 0 }, { "\n", 0 }, { "\r\n\r\n", 1 }, { "\r\nG", 1 },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        KlHttpServerConfig cfg = { .port = 0, .read_timeout_ms = TEST_TIMEOUT_MS };
+        ASSERT_EQ(kl_http_server_init(&timeout_server, &cfg), 0);
+        kl_http_server_route(&timeout_server, "GET", "/ok", handle_ok, NULL, NULL);
+        KlPlatThread tid;
+        kl_plat_thread_create(&tid, server_thread, NULL);
+        wait_for_bind(&timeout_server);
+        int fd = connect_to(kl_http_server_bound_port(&timeout_server));
+        ASSERT_TRUE(fd >= 0);
+        size_t len = strlen(cases[i].send);
+        ASSERT_EQ(kl_test_sockwrite(fd, cases[i].send, len), (long)len);
+        char buf[4096];
+        kl_ssize_t n = read_until_eof(fd, buf, sizeof buf, 3000);
+        if (cases[i].expect_408) {
+            EXPECT_TRUE(n > 0 && strncmp(buf, "HTTP/1.1 408 ", 13) == 0);
+        } else {
+            EXPECT_EQ(n, (kl_ssize_t)0);
+        }
+        kl_test_closesock(fd);
+        kl_http_server_stop(&timeout_server);
+        kl_plat_thread_join(&tid);
+        kl_http_server_free(&timeout_server);
+    }
+}
+
 /* ═══════════════════════════════════════════════════════════════════
  * Header deadline (slow-drip request heads)
  *

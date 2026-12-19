@@ -33,6 +33,7 @@ typedef struct {
     size_t        served;      /* socket mode: plaintext bytes returned so far */
     size_t        comp_served; /* completion mode: plaintext bytes returned so far */
     size_t        hs_got;      /* handshake bytes consumed (mock_tls_handshake_bytes) */
+    size_t        noapp_got;   /* non-application record bytes consumed (mock_tls_noapp_bytes) */
 } MockTls;
 
 /* Socket mode follows the KlTls read contract exactly: bytes (>0), 0 for WANT_READ (nothing
@@ -73,6 +74,12 @@ static size_t mock_tls_comp_record_after = 0;
 /* The handshake consumes this many bytes from the peer (any bytes) before it completes; until then
  * it says WANT_READ. 0 = the 0-RTT default. Static-per-TU. */
 static size_t mock_tls_handshake_bytes = 0;
+/* A non-application record after the handshake (a post-handshake message, say): once
+ * mock_tls_noapp_after plaintext bytes have been returned, the next mock_tls_noapp_bytes input
+ * bytes are consumed by the engine and yield no plaintext (read says WANT_READ). Both transports.
+ * 0 = off. Static-per-TU. */
+static size_t mock_tls_noapp_bytes = 0;
+static size_t mock_tls_noapp_after = 0;
 /* Socket mode: the most of a gathered record (mock_tls_split_record) one read() returns (0 = no
  * limit), leaving the rest pending in the engine, as a real one holds a later record it already
  * decrypted. */
@@ -119,6 +126,15 @@ static kl_ssize_t mock_tls_read(KlTls *self, KlSocketHandle fd, void *buf, size_
     const size_t split_after = (size_t)kl_atomic_load_int(&mock_tls_split_after);
     if (m->comp_mode) {
         size_t avail = m->in_len - m->in_pos;
+        if (mock_tls_noapp_bytes && m->noapp_got < mock_tls_noapp_bytes &&
+            m->comp_served >= mock_tls_noapp_after && avail > 0) {   /* the record: no plaintext */
+            size_t k = mock_tls_noapp_bytes - m->noapp_got;
+            if (k > avail) k = avail;
+            m->in_pos += k;
+            m->noapp_got += k;
+            if (m->in_pos == m->in_len) m->in_pos = m->in_len = 0;
+            avail -= k;
+        }
         if (avail == 0) return 0;   /* WANT_READ */
         if (mock_tls_comp_record && m->comp_served >= mock_tls_comp_record_after &&
             avail < mock_tls_comp_record)
@@ -130,6 +146,16 @@ static kl_ssize_t mock_tls_read(KlTls *self, KlSocketHandle fd, void *buf, size_
         m->comp_served += n;
         if (m->in_pos == m->in_len) m->in_pos = m->in_len = 0;   /* drained; reset ring */
         return (ssize_t)n;
+    }
+    while (mock_tls_noapp_bytes && m->noapp_got < mock_tls_noapp_bytes &&
+           m->served >= mock_tls_noapp_after) {   /* the record is consumed: no plaintext */
+        unsigned char nb[64];
+        size_t want = mock_tls_noapp_bytes - m->noapp_got;
+        if (want > sizeof nb) want = sizeof nb;
+        kl_ssize_t r = kl_sockdef_recv(fd, nb, want);
+        if (r > 0) { m->noapp_got += (size_t)r; continue; }
+        if (r == 0) { m->eof = 1; return -1; }
+        return kl_sockdef_io_status() == KL_IO_WOULD_BLOCK ? 0 : -1;
     }
     if (split_record && !m->split_done && m->served >= split_after) {
         /* Gather the record: take what the socket has, report WANT_READ until it is complete. */
