@@ -116,6 +116,25 @@ body and never duplicate an application value of the same field. It does not gua
 repeated fields: `kl_http_response_header` appends, so an application that adds a field twice (two
 Content-Type lines, two Set-Cookie lines) sends both, unmerged and unvalidated.
 
+*The field limit.* A response holds at most `KL_HTTP_RESPONSE_MAX_HEADERS` (64) application
+fields, on HTTP/1.x and HTTP/2 alike. The limit counts lines, not names: a field added twice counts
+twice, and a connection-specific field HTTP/2 does not send still counts. `kl_http_response_header`
+refuses the call that would add one more (-1, the header lines, their ownership marks, the status and
+the body as they were, checked before any allocation); the fields already set are sent as set. An
+application Content-Type, Cache-Control or Vary listing Accept-Encoding that would supersede a
+derived line counts as an added field: at the limit it is refused and the derived line stays. Derived
+and framing lines never count: room for them is reserved beside the limit (at most one derived line
+per field, four in all, and the begin's Transfer-Encoding), so a full response still takes any body
+or stream, and replacing a body, with its derived lines, consumes none of the limit. A response
+reset for the next request on a kept-alive connection starts from an empty count. The reserve is
+enumerated, with the lines generated outside the header block (status line, Content-Length,
+Connection, `:status`), in `src/protocols/http/http_response_internal.h`; adding a derived or a
+framing field without raising it fails the build. The built-in CORS middleware counts its fields
+before it adds any: when they do not all fit it adds none, answers 500 and short-circuits (an
+allocation failure part way also answers 500; a field added before it may stay). On a response an
+earlier middleware committed it fails an open stream (`kl_http_response_stream_fail`) and
+short-circuits: neither a replaced answer nor a stream whose producer, the handler, never runs.
+
 *Refusal and failure: two contracts.*
 - Configuration setters (`kl_http_response_status`, `kl_http_response_header`, the body setters,
   `kl_http_response_body_compress`): a call that returns -1, refused or failed, preserves the
@@ -141,7 +160,7 @@ Deferred, outside this contract (one line each):
   headers; HTTP/2's 413 and 408 and both protocols' 404 and 405 go through `kl_http_response_error`,
   keep them, and defer to an application Content-Type);
 - status-specific framing: a Content-Length on a 1xx, 204 or 304 answer;
-- HTTP/2's limit of 64 response fields per head (`H2_MAX_RESP_HEADERS`; further fields are dropped);
+- a byte bound on a response's header block: none on HTTP/1.x; on HTTP/2 only nghttp2's own send limit (`max_send_header_block_length`, 64 KiB of encoded block by default), applied at send time after the submit, which Keel does not check;
 - general field-name validation and header normalisation (field-name token syntax beyond the empty
   and ':' refusal above, whitespace around a name, merging);
 - public calls that replace or remove a header.
@@ -751,6 +770,13 @@ compressed writers, `kl_http_response_end_stream`). The differences follow from 
 - **Framing.** No chunked framing: the body goes out as the stream's DATA, so admission counts
   payload bytes only. The begin submits the HEADERS (`submit_stream_response`); the end lets the
   session send END_STREAM once every accepted byte went out.
+- **Header fields.** The answer carries every field the response holds (connection-specific ones
+  removed): its field arrays are sized for the application limit plus the reserve ("The field
+  limit" above), so assembly never drops a field. A head that could not be carried whole, which no
+  response `kl_http_response_header` accepted can reach, is never truncated: a defensive guard
+  answers a response that is still mutable with the framework's 500 (a begin is refused, nothing
+  submitted, and the stream's answer is then that 500), resets the stream of one already committed,
+  and asserts in a `KEEL_DEBUG` build.
 - **Bound and flow control, per stream.** Each stream has its own buffer, bounded by the
   response's stream capacity (`KlHttpServerConfig.stream_capacity`). The session pulls from it
   (`read_body`) only while the stream's and the connection's flow-control windows have room, so a

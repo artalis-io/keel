@@ -60,8 +60,30 @@ A call that ignores the result compiles unchanged; a function pointer declared w
 lifetime; a reset for the next request starts a fresh one), and a 0 does not make every setter
 eligible: a released response, and the one-body rule, still refuse.
 
+#### 4.0: Response header limit
+
+A response holds at most `KL_HTTP_RESPONSE_MAX_HEADERS` (64) application header fields, on HTTP/1.x
+and HTTP/2. `kl_http_response_header()` refuses the 65th (-1, the response unchanged). Previously
+HTTP/1.x accepted any number and HTTP/2 silently sent only the first 64 header lines, dropping later
+application fields and even the Content-Type a body setter derived. The limit counts lines: a field
+added twice counts twice, and a connection-specific field HTTP/2 does not send still counts. An
+application Content-Type, Cache-Control or Vary: Accept-Encoding that replaces a derived line counts
+as one more field. Fields a body setter derives and the server's framing are not counted, and
+replacing a body does not use up the limit. If you add many fields, check the return value;
+middleware that adds fields should treat -1 as a failure. The built-in CORS middleware answers 500
+when it cannot add all of its fields (and fails the stream when an earlier middleware already
+committed the response).
+
 ### Breaking
 
+- **HTTP/1.x refuses the 65th application header field (4.0).** A response holds at most
+  `KL_HTTP_RESPONSE_MAX_HEADERS` (64, new in `http_response.h`) application fields, on HTTP/1.x and
+  HTTP/2 alike: `kl_http_response_header()` refuses the call that would add one more (-1, nothing
+  changed: the header lines, their ownership, the status and the body stay as they were). HTTP/1.x
+  had no limit before. Repeated fields each count; derived lines (Content-Type, Content-Encoding,
+  Vary: Accept-Encoding, Cache-Control) and framing have reserved room and do not; an application
+  value that supersedes a derived line counts, and at the limit is refused with the derived line
+  kept. A kept-alive connection's next response starts from an empty count. See the upgrade note.
 - **A committed response refuses every change (4.0).** Once a response's head is committed (its
   head assembled for a send on any loop, a stream begun, or an HTTP/2 stream's HEADERS or buffered
   answer submitted; also a begin that fails after part of its head may have left), `kl_http_response_status` (which now
@@ -559,6 +581,16 @@ eligible: a released response, and the one-body rule, still refuse.
 
 ### Changed
 
+- **The CORS middleware propagates a refused field (4.0).** `kl_http_cors_middleware` used to
+  ignore every `kl_http_response_header()` result. It now counts the fields it would add before it
+  adds any: when they do not all fit under `KL_HTTP_RESPONSE_MAX_HEADERS` it adds none, answers 500
+  and short-circuits. An allocation failure part way also answers 500 and short-circuits, rather
+  than letting the request through; a field added before the failure may stay on the 500. On a
+  response an earlier middleware already committed (a begun stream, a sent answer), where it can
+  neither add a field nor answer 500, it fails an open stream (`kl_http_response_stream_fail`:
+  HTTP/1.x closes the connection, HTTP/2 resets the stream) and short-circuits, so the request ends
+  in a deterministic failure rather than a stream whose producer never runs; with no field to add
+  (no Origin header and no allowlist) it continues as before.
 - **The failure contract of `kl_watcher_add` and `kl_watcher_mod` is documented** (event_ctx.h), with
   the provider requirements on `kl_event_add` and `kl_event_mod` (event.h): a refused add of a new
   watcher leaves no watcher and no registration that can report; a refused change or upsert keeps
@@ -667,6 +699,16 @@ eligible: a released response, and the one-body rule, still refuse.
   writers) already refused a NULL response or handle and is unchanged; tests now cover each
   member with NULL in each pointer argument, on HTTP/1.1 and HTTP/2.
 
+- **HTTP/2 no longer drops response header fields past the 64th line.** The answer's field arrays
+  held 64 lines and further lines were silently not sent, while every `kl_http_response_header()`
+  call had reported success: application fields past the 64th and the lines derived after them
+  (the Content-Type of `kl_http_response_json`, for one) were lost. The application limit is now
+  enforced when a field is added, and the arrays hold the limit plus the reserve for derived and
+  framing lines, so every field the response holds is sent. A defensive guard answers a head that
+  could still not be carried whole with a 500 (a response still mutable) or a stream reset (one
+  already committed), never a truncated head, and asserts in a `KEEL_DEBUG` build; no response
+  `kl_http_response_header()` accepted reaches it. The separate byte bound of nghttp2's send
+  (64 KiB of encoded header block by default) is unchanged and documented.
 - **Preserve terminal failure after TLS response write errors.** Failed TLS response transmissions
   can no longer resume or permit connection reuse. TLS providers consistently reject further writes
   after terminal errors, and connection cleanup avoids further TLS protocol I/O on failed sessions.
