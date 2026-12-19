@@ -28,7 +28,12 @@ typedef struct KlWsServerConfig KlWsServerConfig;
 /** @brief Factory function for creating request parsers. */
 typedef KlHttp1Parser *(*KlHttp1ParserFactory)(KlAllocator *alloc);
 
-/** @brief Access log callback: called after each response is fully sent. NULL = disabled. */
+/** @brief Access log callback: called after each response is fully sent. NULL = disabled.
+ *
+ * "Sent" means every byte was accepted by the transport (the socket or the TLS session), not that
+ * the peer received it. A buffered, empty or file response whose send failed is not logged (see
+ * docs/contracts/streaming.md, "A send that fails on its transport is terminal"); a streamed
+ * response is logged when the server finishes or closes it, also when the stream failed. */
 typedef void (*KlHttpAccessLogFn)(const KlHttpRequest *req, int status,
                                size_t body_bytes, double duration_ms,
                                void *user_data);

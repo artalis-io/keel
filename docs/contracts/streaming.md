@@ -236,6 +236,46 @@ only whether the connection is reused, never the response: a head that went out 
 where it stopped, including part way through its head) follows in that same layout, and the
 connection then closes. A head not yet begun says `Connection: close` instead.
 
+**A send that fails on its transport is terminal.** A buffered, empty or file response whose
+`kl_http_response_send` fails on its transport is committed and failed (`headers_sent` and
+`stream_error`): over TLS on any failure (the session returned an error, or a WANT_WRITE spin on a
+file head gave up), whether or not the session took a byte, since a record may be partly out and a
+failed session takes no further write; over plaintext once any byte of it is out. A file body's
+`file_offset` then counts exactly the bytes the transport took (the TLS branch and the plaintext
+fallback for a provider without sendfile; a sendfile moves the offset itself, and its failure, or a
+file that ends short, fails the response too), so nothing is read again and resent. The failure is
+sticky for the response's lifetime: every later send returns -1 and writes nothing (a handler's
+direct send followed by the server's driver, a writable event), the response is never reported as
+delivered, and the connection closes instead of being reused. A WANT_WRITE (0) alone fails nothing:
+the send yields and a later one resumes. Only retirement (`kl_http_response_reset` for a kept-alive
+connection's next request, which a failed response's connection never reaches, or
+`kl_http_response_free`) ends it. A stream begun with no outbound buffer whose head fails over TLS is
+committed and failed the same way. A server connection whose TLS session failed a write (a
+response's send, a stream write, a 100 Continue or rejection answer, a WebSocket or HTTP/2 frame, a
+completion loop's encryption) gets no further TLS I/O from the core: no `close_notify`, no write
+through the connection (a WebSocket close frame or an HTTP/2 GOAWAY is refused before the session
+sees it), and no drain or linger, which would read the session (the connection closes instead). Its
+session is still reset and freed and its socket closed. The drain's refusal is what closes a
+connection whose rejection answer failed; the refusals in a completion loop's discard of a rejected
+body and in its encryption of a response are defensive second guards that no tested path reaches
+with a marked connection (it closes first), kept so a later path cannot do TLS I/O on the session.
+The core does not depend on the adapter for this; the `KlTls.write` contract in
+`include/keel/tls.h` (a write error is terminal for the session and the adapter latches it) is a
+second, independent guarantee for any other caller. Transport acceptance is not delivery: a send
+that returned 0 means every byte was accepted by the socket or the TLS session, not that the peer
+received it.
+
+The access log follows the same line. For a buffered, empty or file response it is called once the
+send returned 0 (every byte accepted by the transport, which does not mean the peer received them);
+a response whose send failed is not logged, so a failed response is never logged as delivered. A
+streamed response is logged when the server finishes or closes it, also when the stream failed: its
+entry does not say the body was complete. `KlHttpAccessLogFn` carries no failure field; adding one
+would change the callback's signature (an ABI break for every embedder), so it is left as is.
+The unit cases are the `send_fail` suite in `tests/protocols/http/test_http_response.c`; the server
+cases (no delivery, no access-log entry, no reuse, no `close_notify`, every path that fails a
+session) are in `tests/protocols/http/test_tls_integration.c`; real sessions over each adapter are
+in `integrations/tls/mbedtls/tests/tls_e2e.c` and `integrations/tls/openssl/tests/tls_e2e.c`.
+
 ## Read side (request-body streaming / inbound)
 
 A body reader (`KlHttpBodyReader`: `on_data` / `on_complete` / `on_error` / `destroy`) receives body
