@@ -418,13 +418,17 @@ int kl_http_response_enable_drain(KlHttpResponse *res, KlAllocator *alloc,
  * kl_http_conn_response(), fetched again for each access and never kept), with the loop's
  * execution context held (docs/contracts/streaming.md, "Producing later").
  *
+ * A NULL @p res, @p out_write or @p out_ctx is refused (-1) before anything changes: no head is
+ * written or submitted (on HTTP/2, no HEADERS), the status, headers and body mode are untouched,
+ * the response stays uncommitted, and neither out-pointer is written.
+ *
  * @param res       Response.
  * @param status    HTTP status code.
- * @param out_write Receives the write callback function.
- * @param out_ctx   Receives the write callback context.
+ * @param out_write Receives the write callback function (required: not NULL).
+ * @param out_ctx   Receives the write callback context (required: not NULL).
  * @return 0 on success, -1 on write error, when the response has no HTTP/1.1 write target (a
- *         failed begin with nothing out), or when it is refused (a stream or a body already set,
- *         above).
+ *         failed begin with nothing out), or when it is refused (a NULL argument, or a stream or a
+ *         body already set, above).
  */
 int kl_http_response_begin_stream(KlHttpResponse *res, int status,
                              KlHttpResponseWriteFn *out_write, void **out_ctx);
@@ -454,10 +458,10 @@ int kl_http_response_begin_stream(KlHttpResponse *res, int status,
  * included, was sent.
  *
  * With no stream to end (never begun, or the response was reset or released) it returns -1 and
- * writes nothing.
+ * writes nothing; so does a NULL @p res.
  *
- * @return 0 on success (including "already ended"), -1 on error (including no HTTP/1.1 write target
- *         and no stream).
+ * @return 0 on success (including "already ended"), -1 on error (including a NULL response, no
+ *         HTTP/1.1 write target and no stream).
  */
 int kl_http_response_end_stream(KlHttpResponse *res);
 

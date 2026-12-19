@@ -1571,7 +1571,11 @@ int kl_http_response_begin_stream(KlHttpResponse *res, int status,
      * was already set): the connection was then kept alive behind it. A response that was reset
      * between requests is sealed the same way until its next request initializes it. A response
      * that already has a body (any body setter, an empty body included) keeps it: the begin is
-     * refused and the buffered answer is what is sent. Refused before anything changes. */
+     * refused and the buffered answer is what is sent. Refused before anything changes, as are a
+     * NULL response and a NULL out_write or out_ctx: both receive the stream's writer once its head
+     * is committed (on HTTP/2, after the sink submitted HEADERS), so a call that has nowhere to put
+     * it is refused before the head, the status or the body mode is touched. */
+    if (!out_write || !out_ctx) return -1;
     if (!kl_http_response_stream_can_begin(res)) return -1;
     const BeginUndo undo = { res->status, res->hdr_len, res->keep_alive, res->close_notice,
                              res->stream_error, res->drain_enabled, res->drain };
@@ -1660,6 +1664,7 @@ int kl_http_response_begin_stream(KlHttpResponse *res, int status,
 }
 
 int kl_http_response_end_stream(KlHttpResponse *res) {
+    if (!res) return -1;                 /* no response, no stream: refused, as every stream call */
     if (res->stream_error) return -1;
     if (res->stream_sink) {
         if (res->body_mode != KL_HTTP_BODY_STREAM || !res->headers_sent) return -1;

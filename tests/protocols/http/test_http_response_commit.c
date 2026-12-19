@@ -1994,4 +1994,161 @@ UTEST(begin_fail, server_a_begin_with_no_byte_out_sends_the_fallback_on_every_lo
     ASSERT_TRUE(strstr(body + 4, "HTTP/1.1") == NULL);
 }
 
+/* ── NULL arguments to the begin/end stream family ──────────────────────────────────────────────
+ * kl_http_response_begin_stream, kl_http_response_end_stream, the stream writers (the writer a begin
+ * hands out, kl_http_response_stream_try_write/_try_writev), kl_http_sse_begin and its writers, and
+ * kl_http_compress_stream_begin and its writers, each called with NULL in every pointer argument
+ * (and with a zeroed handle that was never begun). Each is refused (-1, or a refusing stream
+ * status) before any state or ownership changes: the response byte for byte, its commitment, no
+ * head on the wire (HTTP/1.1, a socket pair) and nothing submitted to the sink (HTTP/2's stand-in),
+ * no codec made, the out-pointers untouched. Against an uncommitted response (the refused begin
+ * leaves it able to begin) and a begun stream (it still writes and ends). */
+enum { N_BEGIN_NO_WRITE, N_BEGIN_NO_CTX, N_BEGIN_NO_OUTS, N_BEGIN_NO_RES, N_END_NO_RES,
+       N_WRITER_NO_CTX, N_TRY_WRITE_NO_RES, N_TRY_WRITEV_NO_RES,
+       N_SSE_NO_RES, N_SSE_NO_HANDLE, N_SSE_EVENT_NO_HANDLE, N_SSE_COMMENT_NO_HANDLE,
+       N_SSE_END_NO_HANDLE, N_SSE_EVENT_ZEROED, N_SSE_COMMENT_ZEROED, N_SSE_END_ZEROED,
+       N_CBEGIN_NO_RES, N_CBEGIN_NO_CFG, N_CBEGIN_NO_HANDLE, N_CS_WRITE_NO_HANDLE,
+       N_CS_END_NO_HANDLE, N_CS_TRY_WRITE_NO_HANDLE, N_CS_TRY_END_NO_HANDLE, N_CS_WRITE_ZEROED,
+       N_CS_END_ZEROED, N_CS_TRY_WRITE_ZEROED, N_CS_TRY_END_ZEROED, N_CALLS };
+
+static int g_nw_calls;
+static int nw_write(void *ctx, const char *d, size_t n) { (void)ctx; (void)d; (void)n; g_nw_calls++; return 0; }
+
+/* Make NULL call `call` against res. 1 if it was refused with its out-pointers untouched, 0 if it
+ * was taken (or wrote through an out-pointer). */
+static int nl_call(KlHttpResponse *res, int call) {
+    KlHttpResponseWriteFn w = nw_write;
+    void *wc = &g_nw_calls;
+    KlHttpSse sse, sse0;
+    memset(&sse, 0, sizeof sse);
+    KlHttpCompressStream cs, cs0;
+    memset(&cs, 0x5A, sizeof cs);
+    memcpy(&cs0, &cs, sizeof cs);
+    KlHttpCompressStream csz;
+    memset(&csz, 0, sizeof csz);
+    KlIoVec iov = { .base = (void *)"x", .len = 1 };
+    int rc;
+    switch (call) {
+    case N_BEGIN_NO_WRITE: rc = kl_http_response_begin_stream(res, 201, NULL, &wc); break;
+    case N_BEGIN_NO_CTX:   rc = kl_http_response_begin_stream(res, 201, &w, NULL); break;
+    case N_BEGIN_NO_OUTS:  rc = kl_http_response_begin_stream(res, 201, NULL, NULL); break;
+    case N_BEGIN_NO_RES:   rc = kl_http_response_begin_stream(NULL, 201, &w, &wc); break;
+    case N_END_NO_RES:     rc = kl_http_response_end_stream(NULL); break;
+    case N_WRITER_NO_CTX:  rc = kl_http_response_stream_write(NULL, "x", 1); break;
+    case N_TRY_WRITE_NO_RES:
+        rc = kl_http_response_stream_try_write(NULL, "x", 1) == KL_HTTP_STREAM_ERROR ? -1 : 0;
+        break;
+    case N_TRY_WRITEV_NO_RES:
+        rc = kl_http_response_stream_try_writev(NULL, &iov, 1) == KL_HTTP_STREAM_ERROR ? -1 : 0;
+        break;
+    case N_SSE_NO_RES:
+        memset(&sse, 0x5A, sizeof sse);
+        memcpy(&sse0, &sse, sizeof sse);
+        rc = kl_http_sse_begin(NULL, &sse);
+        if (memcmp(&sse, &sse0, sizeof sse) != 0) return 0;
+        break;
+    case N_SSE_NO_HANDLE:         rc = kl_http_sse_begin(res, NULL); break;
+    case N_SSE_EVENT_NO_HANDLE:   rc = kl_http_sse_event(NULL, NULL, "d", 1, NULL); break;
+    case N_SSE_COMMENT_NO_HANDLE: rc = kl_http_sse_comment(NULL, "c", 1); break;
+    case N_SSE_END_NO_HANDLE:     rc = kl_http_sse_end(NULL); break;
+    case N_SSE_EVENT_ZEROED:      rc = kl_http_sse_event(&sse, NULL, "d", 1, NULL); break;
+    case N_SSE_COMMENT_ZEROED:    rc = kl_http_sse_comment(&sse, "c", 1); break;
+    case N_SSE_END_ZEROED:        rc = kl_http_sse_end(&sse); break;
+    case N_CBEGIN_NO_RES:
+        rc = kl_http_compress_stream_begin(NULL, &g_rc_ccfg, 201, &cs);
+        if (memcmp(&cs, &cs0, sizeof cs) != 0) return 0;
+        break;
+    case N_CBEGIN_NO_CFG:
+        rc = kl_http_compress_stream_begin(res, NULL, 201, &cs);
+        if (memcmp(&cs, &cs0, sizeof cs) != 0) return 0;
+        break;
+    case N_CBEGIN_NO_HANDLE:      rc = kl_http_compress_stream_begin(res, &g_rc_ccfg, 201, NULL); break;
+    case N_CS_WRITE_NO_HANDLE:    rc = kl_http_compress_stream_write(NULL, "x", 1); break;
+    case N_CS_END_NO_HANDLE:      rc = kl_http_compress_stream_end(NULL); break;
+    case N_CS_TRY_WRITE_NO_HANDLE:
+        rc = kl_http_compress_stream_try_write(NULL, "x", 1) == KL_HTTP_STREAM_ERROR ? -1 : 0;
+        break;
+    case N_CS_TRY_END_NO_HANDLE:
+        rc = kl_http_compress_stream_try_end(NULL) == KL_HTTP_STREAM_ERROR ? -1 : 0;
+        break;
+    case N_CS_WRITE_ZEROED:       rc = kl_http_compress_stream_write(&csz, "x", 1); break;
+    case N_CS_END_ZEROED:         rc = kl_http_compress_stream_end(&csz); break;
+    case N_CS_TRY_WRITE_ZEROED:
+        rc = kl_http_compress_stream_try_write(&csz, "x", 1) == KL_HTTP_STREAM_CLOSED ? -1 : 0;
+        break;
+    case N_CS_TRY_END_ZEROED:
+        rc = kl_http_compress_stream_try_end(&csz) == KL_HTTP_STREAM_CLOSED ? -1 : 0;
+        break;
+    default: return 0;
+    }
+    return rc == -1 && w == nw_write && wc == &g_nw_calls && g_nw_calls == 0;
+}
+
+/* A fresh response on HTTP/1.1 (one end of a socket pair) or over the sink (HTTP/2: no wire of its
+ * own), with an application header; begun (a stream with one write) when `begun`. 0, or -1. */
+static int nl_setup(Rc *t, int h2, int begun) {
+    memset(t, 0, sizeof *t);
+    t->own_fd = t->aux_fd = -1;
+    g_sink_len = 0;
+    g_sink_begins = g_sink_writes = g_sink_ends = 0;
+    if (kl_test_socketpair(t->sv) != 0) return -1;
+    if (kl_http_response_init(&t->res, &g_ca) != 0) return -1;
+    KlHttpResponse *r = &t->res;
+    r->conn_fd = t->sv[1];
+    if (h2) {
+        r->conn_fd = KL_INVALID_SOCKET;
+        r->stream_sink = &g_rc_sink;
+        r->stream_sink_ctx = t;
+    }
+    if (kl_http_response_header(r, "X-Pre", "1") != 0) return -1;
+    if (!begun) return 0;
+    KlHttpResponseWriteFn w = NULL;
+    void *wc = NULL;
+    if (kl_http_response_begin_stream(r, 202, &w, &wc) != 0) return -1;
+    return w(wc, "abc", 3);
+}
+
+UTEST(response_null, the_stream_family_refuses_null_before_any_change) {
+    int failures = 0;
+    for (int h2 = 0; h2 < 2; h2++)
+        for (int begun = 0; begun < 2; begun++)
+            for (int call = 0; call < N_CALLS; call++) {
+                Rc t;
+                ASSERT_EQ(0, nl_setup(&t, h2, begun));
+                char before[1024], after[1024];
+                size_t nb = rc_peer_read(&t, before, sizeof before);   /* the begun head, if any */
+                g_nw_calls = 0;
+                int made = g_rc_made;
+                Snap s0, s1;
+                snap_take(&t.res, &s0);
+                int refused = nl_call(&t.res, call);
+                snap_take(&t.res, &s1);
+                size_t na = rc_peer_read(&t, after, sizeof after);
+                const char *sd = snap_state_diff(&s0, &s1);
+                const char *od = snap_output_diff(&s0, &s1);
+                int ok = refused && !sd && !od && na == 0 && made == g_rc_made &&
+                         s1.committed == begun && (h2 || !begun || nb > 0);
+                /* The refusal left the response usable: a fresh one begins (its head then goes out,
+                 * or to the sink), a begun one writes and ends. */
+                KlHttpResponseWriteFn w = NULL;
+                void *wc = NULL;
+                if (!begun) {
+                    ok = ok && kl_http_response_begin_stream(&t.res, 201, &w, &wc) == 0 && w && wc &&
+                         (h2 ? g_sink_begins == 1 : rc_peer_read(&t, after, sizeof after) > 0);
+                } else {
+                    ok = ok && kl_http_response_stream_write(&t.res, "def", 3) == 0 &&
+                         kl_http_response_end_stream(&t.res) == 0 &&
+                         (h2 ? g_sink_ends == 1 : rc_peer_read(&t, after, sizeof after) > 0);
+                }
+                if (!ok) {
+                    failures++;
+                    printf("  %s %s call %d: refused %d state %s output %s wire %zu made %d\n",
+                           h2 ? "h2" : "h1", begun ? "begun" : "fresh", call, refused,
+                           sd ? sd : "-", od ? od : "-", na, g_rc_made - made);
+                }
+                rc_teardown(&t);
+            }
+    ASSERT_EQ(0, failures);
+}
+
 UTEST_MAIN();

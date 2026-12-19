@@ -7803,4 +7803,79 @@ UTEST(h2, a_begun_stream_refuses_every_change_to_its_response) {
     ASSERT_EQ(0, failures);
 }
 
+/* NULL arguments to the begin family on a real HTTP/2 stream (a session that streams): a begin with
+ * a NULL out_write or out_ctx, kl_http_sse_begin with a NULL handle, kl_http_compress_stream_begin
+ * with a NULL config or handle, and kl_http_response_end_stream(NULL) are refused before HEADERS:
+ * nothing is submitted, the response is not committed and is unchanged, no codec is made, and the
+ * fallback body the handler then sets is the stream's one answer. Was: the begin submitted HEADERS,
+ * then wrote through the NULL out-pointer. */
+static struct {
+    int rc[7], committed, unchanged, made, json_rc;
+} g_h2nl;
+
+static void h2nl_handler(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)req; (void)ud;
+    (void)kl_http_response_header(res, "X-Pre", "1");
+    int status = res->status, mode = (int)res->body_mode;
+    size_t hdr_len = res->hdr_len;
+    char hdr[256];
+    memcpy(hdr, res->hdr_buf, hdr_len < sizeof hdr ? hdr_len : sizeof hdr);
+    int made = g_h2bb_made;
+    KlHttpResponseWriteFn w = h2bb_noop_write;
+    void *wc = &g_h2bb_made;
+    KlHttpCompressStream cs;
+    memset(&cs, 0, sizeof cs);
+    g_h2nl.rc[0] = kl_http_response_begin_stream(res, 201, NULL, &wc);
+    g_h2nl.rc[1] = kl_http_response_begin_stream(res, 201, &w, NULL);
+    g_h2nl.rc[2] = kl_http_response_begin_stream(res, 201, NULL, NULL);
+    g_h2nl.rc[3] = kl_http_sse_begin(res, NULL);
+    g_h2nl.rc[4] = kl_http_compress_stream_begin(res, NULL, 201, &cs);
+    g_h2nl.rc[5] = kl_http_compress_stream_begin(res, &g_h2bb_cfg, 201, NULL);
+    g_h2nl.rc[6] = kl_http_response_end_stream(NULL);
+    g_h2nl.committed = kl_http_response_committed(res);
+    g_h2nl.made = g_h2bb_made - made;
+    g_h2nl.unchanged = w == h2bb_noop_write && wc == &g_h2bb_made && status == res->status &&
+                       mode == (int)res->body_mode && hdr_len == res->hdr_len &&
+                       memcmp(hdr, res->hdr_buf, hdr_len) == 0 && !res->headers_sent;
+    g_h2nl.json_rc = kl_http_response_json(res, 202, "{\"a\":1}", 7);   /* the fallback */
+}
+
+UTEST(h2, the_begin_family_refuses_null_before_headers) {
+    test_setup();
+    MockH2Session mock;
+    mock_init(&mock);
+    mock.with_stream = 1;
+    g_mock_session = &mock;
+    int pfd[2];
+    ASSERT_EQ(kl_test_socketpair(pfd), 0);
+    KlHttpConn conn;
+    memset(&conn, 0, sizeof(conn));
+    conn.stream.fd = pfd[1];
+    conn.stream.alloc = &test_alloc;
+    kl_http_router_add(&test_router, "GET", "/nl", h2nl_handler, NULL, NULL);
+    kl_http2_server_upgrade(&conn, &test_router, &test_h2_cfg, NULL, 0);
+    memset(&g_h2nl, 0, sizeof g_h2nl);
+    g_h2nl.json_rc = -9;
+    mock.callbacks.on_request(mock.cb_user_data, 1, "GET", 3, "/nl", 3, NULL, 0, NULL, NULL, NULL,
+                              NULL, 0);
+    (void)mock.callbacks.on_stream_end(mock.cb_user_data, 1);
+    int stream_submits = mock.stream_submit_count, submits = mock.submit_count;
+    int status = mock.last_status, resets = mock.reset_count;
+    size_t blen = mock.last_body_len;
+    kl_http2_server_cleanup(&conn);
+    kl_test_closesock(pfd[0]);
+    kl_test_closesock(pfd[1]);
+    test_teardown();
+    for (int i = 0; i < 7; i++) EXPECT_EQ(-1, g_h2nl.rc[i]);
+    EXPECT_EQ(0, g_h2nl.committed);
+    EXPECT_TRUE(g_h2nl.unchanged);
+    EXPECT_EQ(0, g_h2nl.made);
+    EXPECT_EQ(0, g_h2nl.json_rc);
+    EXPECT_EQ(0, stream_submits);                    /* no streamed HEADERS (was: submitted) */
+    EXPECT_EQ(1, submits);                           /* the fallback, the one answer */
+    EXPECT_EQ(202, status);
+    EXPECT_EQ((size_t)7, blen);
+    EXPECT_EQ(0, resets);
+}
+
 UTEST_MAIN();

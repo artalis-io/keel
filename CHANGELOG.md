@@ -653,6 +653,20 @@ eligible: a released response, and the one-body rule, still refuse.
 
 ### Fixed
 
+- **The begin/end stream family refuses NULL before any change.** `kl_http_response_begin_stream`
+  with a NULL `out_write` or `out_ctx` wrote through it after the head was committed (on HTTP/2,
+  after the stream's HEADERS were submitted), and `kl_http_response_end_stream(NULL)` dereferenced
+  it. Both are now refused (-1) before anything changes: no head written or submitted, the status,
+  headers and body mode untouched, the response not committed, no out-pointer written, so a
+  fallback body set afterwards is the answer. `kl_http_sse_event` and `kl_http_sse_comment` refuse
+  a zeroed `KlHttpSse` that was never begun (it has no writer) instead of calling through NULL, and
+  `kl_http_sse_end` on one returns -1. Both out-pointers are required, as the header says they
+  receive the writer: refusing a NULL one keeps the contract open, since making either optional
+  later would be compatible, while the reverse would not. The rest of the family
+  (`kl_http_sse_begin`, `kl_http_compress_stream_begin`, the stream writers and the compressed
+  writers) already refused a NULL response or handle and is unchanged; tests now cover each
+  member with NULL in each pointer argument, on HTTP/1.1 and HTTP/2.
+
 - **Preserve terminal failure after TLS response write errors.** Failed TLS response transmissions
   can no longer resume or permit connection reuse. TLS providers consistently reject further writes
   after terminal errors, and connection cleanup avoids further TLS protocol I/O on failed sessions.

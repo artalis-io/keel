@@ -50,7 +50,8 @@ int kl_http_sse_begin(KlHttpResponse *res, KlHttpSse *sse);
  * break, returns -1 before anything is written, and the stream is not failed (unlike the legacy
  * stream writer and kl_http_compress_stream_write(), which fail an open stream on NULL data with a
  * length): a later valid event still goes out and kl_http_sse_end() still ends the stream. NULL
- * data with no length is a valid event with one empty data line.
+ * data with no length is a valid event with one empty data line. A NULL @p sse, or a zeroed
+ * handle no kl_http_sse_begin() has succeeded on, is refused the same way.
  *
  * @param sse      SSE handle from kl_http_sse_begin.
  * @param event    Event type (NULL to omit).
@@ -69,7 +70,7 @@ int kl_http_sse_event(KlHttpSse *sse, const char *event,
  * keep the connection alive through proxies.
  *
  * NULL text with a length is a plain refusal, as for kl_http_sse_event(): -1, nothing written, the
- * stream not failed.
+ * stream not failed. So are a NULL @p sse and a zeroed handle that was never begun.
  *
  * @param sse  SSE handle.
  * @param text Comment text.
@@ -84,7 +85,8 @@ int kl_http_sse_comment(KlHttpSse *sse, const char *text, size_t len);
  * Sends the final zero-length chunk via kl_http_response_end_stream.
  *
  * @param sse  SSE handle.
- * @return 0 on success, -1 on error.
+ * @return 0 on success, -1 on error (also for a NULL @p sse and a zeroed handle that was never
+ *         begun: it has no response).
  */
 int kl_http_sse_end(KlHttpSse *sse);
 

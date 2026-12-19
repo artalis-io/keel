@@ -89,7 +89,7 @@ static int batch_lines(KlSseBatch *batch, const char *prefix, size_t plen,
 
 int kl_http_sse_event(KlHttpSse *sse, const char *event,
                  const char *data, size_t data_len, const char *id) {
-    if (!sse) return -1;
+    if (!sse || !sse->write_fn) return -1;   /* a zeroed handle: never begun */
     if (data_len > 0 && !data) return -1;
     /* An event name or id is a single line: one with a line break would inject fields. */
     if (event && has_line_break(event, strlen(event))) return -1;
@@ -106,7 +106,7 @@ int kl_http_sse_event(KlHttpSse *sse, const char *event,
 }
 
 int kl_http_sse_comment(KlHttpSse *sse, const char *text, size_t len) {
-    if (!sse) return -1;
+    if (!sse || !sse->write_fn) return -1;   /* a zeroed handle: never begun */
     if (len > 0 && !text) return -1;
     KlSseBatch batch = { .sse = sse, .count = 0 };
     if (batch_lines(&batch, ": ", 2, text, len) < 0)
