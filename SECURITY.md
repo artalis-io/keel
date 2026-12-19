@@ -36,6 +36,20 @@ Include:
 - Affected versions
 - Impact assessment (if known)
 
+## Release signing key
+
+Release tags and the commits of each release range are signed with the Keel release key, full
+fingerprint:
+
+```
+3D441DD7D59720F49CEC8E34F0F8DBD206844EC1
+```
+
+Verify against the full fingerprint, never a short key id. How to verify a release archive
+against its signed commit, and how a key rotation or revocation is announced, is in
+[docs/operations/releasing.md](docs/operations/releasing.md) ("Reproducing an archive from its
+signed commit", "The release signing key").
+
 ## Security Measures
 
 Keel employs multiple layers of security testing:

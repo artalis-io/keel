@@ -1,0 +1,69 @@
+# tools/data/release_signature_exceptions.tsv: the closed list of non-merge commits on main that the
+# 4.0 signature rule accepts without a release-key signature (tools/release_reproduce.sh;
+# docs/operations/releasing.md, "The signature rule").
+#
+# Each listed commit is a squash commit that GitHub's web interface created for a pull request and
+# signed with GitHub's web-flow key (full fingerprint 968479A1AFF927E37D1A566BB5690EEEBB952194), not
+# the release key. The tool accepts such a commit only when it carries a valid web-flow signature,
+# its SHA is listed here, and its own basis check passes locally, with no network access:
+#   signed-head, tree-equal       the pull request's final head (pr_head_sha) was signed by the release
+#                                 key (head_signer_fingerprint) and has exactly this commit's tree;
+#                                 the tool checks the commit's tree equals tree_sha.
+#   merge-tree                    the final head was signed by the release key but was based on an
+#                                 older main, and GitHub squashed it onto a newer parent: the commit's
+#                                 tree is git merge-tree --write-tree <squash_parent> <pr_head_sha>,
+#                                 and its diff has the pull request's patch-id. The tool checks the
+#                                 commit's tree equals tree_sha, its parent equals squash_parent and
+#                                 `git diff <parent> <commit> | git patch-id --stable` equals patch_id
+#                                 (the head object is not in main's history, so the merge-tree itself
+#                                 is re-run only with --recheck-exceptions).
+#   unsigned-at-merge, content-checked, maintainer-attested
+#                                 the final head was not signed; the change touches only the listed
+#                                 documentation, site or README files (note); the maintainer attests
+#                                 it. The tool checks the commit's tree equals tree_sha. The
+#                                 attestation is the maintainer's release-key signature on the commit
+#                                 that adds this file.
+#
+# Evidence, gathered once (read-only): `gh pr view <pr> --json headRefOid,mergeCommit,commits` (every
+# pull request MERGED, its merge commit the listed main_sha, headRefOid its last commit); the head
+# fetched from refs/pull/<pr>/head into a scratch clone; `git verify-commit --raw <head>` for a
+# full-fingerprint VALIDSIG by the release key and no BADSIG, ERRSIG, EXPSIG, EXPKEYSIG or REVKEYSIG;
+# `git rev-parse <main_sha>^{tree}` against `<head>^{tree}`. `--recheck-exceptions` repeats the head
+# checks when the network is available.
+#
+# The list is closed: no addition, removal or change without a maintainer decision.
+#
+# Columns (tab-separated): main_sha pr basis pr_head_sha head_signer_fingerprint tree_sha tree_equal
+# squash_parent patch_id note. tree_equal is "yes" when the head's tree equals tree_sha, "merge-tree"
+# for the merge-tree basis.
+main_sha	pr	basis	pr_head_sha	head_signer_fingerprint	tree_sha	tree_equal	squash_parent	patch_id	note
+2eed377de7eac7caa67bc07a67154d5068bedf6b	534	unsigned-at-merge, content-checked, maintainer-attested	4843415991fdf25c74821e9a000bc9f811ff2c95	-	bcc22c1b9222512d09b46aa1ae7548010010beba	yes	bedc7c63b9cb8f41ef56271981c33661e6aff804	-	files: docs/architecture/gateway_readiness.md
+ff25928069ee1822c3529479f840a248999f644d	535	unsigned-at-merge, content-checked, maintainer-attested	accb8c330106b8745448041079e37b43e6b2bff3	-	f956560f943171208aaa860525418254f48b9b80	yes	2eed377de7eac7caa67bc07a67154d5068bedf6b	-	files: site/index.html, site/og-card.svg
+b43b227728b0f44484e0368bd680755894404e5f	536	merge-tree	7c1e53a46f27876962cd5941fc3acfa552c51e82	3D441DD7D59720F49CEC8E34F0F8DBD206844EC1	705929fbb936bff9a77965ac2aa19a478c32b362	merge-tree	0cf14b9312240d1a151a4afeac50a5046cce916d	f98e07876022363266070a05e8b7abd1ada771c9	head based on ff25928069ee1822c3529479f840a248999f644d (#535), squashed onto #537; PR commits c6462a16ad4e2ce5bc0434ef75b6188c7c8093ef, 86826f97dc4ffcfd4bbb6b9ec9de2e36613fcd5c and the head all signed by the release key; merge-tree(squash_parent, head) = tree_sha; PR diff patch-id = patch_id
+0cf14b9312240d1a151a4afeac50a5046cce916d	537	signed-head, tree-equal	098e526a07ae0204ed38b1ef8f2fda03be3c8210	3D441DD7D59720F49CEC8E34F0F8DBD206844EC1	3952792a5eeb5d035c897f1d5cd4d514fdcb83b5	yes	ff25928069ee1822c3529479f840a248999f644d	-	-
+b43d311025dec78808366c21ebcfe1b5f4bd64c5	538	signed-head, tree-equal	181392e45e821ed826767045ee306f66fd6fe295	3D441DD7D59720F49CEC8E34F0F8DBD206844EC1	809ab59f8c7afc6eb3fcc6f6ab1d773e07ba0903	yes	b43b227728b0f44484e0368bd680755894404e5f	-	-
+6cbe31bd5dc6e6598c2050ca9949bfe50f329ef2	541	signed-head, tree-equal	8720357e1b1f3ecc8da3a569a2c0c911784f4af2	3D441DD7D59720F49CEC8E34F0F8DBD206844EC1	4b9f064412b31636d5bf5f79d81bbaf7849f200d	yes	b43d311025dec78808366c21ebcfe1b5f4bd64c5	-	-
+8b4ebbe6e090a11a86a7eacab381e18263dcadc1	542	signed-head, tree-equal	b84f47057c884515b646ef60f04e91d639c125ee	3D441DD7D59720F49CEC8E34F0F8DBD206844EC1	403fc06169139f693608bb63f2c5c83e17179792	yes	6cbe31bd5dc6e6598c2050ca9949bfe50f329ef2	-	-
+fb54a8a4d3c4cb9aa74384bf465856f297c10ef7	543	signed-head, tree-equal	0e989c5d99f5feb78639499071345085b3024a81	3D441DD7D59720F49CEC8E34F0F8DBD206844EC1	a117cd2b2ffadbd54b3dd90338b788b334e1443d	yes	0a92b43e04d841e4b4f6fb435de58bda57e6a8e3	-	-
+0a92b43e04d841e4b4f6fb435de58bda57e6a8e3	544	signed-head, tree-equal	bc0a59de8a2f1424c4e513229e6cdb163d313936	3D441DD7D59720F49CEC8E34F0F8DBD206844EC1	d749124d968d79842a32a0881a5c6f49d92b6b1c	yes	582c1d923ef7fd4e668fea35034277269709696e	-	-
+582c1d923ef7fd4e668fea35034277269709696e	545	signed-head, tree-equal	6a3b4ddc6e0c998875837e96687eb1cc0bb74520	3D441DD7D59720F49CEC8E34F0F8DBD206844EC1	1c47fb866e91e5ba5f197d1afa712e6a447dea00	yes	8b4ebbe6e090a11a86a7eacab381e18263dcadc1	-	-
+54e2bc2ff7855381d1aef57d92fa876e0657fd55	546	signed-head, tree-equal	5d810878ae71866b0701c88b1114e1567e1b5aa7	3D441DD7D59720F49CEC8E34F0F8DBD206844EC1	0e310ad1868674e97f7d399572c9428ff66c62cd	yes	efc2eb22cd0a099805d7771594ce98a1a0213bfa	-	-
+42c02a8f19b98e58d77ccaf85704552504d6c5ef	548	signed-head, tree-equal	02a4460fbbfe4ce4f9869c5c5e88690441feb1b0	3D441DD7D59720F49CEC8E34F0F8DBD206844EC1	21e039081a0826319715159c891fb271884e1050	yes	062fe6da7f6fd4a2ea946abf1f87ba47686728dc	-	-
+cbb4fbc42836efe081bbb30e64a94fc3a9f5bf12	549	signed-head, tree-equal	344a577d81ebf18891c42578a737dc8d72b0a502	3D441DD7D59720F49CEC8E34F0F8DBD206844EC1	c836f9b3f833b13f0a69af3c820cd400885cf20b	yes	fb54a8a4d3c4cb9aa74384bf465856f297c10ef7	-	-
+062fe6da7f6fd4a2ea946abf1f87ba47686728dc	550	signed-head, tree-equal	7238498a6dfd36360187f75b43a6c31f38e61d85	3D441DD7D59720F49CEC8E34F0F8DBD206844EC1	1f5a30d1805cec068b823c5864851bd278463cc9	yes	cbb4fbc42836efe081bbb30e64a94fc3a9f5bf12	-	-
+efc2eb22cd0a099805d7771594ce98a1a0213bfa	551	signed-head, tree-equal	d31ecc706ca115643dda5d5e0885ad5ee9c4b35d	3D441DD7D59720F49CEC8E34F0F8DBD206844EC1	f24f4ab85f4d9403be69de8e11c5376110355980	yes	42c02a8f19b98e58d77ccaf85704552504d6c5ef	-	-
+ab255619b205e22fa2d1750a6765ab29dbe67374	552	signed-head, tree-equal	d26913cfb8dd35877e8745b9c76c60dcaac84ff8	3D441DD7D59720F49CEC8E34F0F8DBD206844EC1	71ff2990bfe0904d9c7f29e4bdbd1cc76d9b9e0b	yes	54e2bc2ff7855381d1aef57d92fa876e0657fd55	-	-
+34279910410d36fa9669c4e65f8d1196f645a03b	553	signed-head, tree-equal	93d4a612c152d483daf3748f68a5d09a36c9ba5e	3D441DD7D59720F49CEC8E34F0F8DBD206844EC1	2379113d4fd33cc45d045747a9f39a87789b0df3	yes	ab255619b205e22fa2d1750a6765ab29dbe67374	-	-
+9d4a30d5974c22c957e6a09b986f3630f4b62cc6	554	signed-head, tree-equal	f154a0c46172964288a4a1b369e5a499b31df413	3D441DD7D59720F49CEC8E34F0F8DBD206844EC1	e214eb9f3419c09a87276770bda6209bad4cb2e4	yes	34279910410d36fa9669c4e65f8d1196f645a03b	-	-
+d4fc0ee4c0499198b88edce9ab2d09cf2d1f749b	555	signed-head, tree-equal	1e243d992bff8e792e99ef137c420163cab4b98d	3D441DD7D59720F49CEC8E34F0F8DBD206844EC1	e3909d217ae033bdef1f8e9dd810a05446cb6be5	yes	9d4a30d5974c22c957e6a09b986f3630f4b62cc6	-	-
+e34ee3aeaeef94c1a5dc2d9b005771e1a97e1994	556	signed-head, tree-equal	1220e05938eceaac92d9c5c41f912703b67f5cd8	3D441DD7D59720F49CEC8E34F0F8DBD206844EC1	936dd823db6f0e80e7b9132d418e0c6b03fc624d	yes	d4fc0ee4c0499198b88edce9ab2d09cf2d1f749b	-	-
+87b00f636fc469a6e675390de7a0c8f12f906bc7	557	signed-head, tree-equal	a4300ffb7d0b42c5fca4f9420bbb304f74a50b4d	3D441DD7D59720F49CEC8E34F0F8DBD206844EC1	f276612f0116e93a0dba30720f8af0e1054f4f8a	yes	e34ee3aeaeef94c1a5dc2d9b005771e1a97e1994	-	-
+290950755af94e1b242147fcb42ac2c5d08716fe	559	signed-head, tree-equal	5520f733f410c825aebdf30168986bffff4b893f	3D441DD7D59720F49CEC8E34F0F8DBD206844EC1	c1239a02b0cb8e0bcf3fe00af33144c8d1f2c15f	yes	87b00f636fc469a6e675390de7a0c8f12f906bc7	-	-
+10fad338355998829987d9dd51244799fd4ef087	560	signed-head, tree-equal	7013726c7a32aad11fe4aa3739031be669f5635f	3D441DD7D59720F49CEC8E34F0F8DBD206844EC1	4d53d98538b4e8297d7df9019e900d2aa15acd38	yes	290950755af94e1b242147fcb42ac2c5d08716fe	-	-
+eb6fca7f0b55c5cedeba2f9186f93c916bf1e67d	561	signed-head, tree-equal	7dbfffd2bf722ba59652638385b18a4a2dd6eb62	3D441DD7D59720F49CEC8E34F0F8DBD206844EC1	f0f4e79c1b69c8615f2cc04a4a9329f7d2e0d4ee	yes	10fad338355998829987d9dd51244799fd4ef087	-	-
+ca15963fb26761352d186a822142680b96b188a8	563	signed-head, tree-equal	2f29bc1b46dcfbcb3be6089f0757842bda605f75	3D441DD7D59720F49CEC8E34F0F8DBD206844EC1	a7ffd54b8efcf047db64e11dfa7437af8a065173	yes	fc4749e3a7ea1ecb8c1c04db3e16be20fb9c0862	-	-
+4c62e48db5bf26fe8ce2540f6418b8c30bf54486	566	signed-head, tree-equal	146442f7a6b0bc77c412a5a50f823a68f30445be	3D441DD7D59720F49CEC8E34F0F8DBD206844EC1	7d13b88dc7c3c9456f844941a858ad64c8e92ca2	yes	eb6fca7f0b55c5cedeba2f9186f93c916bf1e67d	-	-
+fc4749e3a7ea1ecb8c1c04db3e16be20fb9c0862	570	signed-head, tree-equal	4a6c86ba5da2f173a851e12b13c195955af40e5f	3D441DD7D59720F49CEC8E34F0F8DBD206844EC1	93a42f5c88b27a6f0b2ffb2a3b1948a95c610b73	yes	4c62e48db5bf26fe8ce2540f6418b8c30bf54486	-	-
+84136aa31e25e561bef635428c35841b8cf34cb0	579	signed-head, tree-equal	623152931d972afe30324402c0f99efd939134ae	3D441DD7D59720F49CEC8E34F0F8DBD206844EC1	9463242fa06073e22dcea0399dc5462b95292629	yes	ca15963fb26761352d186a822142680b96b188a8	-	-
+8d5075f3fb55e99d9510e04cd0adfef199c93ab7	580	signed-head, tree-equal	3a9be9d437490b7515a0be881f52a5b6a4fa947d	3D441DD7D59720F49CEC8E34F0F8DBD206844EC1	73ce80b6f2ac1a317706260aeca33dd3e9f7fbd3	yes	84136aa31e25e561bef635428c35841b8cf34cb0	-	-
+fe21318856c593ac033eeb7ff61abf96d2d65ea8	636	unsigned-at-merge, content-checked, maintainer-attested	764aee06d62a90d90a2162e63c98bfe84ca5a117	-	38fff9547d46ffae84ae3785cc0ee9c3516e17c6	yes	37ab84b16f4e98e8281c5ab9976dbcec8fd70f22	-	files: README.md, logo-small.png, logo.png (README images)

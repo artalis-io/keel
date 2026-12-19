@@ -1430,11 +1430,23 @@ release:
 # leakage. Self-canaried. --verify is untagged; check-release-artifacts-strict requires the v$(VERSION) tag.
 check-release-artifacts:
 	@MAKE="$(MAKE)" sh tools/release_verify.sh --selftest
+	@sh tools/release_reproduce.sh --selftest
 	@MAKE="$(MAKE)" sh tools/release_verify.sh --verify
 
 check-release-artifacts-strict:
 	@MAKE="$(MAKE)" sh tools/release_verify.sh --selftest
+	@sh tools/release_reproduce.sh --selftest
 	@MAKE="$(MAKE)" sh tools/release_verify.sh --strict
+
+# Verify a published (or CI-built) archive against the signed commit it came from: tag and commit
+# signatures (by the published release key, or KEY: another full fingerprint; SINCE: also every
+# commit since that ref), the
+# checksum manifest, the gzip header, and a byte-for-byte reproduction of the archive's tar stream
+# with git archive. Reads only. Example:
+#   make release-reproduce REF=v4.0.0 ARCHIVE=dl/keel-4.0.0.tar.gz   (SINCE defaults to v3.6.0)
+release-reproduce:
+	@test -n "$(REF)" && test -n "$(ARCHIVE)" || { echo "usage: make release-reproduce REF=<tag or commit> ARCHIVE=<keel-X.Y.Z.tar.gz> [KEY=<full fingerprint>] [SINCE=<ref>]"; exit 2; }
+	@sh tools/release_reproduce.sh $(if $(KEY),--key $(KEY)) $(if $(SINCE),--since $(SINCE)) "$(REF)" "$(ARCHIVE)"
 
 # Local workflow lint (NOT a CI gate): parse every workflow as YAML and run actionlint for workflow/action validity
 # (shellcheck of embedded run: scripts is disabled; this gate is about malformed workflow edits, not
@@ -3020,7 +3032,7 @@ uefi-dgram-gate:
 	if [ "$$got" -eq 0 ]; then echo "  SKIP: no PE arch compiled (no false green)"; exit 0; fi; \
 	echo "== uefi-dgram-gate OK ($$got/$$want arch(es): datagram [tcp4+udp4+event_efi] + TCP-only [tcp4+event_efi]) =="
 
-.PHONY: check-backend-isolation check-state-dispatch check-state-dispatch-selftest check-tla check-tla-full check-tla-subset check-tla-manifest check-tla-record check-tla-selftest check-tla-scope check-tla-sync check-tla-sync-selftest FORCE version-sync check-version-drift release check-release-artifacts check-release-artifacts-strict check-workflows rc-validate check-install check-installed-consumer check-public-headers check-public-coverage check-allocator-boundaries check-sockaddr-neutral check-tier1-boundary check-pipe-seam check-no-dgram-life check-symbol-namespace check-symbol-namespace-selftest check-symbol-namespace-freestanding check-cloexec check-doc-refs check-test-layout check-no-kludp check-no-httplegacy check-substrate-purity check-protocol-no-integration check-integration-seam check-protocol-home check-old-layout check-no-milestones check-no-em-dash check-no-eventloop-fd check-no-fsnode-in-protocols check-site freestanding-headers freestanding-lib freestanding-lib-dgram freestanding-dgram freestanding-dgram-link freestanding-lib-dns freestanding-dns freestanding-dns-link freestanding-dns-harness uefi-dgram-gate freestanding-lib-selfcontained freestanding-lib-server freestanding-lib-server-selfcontained freestanding-lib-dns-selfcontained freestanding-lib-dgram-selfcontained freestanding-link freestanding-harness
+.PHONY: check-backend-isolation check-state-dispatch check-state-dispatch-selftest check-tla check-tla-full check-tla-subset check-tla-manifest check-tla-record check-tla-selftest check-tla-scope check-tla-sync check-tla-sync-selftest FORCE version-sync check-version-drift release check-release-artifacts check-release-artifacts-strict release-reproduce check-workflows rc-validate check-install check-installed-consumer check-public-headers check-public-coverage check-allocator-boundaries check-sockaddr-neutral check-tier1-boundary check-pipe-seam check-no-dgram-life check-symbol-namespace check-symbol-namespace-selftest check-symbol-namespace-freestanding check-cloexec check-doc-refs check-test-layout check-no-kludp check-no-httplegacy check-substrate-purity check-protocol-no-integration check-integration-seam check-protocol-home check-old-layout check-no-milestones check-no-em-dash check-no-eventloop-fd check-no-fsnode-in-protocols check-site freestanding-headers freestanding-lib freestanding-lib-dgram freestanding-dgram freestanding-dgram-link freestanding-lib-dns freestanding-dns freestanding-dns-link freestanding-dns-harness uefi-dgram-gate freestanding-lib-selfcontained freestanding-lib-server freestanding-lib-server-selfcontained freestanding-lib-dns-selfcontained freestanding-lib-dgram-selfcontained freestanding-link freestanding-harness
 .PHONY: all test clean examples debug debug-test analyze cppcheck fuzz fuzz-replay docs smoke \
         smoke-tcp smoke-dns install uninstall coverage bench bench-build \
         smoke-completion-inject smoke-completion-inject-asan
