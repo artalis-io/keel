@@ -86,6 +86,7 @@ KlHttp2ServerSession	struct	http2_server.h
 KlHttp2ServerSessionFactory	callback	http2_server.h
 KlHttp2ServerStream	opaque	http2_server.h
 KlHttpAccessLogFn	callback	http_server.h
+KlHttpAccessOutcome	enum	http_server.h
 KlHttpBodyMode	enum	http_response.h
 KlHttpBodyReader	struct	http_body_reader.h
 KlHttpBodyReaderFactory	callback	http_body_reader.h

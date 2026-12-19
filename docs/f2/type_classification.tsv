@@ -123,6 +123,7 @@ http_router.h	KlHttpRoute	struct	caller-inspectable	F2-B1 caller-inspectable; kl
 http_router.h	KlHttpRouter	struct	caller-owned-value	F2-B caller-owned value; init-in-place; layout internal
 http_server.h	KlHttp1ParserFactory	callback	api-signature	-
 http_server.h	KlHttpAccessLogFn	callback	api-signature	-
+http_server.h	KlHttpAccessOutcome	enum	enum-constants	-
 http_server.h	KlHttpServer	struct	caller-owned-value	F2-B caller-owned value; .ev facet; bound_port/event_ctx accessors
 http_server.h	KlHttpServerConfig	struct	caller-constructed	caller-built; F2-C append-only
 http_server.h	KlHttpServerLogFn	callback	api-signature	-
