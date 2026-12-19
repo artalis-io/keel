@@ -28,6 +28,8 @@ successful replacement. Applications must not retain or close a descriptor after
 ownership to the response. A failed or refused replacement preserves the existing body and its
 descriptor.
 
+Released on the 3.6 line in 3.6.6 (see [3.6.6] below).
+
 #### 4.0: Header ownership: derived headers go with their body
 
 The header lines a body operation derives from the body it sets (Content-Type from
@@ -797,6 +799,7 @@ committed the response).
   The same applies to a plaintext file body, whether sent with sendfile or through a socket provider
   without it: a send that fails part way, or a file that ends before its declared size, fails the
   response, with its progress counting exactly what the transport accepted.
+  Released on the 3.6 line in 3.6.8 (see [3.6.8] below).
 
 - **OpenSSL 3.0: a TLS 1.3 handshake no longer fails on a server connection reused after a clean
   close.** The OpenSSL adapter (`integrations/tls/openssl`, shared by the BoringSSL and LibreSSL
@@ -812,6 +815,7 @@ committed the response).
   client session reset after a clean close no longer offers the previous connection's session to
   the next server; the expected server name set with `set_hostname()` still applies after
   `reset()`, as before.
+  Released on the 3.6 line in 3.6.8 (see [3.6.8] below).
 
 - **A refused `kl_watcher_add` or `kl_watcher_mod` keeps the previous registration.** An upsert
   (`kl_watcher_add` of a descriptor already watched) that the event backend refused kept the new
@@ -851,6 +855,7 @@ committed the response).
   never cork) were not affected and are unchanged. The exclusion is decided at compile time, so a
   Cosmopolitan binary run on macOS is not covered (Cosmopolitan maps `TCP_CORK` to `TCP_NOPUSH` on
   XNU). FreeBSD and the other `TCP_NOPUSH` systems are unchanged and not qualified. No public type, signature or layout change.
+  Released on the 3.6 line in 3.6.7 (see [3.6.7] below).
 
 - **Response setters refuse a NULL response.** `kl_http_response_status`,
   `kl_http_response_header`, `kl_http_response_body_copy`, `kl_http_response_json` and
@@ -882,6 +887,7 @@ committed the response).
   client did not expect after a HEAD response. Responses sent only by the server, GET and other
   non-HEAD responses, and completion loops were not affected. No public type, signature or layout
   change.
+  Released on the 3.6 line in 3.6.7 (see [3.6.7] below).
 
 - **lwIP raw: an outbound connection's handle names that connection alone.** A client socket was
   its `tcp_pcb` pointer, and lwIP's error callback was keyed by the watcher the client registered
@@ -901,6 +907,7 @@ committed the response).
   `listen`; the relocated listen pcb is adopted as before. The slot is now taken at `socket()`
   rather than at connect, so `socket()` fails when the slot table is full, and a connect that fails
   locally leaves the socket's slot reserved until its close.
+  Released on the 3.6 line in 3.6.6 as a security fix, GHSA-g626-jg25-xq3c (see [3.6.6] below).
 
 - **lwIP raw: a cancelled connect is not reported.** When an outbound connect on the raw provider
   had already finished (connected, or refused and its connection dead) on an lwIP tick whose drain
@@ -917,6 +924,8 @@ committed the response).
   connect operation before it closes the socket and before `on_done` runs, as
   `kl_http_client_cancel` already did. The success, error and cancel paths now release the
   request's connection through one shared step. Readiness event loops are unchanged.
+  Released on the 3.6 line in 3.6.6 as a security fix, GHSA-7hxr-xwhx-pfhc, described there for the
+  io_uring backend and `http+unix://` requests (see [3.6.6] below).
 - **A file body replaced by another body closes its descriptor.** `kl_http_response_file` hands the
   descriptor to the response, but a second `kl_http_response_file` on the same response overwrote
   it without closing it, so the first descriptor stayed open after the response was sent, reset
@@ -929,6 +938,7 @@ committed the response).
   the replaced descriptor itself (to work around the leak) must stop: the replacement now closes
   it, and a second close could close an unrelated descriptor that reused the number.
   `http_response.h` states the ownership rule.
+  Released on the 3.6 line in 3.6.6 (see [3.6.6] below).
 
 - **`kl_http_response_json` and `kl_http_response_error`: on -1 the response is unchanged.** Both
   set the status before they added the Content-Type header, so a header append that failed (an
@@ -944,6 +954,8 @@ committed the response).
   or `kl_http_response_body_compress`. A replacement briefly holds the response's owned body and
   the new copy together, so under a bounded allocator a large replacement can return -1 and keep
   the previous body. `http_response.h` states this contract.
+  Released on the 3.6 line in 3.6.5 as a security fix, GHSA-569v-2vrc-5xx2, which describes the
+  use-after-free this contract closes (see [3.6.5] below).
 
 - **The legacy stream writer refuses invalid input as the bounded writer does (HTTP/1.x and
   HTTP/2).** The writer `kl_http_response_begin_stream` returns, and the scatter-gather form SSE
@@ -1049,6 +1061,7 @@ committed the response).
   call after the peer certificate changed returns -1. This -1 is the one behaviour change; without a
   renegotiation that changes the certificate, results are as before. Renegotiation defaults are
   unchanged. The mbedTLS adapter (which leaves renegotiation off) is not affected.
+  Released on the 3.6 line in 3.6.4 as a security fix, GHSA-p54g-x73v-75h3 (see [3.6.4] below).
 
 - **A response used after `kl_http_response_free` refuses every write.** A response whose header
   buffer was released (`kl_http_response_free`, which is what a server connection's response meets
@@ -1344,6 +1357,8 @@ committed the response).
   already taken is cancelled as before. Server connections, the accept listener and datagrams close their
   descriptor only after the cancelled op completes, so they were not exposed; for them a cancelled
   request that was still queued now never runs instead of running once before its cancel.
+  Released on the 3.6 line in 3.6.3 as a security fix, GHSA-6mw4-xvvh-c4gx, for the outbound connect
+  (see [3.6.3] below).
 - **A slow reader now gets the whole tail of a finished HTTP/2 session on a completion loop.** On
   io_uring, IOCP and pollcomp a session can be done while up to about 1 MiB of its last output
   (plus the send in flight) is still on the connection's output queue. The lingering half-close's
@@ -1620,6 +1635,7 @@ committed the response).
   states, next to "exactly one output driver", that after a direct send that returned 0 the server
   sends nothing more of that response (after one that returned 1, only the rest), and that a HEAD
   response carries no body however often it is sent. No behaviour change.
+  Released on the 3.6 line in 3.6.7 (see [3.6.7] below).
 - **Who may use a response or request outside a driving frame, and when, is stated per authority.**
   `docs/contracts/streaming.md` ("Lifetime") separates the storage's lifetime (an outer bound: slot
   memory is reused in place), the access authority the caller holds and each call's eligibility.
@@ -1667,6 +1683,214 @@ committed the response).
   `test_allocator` now carries a reusable contract checker (`tests/allocator_contract.h`) and runs
   the default allocator through it, directly and under failure-injecting and size-tracking wrappers;
   the UEFI pool allocator runs through the same checker in its mock-EFI harness.
+
+## [3.6.8]
+
+Patch release. Upgrade: rebuild against 3.6.8 (`libkeel.a`, the public headers and, if you build
+them, the TLS adapters under `integrations/tls/`). No public type, signature or layout change:
+ABI-compatible with 3.6.0-3.6.7. No migration is needed. 2.x has been end-of-life since 2026-12-11
+and receives no fix; 2.x users should upgrade to 3.6.8.
+
+### Fixed
+
+- **Preserve terminal failure after TLS response write errors.** Failed TLS response transmissions
+  can no longer resume or permit connection reuse. TLS providers consistently reject further writes
+  after terminal errors, and connection cleanup avoids further TLS protocol I/O on failed sessions.
+  The same applies to a plaintext file body, whether sent with sendfile or through a socket provider
+  without it: a send that fails part way, or a file that ends before its declared size, fails the
+  response, with its progress counting exactly what the transport accepted.
+
+- **OpenSSL 3.0: a TLS 1.3 handshake no longer fails on a server connection reused after a clean
+  close.** The OpenSSL adapter (`integrations/tls/openssl`, shared by the BoringSSL and LibreSSL
+  builds) reset a connection slot's session with `SSL_clear`, which keeps the closed connection's
+  TLS session when that connection ended with close_notify, as a connection release normally does. An
+  OpenSSL 3.0 server older than 3.0.17 (Ubuntu 22.04 and 24.04, Debian 12, RHEL 9, among others)
+  then treated the next TLS 1.3 ClientHello as resuming it and answered with a `pre_shared_key`
+  extension the client had not offered, so the client aborted with "unsolicited extension": only
+  the first TLS 1.3 connection on each slot succeeded. With LibreSSL, a slot whose previous
+  connection was TLS 1.2 negotiated TLS 1.2 with the next client, or failed with a TLS 1.3-only
+  client, and failed the next handshake when that connection had ended without close_notify.
+  `reset()` now gives the next connection a fresh SSL object from the same context. A
+  client session reset after a clean close no longer offers the previous connection's session to
+  the next server; the expected server name set with `set_hostname()` still applies after
+  `reset()`, as before. No public type, signature or layout change.
+
+## [3.6.7]
+
+Patch release. Upgrade: rebuild against 3.6.7 (`libkeel.a` and the public headers). No public type,
+signature or layout change: ABI-compatible with 3.6.0-3.6.6. No migration is needed. The macOS fix
+below covers builds made with the native macOS toolchain only: a Cosmopolitan binary run on macOS
+is not covered, and FreeBSD and the other `TCP_NOPUSH` systems are unchanged and not qualified.
+2.x has been end-of-life since 2026-12-11 and receives no fix; 2.x users should upgrade to 3.6.7.
+
+### Fixed
+
+- A HEAD request answered with a file response that the handler had already sent with
+  `kl_http_response_send` (readiness loops) no longer has the file's contents written after the
+  response head. The connection carried bytes its client did not expect after a HEAD response.
+  Responses sent only by the server, GET and other non-HEAD responses, and completion loops were not
+  affected.
+  No public type, signature or layout change.
+
+- On macOS, the last bytes of a file response no longer wait in the server's send buffer. On a
+  readiness loop (kqueue, poll), a file response sends its head, then its body with sendfile under
+  the socket provider's cork, then uncorks. On macOS the cork was `TCP_NOPUSH`, and clearing it does
+  not send what it held: when the client had acknowledged everything already sent, the body's last,
+  sub-segment part could wait for seconds (until the persist timer, the idle timeout or the close),
+  on fresh and kept-alive connections alike. Present since 3.0.0. The built-in POSIX provider no longer
+  corks on Apple (it reports the option unavailable, which callers already ignore). Linux
+  (`TCP_CORK`, which sends on clear) and the completion backends (which never cork) were not
+  affected and are unchanged. The exclusion is decided at compile time, so a Cosmopolitan binary run
+  on macOS is not covered (Cosmopolitan maps `TCP_CORK` to `TCP_NOPUSH` on XNU). FreeBSD and the
+  other `TCP_NOPUSH` systems are unchanged and not qualified.
+  No public type, signature or layout change.
+
+### Documentation
+
+- **`kl_http_response_send`: one output, also on a readiness loop.** `http_response.h` now states
+  that after a direct send that returned 0 the server sends nothing more of that response (after
+  one that returned 1, only the rest), and that a HEAD response carries no body however often it is
+  sent. No behaviour change.
+
+## [3.6.6]
+
+Patch release. Upgrade: rebuild against 3.6.6 (`libkeel.a` and the public headers; an application
+that uses the lwIP raw integration also rebuilds its sources from 3.6.6). No public type, signature
+or layout change: ABI-compatible with 3.6.0-3.6.5. 2.x has been end-of-life since 2026-12-11 and
+receives no fix; 2.x users should upgrade to 3.6.6.
+
+### Upgrade notes
+
+#### File response bodies: replacement closes the owned descriptor
+
+Replacing a file response body now closes its previously owned file descriptor immediately upon
+successful replacement. Applications must not retain or close a descriptor after transferring
+ownership to the response. A setter that fails or is ignored preserves the existing body and its
+descriptor.
+
+### Fixed (security)
+
+- **lwIP raw integration: an outbound connection's handle could reach another connection**
+  (GHSA-g626-jg25-xq3c). On the lwIP raw provider a client socket was its `tcp_pcb` pointer, and
+  lwIP's error callback was keyed by the watcher the client registered at connect. Two
+  consequences:
+  - After the async client re-added its watcher (a pool hit, a body pause or resume), a peer reset
+    found no connection: the request waited for its deadline, and its close then called
+    `tcp_close` on the pcb lwIP had already freed. When the allocator reused the old watcher's
+    address for another client's watcher, the reset instead marked that other, live connection
+    dead: a spurious end of stream, and its pcb was never closed.
+  - lwIP hands a freed pcb's address to the next `tcp_new`, so a dead client's close, abort or send acted
+    on whichever connection came next.
+
+  A TCP socket on the raw provider is now a slot handle (index plus generation) from creation, as
+  accepted connections already were, and the error callback is keyed by that handle. A reset
+  reaches its own connection whatever watcher it records, a watcher added after the reset still
+  sees the end of stream, and a stale handle matches nothing. A listener's handle is released by
+  `listen`; the relocated listen pcb is adopted as before. The slot is now taken at `socket()`
+  rather than at connect, so `socket()` fails when the slot table is full, and a connect that fails
+  locally leaves the socket's slot reserved until its close. Only applications built with the lwIP
+  raw integration (`integrations/platform/lwip`, the raw API provider) that make outbound
+  connections through it are affected; the lwIP BSD-socket integration and the other socket
+  providers are not.
+- **io_uring backend: an `http+unix://` request that timed out while connecting could connect a
+  later request to its UNIX socket** (GHSA-7hxr-xwhx-pfhc). On the io_uring backend the async HTTP
+  client starts the connect of an `http+unix://` request by queuing a connect submission that names
+  the request's socket by its descriptor number; the kernel receives it at the event loop's next
+  submit. A request that failed before that submit (in practice, its `timeout_ms` deadline expiring
+  in the loop iteration that started it) closed its socket but left the queued connect in place.
+  A UNIX stream socket created before that submit with the same descriptor number (for example a
+  follow-up `http+unix://` request started from the failed request's `on_done`) was then connected
+  to the failed request's UNIX socket: that request, headers and body included, went to the other
+  service, and a plaintext request could accept that service's response as its own; depending on
+  timing it failed with a connect error instead. A request that fails while its connect is still
+  pending now withdraws that connect before it closes its socket and before `on_done` runs, as
+  `kl_http_client_cancel` already did; the success, error and cancel paths release the request's
+  connection through one shared step. Only io_uring builds (`BACKEND=iouring`, never the default)
+  are affected; the readiness backends, IOCP, TCP requests, the WebSocket client and the HTTP/2
+  client are not. On the lwIP raw provider, a request that fails in setup after its connect
+  completed (no TLS session, a proxy request that cannot be built) now closes its connection
+  abortively, as `kl_http_client_cancel` in that window already did.
+
+### Fixed
+
+- **A file body replaced by another body closes its descriptor.** `kl_http_response_file` hands the
+  descriptor to the response, but a second `kl_http_response_file` on the same response overwrote
+  it without closing it, so the first descriptor stayed open after the response was sent, reset
+  and freed (HTTP/1.x and HTTP/2, every event backend); repeated per request, that exhausts the
+  process's descriptors. Now a setter that replaces a file body with any other body (another file,
+  `kl_http_response_body_borrow`, `_body_copy`, `_json`, `_error`, `kl_http_response_body_compress`)
+  closes the replaced descriptor once, when it replaces the body. Before, those buffered setters kept it open
+  until the response was reset or freed. Setting the descriptor the response already holds again
+  keeps it open, and a setter that fails or is ignored closes nothing. Which setters a response accepts is
+  unchanged. An application that closed the replaced descriptor itself (to work around the leak)
+  must stop: the replacement now closes it, and a second close could close an unrelated descriptor
+  that reused the number. `http_response.h` states the ownership rule (see "Upgrade notes" above).
+
+## [3.6.5]
+
+Patch release. Upgrade: rebuild against 3.6.5 (`libkeel.a` and the public headers). No public
+type, signature or layout change: ABI-compatible with 3.6.0-3.6.4. 2.x has been end-of-life since
+2026-12-11 and receives no fix; 2.x users should upgrade to 3.6.5.
+
+### Fixed (security)
+
+- **`kl_http_response_body_copy`: a use-after-free could send freed heap memory to the client or
+  crash the server** (GHSA-569v-2vrc-5xx2). When the response already had an owned body (from an
+  earlier `kl_http_response_body_copy` or a compressed `kl_http_response_body_compress`), the
+  function released that body before taking the new copy. Two paths read the released memory:
+  - the allocation of the new copy failed: the call returned -1 with the response still referring
+    to the released body, which a later send (HTTP/1.x or HTTP/2) then read;
+  - `data` pointed into the response's current owned body (for example `res->body + offset`): the
+    copy itself read the released memory, with no allocation failure, and the call returned 0.
+  Depending on the allocator and the size, the client received allocator metadata (including heap
+  pointer bits), the remainder of the old body, or another allocation's contents, or the process
+  crashed (for a large body with the default glibc allocator).
+  It now takes the copy before it releases the owned body. `http_response.h` states the contract:
+  on -1 the response is unchanged (body, length, body mode, owned body), and `data` may point into
+  the response's current body. Applications are affected if they call `body_copy` on a response
+  that already has an owned body and either let the response be sent after a -1, or pass a pointer
+  into the response's current body.
+
+## [3.6.4]
+
+Patch release. Upgrade: applications that use the OpenSSL, LibreSSL or BoringSSL adapter
+(`integrations/tls/openssl`) must rebuild that adapter (`libkeel_openssl.a` or equivalent) from the
+fixed source; replacing `libkeel.a` alone is not enough, because the adapter is built separately and
+the old one stays compiled into the application. No public type, signature or layout change:
+ABI-compatible with 3.6.0-3.6.3. One behaviour change: `peer_cert()` (and
+`kl_http_request_peer_cert`) returns -1 when the peer certificate has changed since an earlier
+successful call in the same TLS session.
+
+### Fixed (security)
+
+- **OpenSSL-family adapter: a returned `KlPeerCert.der` keeps its address and bytes until the
+  session's `reset()` or `destroy()`** (GHSA-p54g-x73v-75h3). `peer_cert()` in `integrations/tls/openssl`
+  (shared by the OpenSSL, LibreSSL and BoringSSL builds) serialized the certificate into the session's
+  buffer on every call, so a call after a TLS 1.2 renegotiation that changed the peer certificate
+  could move or rewrite a DER an earlier call had returned. The DER is now filled once per handshake:
+  a repeat call returns the same buffer, and a call after the peer certificate changed returns -1.
+  `include/keel/tls.h` now states the contract: on success, `der` points to backend-owned bytes whose
+  address and contents remain valid and unchanged until the next `reset()` or `destroy()` on the
+  session, including across later `peer_cert()` calls; if the peer certificate has changed since an
+  earlier successful call in the session, `peer_cert()` returns -1 (`kl_http_request_peer_cert`
+  keeps its request-completion lifetime). Without a renegotiation that changes the certificate,
+  results are as before; renegotiation defaults are unchanged. The mbedTLS adapter (which leaves
+  renegotiation off) and the core library are not affected.
+
+## [3.6.3]
+
+Patch release. No public type, signature or layout change: ABI-compatible with 3.6.0, 3.6.1 and
+3.6.2. No migration is needed.
+
+### Fixed (security)
+
+- **io_uring: a cancelled outbound connect is no longer issued on a reused descriptor**
+  (GHSA-6mw4-xvvh-c4gx). On builds with the io_uring completion backend (`BACKEND=iouring`), a cancelled
+  outbound connect whose request was still queued, not yet submitted to the kernel, could later be
+  issued on a descriptor the application had reused for another socket after the cancel returned.
+  A cancel now neuters the cancelled operation's queued request before it returns, so that request
+  is never submitted; the operation still completes as cancelled. A request the kernel has
+  already taken is cancelled as before. The other event backends are not affected.
 
 ## [3.6.2]
 
