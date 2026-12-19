@@ -69,6 +69,43 @@ enum {
     KL_HDR_DRV_VARY = 4,   /* the Accept-Encoding member of Vary */
     KL_HDR_DRV_CC   = 8    /* Cache-Control */
 };
+#define KL_HDR_DRV_ALL (KL_HDR_DRV_CT | KL_HDR_DRV_CE | KL_HDR_DRV_VARY | KL_HDR_DRV_CC)
+
+/* ── Header line capacity (KL_HTTP_RESPONSE_MAX_HEADERS) ─────────────────────────────────────────
+ *
+ * kl_http_response_header() bounds the application's lines at KL_HTTP_RESPONSE_MAX_HEADERS. Every
+ * other line hdr_buf can hold is enumerated here, so the whole block is bounded by KL_HDR_MAX_LINES
+ * and an HTTP/2 answer (whose field arrays are sized by it) never has to drop one:
+ *   - derived lines: one per KL_HDR_DRV_* bit (I1/I2 above), written only by
+ *     kl_http_response_derive() from its table of derived fields (drv_name, http_response.c). Every
+ *     derived setter goes through it: json/error (Content-Type), body_compress and
+ *     compress_stream_begin (Content-Encoding, Vary: Accept-Encoding), sse_begin (Content-Type,
+ *     Cache-Control). A later derive replaces the earlier set, so at most KL_HDR_DERIVED_LINES are
+ *     present at once;
+ *   - framing lines: written only by kl_http_response_header_framework(), which accepts only the
+ *     names of its table (fw_name, http_response.c), at most one line each: the HTTP/1.1 begin's
+ *     Transfer-Encoding: chunked. An HTTP/2 begin goes through the stream sink and adds none;
+ *   - nothing else writes hdr_buf. Lines generated outside it are not counted because they are not
+ *     in it: the HTTP/1.1 status line, Content-Length and Connection (assembled beside the block),
+ *     HTTP/2's :status (added by the session). A HEAD answer adds no line. The h2c upgrade re-adds
+ *     stream 1's lines through kl_http_response_header() (application lines, bounded the same way;
+ *     the HTTP/1.1 phase's derived lines are not carried). HTTP/2 drops connection-specific lines
+ *     (h2c_hop_by_hop) from the block, which only lowers the count it sends.
+ * http_response.c checks both tables against these counts at compile time: a derived field or a
+ * framing field added to a table without raising its count here fails the build. */
+#define KL_HDR_DERIVED_LINES   4
+#define KL_HDR_FRAMEWORK_LINES 1
+#define KL_HDR_RESERVED_LINES  (KL_HDR_DERIVED_LINES + KL_HDR_FRAMEWORK_LINES)
+#define KL_HDR_MAX_LINES       (KL_HTTP_RESPONSE_MAX_HEADERS + KL_HDR_RESERVED_LINES)
+
+/* The response's application lines: every line of hdr_buf that is neither derived nor framing (the
+ * count kl_http_response_header() bounds at KL_HTTP_RESPONSE_MAX_HEADERS). 0 for NULL or a released
+ * response. */
+int kl_http_response_app_fields(const KlHttpResponse *res);
+
+/* Every line of hdr_buf, whoever wrote it (at most KL_HDR_MAX_LINES). 0 for NULL or a released
+ * response. */
+int kl_http_response_hdr_lines(const KlHttpResponse *res);
 
 /* The derived metadata of a body: a NULL (0) member derives nothing for that field. */
 typedef struct {
@@ -93,9 +130,11 @@ int kl_http_response_app_holds(const KlHttpResponse *res, int bit);
  * NULL or a range outside the header block. */
 int kl_http_response_line_derived(const KlHttpResponse *res, size_t off, size_t len);
 
-/* Append "name: value\r\n" with no ownership or framing check: the framework's own lines (a begin's
- * Transfer-Encoding). 0, or -1 (a NULL or released response, a NULL name or value, CR/LF in either,
- * an allocation failure) with nothing changed. */
+/* Append "name: value\r\n" with no ownership or limit check: the framework's own lines (a begin's
+ * Transfer-Encoding). Only a framing field (fw_name, http_response.c; KL_HDR_FRAMEWORK_LINES above),
+ * at most one line of each. 0, or -1 (a NULL or released response, a NULL name or value, CR/LF in
+ * either, a name that is not a framing field, a line of that field already present, an allocation
+ * failure) with nothing changed. */
 int kl_http_response_header_framework(KlHttpResponse *res, const char *name, const char *value);
 
 /* 1 when the response is NULL or has no header buffer: kl_http_response_free() released it and

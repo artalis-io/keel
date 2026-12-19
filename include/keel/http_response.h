@@ -17,6 +17,19 @@ typedef struct KlTls KlTls;
  * ctx->sockets). Opaque forward decl keeps the provider seam out of this header. */
 struct KlEventCtx;
 
+/**
+ * @brief Most application header fields one response holds (kl_http_response_header()), on
+ *        HTTP/1.x and HTTP/2 alike.
+ *
+ * A field counts once per line: one added twice counts twice, and a connection-specific field that
+ * HTTP/2 does not send (Connection, Keep-Alive, ...) still counts. The lines a body setter derives
+ * (at most one each of Content-Type, Content-Encoding, Vary: Accept-Encoding and Cache-Control) and
+ * the framing the server adds are not counted: room for them is reserved beside this bound, so a
+ * response holding this many application fields still takes any body or stream, and every field it
+ * holds is sent. The same bound Keel applies to a request's headers (KL_MAX_HEADERS).
+ */
+#define KL_HTTP_RESPONSE_MAX_HEADERS 64
+
 /** @brief Pluggable write callback: same signature as sh_json's ShJsonWriteFn. */
 typedef int (*KlHttpResponseWriteFn)(void *ctx, const char *data, size_t len);
 
@@ -158,13 +171,21 @@ int kl_http_response_status(KlHttpResponse *res, int code);
  *   body with a plain body removes the derived Content-Encoding, and the application may then set
  *   its own. Each refusal leaves the configuration and its ownership as they were.
  * - Anything else is appended. Ownership is not multiplicity: a field added twice is sent twice.
+ * - A response holds at most KL_HTTP_RESPONSE_MAX_HEADERS application fields. The call that would
+ *   add one more is refused and the response is unchanged; the fields already set are sent as set,
+ *   on HTTP/1.x and HTTP/2 alike. An application Content-Type, Cache-Control or Vary listing
+ *   Accept-Encoding that would supersede a derived line counts as an added field: at the limit it
+ *   is refused and the derived line stays. Derived and framing lines never count against it, and a
+ *   body setter that replaces the body (and its derived lines) consumes none of it. The fields set
+ *   so far are the "Name: value\r\n" lines of hdr_buf.
  * - An empty name, or a name containing ':', is refused: the field a line belongs to is what
  *   precedes its first ':', so such a name would add a line of another field than the one checked.
  *   No other field-name validation is made.
  *
  * @return 0 on success, -1 on failure (CRLF injection, a NULL @p res, @p name or @p value, alloc
  *         failure, an empty name or one with ':', a framing field, Content-Encoding over a compressed body,
- *         a committed or released response). On -1 the response is unchanged.
+ *         a committed or released response, or one already holding KL_HTTP_RESPONSE_MAX_HEADERS
+ *         application fields). On -1 the response is unchanged.
  */
 int kl_http_response_header(KlHttpResponse *res, const char *name, const char *value);
 

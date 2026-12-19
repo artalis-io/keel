@@ -1181,4 +1181,301 @@ UTEST(hdr_null, null_name_or_value_and_framing_change_nothing) {
     probe_free(&p);
 }
 
+/* ── The application field limit (KL_HTTP_RESPONSE_MAX_HEADERS) ─────────────────────────────── */
+
+/* Add n application fields X-App-<from + i>: the number accepted. */
+static int add_app(KlHttpResponse *r, int from, int n) {
+    int ok = 0;
+    for (int i = 0; i < n; i++) {
+        char name[32];
+        snprintf(name, sizeof name, "X-App-%02d", from + i);
+        if (kl_http_response_header(r, name, "v") == 0) ok++;
+    }
+    return ok;
+}
+
+/* The bound and its reserve: the constants the rest of this suite relies on. */
+UTEST(hdr_limit, constants) {
+    EXPECT_EQ(KL_HTTP_RESPONSE_MAX_HEADERS, 64);
+    EXPECT_EQ(KL_HDR_DERIVED_LINES, 4);
+    EXPECT_EQ(KL_HDR_FRAMEWORK_LINES, 1);
+    EXPECT_EQ(KL_HDR_MAX_LINES, KL_HTTP_RESPONSE_MAX_HEADERS + 5);
+}
+
+/* 64 application fields are accepted; the 65th is refused and changes nothing (the header buffer,
+ * its length and capacity, the ownership marks, the status, the body). */
+UTEST(hdr_limit, boundary_64_accepted_65_refused) {
+    KlAllocator a = kl_allocator_default();
+    KlHttpResponse r;
+    ASSERT_EQ(kl_http_response_init(&r, &a), 0);
+    ASSERT_EQ(kl_http_response_status(&r, 201), 0);
+    EXPECT_EQ(add_app(&r, 0, 63), 63);
+    EXPECT_EQ(kl_http_response_app_fields(&r), 63);
+    EXPECT_EQ(kl_http_response_header(&r, "X-App-63", "v"), 0);        /* the 64th */
+    EXPECT_EQ(kl_http_response_app_fields(&r), 64);
+    Snap before;
+    snap(&r, &before);
+    size_t cap = r.hdr_cap;
+    char *buf = r.hdr_buf;
+    EXPECT_EQ(kl_http_response_header(&r, "X-App-64", "v"), -1);       /* the 65th */
+    EXPECT_TRUE(same(&r, &before));
+    EXPECT_EQ(r.hdr_cap, cap);
+    EXPECT_TRUE(r.hdr_buf == buf);
+    EXPECT_EQ(kl_http_response_app_fields(&r), 64);
+    EXPECT_EQ(kl_http_response_hdr_lines(&r), 64);
+    EXPECT_EQ(hdr_count(&r, "X-App-63"), 1);
+    EXPECT_EQ(hdr_count(&r, "X-App-64"), 0);
+    kl_http_response_free(&r);
+}
+
+/* The limit counts lines, not names: the same field added again counts again. */
+UTEST(hdr_limit, repeated_fields_each_count) {
+    KlAllocator a = kl_allocator_default();
+    KlHttpResponse r;
+    ASSERT_EQ(kl_http_response_init(&r, &a), 0);
+    int ok = 0;
+    for (int i = 0; i < 62; i++) ok += kl_http_response_header(&r, "Set-Cookie", "a=b") == 0;
+    ok += kl_http_response_header(&r, "Vary", "Origin") == 0;
+    ok += kl_http_response_header(&r, "Vary", "Origin") == 0;
+    EXPECT_EQ(ok, 64);
+    EXPECT_EQ(kl_http_response_header(&r, "Set-Cookie", "a=b"), -1);
+    EXPECT_EQ(kl_http_response_header(&r, "Vary", "Origin"), -1);
+    EXPECT_EQ(hdr_count(&r, "Set-Cookie"), 62);
+    EXPECT_EQ(hdr_count(&r, "Vary"), 2);
+    kl_http_response_free(&r);
+}
+
+/* A full response still takes every body: the derived lines are in the reserve, and replacing the
+ * body (with its derived lines) consumes no application capacity. */
+UTEST(hdr_limit, derived_lines_fit_beside_a_full_response) {
+    KlAllocator a = kl_allocator_default();
+    KlHttpResponse r;
+    ASSERT_EQ(kl_http_response_init(&r, &a), 0);
+    ASSERT_EQ(add_app(&r, 0, 64), 64);
+    ASSERT_EQ(kl_http_response_json(&r, 200, "{}", 2), 0);
+    EXPECT_EQ(hdr_count(&r, "Content-Type"), 1);
+    ASSERT_EQ(kl_http_response_error(&r, 500, "boom"), 0);
+    EXPECT_EQ(hdr_count(&r, "Content-Type"), 1);
+    ASSERT_EQ(kl_http_response_body_compress(&r, &g_ccfg, "hello world", 11), 0);
+    EXPECT_EQ(hdr_count(&r, "Content-Encoding"), 1);
+    EXPECT_EQ(hdr_count(&r, "Vary"), 1);
+    EXPECT_EQ(hdr_count(&r, "Content-Type"), 0);
+    kl_http_response_body_borrow(&r, "plain", 5);
+    EXPECT_EQ(hdr_count(&r, "Content-Encoding"), 0);
+    ASSERT_EQ(kl_http_response_json(&r, 200, "{}", 2), 0);
+    EXPECT_EQ(kl_http_response_app_fields(&r), 64);
+    EXPECT_EQ(kl_http_response_hdr_lines(&r), 65);
+    EXPECT_EQ(add_app(&r, 64, 1), 0);
+    kl_http_response_free(&r);
+
+    /* body replacement below the limit: the 64th application field is still accepted after it */
+    ASSERT_EQ(kl_http_response_init(&r, &a), 0);
+    ASSERT_EQ(add_app(&r, 0, 63), 63);
+    for (int i = 0; i < 8; i++) {
+        ASSERT_EQ(kl_http_response_json(&r, 200, "{}", 2), 0);
+        ASSERT_EQ(kl_http_response_body_compress(&r, &g_ccfg, "hello world", 11), 0);
+        ASSERT_EQ(kl_http_response_error(&r, 404, "x"), 0);
+    }
+    EXPECT_EQ(kl_http_response_app_fields(&r), 63);
+    EXPECT_EQ(add_app(&r, 63, 2), 1);
+    kl_http_response_free(&r);
+}
+
+/* The streams' derived lines and the HTTP/1.1 begin's Transfer-Encoding fit too, and every line
+ * reaches the wire. */
+UTEST(hdr_limit, begins_beside_a_full_response) {
+    for (int which = 0; which < 2; which++) {
+        Probe p; probe_init(&p);
+        ASSERT_EQ(add_app(&p.res, 0, 64), 64);
+        KlHttpSse sse;
+        KlHttpCompressStream cs;
+        if (which == 0) ASSERT_EQ(kl_http_sse_begin(&p.res, &sse), 0);
+        else ASSERT_EQ(kl_http_compress_stream_begin(&p.res, &g_ccfg, 200, &cs), 0);
+        EXPECT_EQ(kl_http_response_app_fields(&p.res), 64);
+        EXPECT_EQ(kl_http_response_hdr_lines(&p.res), 64 + 2 + 1);
+        if (which == 1) (void)kl_http_compress_stream_end(&cs);
+        probe_finish(&p, which == 0 ? "limit_sse_begin" : "limit_compress_stream_begin");
+        int apps = 0;
+        for (int i = 0; i < 64; i++) {
+            char name[32];
+            snprintf(name, sizeof name, "X-App-%02d", i);
+            apps += COUNT(&p, name);
+        }
+        EXPECT_EQ(apps, 64);
+        EXPECT_EQ(COUNT(&p, "Transfer-Encoding"), 1);
+        if (which == 0) {
+            EXPECT_EQ(COUNT(&p, "Content-Type"), 1);
+            EXPECT_EQ(COUNT(&p, "Cache-Control"), 1);
+        } else {
+            EXPECT_EQ(COUNT(&p, "Content-Encoding"), 1);
+            EXPECT_EQ(COUNT(&p, "Vary"), 1);
+        }
+        probe_free(&p);
+    }
+}
+
+/* The reserve covers the worst block: 64 application lines, every derived field at once (white-box:
+ * no single setter derives all four), and the begin's framing line. The block then holds exactly
+ * KL_HDR_MAX_LINES lines: the runtime side of the compile-time checks in http_response.c. */
+UTEST(hdr_limit, reserve_covers_the_largest_block) {
+    Probe p; probe_init(&p);
+    ASSERT_EQ(add_app(&p.res, 0, 64), 64);
+    const KlHttpDerived d = { .content_type = "text/x", .content_encoding = "x-probe",
+                              .vary_accept_encoding = 1, .cache_control = "no-store" };
+    ASSERT_EQ(kl_http_response_derive(&p.res, &d), 0);
+    EXPECT_EQ(p.res.hdr_derived, KL_HDR_DRV_ALL);
+    KlHttpResponseWriteFn w;
+    void *wc;
+    ASSERT_EQ(kl_http_response_begin_stream(&p.res, 200, &w, &wc), 0);
+    EXPECT_EQ(kl_http_response_hdr_lines(&p.res), KL_HDR_MAX_LINES);
+    EXPECT_EQ(kl_http_response_app_fields(&p.res), KL_HTTP_RESPONSE_MAX_HEADERS);
+    /* a framing field is written once at most, and only a framing field */
+    EXPECT_EQ(kl_http_response_header_framework(&p.res, "Transfer-Encoding", "chunked"), -1);
+    EXPECT_EQ(kl_http_response_header_framework(&p.res, "X-Other", "1"), -1);
+    EXPECT_EQ(kl_http_response_hdr_lines(&p.res), KL_HDR_MAX_LINES);
+    probe_finish(&p, "limit_largest_block");
+    EXPECT_EQ(COUNT(&p, "Transfer-Encoding"), 1);
+    EXPECT_EQ(COUNT(&p, "Cache-Control"), 1);
+    probe_free(&p);
+}
+
+/* An application value that would supersede a derived line counts as one more field: at the limit it
+ * is refused and the derived line stays; below it, it takes the derived line's place. */
+UTEST(hdr_limit, supersede_at_and_below_the_limit) {
+    KlAllocator a = kl_allocator_default();
+    KlHttpResponse r;
+    /* at the limit: Content-Type over json, Vary: Accept-Encoding over compression, Cache-Control
+     * over a derived one (white-box derive: SSE, its only setter, begins the stream) */
+    for (int which = 0; which < 3; which++) {
+        ASSERT_EQ(kl_http_response_init(&r, &a), 0);
+        ASSERT_EQ(add_app(&r, 0, 64), 64);
+        const KlHttpDerived dcc = { .cache_control = "no-cache" };
+        if (which == 0) ASSERT_EQ(kl_http_response_json(&r, 200, "{}", 2), 0);
+        else if (which == 1) ASSERT_EQ(kl_http_response_body_compress(&r, &g_ccfg, "hello world", 11), 0);
+        else ASSERT_EQ(kl_http_response_derive(&r, &dcc), 0);
+        Snap before;
+        snap(&r, &before);
+        int rc = which == 0 ? kl_http_response_header(&r, "Content-Type", "text/x")
+               : which == 1 ? kl_http_response_header(&r, "Vary", "Accept-Encoding")
+                            : kl_http_response_header(&r, "Cache-Control", "max-age=1");
+        EXPECT_EQ(rc, -1);
+        EXPECT_TRUE(same(&r, &before));
+        EXPECT_EQ(r.hdr_derived, before.derived);
+        kl_http_response_free(&r);
+    }
+    /* below: 63 application fields, then the supersede is the 64th */
+    ASSERT_EQ(kl_http_response_init(&r, &a), 0);
+    ASSERT_EQ(add_app(&r, 0, 63), 63);
+    ASSERT_EQ(kl_http_response_json(&r, 200, "{}", 2), 0);
+    EXPECT_EQ(kl_http_response_header(&r, "Content-Type", "text/x"), 0);
+    EXPECT_EQ((r.hdr_derived & KL_HDR_DRV_CT), 0);
+    EXPECT_EQ(hdr_count(&r, "Content-Type"), 1);
+    EXPECT_TRUE(hdr_has(&r, "Content-Type: text/x\r\n"));
+    EXPECT_EQ(kl_http_response_app_fields(&r), 64);
+    EXPECT_EQ(kl_http_response_hdr_lines(&r), 64);
+    EXPECT_EQ(add_app(&r, 63, 1), 0);
+    /* a later derived setter defers to it and adds nothing */
+    ASSERT_EQ(kl_http_response_error(&r, 500, "x"), 0);
+    EXPECT_EQ(kl_http_response_hdr_lines(&r), 64);
+    kl_http_response_free(&r);
+}
+
+/* At the limit the other refusals keep their meaning and change nothing either. */
+UTEST(hdr_limit, other_refusals_at_the_limit) {
+    KlAllocator a = kl_allocator_default();
+    KlHttpResponse r;
+    ASSERT_EQ(kl_http_response_init(&r, &a), 0);
+    ASSERT_EQ(add_app(&r, 0, 64), 64);
+    ASSERT_EQ(kl_http_response_body_compress(&r, &g_ccfg, "hello world", 11), 0);
+    Snap before;
+    snap(&r, &before);
+    EXPECT_EQ(kl_http_response_header(&r, "Content-Length", "5"), -1);
+    EXPECT_EQ(kl_http_response_header(&r, "Transfer-Encoding", "chunked"), -1);
+    EXPECT_EQ(kl_http_response_header(&r, "Content-Encoding", "gzip"), -1);
+    EXPECT_EQ(kl_http_response_header(&r, "X-Bad", "a\r\nb"), -1);
+    EXPECT_EQ(kl_http_response_header(&r, "", "x"), -1);
+    EXPECT_TRUE(same(&r, &before));
+    kl_http_response_free(&r);
+}
+
+/* An allocation failure in header() is refused with nothing changed, below the limit; at the limit
+ * the call is refused before any allocation is tried. */
+UTEST(hdr_limit, allocation_failure_refused_unchanged) {
+    CountAlloc ca;
+    KlAllocator *a = ca_init(&ca);
+    KlHttpResponse r;
+    ASSERT_EQ(kl_http_response_init(&r, a), 0);
+    ASSERT_EQ(add_app(&r, 0, 10), 10);
+    ASSERT_EQ(fill_to(&r, 0), 0);                     /* exactly full: the next line must grow it */
+    int apps = kl_http_response_app_fields(&r);
+    Snap before;
+    snap(&r, &before);
+    ca.left = 0;
+    EXPECT_EQ(kl_http_response_header(&r, "X-More", "v"), -1);
+    EXPECT_TRUE(same(&r, &before));
+    EXPECT_EQ(kl_http_response_app_fields(&r), apps);
+    ca.left = -1;
+    EXPECT_EQ(kl_http_response_header(&r, "X-More", "v"), 0);
+    EXPECT_EQ(kl_http_response_app_fields(&r), apps + 1);
+    ASSERT_EQ(add_app(&r, 100, 64 - apps - 1), 64 - apps - 1);
+    EXPECT_EQ(kl_http_response_app_fields(&r), 64);
+    ca.left = 0;                                       /* any allocation would fail */
+    snap(&r, &before);
+    EXPECT_EQ(kl_http_response_header(&r, "X-Over", "v"), -1);
+    EXPECT_TRUE(same(&r, &before));
+    ca.left = -1;
+    kl_http_response_free(&r);
+}
+
+/* Keep-alive reuse starts the count again. */
+UTEST(hdr_limit, reset_clears_the_count) {
+    KlAllocator a = kl_allocator_default();
+    KlHttpResponse r;
+    ASSERT_EQ(kl_http_response_init(&r, &a), 0);
+    ASSERT_EQ(add_app(&r, 0, 64), 64);
+    ASSERT_EQ(kl_http_response_json(&r, 200, "{}", 2), 0);
+    EXPECT_EQ(add_app(&r, 64, 1), 0);
+    kl_http_response_reset(&r);
+    EXPECT_EQ(kl_http_response_app_fields(&r), 0);
+    EXPECT_EQ(add_app(&r, 0, 64), 64);
+    EXPECT_EQ(add_app(&r, 64, 1), 0);
+    kl_http_response_free(&r);
+    EXPECT_EQ(kl_http_response_app_fields(&r), 0);     /* released */
+    kl_http_response_reset(&r);                       /* allocated again */
+    EXPECT_EQ(add_app(&r, 0, 65), 64);
+    kl_http_response_free(&r);
+}
+
+/* HTTP/1.1 wire: 70 attempts and a json body: 6 refused, and the head carries exactly the 64
+ * accepted fields, the derived Content-Type and the framing (Content-Length, Connection). */
+UTEST(hdr_limit, h1_wire_carries_exactly_what_was_accepted) {
+    Probe p; probe_init(&p);
+    int refused = 0;
+    for (int i = 0; i < 70; i++) {
+        char name[32];
+        snprintf(name, sizeof name, "X-App-%02d", i);
+        refused += kl_http_response_header(&p.res, name, "v") < 0;
+    }
+    EXPECT_EQ(refused, 6);
+    ASSERT_EQ(kl_http_response_json(&p.res, 201, "{}", 2), 0);
+    probe_finish(&p, "limit_h1_wire");
+    int apps = 0, lines = 0;
+    for (int i = 0; i < 70; i++) {
+        char name[32];
+        snprintf(name, sizeof name, "X-App-%02d", i);
+        int c = COUNT(&p, name);
+        if (i < 64) EXPECT_EQ(c, 1);
+        else EXPECT_EQ(c, 0);
+        apps += c;
+    }
+    for (const char *s = strstr(p.wire, "\r\n"); s && s < p.wire + p.head_len - 4; s = strstr(s + 2, "\r\n"))
+        lines++;
+    EXPECT_EQ(apps, 64);
+    EXPECT_EQ(COUNT(&p, "Content-Type"), 1);
+    EXPECT_EQ(COUNT(&p, "Content-Length"), 1);
+    EXPECT_EQ(strncmp(p.wire, "HTTP/1.1 201", 12), 0);
+    EXPECT_EQ(lines, 64 + 1 + 1 + 1);                 /* + Content-Type, Content-Length, Connection */
+    probe_free(&p);
+}
+
 UTEST_MAIN()
