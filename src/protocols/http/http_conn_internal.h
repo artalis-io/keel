@@ -187,6 +187,10 @@ struct KlHttpConn {
     KlHttp1ChunkedDecoder chunked_dec;
 
     KlTls *tls;
+    int tls_failed;             /* a write on the session failed (kl_http_conn_tls_failed): no
+                                 * further TLS I/O, read or write, by the core, and no close_notify
+                                 * (the release and the pool's teardown skip tls->shutdown);
+                                 * cleared at release */
     int tls_want;               /* KL_EVENT_READ or KL_EVENT_WRITE during handshake */
     char *comp_cipher;          /* Completion-mode TLS ciphertext scratch (driver-owned) */
     size_t comp_cipher_cap;
@@ -437,6 +441,15 @@ KlHttpConnState kl_http_conn_reject_head(KlHttpConn *c, const char *resp, size_t
  * send path's counterpart to kl_http_conn_reject_final). On a completion backend the caller must
  * only call this once the write is physically retired. Returns DRAINING or CLOSED. */
 KlHttpConnState kl_http_conn_begin_drain(KlHttpConn *c);
+
+/* A write on the connection's TLS session failed: tls->write returned an error (-1, KL_TLS_ERROR),
+ * terminal for the session by the KlTls contract, or a WANT_WRITE spin was given up with a record
+ * possibly left partly out. The core does no further TLS I/O on the session (tls_failed): conn_write
+ * refuses (a WebSocket close frame, an HTTP/2 GOAWAY, a rejection answer), a completion loop's
+ * encryption refuses, a drain or its linger is not entered (it would read the session), and neither
+ * the release nor the pool's teardown calls tls->shutdown on it (no close_notify). The session is
+ * still reset and destroyed and the socket closed as usual. Only stores; idempotent. */
+void kl_http_conn_tls_failed(KlHttpConn *c);
 
 /* One bounded, non-blocking drain read. Returns DRAINING to stay, or CLOSED on body consumed,
  * peer EOF, budget exhaustion, deadline expiry or socket error. */

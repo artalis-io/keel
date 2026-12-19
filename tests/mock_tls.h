@@ -18,6 +18,7 @@
 #include <keel/tls.h>
 #include <keel/allocator.h>
 #include "../src/socket.h"    /* kl_sockdef_send / kl_sockdef_recv (sync mode) */
+#include "../src/kl_atomic.h" /* counters a test reads while a server thread runs the mock */
 #include <string.h>
 
 typedef struct {
@@ -28,6 +29,7 @@ typedef struct {
     unsigned char *out; size_t out_len, out_cap;         /* outgoing bytes ring */
     int           eof;         /* socket mode: the peer closed (read returned -1, at_eof says 1) */
     int           split_done;  /* socket mode: the one simulated split record has been served */
+    int           wfailed;     /* a write of this session failed (mock_tls_write_fail / _comp_) */
     size_t        served;      /* socket mode: plaintext bytes returned so far */
     size_t        comp_served; /* completion mode: plaintext bytes returned so far */
     size_t        hs_got;      /* handshake bytes consumed (mock_tls_handshake_bytes) */
@@ -51,6 +53,11 @@ static int mock_tls_write_want = 0;
 /* Non-zero: every socket-mode write fails (-1), as a real engine's does once the connection is
  * broken. Lets a test make a frame fail to send at a moment it chooses. Static-per-TU, default 0. */
 static int mock_tls_write_fail = 0;
+/* The same for a completion-mode (memory-BIO) write: the engine refuses it (-1). */
+static int mock_tls_comp_write_fail = 0;
+/* Reads, writes and shutdowns a session got after one of its writes failed, counted for every session
+ * of the TU (the KlTls contract: the caller does no further I/O on a failed session). */
+static int mock_tls_io_after_fail = 0;
 /* Completion mode: the most plaintext one read() returns (0 = no limit). A real engine returns one
  * record per read, so input that arrived together comes out over several reads. */
 static size_t mock_tls_read_max = 0;
@@ -103,6 +110,7 @@ static KlTlsResult mock_tls_handshake(KlTls *self, KlSocketHandle fd) {
 
 static kl_ssize_t mock_tls_read(KlTls *self, KlSocketHandle fd, void *buf, size_t len) {
     MockTls *m = (MockTls *)self;
+    if (m->wfailed) kl_atomic_store_int(&mock_tls_io_after_fail, kl_atomic_load_int(&mock_tls_io_after_fail) + 1);
     if (m->comp_mode) {
         size_t avail = m->in_len - m->in_pos;
         if (avail == 0) return 0;   /* WANT_READ */
@@ -149,13 +157,15 @@ static kl_ssize_t mock_tls_read(KlTls *self, KlSocketHandle fd, void *buf, size_
 
 static kl_ssize_t mock_tls_write(KlTls *self, KlSocketHandle fd, const void *buf, size_t len) {
     MockTls *m = (MockTls *)self;
+    if (m->wfailed) kl_atomic_store_int(&mock_tls_io_after_fail, kl_atomic_load_int(&mock_tls_io_after_fail) + 1);
     if (m->comp_mode) {
+        if (kl_atomic_load_int(&mock_tls_comp_write_fail)) { m->wfailed = 1; return -1; }   /* the engine failed */
         if (mock_tls_grow(m->alloc, &m->out, &m->out_cap, m->out_len + len) < 0) return -1;
         memcpy(m->out + m->out_len, buf, len);
         m->out_len += len;
         return (ssize_t)len;
     }
-    if (mock_tls_write_fail) return -1;                                 /* simulated broken link */
+    if (kl_atomic_load_int(&mock_tls_write_fail)) { m->wfailed = 1; return -1; }   /* simulated broken link */
     if (mock_tls_write_want > 0) { mock_tls_write_want--; return 0; }   /* simulated WANT_WRITE */
     kl_ssize_t r = kl_sockdef_send(fd, buf, len);
     if (r >= 0) return r;
@@ -186,8 +196,14 @@ static kl_ssize_t mock_tls_drain_output(KlTls *self, void *buf, size_t cap) {
     return (ssize_t)n;
 }
 
+/* Calls of the shutdown op (close_notify), counted for every session of the TU: a test that checks
+ * whether a session's close_notify was attempted zeroes it first. */
+static int mock_tls_shutdowns = 0;
 static KlTlsResult mock_tls_shutdown(KlTls *self, KlSocketHandle fd) {
-    (void)self; (void)fd;
+    (void)fd;
+    if (((MockTls *)self)->wfailed)
+        kl_atomic_store_int(&mock_tls_io_after_fail, kl_atomic_load_int(&mock_tls_io_after_fail) + 1);
+    kl_atomic_store_int(&mock_tls_shutdowns, kl_atomic_load_int(&mock_tls_shutdowns) + 1);
     return KL_TLS_OK;
 }
 static size_t mock_tls_pending(KlTls *self) {
@@ -202,6 +218,7 @@ static int mock_tls_at_eof(KlTls *self) { return ((MockTls *)self)->eof; }
 static void mock_tls_reset(KlTls *self) {   /* keep-alive: clear buffers, keep comp_mode */
     MockTls *m = (MockTls *)self;
     m->in_len = m->in_pos = m->out_len = 0;
+    m->wfailed = 0;
 }
 static void mock_tls_destroy(KlTls *self) {
     MockTls *m = (MockTls *)self;

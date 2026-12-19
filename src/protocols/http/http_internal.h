@@ -61,6 +61,9 @@ int kl_comp_ws_queue_full(const KlHttpConn *c, size_t add);
 
 static inline kl_ssize_t conn_write(KlHttpConn *c, const void *buf, size_t len) {
     if (c->tls) {
+        /* A session that failed a write takes nothing more (a WebSocket close frame, an HTTP/2
+         * GOAWAY, a rejection answer): the core does not rely on the adapter's own latch. */
+        if (c->tls_failed) return -1;
         /* A completion loop: the engine's output goes onto the queue at once (below), so it never
          * fills; a WebSocket is held to the queue's producer bound here instead. */
         if (c->comp_driven && kl_comp_ws_queue_full(c, len)) {
@@ -68,10 +71,16 @@ static inline kl_ssize_t conn_write(KlHttpConn *c, const void *buf, size_t len) 
             return 0;
         }
         kl_ssize_t n = c->tls->write(c->tls, c->stream.fd, buf, len);
+        /* A failed session (terminal by the KlTls contract) gets no further output, close_notify
+         * included. */
+        if (n < 0) {
+            kl_http_conn_tls_failed(c);
+            return n;
+        }
         /* A completion loop: the record is only in the engine's ring. Queue it now, as nothing else
          * may do it soon (a frame or ping written outside a drive waited for the client to speak),
          * which also makes room in the ring for a write that was refused for lack of it. */
-        if (n >= 0 && c->comp_driven && kl_comp_tls_flush(c) < 0) return -1;
+        if (c->comp_driven && kl_comp_tls_flush(c) < 0) return -1;
         return n;
     }
     /* A completion loop: never a synchronous send on the loop thread (accepted sockets are blocking
@@ -117,7 +126,12 @@ static inline int conn_write_all(KlHttpConn *c, const void *buf, size_t len) {
         if (nw < 0) return -1;
         if (nw == 0) {
             if (kl_http_conn_out_would_block(c, remaining)) return -1;
-            if (++spins > KL_HTTP_CONN_WRITE_SPIN_MAX) return -1;
+            if (++spins > KL_HTTP_CONN_WRITE_SPIN_MAX) {
+                /* Given up on a refused TLS write: the engine may hold a record of these bytes
+                 * partly out, so the session is failed as for an error. */
+                if (c->tls && !c->comp_driven) kl_http_conn_tls_failed(c);
+                return -1;
+            }
             continue;
         }
         spins = 0;

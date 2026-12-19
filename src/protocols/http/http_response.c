@@ -478,6 +478,19 @@ static int stream_writev_all(const KlSocketProvider *p, KlSocketHandle fd, KlTls
     return stream_writev_sent(p, fd, tls, iov, iovcnt, NULL);
 }
 
+/* A write of this response failed on its transport, part way or before its first byte. The
+ * response is failed (stream_error: sticky until the response is retired, refusing every later send
+ * and stream write, so it is never resumed and its connection never reused). Over TLS the session
+ * returned an error (KL_TLS_ERROR, -1: terminal for the session by the KlTls contract) or a
+ * WANT_WRITE spin gave up with a record possibly left partly out: the session's state is unknown, so
+ * a server connection's own response also marks its connection to end with no further TLS output,
+ * no close_notify after it (kl_http_conn_res_tls_failed). The caller sets headers_sent where the
+ * head may have left. */
+static void res_send_failed(KlHttpResponse *res) {
+    if (res->tls) kl_http_conn_res_tls_failed(res);
+    res->stream_error = 1;
+}
+
 /* ── Send: headers + body with partial-send resume ───────────────── */
 
 static const char kl_keepalive_hdr[] = "Connection: keep-alive\r\n";
@@ -576,6 +589,9 @@ int kl_http_response_send_driven(KlHttpResponse *res) {
     if (!res_has_wire(res)) return -1;
     /* Buffer body path: single-attempt writev with send_offset tracking */
     if (res->body_mode == KL_HTTP_BODY_BUFFER || res->body_mode == KL_HTTP_BODY_NONE) {
+        /* A send that failed (below) failed the response: nothing more of it is sent, by this
+         * caller or another (a handler's direct send, then the server's driver). */
+        if (res->stream_error) return -1;
         char cl_buf[48];
         KlIoVec iov[7];
         size_t total = 0;
@@ -599,7 +615,18 @@ int kl_http_response_send_driven(KlHttpResponse *res) {
 
         kl_ssize_t nw = try_writev(res_provider(res), res->conn_fd, res->tls,
                                 &iov[first], iovcnt - first);
-        if (nw < 0) return -1;
+        if (nw < 0) {
+            /* A failed write. Over TLS the session failed (terminal), whether or not it took a byte
+             * of this response before; over plaintext, bytes already out make the response partial.
+             * Either way it is committed (headers_sent) and failed, so no later send resumes it and
+             * the connection is never reused: a partly sent response is not a delivered one.
+             * Nothing out over plaintext stays as before (uncommitted; the caller closes). */
+            if (res->tls || res->send_offset > 0) {
+                res->headers_sent = 1;
+                res_send_failed(res);
+            }
+            return -1;
+        }
         res->send_offset += (size_t)nw;
         res->headers_sent = 1;
 
@@ -608,7 +635,8 @@ int kl_http_response_send_driven(KlHttpResponse *res) {
         return 1;  /* partial: yield to event loop */
     }
 
-    /* A head cut off part way (below) failed the response: nothing more of it may be sent. */
+    /* A file send that failed (its head cut off part way, any TLS failure, its body cut off by a
+     * transport failure: below) failed the response: nothing more of it may be sent. */
     if (res->body_mode == KL_HTTP_BODY_FILE && res->stream_error) return -1;
 
     if (!res->headers_sent) {
@@ -660,10 +688,13 @@ int kl_http_response_send_driven(KlHttpResponse *res) {
              * and its layout is immutable. A head cut off part way (the spin gave up on a full
              * socket) is on the wire in part: mark the response committed (headers_sent) and failed
              * (stream_error), so no rejection is written into it, its layout is not changed, and
-             * the connection closes rather than resume it. Nothing sent: still uncommitted. */
-            if (head_sent > 0) {
+             * the connection closes rather than resume it. Over TLS that holds on any failure:
+             * head_sent counts only what tls->write accepted, and a session that failed, or whose
+             * WANT_WRITE spin gave up, may have left a record partly out whether or not it accepted
+             * a byte. Nothing sent over plaintext: still uncommitted. */
+            if (head_sent > 0 || res->tls) {
                 res->headers_sent = 1;
-                res->stream_error = 1;
+                res_send_failed(res);
             }
             return -1;
         }
@@ -709,7 +740,14 @@ int kl_http_response_send_driven(KlHttpResponse *res) {
             size_t left = (size_t)nr;
             while (left > 0) {
                 kl_ssize_t nw = res->tls->write(res->tls, res->conn_fd, p, left);
-                if (nw < 0) return -1;
+                if (nw < 0) {
+                    /* The session failed part way through the body: count what it accepted of this
+                     * chunk before (file_offset stays the bytes taken, never re-read and resent),
+                     * then fail the response. */
+                    res->file_offset += (uint64_t)((size_t)nr - left);
+                    res_send_failed(res);
+                    return -1;
+                }
                 if (nw == 0) break;  /* WANT_WRITE: yield to event loop */
                 p += nw;
                 left -= (size_t)nw;
@@ -735,6 +773,13 @@ int kl_http_response_send_driven(KlHttpResponse *res) {
                 kl_ssize_t nw = kl_sock_send(sp, res->conn_fd, p, left);
                 if (nw < 0) {
                     if (kl_sock_io_status(sp) == KL_IO_WOULD_BLOCK) break;
+                    /* The transport failed part way through the body (the head is out): the
+                     * response is partial, so it is failed as the TLS branch fails it, with
+                     * file_offset counting what was accepted. A provider whose failed send is not
+                     * sticky (a user-space stack) could otherwise take a later send's re-read of
+                     * this chunk and put bytes on the wire twice. */
+                    res->file_offset += (uint64_t)((size_t)nr - left);
+                    res_send_failed(res);
                     return -1;
                 }
                 if (nw == 0) break;
@@ -759,10 +804,16 @@ int kl_http_response_send_driven(KlHttpResponse *res) {
                 KlIoStatus st = kl_sock_io_status(sp);
                 if (st == KL_IO_WOULD_BLOCK) return 1;
                 if (st == KL_IO_INTERRUPTED) continue;   /* a signal before any byte moved */
+                /* The transport failed with the head out: the response is partial, failed as
+                 * every other file body branch fails it (file_offset is the provider's, moved in
+                 * place by what it sent). */
+                res_send_failed(res);
                 return -1;
             }
-            if (sent == 0)      /* end of file before file_size: it shrank after sizing, so */
-                return -1;      /* the body cannot reach its length; close, never keep-alive */
+            if (sent == 0) {    /* end of file before file_size: it shrank after sizing, so */
+                res_send_failed(res);   /* the body cannot reach its length: failed, closed */
+                return -1;
+            }
             remaining = (size_t)(res->file_size - res->file_offset);
         }
         (void)kl_sock_set_cork(sp, res->conn_fd, 0);   /* uncork: send any held tail */
@@ -780,7 +831,10 @@ static kl_ssize_t response_drain_writer(const char *data, size_t len, void *ctx)
     if (res->tls) {
         if (kl_http_comp_stream_tls_full(res)) return 0;      /* completion: backpressure */
         nw = res->tls->write(res->tls, res->conn_fd, data, len);
-        if (nw < 0) return -1;
+        if (nw < 0) {                                          /* the session failed */
+            res_send_failed(res);
+            return -1;
+        }
         if (kl_http_comp_stream_tls_flush(res) < 0) return -1;   /* completion: send it now */
         return nw;  /* 0 = WANT_WRITE (would-block) */
     }
@@ -953,7 +1007,7 @@ int kl_http_response_stream_writev(KlHttpResponse *res, const KlIoVec *iov, int 
         if (count > KL_SOCK_IOV_MAX) count = KL_SOCK_IOV_MAX;
         if (stream_writev_all(res_provider(res), res->conn_fd, res->tls,
                               wire_iov + first, count) < 0) {
-            res->stream_error = 1;
+            res_send_failed(res);
             return -1;
         }
     }
@@ -1109,6 +1163,13 @@ int kl_http_response_begin_stream(KlHttpResponse *res, int status,
             }
         }
     } else if (stream_writev_all(res_provider(res), res->conn_fd, res->tls, iov, iovcnt) < 0) {
+        /* Over TLS the session failed, or its WANT_WRITE spin gave up, with the head possibly
+         * partly out: the response is committed (headers_sent) and failed, and its connection
+         * marked, as for a buffered or file response. Over plaintext as before. */
+        if (res->tls) {
+            res->headers_sent = 1;
+            res_send_failed(res);
+        }
         return -1;
     }
 
@@ -1171,7 +1232,7 @@ int kl_http_response_end_stream(KlHttpResponse *res) {
 
     KlIoVec iov = { .base = (void *)"0\r\n\r\n", .len = 5 };
     if (stream_writev_all(res_provider(res), res->conn_fd, res->tls, &iov, 1) < 0) {
-        res->stream_error = 1;
+        res_send_failed(res);
         return -1;
     }
     res->stream_ended = 1;

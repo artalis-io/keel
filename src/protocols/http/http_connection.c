@@ -21,6 +21,7 @@
 #include "kl_atomic.h"        /* the server's draining flag */
 /* Would-block / EINTR classified via the kl_sock_io_status seam (KlIoStatus), not
  * raw errno, so this TU carries no errno symbol into the freestanding archive. */
+#include <stddef.h>   /* offsetof: a pooled connection's embedded response */
 #include <stdint.h>
 #include "http_internal.h"
 #include "http2_internal.h"
@@ -447,13 +448,18 @@ void kl_http_conn_release(KlHttpConnPool *pool, KlHttpConn *c) {
 
     /* TLS shutdown before close(fd): best-effort close_notify.
      * Retry on WANT_WRITE to flush the close_notify record.
-     * Give up on WANT_READ (can't block for peer's close_notify). */
+     * Give up on WANT_READ (can't block for peer's close_notify).
+     * A session that failed a write (tls_failed) gets none: it is terminal, nothing more is
+     * written to it; it is still reset. */
     if (c->tls && kl_handle_valid(c->stream.fd)) {
-        KlTlsResult sr = c->tls->shutdown(c->tls, c->stream.fd);
-        for (int i = 0; sr == KL_TLS_WANT_WRITE && i < 4; i++)
-            sr = c->tls->shutdown(c->tls, c->stream.fd);
+        if (!c->tls_failed) {
+            KlTlsResult sr = c->tls->shutdown(c->tls, c->stream.fd);
+            for (int i = 0; sr == KL_TLS_WANT_WRITE && i < 4; i++)
+                sr = c->tls->shutdown(c->tls, c->stream.fd);
+        }
         c->tls->reset(c->tls);
     }
+    c->tls_failed = 0;
     if (kl_handle_valid(c->stream.fd)) {
         kl_sock_close(conn_sp(c), c->stream.fd);
         c->stream.fd = KL_INVALID_SOCKET;
@@ -488,6 +494,7 @@ void kl_http_conn_pool_free(KlHttpConnPool *pool) {
             conn_cleanup_body_reader(&pool->conns[i]);   /* the reader and the head copy */
             conn_comp_tlsq_reset(&pool->conns[i]);
             if (pool->conns[i].tls && pool->conns[i].tls->shutdown &&
+                !pool->conns[i].tls_failed &&        /* a failed session: no close_notify */
                 kl_handle_valid(pool->conns[i].stream.fd)) {
                 KlTlsResult sr = pool->conns[i].tls->shutdown(
                     pool->conns[i].tls, pool->conns[i].stream.fd);
@@ -565,6 +572,23 @@ static int conn_head_committed(const KlHttpConn *c) {
 static void conn_end_keepalive(KlHttpConn *c) {
     c->req.keep_alive = 0;
     if (!conn_head_committed(c)) c->res.keep_alive = 0;
+}
+
+void kl_http_conn_tls_failed(KlHttpConn *c) {
+    c->tls_failed = 1;                 /* no further TLS I/O by the core, no close_notify */
+}
+
+/* http_response_internal.h: a pooled connection's own response (stream_inflight) is embedded in it,
+ * as kl_http_comp_owns_output finds it, and this writes to that connection. Only the embedded
+ * response may carry the mark: stream_inflight is set on it by conn_init_response and kept by
+ * kl_http_response_reset. A copy of a KlHttpResponse made by the application (its fields copied out
+ * of the connection) is not supported by the response API at all; such a copy would carry the mark
+ * and make this write into memory that is not a connection. The session check (c->tls == res->tls)
+ * is a consistency guard, not a defence against that. */
+void kl_http_conn_res_tls_failed(KlHttpResponse *res) {
+    if (!res || !res->stream_inflight) return;
+    KlHttpConn *c = (KlHttpConn *)((char *)res - offsetof(KlHttpConn, res));
+    if (c->tls && c->tls == res->tls) kl_http_conn_tls_failed(c);
 }
 
 /*
@@ -1843,6 +1867,19 @@ static int conn_drain_feed(KlHttpConn *c, const char *data, size_t len) {
 KlHttpConnState kl_http_conn_begin_drain(KlHttpConn *c) {
     /* Terminating the request: the connection cannot be reused either way. */
     conn_end_keepalive(c);
+
+    /* A TLS session that failed a write takes no further I/O from the core: a completion loop's drain
+     * would decrypt what arrives through it (the readiness drain reads the socket's bytes raw, but
+     * would still wait on the failed connection). Close instead, before either the drain or the
+     * linger after a rejection's answer (reject_discard). A failed rejection answer reaches this (it
+     * is what closes that connection). The completion loop's rejected-body discard and its
+     * encryption (completion_http_server.c) refuse a marked session too, as defensive second
+     * guards: no tested path reaches them with a marked connection, which closes first. */
+    if (c->tls && c->tls_failed) {
+        DRAIN_TRACE(c, "skip-tls-failed");
+        c->state = KL_HTTP_CONN_CLOSED;
+        return c->state;
+    }
 
     /* Body bytes kept across a suspend that the resume never fed (it answered without awaiting the
      * body) are already accounted, but the chunked decoder has not seen them: feed them first, so

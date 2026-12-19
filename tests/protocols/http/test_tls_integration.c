@@ -1205,4 +1205,362 @@ UTEST(tls_integration, a_response_cut_off_by_a_session_failure_is_not_delivered)
 }
 
 
+/* ── A connection whose response failed on its TLS session ends without close_notify ───────────
+ * A session that failed a write is terminal (the KlTls contract): nothing more may be written to it,
+ * the close_notify alert included, so the connection's release must not call tls->shutdown on it. It
+ * still frees the session and closes the socket. Two ways to fail: the server's own send of a
+ * buffered response (the session fails on its head), and a handler's direct send cut off part way
+ * (as above). A connection whose responses all went out still gets its close_notify when it ends
+ * (the client closes after a kept-alive response): the mechanism suppresses only a failed session's.
+ * Before: the release sent close_notify on the failed session in both failure cases. */
+static KlHttpServer cn_srv;
+static int g_cn_mode, g_cn_logged;
+static void cn_access_log(const KlHttpRequest *req, int status, size_t bytes, double ms, void *ud) {
+    (void)req; (void)status; (void)bytes; (void)ms; (void)ud;
+    kl_atomic_store_int(&g_cn_logged, kl_atomic_load_int(&g_cn_logged) + 1);
+}
+static void handle_cn(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
+    (void)req; (void)ctx;
+    kl_http_response_json(res, 200, "{\"ok\":true}", 11);
+    int mode = kl_atomic_load_int(&g_cn_mode);
+    if (mode == 1) {                                       /* the server's send fails */
+        kl_atomic_store_int(&mock_tls_write_fail, 1);
+    } else if (mode == 2) {                                /* the handler's send is cut off */
+        (void)kl_http_response_send(res);
+        kl_atomic_store_int(&mock_tls_write_fail, 1);
+        (void)kl_http_response_send(res);
+        kl_atomic_store_int(&mock_tls_write_fail, 0);
+    }
+}
+
+UTEST(tls_integration, a_connection_whose_session_failed_ends_without_close_notify) {
+    KlTlsConfig tls_cfg = { .ctx = NULL, .factory = mock_tls_create };
+    KlHttpServerConfig cfg = { .port = 0, .tls = &tls_cfg, .max_connections = 4,
+                               .access_log = cn_access_log };
+    ASSERT_EQ(0, kl_http_server_init(&cn_srv, &cfg));
+    kl_http_server_route(&cn_srv, "GET", "/cn", handle_cn, NULL, NULL);
+    KlPlatThread tid;
+    kl_plat_thread_create(&tid, server_thread_fn, &cn_srv);
+    wait_for_bind(&cn_srv);
+    if (kl_event_caps(&kl_http_server_event_ctx(&cn_srv)->loop) & KL_EVENT_CAP_COMPLETION) {
+        kl_http_server_stop(&cn_srv);
+        kl_plat_thread_join(&tid);
+        kl_http_server_free(&cn_srv);
+        UTEST_SKIP("completion loop: the mock's ring write cannot be failed (comp paths close on -1)");
+    }
+    static const char *const name[3] = { "responses sent, client closes", "server's send fails",
+                                         "handler's send cut off" };
+    int shutdowns[3] = { -1, -1, -1 }, logged[3] = { -1, -1, -1 }, after[3] = { -1, -1, -1 };
+    size_t got[3] = { 0, 0, 0 };
+    for (int mode = 0; mode < 3; mode++) {
+        kl_atomic_store_int(&g_cn_mode, mode);
+        kl_atomic_store_int(&g_cn_logged, 0);
+        kl_atomic_store_int(&mock_tls_shutdowns, 0);
+        kl_atomic_store_int(&mock_tls_io_after_fail, 0);
+        char buf[1024];
+        buf[0] = '\0';
+        int fd = connect_to(kl_http_server_bound_port(&cn_srv));
+        ASSERT_TRUE(fd >= 0);
+        const char *rq = "GET /cn HTTP/1.1\r\nHost: x\r\n\r\n";   /* keep-alive */
+        (void)kl_test_sockwrite(fd, rq, strlen(rq));
+        if (mode == 0) {
+            got[mode] = (size_t)read_one_response(fd, buf, sizeof buf, 1000);
+            kl_test_closesock(fd);                         /* the client ends it */
+            for (int i = 0; i < 200 && kl_atomic_load_int(&mock_tls_shutdowns) == 0; i++)
+                kl_test_sleep_ms(10);
+        } else {
+            got[mode] = (size_t)read_response(fd, buf, sizeof buf, 1000);   /* to the server's close */
+            kl_test_closesock(fd);
+            kl_test_sleep_ms(50);
+        }
+        kl_atomic_store_int(&mock_tls_write_fail, 0);
+        shutdowns[mode] = kl_atomic_load_int(&mock_tls_shutdowns);
+        logged[mode] = kl_atomic_load_int(&g_cn_logged);
+        after[mode] = kl_atomic_load_int(&mock_tls_io_after_fail);
+        printf("  %s: %zu bytes read, %d close_notify, %d logged, %d session calls after the "
+               "failure\n", name[mode], got[mode], shutdowns[mode], logged[mode], after[mode]);
+    }
+    kl_http_server_stop(&cn_srv);
+    kl_plat_thread_join(&tid);
+    kl_http_server_free(&cn_srv);
+    int after_free = kl_atomic_load_int(&mock_tls_shutdowns);
+    ASSERT_GT(got[0], (size_t)0);
+    EXPECT_EQ(1, shutdowns[0]);                /* an ordinary end: close_notify, once */
+    EXPECT_EQ(1, logged[0]);
+    EXPECT_EQ(0, shutdowns[1]);                /* was 1: close_notify on the failed session */
+    EXPECT_EQ(0, logged[1]);
+    EXPECT_EQ(0, shutdowns[2]);                /* was 1 */
+    EXPECT_EQ(0, logged[2]);
+    EXPECT_EQ(0, after[1]);                    /* no read, write or shutdown on the failed session */
+    EXPECT_EQ(0, after[2]);                    /* was > 0: the driver wrote the rest to it */
+    EXPECT_EQ(shutdowns[2], after_free);       /* the teardown did not send it either */
+}
+
+/* ── Every core write path that fails a TLS session marks its connection ───────────────────────
+ * Each path that writes to the session and sees it fail must mark the connection, so that it ends
+ * with no close_notify: a 100 Continue (conn_write_all), a 413 before the drain, a stream's chunk,
+ * its end and its begin (on a server connection all three go through the outbound buffer the begin
+ * enables, so the drain writer is the path that marks; the direct paths of a response with no
+ * buffer are covered by the send_fail unit tests), a stream with an outbound buffer the handler
+ * enabled itself, and on a completion loop the encryption of a buffered response
+ * (comp_tls_queue_plaintext). On a completion loop the 413 case also shows the drain is not entered:
+ * its drain decrypts what arrives through the session (the readiness drain reads the socket raw). The readiness paths use the
+ * mock's socket-mode failure, the completion one its engine-mode failure; each case runs where its
+ * path is the one taken. A connection closed after any of them gets no tls->shutdown, and the session
+ * no further read or write at all (the mock counts I/O on a session after its failed write): a
+ * rejection answer (413) that fails does not enter the drain, which would read the session. Before
+ * (or with the mark dropped at that path): its release sent close_notify on the failed session, and
+ * the drain after a failed 413 read it. */
+enum { MP_CONTINUE, MP_REJECT, MP_CHUNK, MP_END, MP_BEGIN, MP_DRAIN, MP_COMP, MP_COUNT };
+static KlHttpServer mp_srv;
+static int g_mp_mode;
+static void handle_mp(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
+    (void)req; (void)ctx;
+    KlHttpResponseWriteFn w = NULL;
+    void *wc = NULL;
+    switch (kl_atomic_load_int(&g_mp_mode)) {
+    case MP_CHUNK:
+        if (kl_http_response_begin_stream(res, 200, &w, &wc) == 0) {
+            kl_atomic_store_int(&mock_tls_write_fail, 1);
+            (void)w(wc, "chunk", 5);
+        }
+        break;
+    case MP_END:
+        if (kl_http_response_begin_stream(res, 200, &w, &wc) == 0 && w(wc, "chunk", 5) == 0) {
+            kl_atomic_store_int(&mock_tls_write_fail, 1);
+            (void)kl_http_response_end_stream(res);
+        }
+        break;
+    case MP_BEGIN:
+        kl_atomic_store_int(&mock_tls_write_fail, 1);
+        (void)kl_http_response_begin_stream(res, 200, &w, &wc);
+        break;
+    case MP_DRAIN:
+        if (kl_http_response_enable_drain(res, res->alloc, 0) == 0 &&
+            kl_http_response_begin_stream(res, 200, &w, &wc) == 0) {
+            kl_atomic_store_int(&mock_tls_write_fail, 1);
+            (void)w(wc, "chunk", 5);
+        }
+        break;
+    case MP_COMP:
+        kl_http_response_json(res, 200, "{\"ok\":true}", 11);
+        kl_atomic_store_int(&mock_tls_comp_write_fail, 1);   /* the driver's encryption fails */
+        break;
+    default:                                               /* MP_CONTINUE: never reached */
+        kl_http_response_json(res, 200, "{\"ok\":true}", 11);
+        break;
+    }
+}
+
+UTEST(tls_integration, every_path_that_fails_a_session_marks_its_connection) {
+    KlTlsConfig tls_cfg = { .ctx = NULL, .factory = mock_tls_create };
+    KlHttpServerConfig cfg = { .port = 0, .tls = &tls_cfg, .max_connections = 4,
+                               .max_body_size = 64 };
+    ASSERT_EQ(0, kl_http_server_init(&mp_srv, &cfg));
+    kl_http_server_route(&mp_srv, "GET", "/mp", handle_mp, NULL, NULL);
+    kl_http_server_route(&mp_srv, "POST", "/mp", handle_mp, NULL, kl_http_body_reader_buffer);
+    /* No body reader: a declared length past max_body_size is answered 413 at the head, then the
+     * drain (the route with a reader would wait for the body on this line). */
+    kl_http_server_route(&mp_srv, "POST", "/mp413", handle_mp, NULL, NULL);
+    KlPlatThread tid;
+    kl_plat_thread_create(&tid, server_thread_fn, &mp_srv);
+    wait_for_bind(&mp_srv);
+    int comp = (kl_event_caps(&kl_http_server_event_ctx(&mp_srv)->loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    static const char *const name[MP_COUNT] = { "100 Continue", "413 then the drain", "stream chunk", "stream end",
+                                                "stream begin", "drain writer", "completion encryption" };
+    int ran = 0;
+    for (int mode = 0; mode < MP_COUNT; mode++) {
+        /* The paths this loop takes: readiness all but the completion encryption; a completion loop
+         * that, and the 413 (its engine-mode failure), whose drain would decrypt the session. */
+        if (comp ? (mode != MP_COMP && mode != MP_REJECT) : mode == MP_COMP) continue;
+        kl_atomic_store_int(&g_mp_mode, mode);
+        kl_atomic_store_int(&mock_tls_shutdowns, 0);
+        kl_atomic_store_int(&mock_tls_io_after_fail, 0);
+        int fd = connect_to(kl_http_server_bound_port(&mp_srv));
+        ASSERT_TRUE(fd >= 0);
+        if (mode == MP_CONTINUE || (mode == MP_REJECT && !comp)) kl_atomic_store_int(&mock_tls_write_fail, 1);
+        if (mode == MP_REJECT && comp) kl_atomic_store_int(&mock_tls_comp_write_fail, 1);
+        const char *rq = mode == MP_CONTINUE
+            ? "POST /mp HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n"
+            : mode == MP_REJECT
+            ? "POST /mp413 HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n0123456789"
+            : "GET /mp HTTP/1.1\r\nHost: x\r\n\r\n";
+        (void)kl_test_sockwrite(fd, rq, strlen(rq));
+        if (mode == MP_REJECT) {                           /* more of the body: a drain reads it */
+            kl_test_sleep_ms(100);
+            (void)kl_test_sockwrite(fd, "0123456789", 10);
+        }
+        char buf[1024];
+        kl_ssize_t got = read_response(fd, buf, sizeof buf, 1000);   /* to the server's close */
+        kl_test_closesock(fd);
+        kl_test_sleep_ms(50);
+        kl_atomic_store_int(&mock_tls_write_fail, 0);
+        kl_atomic_store_int(&mock_tls_comp_write_fail, 0);
+        int sd = kl_atomic_load_int(&mock_tls_shutdowns);
+        int after = kl_atomic_load_int(&mock_tls_io_after_fail);
+        printf("  %s: %zd bytes read, %d close_notify, %d session calls after the failure\n",
+               name[mode], (ssize_t)got, sd, after);
+        EXPECT_EQ(0, sd);                                   /* was 1 with the path's mark dropped */
+        EXPECT_EQ(0, after);
+        ran++;
+    }
+    kl_http_server_stop(&mp_srv);
+    kl_plat_thread_join(&tid);
+    kl_http_server_free(&mp_srv);
+    ASSERT_GT(ran, 0);
+}
+
+/* ── A stream whose write is only deferred is not failed ────────────────────────────────────────
+ * The other side of the contract at server level: a stream's write through its outbound buffer that
+ * the session defers once (WANT_WRITE, 0) and that then completes is ordinary progress. The
+ * connection is not marked: the response completes, the connection is kept alive and answers the
+ * next request, and when the client closes it the server's close_notify goes out, exactly once. A
+ * session marked failed on a WANT_WRITE would close it with no close_notify. */
+static KlHttpServer ww_srv;
+static int g_ww_first;
+static void handle_ww(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
+    (void)req; (void)ctx;
+    if (!kl_atomic_load_int(&g_ww_first)) {                /* a later request: plain */
+        kl_http_response_json(res, 200, "{\"ok\":true}", 11);
+        return;
+    }
+    kl_atomic_store_int(&g_ww_first, 0);
+    KlHttpResponseWriteFn w = NULL;
+    void *wc = NULL;
+    kl_atomic_store_int(&mock_tls_write_want, 1);          /* the next write is deferred once */
+    if (kl_http_response_begin_stream(res, 200, &w, &wc) == 0) {
+        (void)w(wc, "deferred", 8);
+        (void)kl_http_response_end_stream(res);
+    }
+}
+
+UTEST(tls_integration, a_stream_whose_write_was_deferred_is_not_failed) {
+    KlTlsConfig tls_cfg = { .ctx = NULL, .factory = mock_tls_create };
+    KlHttpServerConfig cfg = { .port = 0, .tls = &tls_cfg, .max_connections = 4 };
+    ASSERT_EQ(0, kl_http_server_init(&ww_srv, &cfg));
+    kl_http_server_route(&ww_srv, "GET", "/ww", handle_ww, NULL, NULL);
+    KlPlatThread tid;
+    kl_plat_thread_create(&tid, server_thread_fn, &ww_srv);
+    wait_for_bind(&ww_srv);
+    if (kl_event_caps(&kl_http_server_event_ctx(&ww_srv)->loop) & KL_EVENT_CAP_COMPLETION) {
+        kl_http_server_stop(&ww_srv);
+        kl_plat_thread_join(&tid);
+        kl_http_server_free(&ww_srv);
+        UTEST_SKIP("completion loop: the mock's socket-mode WANT_WRITE is not used there");
+    }
+    kl_atomic_store_int(&g_ww_first, 1);
+    kl_atomic_store_int(&mock_tls_shutdowns, 0);
+    kl_atomic_store_int(&mock_tls_io_after_fail, 0);
+    char first[1024], second[1024];
+    first[0] = second[0] = '\0';
+    int fd = connect_to(kl_http_server_bound_port(&ww_srv));
+    ASSERT_TRUE(fd >= 0);
+    const char *rq = "GET /ww HTTP/1.1\r\nHost: x\r\n\r\n";   /* keep-alive */
+    (void)kl_test_sockwrite(fd, rq, strlen(rq));
+    kl_ssize_t n1 = read_response(fd, first, sizeof first, 500);   /* to the terminating chunk */
+    (void)kl_test_sockwrite(fd, rq, strlen(rq));                   /* the same connection again */
+    kl_ssize_t n2 = read_one_response(fd, second, sizeof second, 1000);
+    kl_test_closesock(fd);                                        /* the client ends it */
+    for (int i = 0; i < 200 && kl_atomic_load_int(&mock_tls_shutdowns) == 0; i++)
+        kl_test_sleep_ms(10);
+    kl_test_sleep_ms(50);
+    int sd = kl_atomic_load_int(&mock_tls_shutdowns);
+    kl_http_server_stop(&ww_srv);
+    kl_plat_thread_join(&tid);
+    kl_http_server_free(&ww_srv);
+    kl_atomic_store_int(&mock_tls_write_want, 0);
+    int whole = strstr(first, "deferred") != NULL && strstr(first, "0\r\n\r\n") != NULL;
+    int reused = strstr(second, "HTTP/1.1 200") != NULL;
+    printf("  deferred stream: %zd bytes (whole %d), second request %zd bytes (answered %d), "
+           "%d close_notify\n", (ssize_t)n1, whole, (ssize_t)n2, reused, sd);
+    EXPECT_TRUE(whole);
+    EXPECT_TRUE(reused);                       /* a marked connection would not be kept */
+    EXPECT_EQ(1, sd);                          /* was 0 with a WANT_WRITE marking the session */
+}
+
+
+/* ── A marked connection still open at kl_http_server_free gets no close_notify ────────────────
+ * The pool's teardown (kl_http_conn_pool_free) closes the connections still open when the server is
+ * freed, and calls tls->shutdown on each, except on a session that failed a write. A connection is
+ * still open there when its request is suspended: kl_http_server_free cancels the op (on_cancel) and
+ * leaves the slot to the pool's teardown. Here the handler sends its buffered response itself, the
+ * session fails (the connection is marked), and the handler then suspends the request; the server is
+ * stopped and freed with the client still connected. The control does the same without the failed
+ * send: its suspended connection gets the pool teardown's close_notify, exactly once, so the path is
+ * reached. Readiness only: a completion loop refuses the handler's direct send. Before (the guard
+ * dropped): the marked connection got tls->shutdown at the teardown. */
+static KlHttpServer pf_srv;
+static KlAsyncOp g_pf_op;
+static int g_pf_fail, g_pf_parked, g_pf_cancels, g_pf_rc = -9;
+static void pf_cancel(KlAsyncOp *op, void *ud) {
+    (void)op; (void)ud;
+    kl_atomic_store_int(&g_pf_cancels, kl_atomic_load_int(&g_pf_cancels) + 1);
+}
+static void handle_pf(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
+    (void)ctx;
+    kl_http_response_json(res, 200, "{\"ok\":true}", 11);
+    if (kl_atomic_load_int(&g_pf_fail)) {
+        kl_atomic_store_int(&mock_tls_write_fail, 1);
+        g_pf_rc = kl_http_response_send(res);              /* the session fails: -1, marked */
+        kl_atomic_store_int(&mock_tls_write_fail, 0);
+    }
+    memset(&g_pf_op, 0, sizeof g_pf_op);
+    g_pf_op.on_cancel = pf_cancel;
+    if (kl_async_suspend(&pf_srv, kl_http_request_conn(req), &g_pf_op) == 0)
+        kl_atomic_store_int(&g_pf_parked, 1);
+}
+
+static void pf_case(int *utest_result, int fail) {
+    KlTlsConfig tls_cfg = { .ctx = NULL, .factory = mock_tls_create };
+    KlHttpServerConfig cfg = { .port = 0, .tls = &tls_cfg, .max_connections = 4 };
+    ASSERT_EQ(0, kl_http_server_init(&pf_srv, &cfg));
+    kl_http_server_route(&pf_srv, "GET", "/pf", handle_pf, NULL, NULL);
+    KlPlatThread tid;
+    kl_plat_thread_create(&tid, server_thread_fn, &pf_srv);
+    wait_for_bind(&pf_srv);
+    if (kl_event_caps(&kl_http_server_event_ctx(&pf_srv)->loop) & KL_EVENT_CAP_COMPLETION) {
+        kl_http_server_stop(&pf_srv);
+        kl_plat_thread_join(&tid);
+        kl_http_server_free(&pf_srv);
+        UTEST_SKIP("completion loop: the handler's direct send is refused (the driver owns output)");
+    }
+    kl_atomic_store_int(&g_pf_fail, fail);
+    kl_atomic_store_int(&g_pf_parked, 0);
+    kl_atomic_store_int(&g_pf_cancels, 0);
+    g_pf_rc = -9;
+    int fd = connect_to(kl_http_server_bound_port(&pf_srv));
+    ASSERT_TRUE(fd >= 0);
+    const char *rq = "GET /pf HTTP/1.1\r\nHost: x\r\n\r\n";
+    (void)kl_test_sockwrite(fd, rq, strlen(rq));
+    for (int i = 0; i < 200 && !kl_atomic_load_int(&g_pf_parked); i++) kl_test_sleep_ms(10);
+    int parked = kl_atomic_load_int(&g_pf_parked);
+    kl_http_server_stop(&pf_srv);
+    kl_plat_thread_join(&tid);
+    kl_atomic_store_int(&mock_tls_shutdowns, 0);
+    kl_atomic_store_int(&mock_tls_io_after_fail, 0);
+    kl_http_server_free(&pf_srv);                           /* the client is still connected */
+    int sd = kl_atomic_load_int(&mock_tls_shutdowns);
+    int after = kl_atomic_load_int(&mock_tls_io_after_fail);
+    int cancels = kl_atomic_load_int(&g_pf_cancels);
+    kl_test_closesock(fd);
+    printf("  %s: parked %d, handler send %d, on_cancel %d, close_notify at the teardown %d, "
+           "session calls after the failure %d\n", fail ? "failed session" : "control", parked,
+           g_pf_rc, cancels, sd, after);
+    ASSERT_EQ(1, parked);
+    EXPECT_EQ(1, cancels);
+    if (fail) {
+        EXPECT_EQ(-1, g_pf_rc);
+        EXPECT_EQ(0, sd);                      /* was 1 with the pool teardown's guard dropped */
+        EXPECT_EQ(0, after);
+    } else {
+        EXPECT_EQ(1, sd);                      /* the teardown's close_notify is reached */
+    }
+}
+UTEST(tls_integration, a_marked_connection_open_at_server_free_gets_no_close_notify) {
+    pf_case(utest_result, 1);
+}
+UTEST(tls_integration, a_connection_open_at_server_free_gets_close_notify) {
+    pf_case(utest_result, 0);
+}
+
 UTEST_MAIN();

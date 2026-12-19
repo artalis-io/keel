@@ -575,12 +575,18 @@ static int comp_queue_response(KlHttpConn *c, const KlIoVec *iov, int n, size_t 
 /* Encrypt plaintext through the TLS engine onto the output queue, absorbing the engine's ring as it
  * fills (so a response larger than the ring cap is handled). 0, or -1 on error. */
 static int comp_tls_queue_plaintext(KlHttpConn *c, const KlIoVec *iov, int n) {
+    /* The session failed a write: nothing more to it. A defensive second guard: a marked
+     * connection closes before it queues another response on every path a test reaches. */
+    if (c->tls_failed) return -1;
     for (int i = 0; i < n; i++) {
         size_t off = 0;
         while (off < iov[i].len) {
             kl_ssize_t w = c->tls->write(c->tls, c->stream.fd,
                                          (const char *)iov[i].base + off, iov[i].len - off);
-            if (w < 0) return -1;
+            if (w < 0) {                   /* the session failed: nothing more to it */
+                kl_http_conn_tls_failed(c);
+                return -1;
+            }
             off += (size_t)w;
             /* Absorb what this write produced; that also frees ring space, so a WANT_WRITE (w == 0,
              * ring at cap) makes progress on the next iteration. */
@@ -1223,6 +1229,9 @@ static void comp_on_read(struct KlHttpServer *s, const KlCompletionEvent *ev) {
      * as the drain below does. */
     if (c->state == KL_HTTP_CONN_SENDING && c->reject_discard) {
         KlHttpConnState st = KL_HTTP_CONN_SENDING;
+        /* No read on a failed session. A defensive second guard: a marked connection is closed
+         * before it discards a rejected body on every path a test reaches. */
+        if (c->tls && c->tls_failed) { kl_comp_close(s, c); return; }
         if (c->tls) {
             if (c->tls->feed_input(c->tls, c->comp_cipher, ev->bytes) < 0) { kl_comp_close(s, c); return; }
             for (;;) {
