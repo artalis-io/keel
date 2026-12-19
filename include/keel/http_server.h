@@ -166,7 +166,15 @@ typedef struct KlHttpServerConfig {
     int port;
     const char *bind_addr;      /**< default: "0.0.0.0" */
     int max_connections;        /**< default: KL_HTTP_SERVER_DEFAULT_MAX_CONNS */
-    int read_timeout_ms;        /**< default: KL_HTTP_SERVER_DEFAULT_READ_TIMEOUT. HTTP/2: a
+    int read_timeout_ms;        /**< default: KL_HTTP_SERVER_DEFAULT_READ_TIMEOUT. HTTP/1.1: a
+                                 *   connection that has received no byte of a request since its
+                                 *   accept or since its previous response completed (one empty
+                                 *   line after a response is ignored, RFC 9112 2.2) is idle: its
+                                 *   timeout, like the header deadline's on it, closes it without
+                                 *   a response (no HTTP bytes; over TLS the close_notify is best
+                                 *   effort, as on any close). A request that has started
+                                 *   arriving (part of its head or body received, ciphertext
+                                 *   included) times out with 408, then close. HTTP/2: a
                                  *   connection with no stream open is ended (GOAWAY first, then
                                  *   the drain's lingering half-close) once it has been idle this
                                  *   long; with a session that reports stream activity (the
@@ -377,7 +385,8 @@ typedef struct KlHttpServerConfig {
                                *   no header deadline (the behaviour before this field existed).
                                *   Checked by the timeout sweep, which runs on every loop iteration
                                *   (an idle loop wakes at least once a second): 408 (a bare close
-                               *   during a TLS handshake or PROXY header), then close. */
+                               *   during a TLS handshake or PROXY header, or on a first request
+                               *   none of whose bytes arrived: see read_timeout_ms), then close. */
 } KlHttpServerConfig;
 
 /**

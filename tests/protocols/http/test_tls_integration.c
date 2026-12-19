@@ -1094,6 +1094,67 @@ UTEST(tls_integration, header_deadline_covers_a_dripped_record) {
     EXPECT_TRUE(buf[0] == '\0' || strstr(buf, "408") != NULL);
 }
 
+/* Read until the server ends the connection. Returns the bytes read before the FIN, -1 if it did
+ * not end within `ms`, -2 on a reset. */
+static kl_ssize_t read_until_eof(int fd, char *buf, size_t cap, int ms) {
+    kl_ssize_t total = 0;
+    buf[0] = '\0';
+    for (;;) {
+        if (kl_test_poll1(fd, 0, ms) <= 0) return -1;
+        kl_ssize_t n = kl_test_sockread(fd, buf + total, cap - 1 - (size_t)total);
+        if (n == 0) return total;
+        if (n < 0) return -2;
+        total += n;
+        buf[total] = '\0';
+        if ((size_t)total >= cap - 1) return total;
+    }
+}
+
+/* Idle over TLS: after a served request nothing more arrives, and the read timeout closes the
+ * connection without a response (the mock's close_notify writes nothing, so zero bytes). */
+UTEST(tls_integration, idle_keepalive_closes_without_a_response) {
+    KlPlatThread tid;
+    int port = hdl_start(300, &tid);
+    ASSERT_TRUE(port > 0);
+    int fd = connect_to(port);
+    ASSERT_TRUE(fd >= 0);
+    static char buf[4096];
+    const char *req = "GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    ASSERT_EQ(kl_test_sockwrite(fd, req, strlen(req)), (long)strlen(req));
+    ASSERT_TRUE(read_one_response(fd, buf, sizeof buf, 3000) > 0);
+    EXPECT_TRUE(strstr(buf, "200 OK") != NULL);
+    kl_ssize_t n = read_until_eof(fd, buf, sizeof buf, 3000);
+    kl_test_closesock(fd);
+    hdl_stop(&tid);
+    EXPECT_EQ(n, (kl_ssize_t)0);
+}
+
+/* Not idle over TLS: the next request's first record has partly arrived (the engine holds its
+ * bytes and decrypts nothing, so no plaintext and nothing pending). Part of a request was received,
+ * so its timeout is a request timing out: the 408, as before. */
+UTEST(tls_integration, a_partly_received_record_is_not_idle) {
+    KlPlatThread tid;
+    int port = hdl_start(300, &tid);
+    ASSERT_TRUE(port > 0);
+    const char *req = "GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    kl_atomic_store_int(&mock_tls_split_after, (int)(strlen(req)));
+    kl_atomic_store_int(&mock_tls_split_record, (int)(100000));
+    mock_tls_comp_record_after = strlen(req);
+    mock_tls_comp_record = 100000;
+    int fd = connect_to(port);
+    ASSERT_TRUE(fd >= 0);
+    static char buf[4096];
+    ASSERT_EQ(kl_test_sockwrite(fd, req, strlen(req)), (long)strlen(req));
+    ASSERT_TRUE(read_one_response(fd, buf, sizeof buf, 3000) > 0);
+    EXPECT_TRUE(strstr(buf, "200 OK") != NULL);
+    ASSERT_EQ(kl_test_sockwrite(fd, "GET /hel", 8), 8L);   /* part of a record, then nothing */
+    kl_ssize_t n = read_until_eof(fd, buf, sizeof buf, 3000);
+    kl_test_closesock(fd);
+    hdl_stop(&tid);
+    EXPECT_TRUE(n > 0);
+    EXPECT_TRUE(strncmp(buf, "HTTP/1.1 408 ", 13) == 0);
+}
+
 UTEST(tls_integration, header_deadline_covers_a_dripped_handshake) {
     KlPlatThread tid;
     int port = hdl_start(1000, &tid);

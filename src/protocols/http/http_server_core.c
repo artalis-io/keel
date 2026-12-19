@@ -1045,10 +1045,9 @@ void kl_http_server_sweep_conn_timeouts(KlHttpServer *s, uint64_t now, int compl
          * engine), is closed now rather than holding the drain until its deadline. Quietly: no
          * request is outstanding, so there is nothing to answer, and an HTTP client retries a request
          * on a reused connection it finds closed. A connection that has not sent its first request
-         * yet is left to send it (or to its read timeout, or the drain's deadline). */
-        if (draining && tc->state == KL_HTTP_CONN_READING && tc->served_request &&
-            tc->stream.read_len == 0 && !tc->carry_due &&
-            !(tc->tls && tc->tls->pending && tc->tls->pending(tc->tls) > 0)) {
+         * yet is left to send it (or to its read timeout, or the drain's deadline). Idle as the read
+         * timeout below means it (kl_http_conn_idle). */
+        if (draining && tc->served_request && kl_http_conn_idle(tc)) {
             if (completion_loop) {
                 kl_comp_cancel(&s->ev, tc->stream.fd);   /* abort the receive → released by its completion */
             } else {
@@ -1077,6 +1076,18 @@ void kl_http_server_sweep_conn_timeouts(KlHttpServer *s, uint64_t now, int compl
             timed_out = 1;
         }
         if (timed_out) {
+            /* Idle expiration, not a request timing out: no byte of a request has arrived since the
+             * accept or the previous response (kl_http_conn_idle), so nothing is outstanding and no
+             * response is owed. Closed quietly, a FIN and no bytes, as the drain above closes it: an
+             * unsolicited 408 is read by a keep-alive client as the answer to the request it may be
+             * sending at that moment. Completion: the release cancels the posted receive and its
+             * completion releases the slot (comp_closing), so input that crosses the cancel is not
+             * read as a request. */
+            if (kl_http_conn_idle(tc)) {
+                if (!completion_loop) kl_event_del(&s->ev.loop, tc->stream.fd);
+                kl_http_server_conn_release(s, tc);
+                continue;
+            }
             /* Cancel pending async file read before release (readiness io_uring path) */
             if (tc->file_io_phase == 1 && tc->file_io) {
                 tc->file_io->cancel(tc->file_io, tc->stream.fd);
@@ -1100,7 +1111,8 @@ void kl_http_server_sweep_conn_timeouts(KlHttpServer *s, uint64_t now, int compl
                 kl_http_server_conn_release(s, tc);
                 continue;
             }
-            /* Best-effort 408 (skip for TLS handshake, no HTTP framing yet). */
+            /* A request timing out (part of a head, or a body, received): its best-effort 408 (skip
+             * for TLS handshake, no HTTP framing yet). */
             if (tc->state == KL_HTTP_CONN_READING ||
                 tc->state == KL_HTTP_CONN_READING_BODY) {
                 kl_http_conn_carry_clear(s, tc);   /* answered now: nothing held is read on */

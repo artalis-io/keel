@@ -23,14 +23,17 @@ One module, three variables:
 | --- | --- |
 | `phase` | the server loop's iteration (`kl_http_server_run_completion_loop`): the carry pass, the batch (`kl_http_comp_run` -> `kl_comp_run`), the timeout sweep |
 | `draining` | `s->draining` (a graceful stop) |
-| `c` | the slot: `state` (`c->state`, with `FREE` for the pool's free list), `served` (`served_request`), `driven` (`comp_driven`), `ops` (`comp_ops`), `rposted` (`comp_recv_posted`), `closing` (`comp_closing`), `carry` (`carry_due`), `resumed` (`kl_http_conn_resumed_this_iteration`), `held` (the TLS engine holds the client's next request), `thenClose` / `thenRecv` (`comp_tlsq_then_close` / `_then_recv`), `expired` (the slot's current deadline passed), `op` (the provider's op of each kind: `none`, `live`, `canc`, or its completion waiting to be reaped), the tenant count, the client, and ghosts |
+| `c` | the slot: `state` (`c->state`, with `FREE` for the pool's free list), `served` (`served_request`), `driven` (`comp_driven`), `ops` (`comp_ops`), `rposted` (`comp_recv_posted`), `closing` (`comp_closing`), `carry` (`carry_due`), `resumed` (`kl_http_conn_resumed_this_iteration`), `held` (the TLS engine holds the client's next request), `part` (part of the next request was received: `head_rx`, or bytes in `read_buf` beyond the one ignored empty line), `thenClose` / `thenRecv` (`comp_tlsq_then_close` / `_then_recv`), `expired` (the slot's current deadline passed), `op` (the provider's op of each kind: `none`, `live`, `canc`, or its completion waiting to be reaped), the tenant count, the client, and ghosts |
 
 Loop actions are one step of the loop thread each, atomic because the loop owns the connection:
 `Accept` (`comp_setup_accepted`), `CarryPass` (`kl_http_server_carry` + `kl_http_comp_carry_drive`),
 `ReapRecv` / `ReapSend` (`comp_on_read` / `comp_on_write`), `Resume` (`kl_async_complete` ->
 `kl_http_comp_resume`), `EndRun` (the batch is drained), and the slot's part of
 `kl_http_server_sweep_conn_timeouts`, split into `SweepSite1` (:977), `SweepSite2` (:1041-1045) and
-`SweepRest`. Environment actions interleave anywhere: the provider's completions (`CompleteLive`,
+`SweepRest` (which holds the idle close: an expired slot that `kl_http_conn_idle` finds idle is
+released with no 408; a slot holding part of its request, or a body, gets the 408). A receive on a
+READING slot completes with a whole head (the dispatch) or only part of one (`part`, the receive
+posted again). Environment actions interleave anywhere: the provider's completions (`CompleteLive`,
 `CompleteCancelled`), the client (`ClientSend`, `ClientFin`), time (`Tick`), the drain (`Stop`), a
 suspension's cancel (`Hangup`: the hang-up watch, its deadline, `kl_async_cancel`), and a producer that
 writes to a connection being released (`AppWrite`).
@@ -49,10 +52,13 @@ writes to a connection being released (`AppWrite`).
 | `NoOrphanRead` | invariant | a driven connection waiting for input (a head or a body), not closing, has a receive posted or the carry mark. A paused body read (not modelled) has neither by design: its resume posts it (`kl_http_comp_post_read`), and the sweep releases it at its timeout (http_server_core.c:1080-1093) | `MC_Buggy_DeferNoMark` | `MC_Witness_Site2Deferred` |
 | `CancelOnlyHasOp` | invariant | no cancel-only site (:977, :1045) runs on a connection with no op outstanding | `MC_Buggy_NoCarryGuard` (site 2), `MC_Buggy_UndrivenWsNoRecv` (site 1) | `MC_Witness_Site2Op` |
 | `QuietCloseHoldsNothing` | invariant | the drain's quiet keep-alive close never cancels (and so ends) a connection whose TLS engine holds a request | `MC_Buggy_TlsKeepAliveNoMark` | `MC_Witness_HeldCarried` |
+| `IdleNo408` | invariant | an expired idle slot (no byte of a request received since the accept or the previous response, not marked) is closed with no 408 | `MC_Buggy_IdleSends408` | `MC_Witness_IdleQuiet` |
+| `PartialAnswered` | invariant | a slot holding part of its request is never closed quietly: its timeout is answered 408 | `MC_Buggy_PartialQuiet` | `MC_Witness_Part408` |
+| `IdleCloseHoldsNothing` | invariant | the idle close never ends a connection whose TLS engine holds a request (its carry mark keeps it from being idle) | `MC_Buggy_IdleTlsKeepAliveNoMark` | `MC_Witness_HeldCarried` |
 | `DrivenOnCompletion` | invariant | every connection a completion loop holds is driven by it (`comp_driven`) | `MC_Buggy_UndrivenAccept` | |
 | `WsHasOp` | invariant | a WebSocket connection that is not closing always has an op posted | `MC_Buggy_WsNoThenRecv` | |
 | `Ends` | temporal | every connection the slot takes is released (`FairSpec`) | `MC_Buggy_ClosingNeverReleases`; Limits below | |
-| `DrainEndsIdle` | temporal | in a drain, an idle kept-alive connection leaves READING (released, or its next request arrived) with no deadline ever passing (`DrainSpec`) | `MC_Buggy_DeferNoMarkDrain`; Limit below | |
+| `DrainEndsIdle` | temporal | in a drain, an idle kept-alive connection (holding no part of a request) leaves READING (released, or its next request arrived, whole or in part) with no deadline ever passing (`DrainSpec`); one holding part of a request is not idle and is left to its deadline | `MC_Buggy_DeferNoMarkDrain`; Limit below | |
 
 The witnesses' invariants (`W_*`) are expected to fail: the situation is reachable. Each control's
 trace check names the steps of its counterexample (the `\* trace:` line); each config's comment line
@@ -180,6 +186,10 @@ Every file the `Models:` block names was reviewed against the spec at `d15a0b23`
 | `KlPostRecv` | a deferred receive is marked and not counted | :105-110 (`MC_Buggy_DeferNoMark`, `MC_Buggy_CountDeferred`) |
 | `SweepSite2` | not on a marked connection | :1029 (`MC_Buggy_NoCarryGuard`: an empty cancel; liveness and held input are kept by the mark, see F4) |
 | `SweepSite2` | cancel only: never releases | :1031-1032 (`MC_Buggy_Site2FreesSlot`) |
+| `SweepSite2` | not on a slot holding part of its next request | `kl_http_conn_idle` (http_connection.c): `head_rx`, set by `kl_http_conn_note_head_bytes` on every receipt of a READING connection, and `read_len` |
+| `SweepRest` (`IdleClose`) | an expired idle slot is released, never sent a 408 | the sweep's `timed_out` branch tests `kl_http_conn_idle` before the 408 (`MC_Buggy_IdleSends408`) |
+| `SweepRest` (`IdleClose`) | a slot holding part of its request is not idle (its timeout is the 408) | `kl_http_conn_idle`'s `head_rx` and `read_len` tests (`MC_Buggy_PartialQuiet`) |
+| `SweepRest` (`IdleClose`) | a slot whose TLS engine holds a request is not idle | its carry mark (`kl_http_conn_idle` tests `carry_due`), as for site 2 (`MC_Buggy_IdleTlsKeepAliveNoMark`) |
 | `AfterSendComplete` | a kept-alive TLS connection is marked, not posted | :231 (`MC_Buggy_TlsKeepAliveNoMark`) |
 | `Accept` | `comp_driven` set before any post; no other acquire on a completion loop | :1097; http_server.c:669 (`MC_Buggy_UndrivenAccept`) |
 | `Dispatch` (`ws`) | the receive after the 101 is asked for | `kl_comp_recv_after_output` (:604) (`MC_Buggy_WsNoThenRecv`) |
@@ -265,7 +275,8 @@ and that `kl_http_conn_acquire` hands out only a slot on the free list.
 - HTTP/2 (its own sweep branch and its `kl_comp_recv_alongside_output`), the PROXY header, the TLS
   handshake, the TLS close_notify and half-close (`h2_linger`'s), the read-side pause and
   `kl_http_comp_post_read`, the rejected request's discarding receive while it is answered
-  (`reject_discard`), partial request heads (`read_len > 0`), the paused or parked body that the
+  (`reject_discard`), the bytes of a partial request head (only that part arrived, `part`, is
+  modelled, not how much, nor the one ignored empty line), the paused or parked body that the
   sweep releases with nothing posted, the 408 on a streamed answer (`kl_http_comp_resume` from the
   sweep).
 - WebSocket frames and their output backpressure beyond one send at a time; the close timeout is the
@@ -292,7 +303,10 @@ the `server_integration.a_drain*` cases passed on both (5 of 5 each).
 
 ## Tiers and timing
 
-See [`tiers.txt`](tiers.txt): 30 configs in the subset, 4 more in the full tier (the deep bounds).
+See [`tiers.txt`](tiers.txt): 35 configs in the subset, 4 more in the full tier (the deep bounds).
+The idle-close configs (three controls, two witnesses) and the `part` outcome of a READING receive
+were added after the timings below; the full tier then ran in about 49 s on an Apple M-series host
+at 6 jobs (JDK 27), so the timings below are a lower bound.
 Every claim a full-only config makes is made by a subset config under the same `Tls` setting.
 
 **This model's own cost: about 21 s for its full tier (34 configs) and about 16 s for its subset (30
@@ -321,4 +335,10 @@ slowest config is `MC_Live_EndsDeep_Tls` (about 8 s); none needs a `\* timeout:`
   connection, and the run returns, well before the drain deadline).
 - The carry's deferral and its mark: `tests/protocols/http/test_http_dispatch_carry.c` and
   dispatch_carry's TLA+ model.
+- `MC_Buggy_IdleSends408`, `MC_Buggy_PartialQuiet`, `MC_Witness_IdleQuiet`, `MC_Witness_Part408`:
+  `tests/protocols/http/test_timeout.c` (`idle_connection`, `keepalive_idle_timeout`,
+  `idle_closes_quietly_partial_head_gets_408`, `keepalive_partial_next_head_gets_408`,
+  `keepalive_lone_empty_line_is_still_idle`) and `tests/protocols/http/test_tls_integration.c`
+  (`idle_keepalive_closes_without_a_response`, `a_partly_received_record_is_not_idle`), run on every
+  loop (the completion loops through `BACKEND=pollcomp`, `iouring`, `iocp`).
 - The other controls have no dedicated test.

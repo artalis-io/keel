@@ -408,7 +408,9 @@ Matching is segment-based (split on `/`). Each segment is compared with `memcmp`
  │     │    now - conn.hdr_start_ms > header_timeout_ms     │
  │     ├─ or, reading the body,                             │
  │     │    now - conn.body_start_ms > body_timeout_ms      │
- │     ├─ send 408 → close                                  │
+ │     ├─ idle (no byte of a request since the accept     │
+ │     │    or the previous response) → close, no response │
+ │     ├─ a request still arriving → send 408 → close       │
  │     └─ HTTP/2: each unfinished request,                  │
  │          now - stream.req_start_ms > body_timeout_ms     │
  │          → 408 on that stream only                       │
@@ -418,6 +420,7 @@ Matching is segment-based (split on `/`). Each segment is compared with `memcmp`
 - **Clock**: `kl_monotonic_ms()`: `clock_gettime(CLOCK_MONOTONIC)` on Linux, `mach_absolute_time()` on macOS
 - **Stamping**: `last_active_ms` is updated on every successful `read(2)` or `write(2)`; so active transfers are never timed out
 - **Sweep**: Runs after processing events, not on every connection operation; amortized O(n) over the pool
+- **Idle is not a timed-out request**: an HTTP/1.1 connection is idle while it has received no byte of a request since its accept or since its previous response completed (counted on receipt, ciphertext included; the one empty line RFC 9112 2.2 lets a client send after a request does not count). Nothing is outstanding on it, so its timeout closes it with no response, on every loop, as a graceful drain closes an idle keep-alive connection. A request whose head or body has started arriving is answered 408. An unsolicited 408 on an idle keep-alive connection would be read by a client as the answer to the request it may be sending at that moment.
 
 **Slow-loris protection**: An attacker sending one byte per second keeps the connection in READING state but never completes headers, and `last_active_ms` advances on each read, so the idle timeout alone never fires. The header deadline (`header_timeout_ms`, default `read_timeout_ms`) does: it is absolute, running from the accept for a connection's first request (so it also covers a TLS handshake, a PROXY header and an HTTP/2 preface) and from a keep-alive request's first received bytes (ciphertext included), and it stops once the head is parsed. A dripped request body is bounded the same way by `body_timeout_ms`.
 

@@ -186,6 +186,7 @@ KlHttpConn *kl_http_conn_acquire(KlHttpConnPool *pool, KlSocketHandle fd) {
     c->stream.read_len = 0;
     c->stream_write_watched = 0;
     c->served_request = 0;
+    c->head_rx = 0;
     c->hdr_parsed = 0;
     c->hdr_sent = 0;
     c->route = NULL;
@@ -1439,6 +1440,16 @@ static KlHttpConnState conn_dispatch_request_body(KlHttpConn *c, KlHttpRouter *r
     }
 }
 
+/* An idle keep-alive connection's read_buf holds only one empty line ("\r\n", a bare "\n", or a
+ * "\r" still waiting for its "\n"): RFC 9112 2.2, a server SHOULD ignore it before a request. */
+static int conn_lone_empty_line(const KlHttpConn *c) {
+    return c->served_request &&
+           ((c->stream.read_len == 1 &&
+             (c->stream.read_buf[0] == '\r' || c->stream.read_buf[0] == '\n')) ||
+            (c->stream.read_len == 2 &&
+             c->stream.read_buf[0] == '\r' && c->stream.read_buf[1] == '\n'));
+}
+
 KlHttp1ParseResult kl_http_conn_parse_headers(KlHttpConn *c, const char **rest, size_t *rest_len) {
     *rest = NULL;
     *rest_len = 0;
@@ -1466,12 +1477,10 @@ KlHttp1ParseResult kl_http_conn_parse_headers(KlHttpConn *c, const char **rest, 
          * line on an idle keep-alive connection ("\r\n", a bare "\n", or a "\r" still waiting for
          * its "\n") does not start the next request's deadline. Anything else, a second empty line
          * included, counts as the start of a request. */
-        if (c->served_request &&
-            ((c->stream.read_len == 1 &&
-              (c->stream.read_buf[0] == '\r' || c->stream.read_buf[0] == '\n')) ||
-             (c->stream.read_len == 2 &&
-              c->stream.read_buf[0] == '\r' && c->stream.read_buf[1] == '\n')))
+        if (conn_lone_empty_line(c)) {
             c->hdr_start_ms = 0;
+            c->head_rx = 0;                       /* still idle: no byte of a request */
+        }
     } else {
         c->hdr_parsed = 0;                        /* header phase over (dispatched, or the conn closes) */
         c->hdr_start_ms = 0;                      /* the next request's head gets a fresh deadline */
@@ -1493,8 +1502,17 @@ int kl_http_conn_tls_body_pending(const KlHttpConn *c, KlHttpConnState st) {
 }
 
 void kl_http_conn_note_head_bytes(KlHttpConn *c, uint64_t now) {
-    if (c->state == KL_HTTP_CONN_READING && c->hdr_start_ms == 0)
+    if (c->state != KL_HTTP_CONN_READING) return;
+    c->head_rx = 1;
+    if (c->hdr_start_ms == 0)
         c->hdr_start_ms = now;
+}
+
+int kl_http_conn_idle(const KlHttpConn *c) {
+    if (c->state != KL_HTTP_CONN_READING || c->head_rx || c->carry_due) return 0;
+    if (c->stream.read_len > 0 && !conn_lone_empty_line(c)) return 0;
+    if (c->tls && c->tls->pending && c->tls->pending(c->tls) > 0) return 0;
+    return 1;
 }
 
 KlHttpConnState kl_http_conn_on_readable(KlHttpConn *c, KlHttpRouter *router) {
@@ -1726,6 +1744,7 @@ static KlHttpConnState conn_keepalive_reset(KlHttpConn *c) {
     c->hdr_parsed = 0;
     c->stream.read_len = 0;
     c->served_request = 1;   /* now an idle keep-alive connection until its next request */
+    c->head_rx = 0;          /* no byte of that request yet */
     /* Not under a receive still posted into it (completion). */
     if (c->stream.read_cap > KL_HTTP_CONN_READ_BUF_SIZE && !c->comp_recv_posted) {
         char *shrunk = kl_realloc(c->stream.alloc, c->stream.read_buf,

@@ -628,6 +628,19 @@ committed the response).
   HTTP/1.x closes the connection, HTTP/2 resets the stream) and short-circuits, so the request ends
   in a deterministic failure rather than a stream whose producer never runs; with no field to add
   (no Origin header and no allowlist) it continues as before.
+- **An idle HTTP/1.1 connection is closed without a 408 (4.0).** A connection that has received no
+  byte of a request since its accept or since its previous response completed is idle, and its
+  `read_timeout_ms` (or, before its first request, the `header_timeout_ms` deadline) now closes it
+  quietly: no HTTP bytes, then the FIN (over TLS a best-effort close_notify, as on any close), on
+  readiness and completion loops alike. It was sent `408 Request Timeout` with `Connection: close`,
+  which a keep-alive client could read as the answer to the request it was sending at that moment. This includes a connection that never
+  sends its first request (also answered 408 before). A request that has started arriving (part of
+  its head or body received, ciphertext included) still times out with 408 exactly as before. The
+  one empty line a client may send after a request (RFC 9112 2.2) leaves the connection idle; a
+  graceful drain uses the same definition when it closes idle keep-alive connections. HTTP/2 is
+  unchanged: an idle connection was already ended with a GOAWAY, and a request still arriving is
+  answered 408 on its own stream.
+
 - **The failure contract of `kl_watcher_add` and `kl_watcher_mod` is documented** (event_ctx.h), with
   the provider requirements on `kl_event_add` and `kl_event_mod` (event.h): a refused add of a new
   watcher leaves no watcher and no registration that can report; a refused change or upsert keeps
