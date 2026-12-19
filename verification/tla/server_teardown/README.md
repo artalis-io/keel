@@ -9,6 +9,8 @@ action to its source symbol. It covers:
   `kl_http_server_drain_progress` at the end of each tick;
 - with `Commit` other than `"off"`, each HTTP/2 stream's response commit over its response lifetimes
   (see [HTTP/2 stream response commit](#http2-stream-response-commit));
+- with `Alog` other than `"off"`, the access log of each HTTP/1.1 slot's committed response (see
+  [HTTP/1.1 access log](#http11-access-log));
 - `kl_http_server_free`, step by step:
   1. `accept_alive = 0`;
   2. `kl_async_cancel_all`, with one `on_cancel` per step, until the list is empty;
@@ -69,6 +71,10 @@ deadline, and `MC_Witness_OpenAtReturn` shows the run returning with one still o
 | `OwnershipKept` | invariant | a setter refused on a committed stream response transfers and releases no descriptor | `CommitRelease`, `CommitTransfer` |
 | `HandoffCommitted` | invariant | whatever is handed to the session (a sink begin, `h2_submit_response`: the answer, a 500 in its place, a 408) is committed when it is handed | `CommitNoMark` |
 | `FailureFinal` | invariant | a stream lifetime that failed is never reported delivered (`h2_cb_on_stream_reset`'s `completed` needs no failure, no reset owed or submitted: see the guard-to-code table) | `CommitOkAfterFail` |
+| `AccessLogOnce` | invariant | an HTTP/1.1 slot's committed response has at most one access log entry, across the driver's finish, the release's first and deferred last call, and the free | `AlogDouble` |
+| `AccessLogCommitted` | invariant | only a committed response has an entry | none here: it holds by the guard (`Logs`); its control is `http1_reuse`'s `MC_Buggy_LogUncommitted_LogCommitted` |
+| `AccessLogComplete` | invariant | once the free is done, every committed response has its entry, one still in flight at the free included | `AlogSkipFree` |
+| `AccessLogRequestLive` | invariant | an entry the free writes reads the request while the slot buffers it points into are allocated (`CallbacksWhileLoopAlive` covers the event context) | `AlogAfterPool` |
 
 **Suspensions started during the free, and why none escapes.** `kl_async_suspend` needs a frame
 driving the connection (`kl_http_conn_in_driving_frame`: `dispatch_depth > 0`, the same authority as
@@ -153,6 +159,12 @@ checked against every invariant of the spec (each control's constants, one TLC r
 | `MC_Buggy_CommitTransfer` | `OwnershipKept` | a refused `kl_http_response_file` takes the offered descriptor |
 | `MC_Buggy_CommitNoMark` | `HandoffCommitted` | `h2_submit_response` hands the head to the session without `head_committed` (the code before the commit contract): a request deadline's `on_error` could still change the submitted 408 |
 | `MC_Buggy_CommitOkAfterFail` | `FailureFinal` | the close reports a failed stream completed (the failure test dropped: `eof_sent && error_code == 0` alone) |
+| `MC_Alog_R`, `MC_Alog_C` | ok, every invariant | two HTTP/1.1 connections (`Layout = "h1_h1"`), each with or without a committed response in flight, with the access log (`Alog = "main"`): the driver's finish, the release (deferred on completion), the cancel pass, then the free's session-end pass |
+| `MC_Alog_Mixed_R` | ok, every invariant | the access log beside a WebSocket and an HTTP/2 connection: the HTTP/1.1 entry among the other session-end callbacks, in pool order |
+| `MC_Buggy_AlogDouble` | `AccessLogOnce` | the release's deferred last call ignores `access_logged` and logs the response again |
+| `MC_Buggy_AlogSkipFree` | `AccessLogComplete` | the session-end pass writes no entry: a response in flight at the free is never logged |
+| `MC_Buggy_AlogLate` | `CallbacksWhileLoopAlive` | the entry is written by `kl_http_conn_pool_free`'s own `end_sessions` call, after `kl_event_ctx_free` |
+| `MC_Buggy_AlogAfterPool` | `AccessLogRequestLive` | the entry is written after the pool free released the slot buffers the request points into |
 | `MC_Witness_*` | the named `W_*` | reachability of the situations below |
 
 The witnesses show:
@@ -172,13 +184,49 @@ The witnesses show:
 - a stream slot reused after a committed lifetime takes a setter: a fresh lifetime (`FreshStream`);
 - a committed stream fails and stays committed while it is still open (`CommittedFailed`);
 - a refused begin commits nothing, and the stream's later answer commits it
-  (`BeginRefusedThenAnswered`).
+  (`BeginRefusedThenAnswered`);
+- the free's session-end pass logs a committed HTTP/1.1 response still in flight (`AccessLogInFree`).
 
-The whole set, 48 configs, takes about 166 s of TLC time on `core` (one config at a time would take
+The access log adds seven configs: `MC_Alog_C` (982,150 distinct states, about 25 s on an Apple M1
+Max), `MC_Alog_R` and `MC_Alog_Mixed_R` (21,834 and 12,394), and five small ones. Before them, the
+whole set, 48 configs, took about 166 s of TLC time on `core` (one config at a time would take
 that long; the tier runner overlaps them). The 35 configs without the commit take about 38 s, mostly JVM
 startup, the largest being `MC_C` at 205,828 distinct states; the commit adds `MC_Commit_C` (5,245,792
 distinct states, about 82 s), `MC_Commit_R` (1,927,912, about 32 s) and `MC_Commit_Mixed_R` (301,366,
 about 7 s), and ten small configs.
+
+## HTTP/1.1 access log
+
+`KlHttpAccessLogFn` (`include/keel/http_server.h`, `docs/contracts/streaming.md`) is called exactly
+once for every HTTP/1.x response whose head was committed. This model checks where that call sits in
+the server's teardown; what the entry says (its outcome and the lifetime rules within a connection) is
+`http1_reuse`'s (its "The access log" section). With `Alog = "off"` every log field is constant and no
+log step is enabled, so the other configs' state spaces are unchanged.
+
+An HTTP/1.1 slot's response (`hres`) starts `"none"` (not committed) or `"com"` (committed and in
+flight: a streaming handler's begun stream while the request body is read), chosen in `Init`;
+`alog` counts its entries and `aflag` is `access_logged`.
+
+| Step | Code |
+| --- | --- |
+| `H1Sent`: the entry (COMPLETED), `hres` "sent" | `conn_send_complete` -> `conn_log_access` |
+| `ConnEnd`: the entry of a committed response not yet logged (FAILED) | `kl_http_server_conn_release`, first call -> `kl_http_conn_log_ended` |
+| `OpsRetire`: no entry (`aflag` set) | the deferred release's last call (`comp_closing` cleared, `comp_ops` 0) -> `kl_http_conn_log_ended` returns on `access_logged` |
+| `SessLog`, per slot after `FMark` and before `SessWs`: the entry (FAILED), a terminal callback (`CbBody`) | `kl_http_conn_pool_end_sessions`: every slot `comp_closing`, then per slot `kl_http_conn_log_ended` before the WebSocket and HTTP/2 cleanup |
+| `FPool`: no entry | `kl_http_conn_pool_free`'s own `end_sessions` call finds every entry written (`access_logged`) |
+
+The free's cancel pass (`FCancel`) leaves a suspended slot open, as `async_cancel_conn` leaves it
+SUSPENDED, so its response is logged by `SessLog`, after its `on_cancel`. A suspended slot is never
+released during the run here (`ConnEnd` is not enabled on it: its ends are the async model's).
+The entry runs while the event context is alive (`LoopErr` on it: `CallbacksWhileLoopAlive`) and
+before the slot buffers are freed (`AccessLogRequestLive`): in the code `read_buf` and the request's
+head copy, which the request points into, are freed by `kl_http_conn_pool_free` after
+`kl_event_ctx_free`. Inside the entry the callback may do what the other session-end callbacks may
+(`Acts`): a posted send and a suspension are refused, every slot being closing.
+
+Not modelled here: the outcome (COMPLETED or FAILED, `http1_reuse`), a response committed during the
+run after `Init` (the begin is `http1_reuse`'s), keep-alive reuse of a slot (`http1_reuse`), and the
+readiness release's COMPLETED for a response a handler's own send had put out whole (the tests').
 
 ## Bounds, fairness, abstraction
 

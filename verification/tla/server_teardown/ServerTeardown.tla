@@ -7,12 +7,16 @@
 \* With Commit # "off" it also models each HTTP/2 stream's response commit (kl_http_response_committed)
 \* over its response lifetimes: a stream slot's response is initialized when a stream takes the slot
 \* and freed when it is destroyed, and the slot may host a later stream.
+\* With Alog # "off" it also models the access log of each HTTP/1.1 slot's committed response
+\* (KlHttpAccessLogFn): one entry, written when the driver finishes the response, at the release's
+\* first call, or in the free's session-end pass while the event context and the slot's buffers
+\* are alive.
 \*
 \* Models:
 \*   src/protocols/http/http_server_core.c: kl_http_server_free accept_alive freeing kl_async_cancel_all kl_http_conn_pool_end_sessions stop_wake_rd kl_event_ctx_free kl_http_conn_pool_free kl_http_server_drain_progress kl_http_server_drain_wait server_drain_stop_listening kl_http_server_run_completion_loop kl_http_server_conn_release comp_ops
 \*   src/protocols/http/completion_http_server.c: kl_http_comp_quiesce_accepts kl_comp_drain KL_COMP_ACCEPT comp_on_read comp_on_write comp_ops comp_closing kl_http_comp_resume
 \*   src/protocols/http/http_server.c: server_run kl_http_server_stop kl_http_server_stop_claim kl_http_server_stop_publish stop_requested KL_HTTP_STOP_NONE KL_HTTP_STOP_CLAIMED KL_HTTP_STOP_ESTABLISHED drain_deadline_ms kl_timer_fire kl_async_sweep_deadlines
-\*   src/protocols/http/http_connection.c: kl_http_conn_pool_end_sessions kl_http_conn_pool_free kl_http_conn_release comp_closing
+\*   src/protocols/http/http_connection.c: kl_http_conn_pool_end_sessions kl_http_conn_pool_free kl_http_conn_release comp_closing kl_http_conn_log_ended conn_log_access conn_send_complete access_logged
 \*   src/protocols/http/async.c: kl_async_suspend kl_http_conn_in_driving_frame freeing comp_closing kl_async_cancel_all async_cancel_conn async_cancel_close async_lookup on_cancel kl_async_complete kl_async_cancel
 \*   src/protocols/websocket/http_server_ws.c: kl_ws_server_cleanup ws_handle_close close_received close_sent on_close
 \*   src/protocols/http2/http2_server.c: kl_http2_server_cleanup h2_streams_release_all h2_stream_closed h2_cb_on_stream_reset h2_sink_write h2_schedule_flush streaming stream_ended h2_stream_create h2_stream_destroy kl_http_response_init kl_http_response_free h2_submit_response head_committed response_submitted h2_sink_begin h2_answer_and_release h2_request_timeout h2_sink_fail h2_sink_abort h2_stream_fail eof_sent
@@ -67,6 +71,12 @@
 \*   application setter on a live stream's response from any caller. The close of a stream
 \*   (StreamReset, CleanupH2, SessNotify, SessDestroy) decides the lifetime's outcome: delivered
 \*   (h2_stream_closed's completed: eof_sent and no error) or failed.
+\*   Access log (Alog # "off", HTTP/1.1 slots): H1Sent = conn_send_complete's entry (the driver
+\*   finished the committed response: COMPLETED); ConnEnd writes the entry of a committed response
+\*   not yet logged at the release's first call (kl_http_server_conn_release -> kl_http_conn_log_ended:
+\*   FAILED), OpsRetire is the release's last call on a completion loop (finds it written); SessLog =
+\*   kl_http_conn_pool_end_sessions' kl_http_conn_log_ended for the slot, before its WebSocket and
+\*   HTTP/2 cleanup (FAILED), a terminal callback like the others (CbBody).
 \*
 \* Synchronization: the run loop, every callback and kl_http_server_free run on the loop thread, so
 \* each action is atomic. Only kl_http_server_stop runs on another thread (or a signal handler); its
@@ -95,6 +105,13 @@ CONSTANTS
   BugWakeFirst,              \* the stop wakeup is closed before the terminal callbacks run
   BugActiveOpenOnly,         \* the drain counts only open slots, not ones with ops still posted
   BugFreeingAfterCancel,     \* kl_http_server_free sets `freeing` only after its cancel pass
+  Alog,          \* the HTTP/1.1 access log: "off" (not modelled: every log field constant, no log step),
+                 \* "main" (the shipped code), and one regression per property: "double" (the
+                 \* release's last call ignores access_logged and logs again), "skipfree" (the
+                 \* session-end pass writes no entry: a response in flight at the free is never
+                 \* logged), "late" (the entry is written by kl_http_conn_pool_free's own end_sessions
+                 \* call, after kl_event_ctx_free), "afterpool" (written once the pool free has
+                 \* released the slots' buffers, which the request points into)
   Commit         \* the HTTP/2 stream response commit: "off" (not modelled: every commit field constant,
                  \* no commit step), "main" (the shipped code), and one regression per property:
                  \* "nogate" (the configuration setters ignore the commit), "release" (a refused file
@@ -105,6 +122,7 @@ CONSTANTS
                  \* dropped, eof_sent && error_code == 0 alone)
 
 ASSUME Commit \in {"off", "main", "nogate", "release", "transfer", "failunmark", "nomark", "okafterfail"}
+ASSUME Alog \in {"off", "main", "double", "skipfree", "late", "afterpool"}
 
 (* The kind of each slot, in pool order (the order kl_http_conn_pool_end_sessions walks). *)
 Kinds == CASE Layout = "ws_h1_h2" -> <<"ws", "h1", "h2">>
@@ -189,6 +207,7 @@ VARIABLES
   h2Sess, stOpen, stOwed, stSealed, stNote,              \* HTTP/2 and its streams
   rsp,                                                   \* each stream slot's response (commit)
   hph, opPend, opTerm, work,                             \* HTTP/1.1 and its async op
+  hres, alog, aflag,                                     \* HTTP/1.1 response, its access log
   ctxAlive, reclaimed, bufFreed, wakeOpen, timer, acc,   \* loop, pool, posted accepts
   sc, sst, cb, snap,                                     \* session-end cursor, callback, cancel snapshot
   ev                                                     \* ghost: events observed (errors and witnesses)
@@ -197,7 +216,9 @@ runV  == <<pc, running, draining, stopReq, past, dlWrites, stp>>
 connV == <<ph, outQ, inFin, closing>>
 wsV   == <<wsSess, wsRecv, wsClosed>>
 h2V   == <<h2Sess, stOpen, stOwed, stSealed, stNote, rsp>>
-h1V   == <<hph, opPend, opTerm, work>>
+h1Op  == <<hph, opPend, opTerm, work>>
+alV   == <<hres, alog, aflag>>
+h1V   == <<hph, opPend, opTerm, work, hres, alog, aflag>>   \* HTTP/1.1, its async op and access log
 loopV == <<ctxAlive, reclaimed, bufFreed, wakeOpen, timer, acc>>
 curV  == <<sc, sst, cb, snap>>
 vars  == <<runV, connV, wsV, h2V, h1V, loopV, curV, ev>>
@@ -219,6 +240,12 @@ Init ==
   /\ rsp = [i \in Slots |-> [s \in Streams |-> RInit(i \in H2)]]
   /\ hph = [i \in Slots |-> IF i \in H1 THEN "body" ELSE "none"]
   /\ opPend = [i \in Slots |-> FALSE] /\ opTerm = [i \in Slots |-> 0] /\ work = [i \in Slots |-> FALSE]
+  \* hres: an HTTP/1.1 slot's response is "none" (not committed: no entry is owed), "com" (committed,
+  \* in flight: its stream begun by the streaming handler reading the body) or "sent" (the driver
+  \* finished it). alog: entries written for it; aflag: access_logged.
+  /\ hres \in [Slots -> {"none"}] \cup (IF Alog = "off" THEN {}
+                                         ELSE {f \in [Slots -> {"none", "com"}] : \A i \in Slots \ H1 : f[i] = "none"})
+  /\ alog = [i \in Slots |-> 0] /\ aflag = [i \in Slots |-> FALSE]
   /\ ctxAlive = TRUE /\ reclaimed = FALSE /\ bufFreed = FALSE /\ wakeOpen = TRUE /\ timer = FALSE
   /\ acc = (Model = "C")
   /\ sc = 1 /\ sst = "ws" /\ cb = NoCb /\ snap = {}
@@ -245,6 +272,13 @@ CleanupH2(i) ==
   \* h2_streams_release_all: every live stream is closed with completed 0 and destroyed
   /\ rsp' = IF Commit = "off" THEN rsp
             ELSE [rsp EXCEPT ![i] = [s \in Streams |-> IF h2Sess[i] /\ stOpen[i][s] THEN Fail(@[s]) ELSE @[s]]]
+
+(* conn_log_access for HTTP/1.1 slot i: one entry for a committed response (hres # "none") not yet
+ * logged (access_logged); `force` ignores the flag ("double"). Sets alog' and aflag'. *)
+Logs(i, force) == Alog # "off" /\ i \in H1 /\ hres[i] # "none" /\ (~aflag[i] \/ force)
+LogNow(i, force) ==
+  /\ alog' = IF Logs(i, force) THEN [alog EXCEPT ![i] = @ + 1] ELSE alog
+  /\ aflag' = IF Logs(i, force) THEN [aflag EXCEPT ![i] = TRUE] ELSE aflag
 
 ------------------------------------------------------------------------------
 \* The run.
@@ -310,7 +344,9 @@ ConnEnd(i) ==
             /\ UNCHANGED closing
        ELSE /\ ph' = [ph EXCEPT ![i] = "closing"] /\ closing' = [closing EXCEPT ![i] = TRUE]
             /\ UNCHANGED <<wsSess, wsClosed, h2Sess, stOpen, stOwed, stNote, rsp>>
-  /\ UNCHANGED <<runV, outQ, inFin, wsRecv, stSealed, h1V, loopV, curV, ev>>
+  \* kl_http_server_conn_release's first call: the access log entry of a committed response
+  /\ LogNow(i, FALSE) /\ UNCHANGED hres
+  /\ UNCHANGED <<runV, outQ, inFin, wsRecv, stSealed, h1Op, loopV, curV, ev>>
 
 WsCloseFrame(i) ==
   /\ pc = "tick" /\ ph[i] = "open" /\ wsSess[i] /\ ~wsRecv[i]
@@ -328,7 +364,9 @@ WsCloseFrame(i) ==
 OpsRetire(i) ==
   /\ pc = "tick" /\ ph[i] = "closing"
   /\ ph' = [ph EXCEPT ![i] = "ended"] /\ CleanupWs(i) /\ CleanupH2(i)
-  /\ UNCHANGED <<runV, outQ, inFin, closing, wsRecv, stSealed, h1V, loopV, curV, ev>>
+  \* the release's last call: access_logged is set ("double" ignores it)
+  /\ LogNow(i, Alog = "double") /\ UNCHANGED hres
+  /\ UNCHANGED <<runV, outQ, inFin, closing, wsRecv, stSealed, h1Op, loopV, curV, ev>>
 
 (* The session reports the stream closed (h2_cb_on_stream_reset): the producer of a streamed response
  * hears it, completed or not, and the stream is destroyed. With the commit modelled, that is the
@@ -351,11 +389,18 @@ ClientFin(i) ==
   /\ Model = "C" /\ i \in H1 /\ pc = "tick" /\ ph[i] = "open" /\ ~inFin[i] /\ inFin' = [inFin EXCEPT ![i] = TRUE]
   /\ UNCHANGED <<runV, ph, outQ, closing, wsV, h2V, h1V, loopV, curV, ev>>
 
+(* conn_send_complete: the driver finished slot i's committed response (its stream ended and out):
+ * the entry (COMPLETED); the connection goes on. *)
+H1Sent(i) ==
+  /\ Alog # "off" /\ i \in H1 /\ pc = "tick" /\ ph[i] = "open" /\ hres[i] = "com" /\ hph[i] # "susp"
+  /\ LogNow(i, FALSE) /\ hres' = [hres EXCEPT ![i] = "sent"]
+  /\ UNCHANGED <<runV, connV, wsV, h2V, h1Op, loopV, curV, ev>>
+
 Suspend(i) ==
   /\ pc = "tick" /\ ph[i] = "open" /\ hph[i] = "body" /\ ~closing[i] /\ ~opPend[i]
   /\ hph' = [hph EXCEPT ![i] = "susp"] /\ opPend' = [opPend EXCEPT ![i] = TRUE]
   /\ work' = [work EXCEPT ![i] = TRUE]
-  /\ UNCHANGED <<runV, connV, wsV, h2V, opTerm, loopV, curV, ev>>
+  /\ UNCHANGED <<runV, connV, wsV, h2V, opTerm, alV, loopV, curV, ev>>
 
 (* A worker's done_fn calls kl_async_complete with its token: accepted for the pending suspension
  * during the run, and after it returned (kl_thread_pool_free runs the done queue before
@@ -370,7 +415,7 @@ DoneFn(i) ==
             /\ ev' = ev \cup (IF pc = "returned" THEN {"resumeAfterReturn"} ELSE {})
        ELSE /\ ev' = ev \cup (IF pc = "done" THEN {"lateDone"} ELSE {})
             /\ UNCHANGED <<opPend, opTerm, hph, outQ>>
-  /\ UNCHANGED <<runV, ph, inFin, closing, wsV, h2V, loopV, curV>>
+  /\ UNCHANGED <<runV, ph, inFin, closing, wsV, h2V, alV, loopV, curV>>
 
 (* The drain closes the listener; its cancelled accepts are reaped by the ordinary loop. *)
 AcceptRetire ==
@@ -482,7 +527,7 @@ FCancel(i) ==
   /\ snap' = snap \ {i}
   /\ opPend' = [opPend EXCEPT ![i] = FALSE] /\ opTerm' = [opTerm EXCEPT ![i] = @ + 1]
   /\ cb' = [k |-> "cancel", c |-> i, s |-> 0] /\ ev' = ev \cup LoopErr
-  /\ UNCHANGED <<runV, connV, wsV, h2V, hph, work, loopV, sc, sst>>
+  /\ UNCHANGED <<runV, connV, wsV, h2V, hph, work, alV, loopV, sc, sst>>
 
 FCancelDone ==
   /\ pc = "f_cancel" /\ cb = NoCb
@@ -511,7 +556,7 @@ FQuiesceReap(i) ==
                  ELSE UNCHANGED h1V
        ELSE /\ ev' = ev \cup {"dropped"} \cup LoopErr
             /\ UNCHANGED h1V
-  /\ UNCHANGED <<runV, connV, wsV, h2V, loopV, curV>>
+  /\ UNCHANGED <<runV, connV, wsV, h2V, alV, loopV, curV>>
 
 (* BugQuiesceLiveTick only: the live tick fires a due timer. *)
 FQuiesceTimer ==
@@ -523,13 +568,29 @@ FQuiesce ==
   /\ pc = "f_quiesce" /\ cb = NoCb /\ ~acc /\ pc' = NextPc
   /\ UNCHANGED <<running, draining, stopReq, past, dlWrites, stp, connV, wsV, h2V, h1V, loopV, curV, ev>>
 
+(* The first stage of each slot in the session-end pass: its access log entry when modelled. *)
+SessFirst == IF Alog = "off" THEN "ws" ELSE "log"
+
 FMark ==
-  /\ pc = "f_mark" /\ cb = NoCb /\ pc' = NextPc /\ sc' = 1 /\ sst' = "ws"
+  /\ pc = "f_mark" /\ cb = NoCb /\ pc' = NextPc /\ sc' = 1 /\ sst' = SessFirst
   /\ closing' = IF BugNoClosingMarkFirst THEN closing ELSE [i \in Slots |-> TRUE]
   /\ UNCHANGED <<running, draining, stopReq, past, dlWrites, stp, ph, outQ, inFin, wsV, h2V, h1V,
                  loopV, cb, snap, ev>>
 
 Skip(i) == BugSkipClosing /\ ph[i] = "closing"
+
+(* kl_http_conn_pool_end_sessions, per slot before its cleanup hooks: kl_http_conn_log_ended writes
+ * the entry of a committed response not yet logged (FAILED), a terminal callback that takes its own
+ * step (CbBody). "skipfree" writes none; "late" leaves it to kl_http_conn_pool_free (FPool). *)
+SessLog ==
+  LET i == sc  fire == Logs(sc, FALSE) /\ Alog \notin {"skipfree", "late", "afterpool"} IN
+  /\ pc = "f_sess" /\ cb = NoCb /\ sst = "log" /\ sst' = "ws"
+  /\ alog' = IF fire THEN [alog EXCEPT ![i] = @ + 1] ELSE alog
+  /\ aflag' = IF fire THEN [aflag EXCEPT ![i] = TRUE] ELSE aflag
+  /\ cb' = IF fire THEN [k |-> "log", c |-> i, s |-> 0] ELSE NoCb
+  /\ ev' = IF fire THEN ev \cup LoopErr \cup (IF bufFreed THEN {"logAfterBuffers"} ELSE {}) \cup {"logInFree"}
+            ELSE ev
+  /\ UNCHANGED <<runV, connV, wsV, h2V, h1Op, hres, loopV, sc, snap>>
 
 (* kl_ws_server_cleanup on slot sc: close_sent is set (a frame on_close sends fails), on_close (1006)
  * unless a close frame was received, and c->ws cleared, all in this step. *)
@@ -579,7 +640,7 @@ SessDestroy ==
                       ELSE [rsp EXCEPT ![i] = [s \in Streams |-> IF stOpen[i][s] THEN Fail(@[s]) ELSE @[s]]]
        ELSE UNCHANGED <<stOpen, h2Sess, rsp>>
   /\ IF sc = N THEN pc' = NextPc /\ sc' = 1 ELSE sc' = sc + 1 /\ UNCHANGED pc
-  /\ sst' = "ws"
+  /\ sst' = SessFirst
   /\ UNCHANGED <<running, draining, stopReq, past, dlWrites, stp, connV, wsV, stOwed, stSealed,
                  stNote, h1V, loopV, cb, snap, ev>>
 
@@ -603,10 +664,18 @@ FPool ==
   /\ pc = "f_pool" /\ cb = NoCb /\ pc' = NextPc
   /\ wsClosed' = [i \in Slots |-> IF again(i) THEN wsClosed[i] + 1 ELSE wsClosed[i]]
   /\ stNote' = [i \in Slots |-> [s \in Streams |-> IF againSt(i, s) THEN stNote[i][s] + 1 ELSE stNote[i][s]]]
-  /\ ev' = IF (\E i \in Slots : again(i) \/ \E s \in Streams : againSt(i, s)) THEN ev \cup LoopErr ELSE ev
+  /\ ev' = (IF (\E i \in Slots : again(i) \/ \E s \in Streams : againSt(i, s) \/
+                (Alog \in {"late", "afterpool"} /\ Logs(i, FALSE)))
+             THEN ev \cup LoopErr ELSE ev)
+            \cup (IF Alog = "afterpool" /\ \E i \in Slots : Logs(i, FALSE) THEN {"logAfterBuffers"} ELSE {})
+  \* "late": its own end_sessions call writes the entries, before it frees the buffers; "afterpool":
+  \* after it freed them
+  /\ alog' = IF Alog \in {"late", "afterpool"}
+              THEN [i \in Slots |-> IF Logs(i, FALSE) THEN alog[i] + 1 ELSE alog[i]] ELSE alog
+  /\ aflag' = IF Alog \in {"late", "afterpool"} THEN [i \in Slots |-> aflag[i] \/ Logs(i, FALSE)] ELSE aflag
   /\ bufFreed' = TRUE
   /\ UNCHANGED <<running, draining, stopReq, past, dlWrites, stp, connV, wsSess, wsRecv, h2Sess,
-                 stOpen, stOwed, stSealed, rsp, h1V, ctxAlive, reclaimed, wakeOpen, timer, acc, curV>>
+                 stOpen, stOwed, stSealed, rsp, h1Op, hres, ctxAlive, reclaimed, wakeOpen, timer, acc, curV>>
 
 (* What a terminal callback does in its one step. Every callback may: nothing; arm a timer (or a
  * watcher); try kl_async_suspend on an HTTP/1.1 connection still reading a streamed body (admitted
@@ -709,19 +778,19 @@ CbBody ==
   \* Only an accepted "term" leaves a callback to run (j's): that listed suspension is gone, so a
   \* single cancel walk (BugCancelSinglePass) does not visit j again.
   /\ snap' = IF cb' # NoCb THEN snap \ {cb'.c} ELSE snap
-  /\ UNCHANGED <<runV, wsV, h2V, ctxAlive, reclaimed, bufFreed, wakeOpen, acc, sc, sst>>
+  /\ UNCHANGED <<runV, wsV, h2V, alV, ctxAlive, reclaimed, bufFreed, wakeOpen, acc, sc, sst>>
 
 Next ==
   \/ RunStore \/ RunRecheck \/ LoopTop \/ EndTick \/ Tick
   \/ \E k \in Stoppers : StopCall(k) \/ StopStep(k)
   \/ \E i \in Slots : ConnEnd(i) \/ WsCloseFrame(i) \/ OpsRetire(i) \/ Flush(i) \/ ClientFin(i)
-                      \/ Suspend(i) \/ DoneFn(i) \/ FCancel(i) \/ FQuiesceReap(i)
+                      \/ Suspend(i) \/ DoneFn(i) \/ FCancel(i) \/ FQuiesceReap(i) \/ H1Sent(i)
   \/ \E i \in Slots, s \in Streams : StreamReset(i, s)
   \/ \E i \in H2, s \in Streams : H2Open(i, s) \/ H2Begin(i, s) \/ H2Answer(i, s) \/ H2Timeout(i, s)
                                   \/ H2Fail(i, s) \/ \E k \in {"cfg", "file"} : AppSet(i, s, k)
   \/ AcceptRetire \/ ArmTimer
   \/ FreeBegin \/ FCancelDone \/ FQuiesceAccept \/ FQuiesceTimer \/ FQuiesce \/ FMark
-  \/ SessWs \/ SessSeal \/ (\E s \in Streams : SessNotify(s)) \/ SessDestroy
+  \/ SessLog \/ SessWs \/ SessSeal \/ (\E s \in Streams : SessNotify(s)) \/ SessDestroy
   \/ FWake \/ FCtx \/ FPool \/ CbBody
 
 Spec == Init /\ [][Next]_vars
@@ -792,6 +861,19 @@ W_DroppedInQuiesce   == "dropped" \notin ev
 W_H2WriteLostInFree  == "lost" \notin ev
 W_ClosingAtFree      == ~(pc = "f_sess" /\ \E i \in WS : ph[i] = "closing" /\ wsSess[i] /\ wsRecv[i])
 W_SecondStopForces   == "forced" \notin ev
+
+------------------------------------------------------------------------------
+\* The HTTP/1.1 access log (Alog # "off"; each holds trivially when it is "off").
+(* At most one entry per committed response. *)
+AccessLogOnce      == \A i \in Slots : alog[i] <= 1
+(* Only a committed response has one (no status is invented for one that was never committed). *)
+AccessLogCommitted == \A i \in Slots : alog[i] >= 1 => hres[i] # "none"
+(* Once the free is done, every committed response has its entry. *)
+AccessLogComplete  == pc = "done" => \A i \in H1 : hres[i] # "none" => alog[i] >= 1
+(* An entry written by the free reads the request while the slot's buffers are allocated (it also
+ * runs while the event context is alive: CallbacksWhileLoopAlive). *)
+AccessLogRequestLive == "logAfterBuffers" \notin ev
+W_AccessLogInFree  == "logInFree" \notin ev                 \* the free writes an entry
 
 ------------------------------------------------------------------------------
 \* The HTTP/2 stream response commit, within one response lifetime (the boundaries: H2Open,

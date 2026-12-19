@@ -368,6 +368,29 @@ any byte of its head may have left, or changes nothing a fallback sees, which is
 begin taken or not taken; that the peer then gets only the partial head is a test's), the h2c
 upgrade's stream 1, and the narrower keep-alive guard `conn_head_committed`.
 
+## The access log across the models
+
+The access log contract (`KlHttpAccessLogFn`, `include/keel/http_server.h`;
+`docs/contracts/streaming.md`): every HTTP/1.x response whose head was committed is logged exactly
+once, with its committed status and an outcome (COMPLETED: the transport accepted all of it; FAILED:
+committed, not completed); a response never committed is not logged. Two existing models carry it,
+with no model of its own:
+
+| Property | `http1_reuse` (one connection, readiness and completion, plaintext and TLS) | `server_teardown` (the server's teardown, readiness and completion) |
+| --- | --- | --- |
+| at most one entry per response | `LogOnce`: `MC_Main_AccessLog_RP` (subset), `_CP`, `_RT`; control `LogDouble` | `AccessLogOnce`: `MC_Alog_R`, `_C`, `_Mixed_R`; control `AlogDouble` |
+| only a committed response is logged | `LogCommitted`; control `LogUncommitted` | `AccessLogCommitted` (by the guard; control in `http1_reuse`) |
+| outcome: COMPLETED never for a failed send, FAILED never for a finished response | `LogOkNotFailed`, `LogFailNotCompleted`; controls `LogOkFail`, `LogFailFinish` | not modelled (the outcome is `http1_reuse`'s) |
+| logged iff committed, by the lifetime's end, the connection's end or the free | `LogAtEnd`; controls `LogNoReset`, `LogSkipEnd` | `AccessLogComplete` (in flight at the free); control `AlogSkipFree` |
+| the free's entry runs while the event context and the request's buffers are alive | (the free is one step, `FreeEnd`) | `CallbacksWhileLoopAlive`, `AccessLogRequestLive`; controls `AlogLate`, `AlogAfterPool` |
+| reachable | witnesses `LogFailedSend`, `LogInFree`, `LogDeferred`, `LogSecond` | witness `AccessLogInFree` |
+
+Left to the tests (`tests/protocols/http/test_http_access_log.c` and the TLS suites): the status
+value, `body_bytes`, the readiness release's COMPLETED for a response a handler's own send had put
+out whole (as a buffered body and as a file), HTTP/2 and WebSocket (never logged), and that the
+callback's arguments are readable (ASan runs). The driver finish's FAILED for output still pending in
+the drain is defensive code that no known driver and no test reaches (`conn_finished_outcome`).
+
 ## dispatch_carry: one drive of held input per connection per iteration
 
 `dispatch_carry/DispatchCarry.tla` models the server loop's iteration over several connections whose
