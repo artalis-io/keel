@@ -1707,23 +1707,26 @@ static void test_write_failure_is_terminal(KlAllocator *alloc, PemPair *ca, PemP
  *      sends a 4 MiB buffered response itself: a failure the kernel keeps (EPIPE / ECONNRESET).
  * In 1 to 3 the response is failed: the peer decrypts only a correct prefix of it (nothing for a
  * buffered response cut off in its first record), gets no close_notify (its read fails, at_eof 0),
- * nothing is logged and the connection is not reused (a second request is not answered). In 4 the
- * handler's send ends -1 and nothing is logged. Before (the core and this adapter unchanged): in 2
+ * it is logged once, as FAILED, and the connection is not reused (a second request is not
+ * answered). In 4 the handler's send ends -1 and the response is logged once, as FAILED (3.x logged
+ * none of the failed responses). Before (the core and this adapter unchanged): in 2
  * and 3 the driver resumed on the failed session, the library flushed the cut record, the whole
  * response arrived, was logged, and the connection answered the next request; in 1 the release sent
  * close_notify after the flushed remnant. */
 static KlHttpServer g_sf_srv;
-static int g_sf_scenario, g_sf_logged, g_sf_hrc = -9;
+static int g_sf_scenario, g_sf_logged, g_sf_failed, g_sf_hrc = -9;
 static char g_sf_body[3000];
 static char *g_sf_big;                   /* scenario 4's body */
 enum { SF_BIG = 4 << 20, SF_FILE_LEN = 40000 };
 static char g_sf_path[512];
 static unsigned char g_sf_file[SF_FILE_LEN];
 
-static void sf_access_log(const KlHttpRequest *req, int status, size_t bytes, double ms, void *ud)
+static void sf_access_log(const KlHttpRequest *req, int status, KlHttpAccessOutcome outcome,
+                          size_t bytes, double ms, void *ud)
 {
     (void)req; (void)status; (void)bytes; (void)ms; (void)ud;
     g_sf_logged++;
+    if (outcome != KL_HTTP_ACCESS_COMPLETED) g_sf_failed++;   /* an unknown value counts as failed */
 }
 static void sf_handler(KlHttpRequest *req, KlHttpResponse *res, void *ud)
 {
@@ -1901,7 +1904,7 @@ static void test_server_tls_send_failure(KlAllocator *alloc, PemPair *server)
         pthread_t tid;
         assert(pthread_create(&tid, NULL, sf_srv_main, NULL) == 0);
         for (int i = 0; i < 300 && kl_http_server_bound_port(&g_sf_srv) == 0; i++) (void)poll(NULL, 0, 10);
-        int before = g_sf_logged, err, clean, second, whole = 0;
+        int before = g_sf_logged, before_failed = g_sf_failed, err, clean, second, whole = 0;
         g_sf_scenario = s;
         g_sf_hrc = -9;
         size_t got = sf_request(cctx, alloc, s == 0 ? rq_close : rq_ka, buf, sizeof buf, s == 4,
@@ -1911,7 +1914,7 @@ static void test_server_tls_send_failure(KlAllocator *alloc, PemPair *server)
         kl_http_server_stop(&g_sf_srv);
         pthread_join(tid, NULL);
         kl_http_server_free(&g_sf_srv);
-        int logged = g_sf_logged - before;
+        int logged = g_sf_logged - before, failed = g_sf_failed - before_failed;
         int prefix = s == 3 ? sf_prefix_ok(buf, got, g_sf_file, SF_FILE_LEN, &whole)
                    : s == 4 ? 1 : sf_prefix_ok(buf, got, g_sf_body, sizeof g_sf_body, &whole);
         printf("  scenario %d: plaintext %zu bytes (prefix correct %d, whole %d), read failed %d, "
@@ -1920,24 +1923,26 @@ static void test_server_tls_send_failure(KlAllocator *alloc, PemPair *server)
         WF_CHECK(prefix, "the peer decrypted bytes that are not the response");
         if (s == 0) {
             WF_CHECK(whole && logged == 1, "the control response did not arrive whole and logged");
+            WF_CHECK(failed == 0, "the control response was logged as failed");
             WF_CHECK(err == 1 && clean == 1, "the control connection did not end with close_notify");
         } else if (s <= 3) {
             WF_CHECK(!whole, "a failed response arrived whole");
             WF_CHECK(s != 1 && s != 2 ? 1 : got == 0, "the peer decrypted part of a failed response");
             WF_CHECK(err == 1 && clean == 0, "a failed response's connection ended with close_notify");
-            WF_CHECK(logged == 0, "a failed response was logged");
+            WF_CHECK(logged == 1 && failed == 1, "a failed response was not logged once, as FAILED");
             WF_CHECK(second != 1, "the connection of a failed response was reused");
             WF_CHECK(s == 1 || g_sf_hrc == -1, "the handler's cut-off send did not answer -1");
         } else {
             WF_CHECK(g_sf_hrc == -1, "the handler's send after the reset did not end -1");
-            WF_CHECK(logged == 0, "a response cut off by a reset was logged");
+            WF_CHECK(logged == 1 && failed == 1,
+                     "a response cut off by a reset was not logged once, as FAILED");
         }
     }
     kl_tls_mbedtls_ctx_destroy(sctx);
     kl_tls_mbedtls_ctx_destroy(cctx);
     free(g_sf_big);
     (void)remove(g_sf_path);
-    if (!g_wf_fail) printf("  PASS: a failed response is not delivered, logged, reused or closed cleanly\n");
+    if (!g_wf_fail) printf("  PASS: a failed response is not delivered, reused or closed cleanly, and is logged once as FAILED\n");
 }
 
 /* ── Server over mbedTLS, a client that negotiates max_fragment_length 4096 ───────────────────────
@@ -1947,7 +1952,7 @@ static void test_server_tls_send_failure(KlAllocator *alloc, PemPair *server)
  * again) under a handler's direct send; the server's driver then comes to send the response. The
  * failed send counts the chunk's first record (file_offset) and fails the response: the client
  * decrypts the head, the first chunk and the first half of the second, a correct prefix, then its
- * read fails with no close_notify; nothing is logged; the connection is not reused. Before (core and
+ * read fails with no close_notify; it is logged once, as FAILED; the connection is not reused. Before (core and
  * adapter unchanged): the accepted record was not counted, the driver re-read the chunk from its start
  * and mbedTLS flushed the cut record and acknowledged the new call for it, so the body desynchronised
  * (bytes of the second half where the first half was due, the Content-Length then exceeded by what
@@ -1988,7 +1993,7 @@ static void test_server_tls_mfl_file_failure(KlAllocator *alloc, PemPair *server
     mbedtls_ssl_set_bio(&ssl, &net, mbedtls_net_send, NULL, mbedtls_net_recv_timeout);
     g_sf_scenario = 5;
     g_sf_hrc = -9;
-    int before = g_sf_logged;
+    int before = g_sf_logged, before_failed = g_sf_failed;
     int hs;
     while ((hs = mbedtls_ssl_handshake(&ssl)) == MBEDTLS_ERR_SSL_WANT_READ ||
            hs == MBEDTLS_ERR_SSL_WANT_WRITE) {}
@@ -2030,7 +2035,8 @@ static void test_server_tls_mfl_file_failure(KlAllocator *alloc, PemPair *server
     WF_CHECK(prefix, "the body desynchronised: the peer decrypted bytes that are not the file's");
     WF_CHECK(!whole, "a failed response arrived whole");
     WF_CHECK(rerr == 1 && clean == 0, "a failed response's connection ended with close_notify");
-    WF_CHECK(logged == 0, "a failed response was logged");
+    WF_CHECK(logged == 1 && g_sf_failed - before_failed == 1,
+             "a failed response was not logged once, as FAILED");
     WF_CHECK(second != 1, "the connection of a failed response was reused");
     g_sf_scenario = 0;
     kl_http_server_stop(&g_sf_srv);

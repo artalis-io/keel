@@ -679,12 +679,14 @@ UTEST(response_commit, an_uncommitted_response_takes_every_call) {
 /* ── Server: what the access log and the wire report ─────────────────────────────────────────── */
 static KlHttpServer g_srv;
 static KlPlatThread g_tid;
-static int g_log_n, g_log_status;
+static int g_log_n, g_log_status, g_log_outcome;
 static size_t g_log_bytes;
 
-static void rc_access_log(const KlHttpRequest *req, int status, size_t bytes, double ms, void *ud) {
+static void rc_access_log(const KlHttpRequest *req, int status, KlHttpAccessOutcome outcome,
+                          size_t bytes, double ms, void *ud) {
     (void)req; (void)ms; (void)ud;
     g_log_bytes = bytes;
+    T_STORE(g_log_outcome, (int)outcome);
     T_STORE(g_log_status, status);
     T_INC(g_log_n);
 }
@@ -697,6 +699,7 @@ static int srv_start(void (*routes)(KlHttpServer *)) {
     routes(&g_srv);
     T_STORE(g_log_n, 0);
     T_STORE(g_log_status, 0);
+    T_STORE(g_log_outcome, -1);
     kl_plat_thread_create(&g_tid, server_thread_fn, &g_srv);
     for (int i = 0; i < 200 && kl_http_server_bound_port(&g_srv) == 0; i++) kl_test_sleep_ms(10);
     return kl_http_server_bound_port(&g_srv);
@@ -917,6 +920,7 @@ static void stream_case(int *utest_result, const char *method, const char *path)
     ASSERT_TRUE(g_late.done);
     ASSERT_EQ(1, logged);
     ASSERT_EQ(200, T_LOAD(g_log_status));            /* what went out (before: 500) */
+    ASSERT_EQ((int)KL_HTTP_ACCESS_COMPLETED, T_LOAD(g_log_outcome));
     ASSERT_TRUE(strncmp(wire, "HTTP/1.1 200 ", 13) == 0);
     ASSERT_TRUE(strstr(wire, "X-Late") == NULL);
     ASSERT_TRUE(late_refused(&g_late, 1));
@@ -955,6 +959,7 @@ static void send_case(int *utest_result, const char *path, const char *body) {
     ASSERT_EQ(1, logged);
     ASSERT_TRUE(strncmp(wire, "HTTP/1.1 200 ", 13) == 0);
     ASSERT_EQ(200, T_LOAD(g_log_status));            /* before (readiness): 500 */
+    ASSERT_EQ((int)KL_HTTP_ACCESS_COMPLETED, T_LOAD(g_log_outcome));
     if (g_late.send_rc == -1) {                       /* a completion loop: nothing committed */
         printf("  (completion loop: the direct send was refused; the server sent the response)\n");
         return;
@@ -1866,7 +1871,11 @@ UTEST(begin_fail, no_byte_out_compressed_stream_takes_back_its_headers) {
  * completion loop queues the status line and the queue cannot take the 8 MiB header (the allocator
  * refuses it). Either way the response is committed, the fallback refused, and the peer gets at most
  * the one partial head, then the close. A second handler fails with no byte out (its header block
- * cannot grow) and answers with the fallback, which arrives whole and alone. */
+ * cannot grow) and answers with the fallback, which arrives whole and alone. A third fails the same
+ * way and sets no fallback: nothing was committed, so the connection closes with no answer.
+ * The access log: the partial head is committed, so it is logged once, FAILED; the fallback once,
+ * COMPLETED, with its own status; the bare failed begin not at all (3.x logged it with the status
+ * the begin had been given, which never went out). */
 static struct { int done, rc, committed, refused, fb_rc; } g_bfs;
 static void h_bf_partial(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
     (void)req; (void)ud;
@@ -1893,12 +1902,28 @@ static void h_bf_nobyte(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
     g_bfs.fb_rc = kl_http_response_error(res, 503, "fallback");
     T_STORE(g_bfs.done, 1);
 }
+static void h_bf_bare(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)req; (void)ud;
+    bf_hdr_full(res);
+    KlHttpResponseWriteFn w = NULL;
+    void *wc = NULL;
+    T_STORE(g_fa_fail, 1);
+    g_bfs.rc = kl_http_response_begin_stream(res, 200, &w, &wc);
+    T_STORE(g_fa_fail, 0);
+    g_bfs.committed = kl_http_response_committed(res);
+    T_STORE(g_bfs.done, 1);
+}
 static void bf_routes(KlHttpServer *s) {
     kl_http_server_route(s, "GET", "/partial", h_bf_partial, NULL, NULL);
     kl_http_server_route(s, "GET", "/nobyte", h_bf_nobyte, NULL, NULL);
+    kl_http_server_route(s, "GET", "/bare", h_bf_bare, NULL, NULL);
 }
 static int bf_srv_start(void) {
-    KlHttpServerConfig cfg = { .port = 0, .max_connections = 4, .alloc = &g_fa };
+    KlHttpServerConfig cfg = { .port = 0, .max_connections = 4, .alloc = &g_fa,
+                               .access_log = rc_access_log };
+    T_STORE(g_log_n, 0);
+    T_STORE(g_log_status, 0);
+    T_STORE(g_log_outcome, -1);
     if (kl_http_server_init(&g_srv, &cfg) < 0) return -1;
     bf_routes(&g_srv);
     kl_plat_thread_create(&g_tid, server_thread_fn, &g_srv);
@@ -1955,6 +1980,8 @@ UTEST(begin_fail, server_a_partial_head_is_committed_and_closed_on_every_loop) {
         ASSERT_EQ(1, g_bfs.committed);
         ASSERT_TRUE(n >= 17 && memcmp(wire, "HTTP/1.1 200 OK\r\n", 17) == 0);
         ASSERT_TRUE(total > BF_BIG);
+        ASSERT_EQ(1, T_LOAD(g_log_n));
+        ASSERT_EQ((int)KL_HTTP_ACCESS_COMPLETED, T_LOAD(g_log_outcome));
         return;
     }
 #endif
@@ -1966,6 +1993,11 @@ UTEST(begin_fail, server_a_partial_head_is_committed_and_closed_on_every_loop) {
      * partial head; never a second head or the fallback. */
     ASSERT_TRUE(n == 0 || bf_wire_is_partial_head(wire, n, total) ||
                 (n == 17 && memcmp(wire, "HTTP/1.1 200 OK\r\n", 17) == 0));
+    printf("  access log: %d entr%s, status %d, outcome %d\n", T_LOAD(g_log_n),
+           T_LOAD(g_log_n) == 1 ? "y" : "ies", T_LOAD(g_log_status), T_LOAD(g_log_outcome));
+    ASSERT_EQ(1, T_LOAD(g_log_n));                    /* committed: logged once, */
+    ASSERT_EQ(200, T_LOAD(g_log_status));
+    ASSERT_EQ((int)KL_HTTP_ACCESS_FAILED, T_LOAD(g_log_outcome));   /* as FAILED */
 }
 
 UTEST(begin_fail, server_a_begin_with_no_byte_out_sends_the_fallback_on_every_loop) {
@@ -1992,6 +2024,33 @@ UTEST(begin_fail, server_a_begin_with_no_byte_out_sends_the_fallback_on_every_lo
     ASSERT_TRUE(body != NULL);
     ASSERT_STREQ("fallback", body + 4);               /* the whole answer, and nothing after it */
     ASSERT_TRUE(strstr(body + 4, "HTTP/1.1") == NULL);
+    ASSERT_EQ(1, T_LOAD(g_log_n));                    /* the fallback, once, with its status */
+    ASSERT_EQ(503, T_LOAD(g_log_status));
+    ASSERT_EQ((int)KL_HTTP_ACCESS_COMPLETED, T_LOAD(g_log_outcome));
+}
+
+/* The same failed begin with no fallback: nothing committed, so no answer and no access log entry
+ * (3.x logged one, with the status 200 the begin was given and that never went out). */
+UTEST(begin_fail, server_a_begin_with_no_byte_out_and_no_fallback_is_not_logged) {
+    ASSERT_EQ(0, rc_files());
+    memset(&g_bfs, 0, sizeof g_bfs);
+    int port = bf_srv_start();
+    ASSERT_GT(port, 0);
+    static char wire[8192];
+    size_t total = 0;
+    int closed = 0;
+    size_t n = bf_exchange(port, "/bare", wire, sizeof wire, &total, &closed);
+    kl_test_sleep_ms(50);
+    srv_stop();
+    rc_files_remove();
+    printf("  server bare: begin %d, committed %d; peer got %zu bytes, closed %d; logged %d\n",
+           g_bfs.rc, g_bfs.committed, n, closed, T_LOAD(g_log_n));
+    ASSERT_TRUE(T_LOAD(g_bfs.done));
+    ASSERT_EQ(-1, g_bfs.rc);
+    ASSERT_EQ(0, g_bfs.committed);
+    ASSERT_EQ((size_t)0, n);
+    ASSERT_EQ(1, closed);
+    ASSERT_EQ(0, T_LOAD(g_log_n));
 }
 
 /* ── NULL arguments to the begin/end stream family ──────────────────────────────────────────────

@@ -251,7 +251,7 @@ the transport took (the TLS branch and the plaintext fallback for a provider wit
 sendfile moves the offset itself, and its failure, or a file that ends short, fails the response
 too), so nothing is read again and resent. The failure is sticky for the response's lifetime: every later
 send returns -1 and writes nothing (a handler's direct send followed by the server's driver, a
-writable event), the response is never reported as delivered, and the connection closes instead of
+writable event), the response is logged once, as `KL_HTTP_ACCESS_FAILED` (never as completed), and the connection closes instead of
 being reused. A WANT_WRITE (0) alone fails nothing: the send yields and a later one resumes. Only
 retirement (`kl_http_response_reset` for a kept-alive connection's next request, which a failed
 response's connection never reaches, or `kl_http_response_free`) ends it. A server connection whose
@@ -269,13 +269,39 @@ adapter for this; the `KlTls.write` contract in
 second, independent guarantee for any other caller. Transport acceptance is not delivery: a send that returned 0
 means every byte was accepted by the socket or the TLS session, not that the peer received it.
 
-The access log follows the same line. For a buffered, empty or file response it is called once the
-send returned 0 (every byte accepted by the transport, which does not mean the peer received them);
-a response whose send failed is not logged, so a failed response is never logged as delivered. A
-streamed response is logged when the server finishes or closes it, with the status of the head that
-went out, also when the stream failed after that head: its entry says the head was sent, not that
-the body was complete. `KlHttpAccessLogFn` carries no failure field; adding one would change the
-callback's signature (an ABI break for every embedder), so it is left as is. The suite `tests/protocols/http/test_http_response_commit.c` holds the call-by-state matrix
+The access log follows the same line. `KlHttpAccessLogFn` (`include/keel/http_server.h`) is called
+exactly once for every HTTP/1.x response whose head was committed (`kl_http_response_committed`),
+when its transmission ends, with the committed status and an outcome:
+
+- `KL_HTTP_ACCESS_COMPLETED`: the transport (the socket provider or the TLS session) accepted the
+  whole response, its head and its whole body (a buffered body, a file to its size, a stream through
+  its terminating chunk; a HEAD answer's head). Transport acceptance, not delivery: it does not mean
+  the peer received it.
+- `KL_HTTP_ACCESS_FAILED`: the response was committed but did not complete: its send failed on the
+  transport (a TLS terminal failure included), its stream failed, was aborted or was left without its
+  end, its output was discarded, a file ended short, or the connection ended under it (a client
+  hang-up, a timeout, a cancelled async op, a forced stop, `kl_http_server_free`).
+
+An embedder treats any outcome value it does not recognize as unsuccessful, so a later value stays
+compatible. The entry is written by whichever ending comes first, once per response (an internal
+per-request flag, cleared when the next request's response is initialised): the driver finishing the
+response (`conn_send_complete`: COMPLETED, or FAILED for a stream given up or with output still
+pending), the connection's release (`kl_http_server_conn_release`, on its first call: FAILED, or
+COMPLETED for a readiness response a handler's own send had already put out in full), or
+`kl_http_server_free` for a response still in flight (FAILED, in its session-ending pass, before the
+event context is freed). In each the request, its headers, the server and the callback's user data
+are valid for the whole call. A response that was never committed (the connection ended before its
+head was committed, a begin that failed before any of its head left) has no status and no entry:
+none is invented. The server's own raw answers written instead of a response (400, 408, 413, 415,
+431, 500 rejections), HTTP/2 streams and h2c and WebSocket upgrades are not logged. `body_bytes` is
+the declared body size, not the bytes transmitted, for either outcome: a buffered body's length (the
+compressed length for `kl_http_response_body_compress`), a file's size, 0 for a stream or an empty
+response; a HEAD answer reports the size its body would have had. 3.x passed no outcome: it did not
+log a failed buffered or file response, logged a failed stream as sent when the handler had returned
+with it but not when it failed under the driver or after an async resume, and logged a stream whose
+begin had failed with nothing committed, with a status that was never sent. 4.0 changes the
+callback's signature on purpose, so that code written for 3.x fails to compile rather than read a
+FAILED entry as a delivered one. The suite `tests/protocols/http/test_http_response_commit.c` holds the call-by-state matrix
 (the four refusal properties for every refused call, monotonicity, a fresh lifetime after a reset)
 and the access log and wire checks over a server; `tests/protocols/http2/test_http2.c` the HTTP/2
 cases; `verification/tla/http1_reuse/README.md` ("Response commit") states what the TLA+ models

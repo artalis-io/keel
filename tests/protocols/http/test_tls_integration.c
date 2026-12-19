@@ -1362,17 +1362,20 @@ UTEST(tls_integration, a_cut_body_cannot_read_on_from_on_error) { ts_case(utest_
  * A readiness loop's handler sends its buffered response itself: the status line goes out, then the
  * session fails (-1) on the rest. A partly sent response is not a delivered one, and nothing more may
  * be written to a session that failed: the server's driver must not resume the response on it, the
- * access log must not report it sent, and the connection must not be reused. The mock takes bytes
+ * access log reports it once, as FAILED (never COMPLETED), and the connection must not be reused. The mock takes bytes
  * again after the failure, as a session that does not latch its error would (mbedTLS does not
  * latch a transport send failure): only the server can keep the rest off the wire. Before: the
  * driver resumed at send_offset on the failed session, the body went out, the access log said 200
- * and the connection served the next request. A completion loop refuses the handler's direct send
+ * and the connection served the next request; 3.x then logged nothing for the failed response. A completion loop refuses the handler's direct send
  * (it owns the output), so the case is a readiness one. */
 static KlHttpServer sf_srv;
-static int g_sf_logged_200, g_sf_rc1 = -9, g_sf_rc2 = -9;
-static void sf_access_log(const KlHttpRequest *req, int status, size_t bytes, double ms, void *ud) {
+static int g_sf_logged_200, g_sf_failed_200, g_sf_rc1 = -9, g_sf_rc2 = -9;
+static void sf_access_log(const KlHttpRequest *req, int status, KlHttpAccessOutcome outcome,
+                          size_t bytes, double ms, void *ud) {
     (void)req; (void)bytes; (void)ms; (void)ud;
     if (status == 200) kl_atomic_store_int(&g_sf_logged_200, kl_atomic_load_int(&g_sf_logged_200) + 1);
+    if (status == 200 && outcome == KL_HTTP_ACCESS_FAILED)
+        kl_atomic_store_int(&g_sf_failed_200, kl_atomic_load_int(&g_sf_failed_200) + 1);
 }
 static void handle_sf(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
     (void)req; (void)ctx;
@@ -1391,6 +1394,7 @@ UTEST(tls_integration, a_response_cut_off_by_a_session_failure_is_not_delivered)
     ASSERT_EQ(0, kl_http_server_init(&sf_srv, &cfg));
     kl_http_server_route(&sf_srv, "GET", "/sf", handle_sf, NULL, NULL);
     kl_atomic_store_int(&g_sf_logged_200, 0);
+    kl_atomic_store_int(&g_sf_failed_200, 0);
     g_sf_rc1 = g_sf_rc2 = -9;
     KlPlatThread tid;
     kl_plat_thread_create(&tid, server_thread_fn, &sf_srv);
@@ -1426,7 +1430,8 @@ UTEST(tls_integration, a_response_cut_off_by_a_session_failure_is_not_delivered)
     ASSERT_EQ(-1, g_sf_rc2);                                  /* the session failed */
     ASSERT_TRUE(strncmp(first, "HTTP/1.1 200 OK\r\n", 17) == 0);
     EXPECT_TRUE(strstr(first, "{\"ok\":true}") == NULL);     /* was: the rest on the failed session */
-    EXPECT_EQ(0, logged);                      /* was 2: reported sent, and the reuse's answer */
+    EXPECT_EQ(1, logged);                      /* was 2: reported sent, and the reuse's answer */
+    EXPECT_EQ(1, kl_atomic_load_int(&g_sf_failed_200));   /* that one entry: FAILED (3.x: none) */
     EXPECT_TRUE(strstr(second, "HTTP/1.1") == NULL);          /* was: the connection reused */
 }
 
@@ -1437,12 +1442,17 @@ UTEST(tls_integration, a_response_cut_off_by_a_session_failure_is_not_delivered)
  * buffered response (the session fails on its head), and a handler's direct send cut off part way
  * (as above). A connection whose responses all went out still gets its close_notify when it ends
  * (the client closes after a kept-alive response): the mechanism suppresses only a failed session's.
- * Before: the release sent close_notify on the failed session in both failure cases. */
+ * Before: the release sent close_notify on the failed session in both failure cases. The access log
+ * has exactly one entry per response: COMPLETED for the one that went out, FAILED for each failed
+ * one (3.x logged none for them). */
 static KlHttpServer cn_srv;
-static int g_cn_mode, g_cn_logged;
-static void cn_access_log(const KlHttpRequest *req, int status, size_t bytes, double ms, void *ud) {
+static int g_cn_mode, g_cn_logged, g_cn_failed;
+static void cn_access_log(const KlHttpRequest *req, int status, KlHttpAccessOutcome outcome,
+                          size_t bytes, double ms, void *ud) {
     (void)req; (void)status; (void)bytes; (void)ms; (void)ud;
     kl_atomic_store_int(&g_cn_logged, kl_atomic_load_int(&g_cn_logged) + 1);
+    if (outcome == KL_HTTP_ACCESS_FAILED)
+        kl_atomic_store_int(&g_cn_failed, kl_atomic_load_int(&g_cn_failed) + 1);
 }
 static void handle_cn(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
     (void)req; (void)ctx;
@@ -1476,10 +1486,12 @@ UTEST(tls_integration, a_connection_whose_session_failed_ends_without_close_noti
     static const char *const name[3] = { "responses sent, client closes", "server's send fails",
                                          "handler's send cut off" };
     int shutdowns[3] = { -1, -1, -1 }, logged[3] = { -1, -1, -1 }, after[3] = { -1, -1, -1 };
+    int failed[3] = { -1, -1, -1 };
     size_t got[3] = { 0, 0, 0 };
     for (int mode = 0; mode < 3; mode++) {
         kl_atomic_store_int(&g_cn_mode, mode);
         kl_atomic_store_int(&g_cn_logged, 0);
+        kl_atomic_store_int(&g_cn_failed, 0);
         kl_atomic_store_int(&mock_tls_shutdowns, 0);
         kl_atomic_store_int(&mock_tls_io_after_fail, 0);
         char buf[1024];
@@ -1501,6 +1513,7 @@ UTEST(tls_integration, a_connection_whose_session_failed_ends_without_close_noti
         kl_atomic_store_int(&mock_tls_write_fail, 0);
         shutdowns[mode] = kl_atomic_load_int(&mock_tls_shutdowns);
         logged[mode] = kl_atomic_load_int(&g_cn_logged);
+        failed[mode] = kl_atomic_load_int(&g_cn_failed);
         after[mode] = kl_atomic_load_int(&mock_tls_io_after_fail);
         printf("  %s: %zu bytes read, %d close_notify, %d logged, %d session calls after the "
                "failure\n", name[mode], got[mode], shutdowns[mode], logged[mode], after[mode]);
@@ -1512,10 +1525,13 @@ UTEST(tls_integration, a_connection_whose_session_failed_ends_without_close_noti
     ASSERT_GT(got[0], (size_t)0);
     EXPECT_EQ(1, shutdowns[0]);                /* an ordinary end: close_notify, once */
     EXPECT_EQ(1, logged[0]);
+    EXPECT_EQ(0, failed[0]);                   /* COMPLETED */
     EXPECT_EQ(0, shutdowns[1]);                /* was 1: close_notify on the failed session */
-    EXPECT_EQ(0, logged[1]);
+    EXPECT_EQ(1, logged[1]);                   /* 3.x: 0 (a failed response was not logged) */
+    EXPECT_EQ(1, failed[1]);                   /* exactly one entry, FAILED */
     EXPECT_EQ(0, shutdowns[2]);                /* was 1 */
-    EXPECT_EQ(0, logged[2]);
+    EXPECT_EQ(1, logged[2]);                   /* 3.x: 0 */
+    EXPECT_EQ(1, failed[2]);
     EXPECT_EQ(0, after[1]);                    /* no read, write or shutdown on the failed session */
     EXPECT_EQ(0, after[2]);                    /* was > 0: the driver wrote the rest to it */
     EXPECT_EQ(shutdowns[2], after_free);       /* the teardown did not send it either */

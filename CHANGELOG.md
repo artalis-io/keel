@@ -42,6 +42,18 @@ Content-Encoding. `kl_http_response_header` also refuses an empty name and a nam
 Check those return values where such a call is possible. A header the application
 adds twice is still sent twice.
 
+#### 4.0: The access log reports each response's transmission outcome
+
+`KlHttpAccessLogFn` gains a `KlHttpAccessOutcome outcome` parameter after `status`:
+`void fn(const KlHttpRequest *req, int status, KlHttpAccessOutcome outcome, size_t body_bytes,
+double duration_ms, void *user_data)`. Add the parameter to your callback; code written for 3.x
+no longer compiles until you do. Every HTTP/1.x response whose head was committed is now logged
+exactly once, with the committed status and `KL_HTTP_ACCESS_COMPLETED` (the transport accepted
+every byte; not proof the client received them) or `KL_HTTP_ACCESS_FAILED` (committed, not
+completed). Treat any other outcome value as a failure. To keep 3.x's "sent" log, ignore entries
+whose outcome is not `KL_HTTP_ACCESS_COMPLETED`. `body_bytes` keeps its meaning (the declared body
+size, 0 for a stream), also on FAILED entries.
+
 #### 4.0: Changing a response after it is committed
 
 A response is committed once its head is handed to an output: a handler's own
@@ -84,6 +96,31 @@ committed the response).
   Vary: Accept-Encoding, Cache-Control) and framing have reserved room and do not; an application
   value that supersedes a derived line counts, and at the limit is refused with the derived line
   kept. A kept-alive connection's next response starts from an empty count. See the upgrade note.
+- **The access log callback takes the transmission outcome (4.0).** `KlHttpAccessLogFn` is now
+  `void (*)(const KlHttpRequest *req, int status, KlHttpAccessOutcome outcome, size_t body_bytes,
+  double duration_ms, void *user_data)`, with the new enum `KlHttpAccessOutcome`
+  (`KL_HTTP_ACCESS_COMPLETED`, `KL_HTTP_ACCESS_FAILED`; more values may follow, and an embedder
+  treats a value it does not recognize as unsuccessful). The change is a deliberate compile break:
+  a 3.x callback assigned to `KlHttpServerConfig.access_log` is an incompatible function pointer,
+  so no embedder can go on reading a failed response's entry as a delivered one without noticing.
+  The coverage changes with it: every HTTP/1.x response whose head was committed is logged exactly
+  once, when its transmission ends, whichever ending comes first (the driver finishing it, the
+  connection's release, or `kl_http_server_free` for a response still in flight, before the event
+  context is freed), with the committed status (never 0, never one a later call could have
+  changed). COMPLETED means the transport (socket or TLS session) accepted the whole response, not
+  that the peer received it. FAILED covers a send that failed (a TLS terminal failure included), a
+  stream that failed, was left without its end or still held output, a file that ended short, and a
+  connection that ended under the response (hang-up, timeout, cancelled async op, forced stop,
+  free). Before, a failed buffered or file response was not logged at all, a stream left without
+  its end was logged as if sent, a stream that failed under the driver or after an async resume
+  was not logged, and a stream whose begin failed with nothing committed was logged with a status
+  that never went out. Still not logged: a response never committed, the server's raw rejection
+  answers (400, 408, 413, 415, 431, 500), HTTP/2 streams, and h2c and WebSocket upgrades. `body_bytes`
+  is unchanged: the declared body size (a buffered body's length, the compressed length after
+  `kl_http_response_body_compress`, a file's size, 0 for a stream or an empty body; a HEAD answer
+  reports the size its body would have had), not the bytes transmitted, on FAILED entries too.
+  `include/keel/http_server.h`, `docs/contracts/streaming.md`.
+
 - **A committed response refuses every change (4.0).** Once a response's head is committed (its
   head assembled for a send on any loop, a stream begun, or an HTTP/2 stream's HEADERS or buffered
   answer submitted; also a begin that fails after part of its head may have left), `kl_http_response_status` (which now

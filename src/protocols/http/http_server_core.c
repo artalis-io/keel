@@ -829,6 +829,14 @@ int kl_http_server_completion_tick(KlHttpServer *s) {
 /* Release a connection and resume the listen socket if it was paused due to pool
  * exhaustion. Called from the event loop, timeout sweep, and async completion. */
 void kl_http_server_conn_release(KlHttpServer *s, KlHttpConn *c) {
+    /* A committed response the driver did not finish ends with its connection: its access log entry
+     * (FAILED unless it was in fact transmitted in full), first, while the request, the slot's
+     * buffers and the server are all intact. When this release is what cancels a suspension (the
+     * connection died while suspended) the entry runs before that op's on_cancel; when the
+     * suspension was cancelled first (async_cancel_close, then this release; kl_http_server_free's
+     * cancel pass, then the session-end pass) it runs after it. Once per response: the deferred
+     * release (the last completion calls this a second time) finds it logged. */
+    kl_http_conn_log_ended(c);
     /* A mark never outlives its connection: cleared here, on a direct release and again on the
      * deferred one (the last completion calls this a second time). */
     kl_http_conn_carry_clear(s, c);

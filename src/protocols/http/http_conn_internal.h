@@ -30,6 +30,7 @@
 #include <keel/stream.h>
 #include <keel/stream_detail.h>   /* struct KlStream layout: KlHttpConn embeds it by value */
 #include <keel/listener.h>        /* KlSlotLease */
+#include <keel/http_server.h>     /* KlHttpAccessLogFn, KlHttpAccessOutcome */
 #include <stddef.h>
 #include <stdint.h>
 
@@ -302,10 +303,13 @@ struct KlHttpConn {
     size_t file_io_len;
     size_t file_io_sent;
 
-    void (*access_log)(const KlHttpRequest *req, int status,
-                       size_t body_bytes, double duration_ms,
-                       void *user_data);
+    KlHttpAccessLogFn access_log;
     void *access_log_data;
+    /* 1 once the current response's access-log entry is decided (written, or the callback is NULL):
+     * every response is logged at most once, whichever ending comes first (the send completing or
+     * failing, the release, kl_http_server_free), and the completion driver's second release finds
+     * it set. Cleared where the response is initialised for a request (conn_init_response). */
+    int access_logged;
 
     KlSlotLease slot_lease;     /* Admission credit handed off by KlListener at accept (step 6B) */
 
@@ -333,6 +337,13 @@ void    kl_http_conn_release(KlHttpConnPool *pool, KlHttpConn *c);
 /* End every slot's WebSocket / HTTP-2 session, firing their terminal callbacks; marks every slot
  * closing first. Idempotent. kl_http_server_free runs it before the event context is freed. */
 void    kl_http_conn_pool_end_sessions(KlHttpConnPool *pool);
+
+/* The access log of a response that ends with its connection: FAILED for a committed response not
+ * logged yet (KL_HTTP_ACCESS_COMPLETED when it was in fact transmitted in full), nothing for an
+ * uncommitted one or an upgraded (WebSocket, HTTP/2) connection. Called on the first release
+ * (kl_http_server_conn_release) and from kl_http_conn_pool_end_sessions, while the request, its
+ * head copy and read_buf are still allocated. Idempotent (access_logged). */
+void    kl_http_conn_log_ended(KlHttpConn *c);
 
 /* Free all pool resources (ends any session still open first). */
 void    kl_http_conn_pool_free(KlHttpConnPool *pool);
