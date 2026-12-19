@@ -1505,9 +1505,12 @@ void kl_http_conn_note_head_bytes(KlHttpConn *c, uint64_t now) {
 /* Idle is read from read_len, which holds exactly the plaintext of the head being read: every
  * plaintext append while READING grows it (a readiness read, a completion receive, the decrypted
  * append of comp_tls_drive), no path consumes read_buf while a head is read (the parser keeps its
- * place in hdr_parsed; a grow keeps the bytes), and it returns to 0 only when the request ends (the
- * keep-alive reset) or the body read takes the buffer over (no longer READING). Ciphertext never
- * reaches it, and what the TLS engine holds decrypted is pending() below. */
+ * place in hdr_parsed; a grow keeps the bytes), and no received byte is dropped from it until the
+ * request ends (the keep-alive reset) or the body read takes the buffer over (no longer READING).
+ * Two other writes set it to 0 on a READING connection, comp_tls_drive_once when a handshake
+ * completes and kl_http_comp_resume when a handler yields without a response; both find it
+ * already 0, so neither discards input. Ciphertext never reaches it, and what the TLS engine holds
+ * decrypted is pending() below. */
 int kl_http_conn_idle(const KlHttpConn *c) {
     if (c->state != KL_HTTP_CONN_READING || c->carry_due) return 0;
     if (c->stream.read_len > 0 && !conn_lone_empty_line(c)) return 0;
