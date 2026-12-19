@@ -13,6 +13,7 @@
 #include <keel/http_router.h>
 #include <keel/http_compress.h>
 #include <keel/http_sse.h>
+#include <keel/http_cors.h>
 #include <stdio.h>
 #include <string.h>
 #include "net_compat.h"
@@ -689,6 +690,58 @@ UTEST(h2_hdr_limit, guard_resets_a_committed_response) {
     EXPECT_EQ(ss, 0);
     EXPECT_EQ(resets, 1);
     EXPECT_EQ(code, 2u);
+}
+
+/* CORS after a pre-body middleware began the stream (the handler being its producer): the stream
+ * is reset (INTERNAL_ERROR), the handler never runs, and nothing replaces the submitted head. */
+static int g_cc_handler_ran;
+static KlHttpResponseWriteFn g_cc_w;
+static void *g_cc_ctx;
+static int cc_begin_mw(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)req; (void)ud;
+    if (kl_http_response_begin_stream(res, 200, &g_cc_w, &g_cc_ctx) < 0) return 1;
+    (void)g_cc_w(g_cc_ctx, "early;", 6);
+    return 0;
+}
+static void cc_producer(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)req; (void)ud;
+    g_cc_handler_ran = 1;
+    (void)g_cc_w(g_cc_ctx, "late", 4);
+    (void)kl_http_response_end_stream(res);
+}
+UTEST(h2_hdr_limit, cors_on_a_committed_stream_resets_it) {
+    H2 h;
+    memset(&h, 0, sizeof h);
+    memset(&g_m, 0, sizeof g_m);
+    g_cc_handler_ran = 0;
+    h.a = kl_allocator_default();
+    kl_http_router_init(&h.router, &h.a);
+    kl_http_router_add(&h.router, "GET", "/p", cc_producer, NULL, NULL);
+    static KlHttpCorsConfig cors;
+    kl_http_cors_init(&cors);
+    kl_http_router_use(&h.router, "*", "/p", cc_begin_mw, NULL);
+    kl_http_router_use(&h.router, "*", "/p", kl_http_cors_middleware, &cors);
+    h.cfg.factory = pm_factory;
+    ASSERT_EQ(kl_test_socketpair(h.pfd), 0);
+    h.conn.stream.fd = h.pfd[1];
+    h.conn.stream.alloc = &h.a;
+    kl_http2_server_upgrade(&h.conn, &h.router, &h.cfg, NULL, 0);
+    const char *hn[1] = { "origin" }, *hv[1] = { "https://a.example" };
+    size_t hnl[1] = { 6 }, hvl[1] = { 17 };
+    g_m.cb.on_request(g_m.ud, 1, "GET", 3, "/p", 2, NULL, 0, hn, hv, hnl, hvl, 1);
+    g_m.cb.on_stream_end(g_m.ud, 1);
+    printf("---- H2 cors_on_committed_stream ----\nstream submits %d, submits %d, resets %d (code %u)\n",
+           g_m.stream_submits, g_m.submits, g_m.resets, (unsigned)g_m.reset_code);
+    int ss = g_m.stream_submits, sub = g_m.submits, resets = g_m.resets;
+    uint32_t code = g_m.reset_code;
+    int acao = count("access-control-allow-origin", NULL, 0);
+    h2_close(&h);
+    EXPECT_EQ(ss, 1);                             /* the middleware's head, as submitted */
+    EXPECT_EQ(sub, 0);                            /* no 500 or other answer replaced it */
+    EXPECT_EQ(resets, 1);
+    EXPECT_EQ(code, 2u);
+    EXPECT_EQ(acao, 0);
+    EXPECT_EQ(g_cc_handler_ran, 0);
 }
 
 UTEST_MAIN()
