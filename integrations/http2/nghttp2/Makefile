@@ -113,6 +113,9 @@ e2e: $(LIB)
 	$(CC) $(CFLAGS) -o tests/e2e_h2_file_replace tests/e2e_h2_file_replace.c \
 	  -L. -lkeel_http2_nghttp2 -L$(KEEL_ROOT) -lkeel $(NGHTTP2_LIBS) -lpthread
 	./tests/e2e_h2_file_replace
+	$(CC) $(CFLAGS) -o tests/e2e_h2_header_limit tests/e2e_h2_header_limit.c \
+	  -L. -lkeel_http2_nghttp2 -L$(KEEL_ROOT) -lkeel $(NGHTTP2_LIBS) -lpthread
+	./tests/e2e_h2_header_limit
 	@echo "integrations/http2/nghttp2: e2e (real socket) OK"
 	$(CC) $(CFLAGS) -o tests/test_client_interim tests/test_client_interim.c \
 	  -L. -lkeel_http2_nghttp2 -L$(KEEL_ROOT) -lkeel $(NGHTTP2_LIBS)
