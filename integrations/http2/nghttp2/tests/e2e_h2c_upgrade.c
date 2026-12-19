@@ -8,6 +8,9 @@
  * the stream table and never found again: the second request was not answered. A raw nghttp2
  * client sends the HTTP/1.1 Upgrade request, takes the 101, answers on stream 1, and then a GET on
  * stream 3 must be answered too. Exits non-zero otherwise.
+ *
+ * Neither the upgrade nor the HTTP/2 streams reach the access log (KlHttpAccessLogFn covers
+ * HTTP/1.x responses only): the server's access log callback must not run at all.
  */
 #if defined(_WIN32)
 #include <winsock2.h>
@@ -33,6 +36,13 @@ static void nap(int ms) {
     nanosleep(&ts, NULL);
 }
 static int fail(const char *m) { fprintf(stderr, "FAIL: %s\n", m); return 1; }
+
+static int g_logged;   /* access log entries (read after the server thread is joined) */
+static void count_access(const KlHttpRequest *req, int status, KlHttpAccessOutcome outcome,
+                         size_t body_bytes, double duration_ms, void *ud) {
+    (void)req; (void)status; (void)outcome; (void)body_bytes; (void)duration_ms; (void)ud;
+    g_logged++;
+}
 
 static void handle_hello(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
     (void)req; (void)ud;
@@ -164,7 +174,8 @@ static int raw_upgrade(RawClient *c, int port) {
 
 int main(void) {
     KlHttp2ServerConfig h2cfg = { .factory = kl_http2_nghttp2_server_session };
-    KlHttpServerConfig cfg = { .port = 0, .bind_addr = "127.0.0.1", .h2 = &h2cfg };
+    KlHttpServerConfig cfg = { .port = 0, .bind_addr = "127.0.0.1", .h2 = &h2cfg,
+                               .access_log = count_access };
     if (kl_http_server_init(&g_srv, &cfg) < 0) return fail("server init");
     kl_http_server_route(&g_srv, "GET", "/hello", handle_hello, NULL, NULL);
     pthread_t tid;
@@ -196,12 +207,13 @@ int main(void) {
     kl_http_server_stop(&g_srv);
     pthread_join(tid, NULL);
     kl_http_server_free(&g_srv);
-    printf("  h2c upgrade: 101 %s, stream 1 answered %d (status %d), stream 3 answered %d (status %d)\n",
-           up == 0 ? "yes" : "no", first, status1, second, status3);
+    printf("  h2c upgrade: 101 %s, stream 1 answered %d (status %d), stream 3 answered %d (status %d), "
+           "access log entries %d\n", up == 0 ? "yes" : "no", first, status1, second, status3, g_logged);
     if (up != 0) return fail("no 101 Switching Protocols");
     if (!first || status1 != 200) return fail("the upgrading request was not answered on stream 1");
     if (!second || status3 != 200)
         return fail("the request after an h2c upgrade was not answered (stream table corrupt)");
+    if (g_logged != 0) return fail("an h2c upgrade or an HTTP/2 stream reached the access log");
     printf("nghttp2 h2c upgrade then a second request OK\n");
     return 0;
 }
