@@ -18,6 +18,7 @@
 #include "platform.h"   /* kl_plat_file_pread */
 #include "http_proto_hooks.h"       /* H2 server upgrade seam: registered for the core */
 #include "http_response_internal.h" /* KlHttpStreamSink: a streamed response's body as DATA */
+#include "kl_atomic.h"   /* the head assembly guard's process-wide test knobs */
 
 /* ═══════════════════════════════════════════════════════════════════
  * Stream management (static helpers)
@@ -117,7 +118,31 @@ static void h2_streams_release_all(KlHttp2ServerConn *h2c) {
  * Response header extraction
  * ═══════════════════════════════════════════════════════════════════ */
 
-#define H2_MAX_RESP_HEADERS 64
+/* Every line a response's header block can hold: its application fields
+ * (KL_HTTP_RESPONSE_MAX_HEADERS, bounded by kl_http_response_header()) and the reserve for derived
+ * and framing lines (http_response_internal.h, where the reserve is enumerated and checked). */
+#define H2_MAX_RESP_HEADERS KL_HDR_MAX_LINES
+
+int kl_http2_head_guard_expected;
+int kl_http2_head_guard_trips;
+
+/* The head assembly guard tripped: count it, and assert in KEEL_DEBUG unless a test forced it. Both
+ * knobs are process-wide and loops may run on several threads, so they are accessed atomically. */
+static void h2_head_guard_tripped(void) {
+    int n;
+    do n = kl_atomic_load_int(&kl_http2_head_guard_trips);
+    while (!kl_atomic_cas_int(&kl_http2_head_guard_trips, n, n + 1));
+#if defined(KEEL_DEBUG) && !defined(KEEL_FREESTANDING)
+    assert(kl_atomic_load_int(&kl_http2_head_guard_expected) &&
+           "HTTP/2 response header block exceeds KL_HDR_MAX_LINES (unreachable by construction)");
+#endif
+}
+
+/* 1 when the response's header block holds more lines than the answer's arrays: the guard. Checked
+ * before the block is split, so a tripped guard leaves it whole. */
+static int h2_head_overflows(const KlHttpResponse *res) {
+    return kl_http_response_hdr_lines(res) > H2_MAX_RESP_HEADERS;
+}
 
 static int h2_extract_response_headers(char *hdr_buf, size_t hdr_len,
                                         const char **names, const char **values,
@@ -211,6 +236,22 @@ static int h2_submit_response(KlHttp2ServerConn *h2c, KlHttp2ServerStream *strea
     stream->response_submitted = 1;
 
     KlHttpResponse *res = &stream->res;
+    /* The guard, before anything is submitted. A response still mutable here (not committed: the
+     * normal case, this call commits it) is answered 500 by the framework, as for a file it cannot
+     * send. One already committed is never replaced: its stream fails (reset), as a failed stream
+     * write does. Never a truncated head. */
+    if (h2_head_overflows(res)) {
+        h2_head_guard_tripped();
+        if (!kl_http_response_committed(res)) {
+            res->head_committed = 1;
+            h2_submit_500(h2c, stream, "Internal server error");
+            return 0;
+        }
+        res->stream_error = 1;
+        if (!h2c->session->reset_stream) return -1;      /* no reset: the session's failure */
+        (void)h2c->session->reset_stream(h2c->session, stream->stream_id, 2u /* INTERNAL_ERROR */);
+        return 0;
+    }
     /* The answer is the session's from here on (a 500 in its place included): the response is
      * committed, and a setter that runs before the stream is released (a body reader's on_error
      * after a request deadline's 408) is refused rather than change what was submitted. */
@@ -337,6 +378,12 @@ static int h2_sink_begin(void *ctx) {
     KlHttp2ServerStream *s = ctx;
     KlHttp2ServerConn *h2c = s->h2c;
     if (s->response_submitted || h2c->failed) return -1;
+    /* The guard: the begin is refused with nothing submitted (the response stays mutable), so the
+     * stream's answer is the framework's 500 from h2_submit_response, whatever fallback follows. */
+    if (h2_head_overflows(&s->res)) {
+        h2_head_guard_tripped();
+        return -1;
+    }
     const char *names[H2_MAX_RESP_HEADERS];
     const char *values[H2_MAX_RESP_HEADERS];
     int n = h2_response_fields(&s->res, names, values);
@@ -552,7 +599,9 @@ static int h2_answer_and_release(KlHttp2ServerConn *h2c, KlHttp2ServerStream *st
 /* Stream 1 of an h2c upgrade: take over what the HTTP/1.1-phase middleware left on the connection's
  * request and response, since it does not run again for the stream. The response headers are its
  * "Name: value\r\n" lines, re-added one by one as the application's, except the lines a body setter
- * derived (their body is not carried). 0, or -1 on allocation failure. */
+ * derived (their body is not carried). They are the HTTP/1.1-phase response's application lines, so
+ * at most KL_HTTP_RESPONSE_MAX_HEADERS: the stream's fresh response takes every one of them. 0, or
+ * -1 on allocation failure. */
 static int h2_carry_upgrade_state(KlHttp2ServerStream *stream, const KlHttpRequest *req1,
                                   const KlHttpResponse *res1) {
     stream->req.ctx = req1->ctx;

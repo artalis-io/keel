@@ -3,6 +3,7 @@
 #include "net_compat.h"
 #include <string.h>
 #include "platform_thread.h"   /* Keel PAL threads: portable to MSVC */
+#include "../../../src/protocols/http/http_conn_internal.h"   /* white box: kl_http_conn_idle */
 #include <errno.h>
 
 /* Short timeout for fast tests */
@@ -53,6 +54,28 @@ static void wait_for_bind(KlHttpServer *s) {
     for (int i = 0; i < 200 && kl_http_server_bound_port(s) == 0; i++) kl_test_sleep_ms(10);
 }
 
+/* Wait for the server to end the connection, keeping what it sent first. Returns the byte count
+ * (0 = a FIN and nothing else), -1 if the connection did not end within `ms`, -2 on a reset. */
+static kl_ssize_t read_until_eof(int fd, char *buf, size_t cap, int ms) {
+    kl_ssize_t total = 0;
+    uint64_t t0 = kl_monotonic_ms();
+    buf[0] = '\0';
+    for (;;) {
+        uint64_t spent = kl_monotonic_ms() - t0;
+        if (spent >= (uint64_t)ms) return -1;
+        if (kl_test_poll1(fd, 0, (int)((uint64_t)ms - spent)) <= 0) return -1;
+        kl_ssize_t n = kl_test_sockread(fd, buf + total, cap - 1 - (size_t)total);
+        if (n == 0) return total;
+        if (n < 0) return -2;
+        total += n;
+        buf[total] = '\0';
+        if ((size_t)total >= cap - 1) return total;
+    }
+}
+
+/* An idle connection (no byte of a request since the accept or the previous response) owes no
+ * response: its read timeout closes it with a FIN and no bytes. Only a request that has started
+ * arriving times out with a 408. */
 UTEST(timeout, idle_connection) {
     KlHttpServerConfig cfg = {
         .port = 0,
@@ -66,16 +89,17 @@ UTEST(timeout, idle_connection) {
     wait_for_bind(&timeout_server);
     int port = kl_http_server_bound_port(&timeout_server);
 
-    /* Connect but send nothing */
+    /* Connect but send nothing: the first request never comes. Idle like a keep-alive connection
+     * between requests, so closed the same way (was: an unsolicited 408). */
+    uint64_t t0 = kl_monotonic_ms();
     int fd = connect_to(port);
     ASSERT_TRUE(fd >= 0);
 
-    /* Wait for 408 */
     char buf[4096];
-    kl_ssize_t n = read_with_timeout(fd, buf, sizeof(buf) - 1, 2000);
-    ASSERT_TRUE(n > 0);
-    buf[n] = '\0';
-    ASSERT_TRUE(strstr(buf, "408") != NULL);
+    kl_ssize_t n = read_until_eof(fd, buf, sizeof buf, 3000);
+    uint64_t took = kl_monotonic_ms() - t0;
+    EXPECT_EQ(n, (kl_ssize_t)0);                    /* a FIN, zero bytes: no 408 */
+    EXPECT_TRUE(took + 20 >= TEST_TIMEOUT_MS);       /* at the read timeout, not before */
 
     kl_test_closesock(fd);
     kl_http_server_stop(&timeout_server);
@@ -317,17 +341,14 @@ UTEST(timeout, keepalive_idle_timeout) {
     buf[n] = '\0';
     ASSERT_TRUE(strstr(buf, "200 OK") != NULL);
 
-    /* Don't send second request; wait for idle timeout.
-     * The connection should be closed with a 408 or just closed. */
-    n = read_with_timeout(fd, buf, sizeof(buf) - 1, 2000);
-    /* n <= 0 means connection closed, or n > 0 with 408 */
-    if (n > 0) {
-        buf[n] = '\0';
-        ASSERT_TRUE(strstr(buf, "408") != NULL);
-    } else {
-        /* Connection closed without response; also acceptable */
-        ASSERT_TRUE(n <= 0);
-    }
+    /* Don't send a second request: idle past the read timeout, the connection is closed with a
+     * FIN and no bytes (was: 408 Connection: close, read by a client as the answer to the request
+     * it may be sending at that moment). */
+    uint64_t t0 = kl_monotonic_ms();
+    n = read_until_eof(fd, buf, sizeof buf, 3000);
+    uint64_t took = kl_monotonic_ms() - t0;
+    EXPECT_EQ(n, (kl_ssize_t)0);
+    EXPECT_TRUE(took + 20 >= TEST_TIMEOUT_MS);
 
     kl_test_closesock(fd);
     kl_http_server_stop(&timeout_server);
@@ -354,24 +375,185 @@ UTEST(timeout, concurrent_timeouts) {
     ASSERT_TRUE(fd1 >= 0);
     ASSERT_TRUE(fd2 >= 0);
 
-    /* Both should timeout independently with 408 */
+    /* Both are closed independently, quietly: neither sent a byte of a request */
     char buf1[4096], buf2[4096];
-    kl_ssize_t n1 = read_with_timeout(fd1, buf1, sizeof(buf1) - 1, 2000);
-    kl_ssize_t n2 = read_with_timeout(fd2, buf2, sizeof(buf2) - 1, 2000);
-
-    ASSERT_TRUE(n1 > 0);
-    buf1[n1] = '\0';
-    ASSERT_TRUE(strstr(buf1, "408") != NULL);
-
-    ASSERT_TRUE(n2 > 0);
-    buf2[n2] = '\0';
-    ASSERT_TRUE(strstr(buf2, "408") != NULL);
+    kl_ssize_t n1 = read_until_eof(fd1, buf1, sizeof buf1, 3000);
+    kl_ssize_t n2 = read_until_eof(fd2, buf2, sizeof buf2, 3000);
+    EXPECT_EQ(n1, (kl_ssize_t)0);
+    EXPECT_EQ(n2, (kl_ssize_t)0);
 
     kl_test_closesock(fd1);
     kl_test_closesock(fd2);
     kl_http_server_stop(&timeout_server);
     kl_plat_thread_join(&tid);
     kl_http_server_free(&timeout_server);
+}
+
+/* Idle and not idle side by side: one connection never sends, the other sends part of a request
+ * line. The same sweep closes the first quietly and answers the second 408. */
+UTEST(timeout, idle_closes_quietly_partial_head_gets_408) {
+    KlHttpServerConfig cfg = { .port = 0, .read_timeout_ms = TEST_TIMEOUT_MS };
+    ASSERT_EQ(kl_http_server_init(&timeout_server, &cfg), 0);
+    kl_http_server_route(&timeout_server, "GET", "/ok", handle_ok, NULL, NULL);
+    KlPlatThread tid;
+    kl_plat_thread_create(&tid, server_thread, NULL);
+    wait_for_bind(&timeout_server);
+    int port = kl_http_server_bound_port(&timeout_server);
+
+    int idle = connect_to(port);
+    int part = connect_to(port);
+    ASSERT_TRUE(idle >= 0);
+    ASSERT_TRUE(part >= 0);
+    ASSERT_EQ(kl_test_sockwrite(part, "GET /ok HTT", 11), 11L);
+
+    char b1[4096], b2[4096];
+    kl_ssize_t n1 = read_until_eof(idle, b1, sizeof b1, 3000);
+    kl_ssize_t n2 = read_until_eof(part, b2, sizeof b2, 3000);
+    EXPECT_EQ(n1, (kl_ssize_t)0);
+    EXPECT_TRUE(n2 > 0);
+    EXPECT_TRUE(strncmp(b2, "HTTP/1.1 408 ", 13) == 0);
+
+    kl_test_closesock(idle);
+    kl_test_closesock(part);
+    kl_http_server_stop(&timeout_server);
+    kl_plat_thread_join(&tid);
+    kl_http_server_free(&timeout_server);
+}
+
+/* Keep-alive: a connection that has received part of its next request is not idle. A partial head
+ * after a served request still times out with 408, as it did. */
+UTEST(timeout, keepalive_partial_next_head_gets_408) {
+    KlHttpServerConfig cfg = { .port = 0, .read_timeout_ms = TEST_TIMEOUT_MS };
+    ASSERT_EQ(kl_http_server_init(&timeout_server, &cfg), 0);
+    kl_http_server_route(&timeout_server, "GET", "/ok", handle_ok, NULL, NULL);
+    KlPlatThread tid;
+    kl_plat_thread_create(&tid, server_thread, NULL);
+    wait_for_bind(&timeout_server);
+    int port = kl_http_server_bound_port(&timeout_server);
+
+    int fd = connect_to(port);
+    ASSERT_TRUE(fd >= 0);
+    const char *req = "GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    ASSERT_EQ(kl_test_sockwrite(fd, req, strlen(req)), (long)strlen(req));
+    char buf[4096];
+    kl_ssize_t n = read_with_timeout(fd, buf, sizeof(buf) - 1, 2000);
+    ASSERT_TRUE(n > 0);
+    buf[n] = '\0';
+    ASSERT_TRUE(strstr(buf, "200 OK") != NULL);
+
+    ASSERT_EQ(kl_test_sockwrite(fd, "GET /ok HT", 10), 10L);   /* and then nothing */
+    n = read_until_eof(fd, buf, sizeof buf, 3000);
+    EXPECT_TRUE(n > 0);
+    EXPECT_TRUE(strncmp(buf, "HTTP/1.1 408 ", 13) == 0);
+
+    kl_test_closesock(fd);
+    kl_http_server_stop(&timeout_server);
+    kl_plat_thread_join(&tid);
+    kl_http_server_free(&timeout_server);
+}
+
+/* RFC 9112 2.2: the one empty line a keep-alive client may send after a request is ignored, so it
+ * does not make the connection busy: its read timeout still closes it quietly. */
+UTEST(timeout, keepalive_lone_empty_line_is_still_idle) {
+    KlHttpServerConfig cfg = { .port = 0, .read_timeout_ms = TEST_TIMEOUT_MS };
+    ASSERT_EQ(kl_http_server_init(&timeout_server, &cfg), 0);
+    kl_http_server_route(&timeout_server, "GET", "/ok", handle_ok, NULL, NULL);
+    KlPlatThread tid;
+    kl_plat_thread_create(&tid, server_thread, NULL);
+    wait_for_bind(&timeout_server);
+    int port = kl_http_server_bound_port(&timeout_server);
+
+    int fd = connect_to(port);
+    ASSERT_TRUE(fd >= 0);
+    const char *req = "GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    ASSERT_EQ(kl_test_sockwrite(fd, req, strlen(req)), (long)strlen(req));
+    char buf[4096];
+    kl_ssize_t n = read_with_timeout(fd, buf, sizeof(buf) - 1, 2000);
+    ASSERT_TRUE(n > 0);
+    buf[n] = '\0';
+    ASSERT_TRUE(strstr(buf, "200 OK") != NULL);
+
+    ASSERT_EQ(kl_test_sockwrite(fd, "\r\n", 2), 2L);
+    n = read_until_eof(fd, buf, sizeof buf, 3000);
+    EXPECT_EQ(n, (kl_ssize_t)0);
+
+    kl_test_closesock(fd);
+    kl_http_server_stop(&timeout_server);
+    kl_plat_thread_join(&tid);
+    kl_http_server_free(&timeout_server);
+}
+
+/* RFC 9112 2.2 lets a server ignore at least one empty line before a request-line on any
+ * connection: a fresh connection that sent only "\r\n" (or a bare "\n") is still idle and is
+ * closed quietly; a second empty line, or a request byte, starts a request (408). */
+UTEST(timeout, fresh_lone_empty_line_is_idle) {
+    static const struct { const char *send; int expect_408; } cases[] = {
+        { "\r\n", 0 }, { "\n", 0 }, { "\r\n\r\n", 1 }, { "\r\nG", 1 },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        KlHttpServerConfig cfg = { .port = 0, .read_timeout_ms = TEST_TIMEOUT_MS };
+        ASSERT_EQ(kl_http_server_init(&timeout_server, &cfg), 0);
+        kl_http_server_route(&timeout_server, "GET", "/ok", handle_ok, NULL, NULL);
+        KlPlatThread tid;
+        kl_plat_thread_create(&tid, server_thread, NULL);
+        wait_for_bind(&timeout_server);
+        int fd = connect_to(kl_http_server_bound_port(&timeout_server));
+        ASSERT_TRUE(fd >= 0);
+        size_t len = strlen(cases[i].send);
+        ASSERT_EQ(kl_test_sockwrite(fd, cases[i].send, len), (long)len);
+        char buf[4096];
+        kl_ssize_t n = read_until_eof(fd, buf, sizeof buf, 3000);
+        if (cases[i].expect_408) {
+            EXPECT_TRUE(n > 0 && strncmp(buf, "HTTP/1.1 408 ", 13) == 0);
+        } else {
+            EXPECT_EQ(n, (kl_ssize_t)0);
+        }
+        kl_test_closesock(fd);
+        kl_http_server_stop(&timeout_server);
+        kl_plat_thread_join(&tid);
+        kl_http_server_free(&timeout_server);
+    }
+}
+
+/* White box: kl_http_conn_idle's conditions one by one, including the two no end-to-end test can
+ * hold open past a timeout: input marked for the carry pass, and plaintext pending in the TLS engine
+ * (on a live server the carry pass reads both within an iteration). */
+static size_t g_idle_pending;
+static size_t idle_pending(KlTls *self) { (void)self; return g_idle_pending; }
+
+UTEST(timeout, idle_predicate_white_box) {
+    static KlHttpConn c;
+    static char buf[16];
+    static KlTls tls;
+    memset(&c, 0, sizeof c);
+    memset(&tls, 0, sizeof tls);
+    tls.pending = idle_pending;
+    c.stream.read_buf = buf;
+    c.stream.read_cap = sizeof buf;
+    c.state = KL_HTTP_CONN_READING;
+    EXPECT_EQ(1, kl_http_conn_idle(&c));                 /* nothing received */
+    c.carry_due = 1;
+    EXPECT_EQ(0, kl_http_conn_idle(&c));                 /* input held for the carry pass */
+    c.carry_due = 0;
+    c.tls = &tls;
+    g_idle_pending = 5;
+    EXPECT_EQ(0, kl_http_conn_idle(&c));                 /* plaintext pending in the engine */
+    g_idle_pending = 0;
+    EXPECT_EQ(1, kl_http_conn_idle(&c));                 /* an engine holding nothing decrypted */
+    c.tls = NULL;
+    memcpy(buf, "\r\n", 2); c.stream.read_len = 2;
+    EXPECT_EQ(1, kl_http_conn_idle(&c));                 /* the one ignored empty line, fresh */
+    c.served_request = 1;
+    EXPECT_EQ(1, kl_http_conn_idle(&c));                 /* and kept alive */
+    memcpy(buf, "\n", 1); c.stream.read_len = 1;
+    EXPECT_EQ(1, kl_http_conn_idle(&c));
+    memcpy(buf, "\r\nG", 3); c.stream.read_len = 3;
+    EXPECT_EQ(0, kl_http_conn_idle(&c));                 /* a request byte */
+    memcpy(buf, "G", 1); c.stream.read_len = 1;
+    EXPECT_EQ(0, kl_http_conn_idle(&c));
+    c.stream.read_len = 0;
+    c.state = KL_HTTP_CONN_READING_BODY;
+    EXPECT_EQ(0, kl_http_conn_idle(&c));                 /* not waiting for a head */
 }
 
 /* ═══════════════════════════════════════════════════════════════════

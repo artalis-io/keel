@@ -30,6 +30,7 @@
 #include <keel/stream.h>
 #include <keel/stream_detail.h>   /* struct KlStream layout: KlHttpConn embeds it by value */
 #include <keel/listener.h>        /* KlSlotLease */
+#include <keel/http_server.h>     /* KlHttpAccessLogFn, KlHttpAccessOutcome */
 #include <stddef.h>
 #include <stdint.h>
 
@@ -302,10 +303,13 @@ struct KlHttpConn {
     size_t file_io_len;
     size_t file_io_sent;
 
-    void (*access_log)(const KlHttpRequest *req, int status,
-                       size_t body_bytes, double duration_ms,
-                       void *user_data);
+    KlHttpAccessLogFn access_log;
     void *access_log_data;
+    /* 1 once the current response's access-log entry is decided (written, or the callback is NULL):
+     * every response is logged at most once, whichever ending comes first (the send completing or
+     * failing, the release, kl_http_server_free), and the completion driver's second release finds
+     * it set. Cleared where the response is initialised for a request (conn_init_response). */
+    int access_logged;
 
     KlSlotLease slot_lease;     /* Admission credit handed off by KlListener at accept (step 6B) */
 
@@ -333,6 +337,13 @@ void    kl_http_conn_release(KlHttpConnPool *pool, KlHttpConn *c);
 /* End every slot's WebSocket / HTTP-2 session, firing their terminal callbacks; marks every slot
  * closing first. Idempotent. kl_http_server_free runs it before the event context is freed. */
 void    kl_http_conn_pool_end_sessions(KlHttpConnPool *pool);
+
+/* The access log of a response that ends with its connection: FAILED for a committed response not
+ * logged yet (KL_HTTP_ACCESS_COMPLETED when it was in fact transmitted in full), nothing for an
+ * uncommitted one or an upgraded (WebSocket, HTTP/2) connection. Called on the first release
+ * (kl_http_server_conn_release) and from kl_http_conn_pool_end_sessions, while the request, its
+ * head copy and read_buf are still allocated. Idempotent (access_logged). */
+void    kl_http_conn_log_ended(KlHttpConn *c);
 
 /* Free all pool resources (ends any session still open first). */
 void    kl_http_conn_pool_free(KlHttpConnPool *pool);
@@ -368,8 +379,19 @@ KlHttpConnState kl_http_conn_on_file_complete(KlHttpConn *c, kl_ssize_t result, 
  * block (the start of the body, if any). */
 KlHttp1ParseResult kl_http_conn_parse_headers(KlHttpConn *c, const char **rest, size_t *rest_len);
 /* Bytes arrived on a READING connection (any transport, before decryption): start the header
- * deadline of the request they begin, if it has not started. */
+ * deadline of the request they begin, if it has not started. Ciphertext counts here, so a dripped
+ * record is bounded by the deadline; it does not make the connection busy (kl_http_conn_idle reads
+ * the plaintext in read_buf). */
 void kl_http_conn_note_head_bytes(KlHttpConn *c, uint64_t now);
+/* 1 if the connection is idle: READING with no plaintext of a request received since the accept or
+ * the previous response's completion (nothing in read_buf but the one empty line RFC 9112 2.2 lets
+ * a client send before a request-line, no plaintext pending in the TLS engine, no input held for the
+ * carry pass). Transport bytes alone (a TLS handshake or non-application record, ciphertext of a
+ * record not yet complete, PROXY metadata) do not make it busy. Nothing is outstanding, so nothing
+ * is owed: its read timeout (or header deadline) and a graceful drain close it without a response.
+ * A byte of a request in plaintext makes it not idle, and its timeout is a request timing out
+ * (408). */
+int kl_http_conn_idle(const KlHttpConn *c);
 
 KlHttpConnState kl_http_conn_dispatch_request(KlHttpConn *c, KlHttpRouter *router,
                                      const char *leftover, size_t leftover_len);

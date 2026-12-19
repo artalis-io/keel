@@ -10,6 +10,10 @@
  *   3. auth_check    (pre-body)  : rejects /api/ without Authorization
  *   4. access_log    (post-body) : logs status + duration
  *
+ * The server's access log callback (KlHttpServerConfig.access_log) runs once per committed
+ * response, after the middleware and the handler, when its transmission ends: it reports whether
+ * the transport accepted all of it (KL_HTTP_ACCESS_COMPLETED) or not (KL_HTTP_ACCESS_FAILED).
+ *
  * Build:  make examples
  * Run:    ./examples/middleware
  * Test:   curl localhost:8080/api/public
@@ -62,6 +66,16 @@ static int access_log(KlHttpRequest *req, KlHttpResponse *res, void *user_data) 
     return 0; /* continue */
 }
 
+/* Server access log: once per committed response, when its transmission has ended. COMPLETED means
+ * the transport accepted every byte (not that the client read it); any other value is a failure. */
+static void transmission_log(const KlHttpRequest *req, int status, KlHttpAccessOutcome outcome,
+                             size_t body_bytes, double duration_ms, void *user_data) {
+    (void)user_data;
+    printf("= %.*s %.*s %d %s, %zu body bytes declared, %.2fms\n",
+           (int)req->method_len, req->method, (int)req->path_len, req->path, status,
+           outcome == KL_HTTP_ACCESS_COMPLETED ? "completed" : "failed", body_bytes, duration_ms);
+}
+
 /* ── Handlers ───────────────────────────────────────────────────────── */
 
 static void handle_public(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
@@ -93,6 +107,7 @@ int main(void) {
     KlHttpServerConfig cfg = {
         .port = 8080,
         .install_signal_handlers = 1,
+        .access_log = transmission_log,
     };
     if (kl_http_server_init(&s, &cfg) < 0) return 1;
 

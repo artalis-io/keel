@@ -823,14 +823,15 @@ typedef struct {
     char method[16];
     char path[64];
     int status;
+    KlHttpAccessOutcome outcome;
     size_t body_bytes;
     double duration_ms;
     int call_count;
 } AccessLogCapture;
 
 static void test_access_log_fn(const KlHttpRequest *req, int status,
-                                size_t body_bytes, double duration_ms,
-                                void *user_data) {
+                                KlHttpAccessOutcome outcome, size_t body_bytes,
+                                double duration_ms, void *user_data) {
     AccessLogCapture *cap = user_data;
     size_t mlen = req->method_len < sizeof(cap->method) - 1
                   ? req->method_len : sizeof(cap->method) - 1;
@@ -841,6 +842,7 @@ static void test_access_log_fn(const KlHttpRequest *req, int status,
     memcpy(cap->path, req->path, plen);
     cap->path[plen] = '\0';
     cap->status = status;
+    cap->outcome = outcome;
     cap->body_bytes = body_bytes;
     cap->duration_ms = duration_ms;
     cap->call_count++;
@@ -893,6 +895,7 @@ UTEST(integration, access_log) {
     ASSERT_STREQ("GET", log_capture.method);
     ASSERT_STREQ("/hello", log_capture.path);
     ASSERT_EQ(200, log_capture.status);
+    ASSERT_EQ((int)KL_HTTP_ACCESS_COMPLETED, (int)log_capture.outcome);
     ASSERT_EQ((size_t)15, log_capture.body_bytes);
     ASSERT_TRUE(log_capture.duration_ms >= 0.0);
 }

@@ -829,6 +829,14 @@ int kl_http_server_completion_tick(KlHttpServer *s) {
 /* Release a connection and resume the listen socket if it was paused due to pool
  * exhaustion. Called from the event loop, timeout sweep, and async completion. */
 void kl_http_server_conn_release(KlHttpServer *s, KlHttpConn *c) {
+    /* A committed response the driver did not finish ends with its connection: its access log entry
+     * (FAILED unless it was in fact transmitted in full), first, while the request, the slot's
+     * buffers and the server are all intact. When this release is what cancels a suspension (the
+     * connection died while suspended) the entry runs before that op's on_cancel; when the
+     * suspension was cancelled first (async_cancel_close, then this release; kl_http_server_free's
+     * cancel pass, then the session-end pass) it runs after it. Once per response: the deferred
+     * release (the last completion calls this a second time) finds it logged. */
+    kl_http_conn_log_ended(c);
     /* A mark never outlives its connection: cleared here, on a direct release and again on the
      * deferred one (the last completion calls this a second time). */
     kl_http_conn_carry_clear(s, c);
@@ -1037,10 +1045,9 @@ void kl_http_server_sweep_conn_timeouts(KlHttpServer *s, uint64_t now, int compl
          * engine), is closed now rather than holding the drain until its deadline. Quietly: no
          * request is outstanding, so there is nothing to answer, and an HTTP client retries a request
          * on a reused connection it finds closed. A connection that has not sent its first request
-         * yet is left to send it (or to its read timeout, or the drain's deadline). */
-        if (draining && tc->state == KL_HTTP_CONN_READING && tc->served_request &&
-            tc->stream.read_len == 0 && !tc->carry_due &&
-            !(tc->tls && tc->tls->pending && tc->tls->pending(tc->tls) > 0)) {
+         * yet is left to send it (or to its read timeout, or the drain's deadline). Idle as the read
+         * timeout below means it (kl_http_conn_idle). */
+        if (draining && tc->served_request && kl_http_conn_idle(tc)) {
             if (completion_loop) {
                 kl_comp_cancel(&s->ev, tc->stream.fd);   /* abort the receive → released by its completion */
             } else {
@@ -1069,6 +1076,18 @@ void kl_http_server_sweep_conn_timeouts(KlHttpServer *s, uint64_t now, int compl
             timed_out = 1;
         }
         if (timed_out) {
+            /* Idle expiration, not a request timing out: no byte of a request has arrived since the
+             * accept or the previous response (kl_http_conn_idle), so nothing is outstanding and no
+             * response is owed. Closed quietly, a FIN and no bytes, as the drain above closes it: an
+             * unsolicited 408 is read by a keep-alive client as the answer to the request it may be
+             * sending at that moment. Completion: the release cancels the posted receive and its
+             * completion releases the slot (comp_closing), so input that crosses the cancel is not
+             * read as a request. */
+            if (kl_http_conn_idle(tc)) {
+                if (!completion_loop) kl_event_del(&s->ev.loop, tc->stream.fd);
+                kl_http_server_conn_release(s, tc);
+                continue;
+            }
             /* Cancel pending async file read before release (readiness io_uring path) */
             if (tc->file_io_phase == 1 && tc->file_io) {
                 tc->file_io->cancel(tc->file_io, tc->stream.fd);
@@ -1092,7 +1111,8 @@ void kl_http_server_sweep_conn_timeouts(KlHttpServer *s, uint64_t now, int compl
                 kl_http_server_conn_release(s, tc);
                 continue;
             }
-            /* Best-effort 408 (skip for TLS handshake, no HTTP framing yet). */
+            /* A request timing out (part of a head, or a body, received): its best-effort 408 (skip
+             * for TLS handshake, no HTTP framing yet). */
             if (tc->state == KL_HTTP_CONN_READING ||
                 tc->state == KL_HTTP_CONN_READING_BODY) {
                 kl_http_conn_carry_clear(s, tc);   /* answered now: nothing held is read on */

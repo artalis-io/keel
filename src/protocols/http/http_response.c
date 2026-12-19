@@ -347,8 +347,24 @@ static size_t hdr_line_len(size_t nl, size_t vl) {
  * Which lines are derived (http_response_internal.h, I1-I3): one bit per field, and a set bit names
  * a unique line, so a line's provenance needs no per-line mark. */
 
-static const char *const drv_name[4] = { "Content-Type", "Content-Encoding", "Vary", "Cache-Control" };
-static const int drv_bit[4] = { KL_HDR_DRV_CT, KL_HDR_DRV_CE, KL_HDR_DRV_VARY, KL_HDR_DRV_CC };
+static const char *const drv_name[] = { "Content-Type", "Content-Encoding", "Vary", "Cache-Control" };
+static const int drv_bit[] = { KL_HDR_DRV_CT, KL_HDR_DRV_CE, KL_HDR_DRV_VARY, KL_HDR_DRV_CC };
+
+/* The framing fields: the only names kl_http_response_header_framework() writes, one line each. */
+static const char *const fw_name[] = { "Transfer-Encoding" };
+
+/* The reserve beside KL_HTTP_RESPONSE_MAX_HEADERS (http_response_internal.h) is counted from these
+ * tables: a field added to one of them without raising its count there fails here. */
+_Static_assert(sizeof drv_name / sizeof drv_name[0] == KL_HDR_DERIVED_LINES,
+               "a derived field needs its line in KL_HDR_DERIVED_LINES");
+_Static_assert(sizeof drv_bit / sizeof drv_bit[0] == KL_HDR_DERIVED_LINES,
+               "one ownership bit per derived field");
+_Static_assert(KL_HDR_DRV_ALL == (1 << KL_HDR_DERIVED_LINES) - 1,
+               "the KL_HDR_DRV_* bits are the derived fields, one each");
+_Static_assert(sizeof fw_name / sizeof fw_name[0] == KL_HDR_FRAMEWORK_LINES,
+               "a framing field needs its line in KL_HDR_FRAMEWORK_LINES");
+_Static_assert(KL_HDR_MAX_LINES == KL_HTTP_RESPONSE_MAX_HEADERS + KL_HDR_DERIVED_LINES +
+               KL_HDR_FRAMEWORK_LINES, "the block bound is the application bound plus the reserve");
 
 static int name_is(const char *name, size_t nl, const char *field) {
     size_t fl = strlen(field);
@@ -401,7 +417,7 @@ static int find_field(const KlHttpResponse *res, int k, size_t *ls, size_t *le) 
 }
 
 static int drv_index(int bit) {
-    for (int k = 0; k < 4; k++) if (drv_bit[k] == bit) return k;
+    for (int k = 0; k < KL_HDR_DERIVED_LINES; k++) if (drv_bit[k] == bit) return k;
     return -1;
 }
 
@@ -414,7 +430,7 @@ int kl_http_response_app_holds(const KlHttpResponse *res, int bit) {
 
 int kl_http_response_line_derived(const KlHttpResponse *res, size_t off, size_t len) {
     if (!res || off > res->hdr_len || len > res->hdr_len - off) return 0;
-    for (int k = 0; k < 4; k++)
+    for (int k = 0; k < KL_HDR_DERIVED_LINES; k++)
         if ((res->hdr_derived & drv_bit[k]) && line_of_field(res, off, off + len, k)) return 1;
     return 0;
 }
@@ -431,7 +447,7 @@ static void drop_derived_field(KlHttpResponse *res, int k) {
 
 int kl_http_response_derive(KlHttpResponse *res, const KlHttpDerived *d) {
     if (kl_http_response_released(res)) return -1;   /* NULL or released: refused, nothing read */
-    const char *val[4] = { NULL, NULL, NULL, NULL };
+    const char *val[KL_HDR_DERIVED_LINES] = { NULL, NULL, NULL, NULL };
     if (d) {
         val[0] = d->content_type;
         val[1] = d->content_encoding;
@@ -441,7 +457,7 @@ int kl_http_response_derive(KlHttpResponse *res, const KlHttpDerived *d) {
     /* The block's own bound first, before any line is read: what it would add must be countable
      * (a header block can never reach it, so this refuses nothing a real response holds). */
     size_t most = 0;
-    for (int k = 0; k < 4; k++) {
+    for (int k = 0; k < KL_HDR_DERIVED_LINES; k++) {
         if (!val[k]) continue;
         size_t line = hdr_line_len(strlen(drv_name[k]), strlen(val[k]));
         if (line == 0 || line > SIZE_MAX / 8) return -1;
@@ -451,7 +467,7 @@ int kl_http_response_derive(KlHttpResponse *res, const KlHttpDerived *d) {
     /* What it adds, and what it removes (every line derived from the previous body). */
     size_t need = 0, freed = 0;
     int add = 0;
-    for (int k = 0; k < 4; k++) {
+    for (int k = 0; k < KL_HDR_DERIVED_LINES; k++) {
         size_t ls, le;
         if ((res->hdr_derived & drv_bit[k]) && find_field(res, k, &ls, &le)) freed += le - ls;
         if (!val[k]) continue;
@@ -463,9 +479,9 @@ int kl_http_response_derive(KlHttpResponse *res, const KlHttpDerived *d) {
     }
     /* The fallible step, before any change. */
     if (need > freed && hdr_reserve(res, need - freed) < 0) return -1;
-    for (int k = 0; k < 4; k++)
+    for (int k = 0; k < KL_HDR_DERIVED_LINES; k++)
         if (res->hdr_derived & drv_bit[k]) drop_derived_field(res, k);
-    for (int k = 0; k < 4; k++)
+    for (int k = 0; k < KL_HDR_DERIVED_LINES; k++)
         if (add & drv_bit[k]) {
             hdr_put(res, drv_name[k], strlen(drv_name[k]), val[k], strlen(val[k]));
             res->hdr_derived |= drv_bit[k];
@@ -473,10 +489,57 @@ int kl_http_response_derive(KlHttpResponse *res, const KlHttpDerived *d) {
     return 0;
 }
 
+/* 1 when the line [i, end) is a line of the field `name` (its name, then ':'). */
+static int line_named(const KlHttpResponse *res, size_t i, size_t end, const char *name) {
+    size_t nl = strlen(name);
+    return end - i > nl && res->hdr_buf[i + nl] == ':' &&
+           kl_ascii_strncasecmp(res->hdr_buf + i, name, nl) == 0;
+}
+
+/* 1 when the line [i, end) is a framing line (a field of fw_name). */
+static int line_framework(const KlHttpResponse *res, size_t i, size_t end) {
+    for (size_t j = 0; j < sizeof fw_name / sizeof fw_name[0]; j++)
+        if (line_named(res, i, end, fw_name[j])) return 1;
+    return 0;
+}
+
+int kl_http_response_hdr_lines(const KlHttpResponse *res) {
+    if (kl_http_response_released(res)) return 0;
+    int n = 0;
+    for (size_t i = 0; i < res->hdr_len; i = line_end(res, i)) n++;
+    return n;
+}
+
+/* Application lines: every line less the framing ones and the derived ones (a set bit names one
+ * unique line, I1/I2). An application line is never framing: kl_http_response_header() refuses
+ * those names. */
+int kl_http_response_app_fields(const KlHttpResponse *res) {
+    if (kl_http_response_released(res)) return 0;
+    int n = 0;
+    for (size_t i = 0; i < res->hdr_len;) {
+        size_t e = line_end(res, i);
+        if (!line_framework(res, i, e)) n++;
+        i = e;
+    }
+    for (int k = 0; k < KL_HDR_DERIVED_LINES; k++)
+        if (res->hdr_derived & drv_bit[k]) n--;
+    return n;
+}
+
 int kl_http_response_header_framework(KlHttpResponse *res, const char *name, const char *value) {
     if (!name || !value || kl_http_response_released(res)) return -1;
     size_t nl = strlen(name), vl = strlen(value);
     if (contains_crlf(name, nl) || contains_crlf(value, vl)) return -1;
+    /* Only a framing field, once: the bound KL_HDR_FRAMEWORK_LINES counts on it. */
+    int known = 0;
+    for (size_t j = 0; j < sizeof fw_name / sizeof fw_name[0]; j++)
+        if (name_is(name, nl, fw_name[j])) known = 1;
+    if (!known) return -1;
+    for (size_t i = 0; i < res->hdr_len;) {
+        size_t e = line_end(res, i);
+        if (line_named(res, i, e, name)) return -1;
+        i = e;
+    }
     size_t line = hdr_line_len(nl, vl);
     if (line == 0 || hdr_reserve(res, line) < 0) return -1;
     hdr_put(res, name, nl, value, vl);
@@ -516,6 +579,9 @@ int kl_http_response_header(KlHttpResponse *res, const char *name, const char *v
     }
     size_t line = hdr_line_len(name_len, value_len);
     if (line == 0 || line > SIZE_MAX - res->hdr_len) return -1;   /* the bound, before any line is read */
+    /* The field-count bound: every accepted call adds one application line, a supersede included
+     * (it turns a derived line into the application's), so the response is full at the bound. */
+    if (kl_http_response_app_fields(res) >= KL_HTTP_RESPONSE_MAX_HEADERS) return -1;
     size_t freed = 0, ls, le;
     int supersede = k >= 0 && (res->hdr_derived & drv_bit[k]) && find_field(res, k, &ls, &le);
     if (supersede) freed = le - ls;

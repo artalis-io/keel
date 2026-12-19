@@ -358,7 +358,7 @@ property: the subset and full-only configs that hold it or expect it violated), 
 in the full tier only, with its reason. `tools/check_tla.sh` validates it before TLC runs
 ([the rules](../README.md#tiers)).
 
-The subset (102 of the 159 configs) checks:
+The subset (145 of the 211 configs) checks:
 
 - every safety invariant under every event model and TLS setting a full-tier config checks it under:
   main in `Main_RP`, `Main_RT`, `Main_CP`, `Main_CT` (and `Main_No*`); the design in
@@ -372,7 +372,7 @@ The subset (102 of the 159 configs) checks:
 - every temporal property under readiness without TLS: `EligibleKept`, `NextRead`, `EligibleWant`,
   `BodyEnds`, `SendEnds`.
 
-Only the full tier checks (57 configs):
+Only the full tier checks (66 configs):
 
 - liveness under completion and under readiness with TLS: `EligibleKept`, `NextRead` and
   `EligibleWant` under RT, CP and CT, and the design's `SendEnds` under CP and CT (a ReuseSpec or
@@ -380,6 +380,10 @@ Only the full tier checks (57 configs):
 - the reachability witnesses of main other than `Witness_Reuse` and `Witness_SlotReused` (22 witness
   properties no subset config reaches have a full-only line);
 - `Fixed_Expire_RT`, whose claims `Fixed_Handles_R` makes in the subset;
+- the terminal send failure and the access log over TLS readiness (`Main_SendFail_RT`,
+  `Main_AccessLog_RT`) and the access log on a completion loop (`Main_AccessLog_CP`): the subset
+  holds every `Fail*` and `Log*` property over plaintext readiness (`Main_SendFail_RP`,
+  `Main_AccessLog_RP`), and their controls and witnesses run with TLS and on completion;
 - the former defect configs kept as main holds whose run takes over 14 s (`MC_Main_BodyStaysBody_CP`,
   `_CT`, `_RT`, `NextStaysNext_C`, `NoEarlyHead`, `NoInputLost`, `OneDispatch_C`, `PendingOwns`,
   `RecvOwn_ext`, `RecvOwn_feed`, `ReuseFramed_C`, `TokenOwn`): `MC_Main_CP` / `_CT` / `_RT` make
@@ -547,7 +551,8 @@ constant, so no other config's state space changes).
   `kl_http_conn_tls_failed` mark, `tls_failed` and `tls_shutdown_sent`, kept per connection until the
   release). A completion loop refuses the application's send, and its own
   driver closes the connection on a failed encryption, so it has no later send to guard; a failure of
-  the server driver's own send is `Die` (the connection ends, nothing logged), as before.
+  the server driver's own send is `Die` (the connection ends; with the access log modelled, the
+  release logs it FAILED: below).
 - *The driver after it*: a send of a failed response returns -1 (`stream_error` checked first in
   every branch of `kl_http_response_send_driven`) and the connection closes
   (`kl_http_conn_on_writable`: CLOSED): `FailEnd` in `Drive` and `SendProgress`, never `Finish`
@@ -590,6 +595,62 @@ are the tests' (`send_fail` in `test_http_response_commit.c`, `test_tls_integrat
 `tls_e2e.c`). Limits: the failure is the application's direct send on readiness; HEAD
 (`HeadReq = FALSE`) and a stream's failure are not part of this extension (a begin's failure is the
 commit section above).
+
+**The access log** (`KlHttpAccessLogFn`, `docs/contracts/streaming.md`). Every HTTP/1.x response
+whose head was committed is logged exactly once, with the committed status and an outcome
+(COMPLETED: the transport accepted all of it; FAILED: committed, not completed); one never committed
+is not logged. The `Commit` values `"logmain"` (the code) and `"logdouble"`, `"loguncommitted"`,
+`"logokfail"`, `"logfailfinish"`, `"lognoreset"`, `"logskipend"` (one regression each) are
+`"failmain"` plus the log (`LogOn`; `al`, `lg` and `lo` are constant for every other value, so no
+other config's state space changes).
+
+- *The entry* (`Log`: `conn_log_access`): written only for a committed response (`com`:
+  `kl_http_response_committed`) not yet logged (`al`: the per-request `access_logged`), and it sets
+  `al`. `lg` (ghost) counts the lifetime's entries, `lo` the last outcome.
+- *The driver's finish* (`FinishLog` in `Finish`: `conn_send_complete`, `conn_finished_outcome`):
+  COMPLETED, unless the response failed (`tf`: `stream_error`) or is a stream left without its end
+  (`resp = "open"`, not a HEAD answer): FAILED. The code's third case, output still pending in the
+  drain at the finish, is defensive and not modelled (the model has no drain): no driver is known to
+  reach the finish with output pending, and no test reaches it either (a mutant that drops it
+  survives); it only keeps an unknown from reading as delivered.
+- *The connection's end* (`EndLog` in `Closed`: the release's first call, `kl_http_server_conn_release`
+  -> `kl_http_conn_log_ended`): FAILED for a committed response not yet logged. `Closed` is every
+  end of the connection: `Die` (peer, timeout, the driver's failed send), `CancelOp`, `FailEnd`,
+  `EndConn` after a finish (logged already, so nothing). An upgrade (`Upgraded`, `Closed0`) writes
+  nothing, as `kl_http_conn_log_ended` skips WEBSOCKET and HTTP2 states; it happens at the dispatch,
+  before any commit.
+- *The release's last call* (`AgainLog` in `Release`): finds the entry written. On a completion loop
+  this is the deferred release from the last completion (the code's second call); on readiness it is
+  the same call as the end, an over-approximation that adds one more log attempt.
+- *The free* (`FreeLog` in `FreeEnd`: `kl_http_conn_pool_end_sessions`): FAILED for a committed
+  response still in flight. The model's free cancel pass (`CancelOp` while `ph = "cancel"`) closes a
+  suspended connection, so its entry is written there; in the code `kl_async_cancel_all` leaves the
+  slot SUSPENDED and the entry is written by the session-end pass after it. Both are inside the free,
+  before the event context is freed; the order against the other teardown steps is
+  `server_teardown`'s (its access log section).
+- *The lifetime boundaries* (`LogLifetimeEnd` in `Reuse`, `Release`): a committed response must have
+  its entry by then (`log_missed`); `lg` and `lo` start over. `al` does not: the code clears it only
+  at the next head's `conn_init_response` (`HeadIn`).
+
+| Property | Invariant | Holds in | Non-vacuity (expected violated) |
+|---|---|---|---|
+| at most one entry per response | `LogOnce` (no `log_twice`) | `MC_Main_AccessLog_RP` (subset), `_CP`, `_RT` (full) | `MC_Buggy_LogDouble_LogOnce`: the release's last call ignores `access_logged` (trace `SendDoneC Release`) |
+| only a committed response is logged (no invented status) | `LogCommitted` (no `log_uncommitted`) | the same | `MC_Buggy_LogUncommitted_LogCommitted`: the release logs an uncommitted response |
+| COMPLETED never for a failed send | `LogOkNotFailed` (no `log_ok_failed`) | the same | `MC_Buggy_LogOkFail_LogOkNotFailed`: the release reports a response whose TLS send failed COMPLETED |
+| FAILED never for a response the driver completed | `LogFailNotCompleted` (no `log_fail_completed`) | the same | `MC_Buggy_LogFailFinish_LogFailNotCompleted`: the finish reports FAILED |
+| logged iff committed, by the time the lifetime or the connection ends or the free is done | `LogAtEnd` (no `log_missed`; CLOSED or done with `com` implies `lg >= 1`) | the same | `MC_Buggy_LogNoReset_LogAtEnd` (`conn_init_response` does not clear `access_logged`: the next request's response is never logged), `MC_Buggy_LogSkipEnd_LogAtEnd` (neither the release nor the free logs) |
+| reachable | witnesses `W_LogFailedSend` (a failed TLS send logged FAILED), `W_LogInFree` (the free logs a response in flight), `W_LogDeferred` (a completion end logs with an operation still posted), `W_LogSecond` (a kept-alive connection's second response logged) | `MC_Witness_LogFailedSend`, `_LogInFree`, `_LogDeferred`, `_LogSecond` | |
+
+`LogOkNotFailed` and `LogFailNotCompleted` together are outcome correctness for what the model can
+tell apart: a response the driver finished (`Finish`) and one whose connection ended under it. The
+code also reports COMPLETED at the release for a readiness response that a handler's own send had
+already put out whole (`conn_response_transmitted`); the model's `AppSend` commits without tracking
+how much went out, so it logs FAILED there. That refinement is left to the tests
+(`access_log.a_response_sent_whole_before_the_connection_ends_is_completed` in
+`tests/protocols/http/test_http_access_log.c`), as are `body_bytes`, the status value, HTTP/2 and
+WebSocket (never logged), and the callback's arguments being readable (ASan runs of that suite).
+The finish's pending-output case is checked by neither (defensive code, above). Bounds: `MaxBody = 0` for the three main configs (the log points do not
+depend on the body's framing; the body paths are the other configs'), `SlotReuse` and `Teardown`.
 
 **What the other models cover.** None of them models the response's configuration:
 

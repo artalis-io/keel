@@ -463,6 +463,158 @@ UTEST(server_integration, keep_alive_pipeline) {
     kl_http_server_free(&srv);
 }
 
+/* ── The application field limit on the wire (KL_HTTP_RESPONSE_MAX_HEADERS) ─────────────────── */
+
+/* 70 attempts, the refusals reported in the body; on a kept-alive connection each request starts
+ * from an empty count. */
+static void handle_many_headers(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
+    (void)req; (void)ctx;
+    static char body[32];
+    int refused = 0;
+    for (int i = 0; i < 70; i++) {
+        char name[32];
+        snprintf(name, sizeof name, "X-App-%02d", i);
+        refused += kl_http_response_header(res, name, "v") < 0;
+    }
+    int n = snprintf(body, sizeof body, "{\"refused\":%d}", refused);
+    kl_http_response_json(res, 201, body, (size_t)n);
+}
+
+/* Pre-body middleware that fills the response to the limit, ahead of CORS. */
+static int fill_64_mw(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)req; (void)ud;
+    for (int i = 0; i < 64; i++) {
+        char name[32];
+        snprintf(name, sizeof name, "X-Mw-%02d", i);
+        (void)kl_http_response_header(res, name, "v");
+    }
+    return 0;
+}
+
+/* Lines of the head in buf that start with `prefix`. */
+static int head_lines_with(const char *buf, const char *prefix) {
+    const char *end = strstr(buf, "\r\n\r\n");
+    int n = 0;
+    size_t pl = strlen(prefix);
+    for (const char *s = strstr(buf, "\r\n"); s && end && s < end; s = strstr(s + 2, "\r\n"))
+        if (strncmp(s + 2, prefix, pl) == 0) n++;
+    return n;
+}
+
+UTEST(server_integration, response_header_limit_on_the_wire) {
+    KlHttpServer srv;
+    KlHttpServerConfig cfg = { .port = 0 };
+    ASSERT_EQ(0, kl_http_server_init(&srv, &cfg));
+    kl_http_server_route(&srv, "GET", "/many", handle_many_headers, NULL, NULL);
+    kl_http_server_route(&srv, "GET", "/cors", handle_hello, NULL, NULL);
+    static KlHttpCorsConfig cors;
+    kl_http_cors_init(&cors);
+    kl_http_server_use(&srv, "*", "/cors", fill_64_mw, NULL);
+    kl_http_server_use(&srv, "*", "/cors", kl_http_cors_middleware, &cors);
+
+    KlPlatThread tid;
+    kl_plat_thread_create(&tid, server_thread_fn, &srv);
+    wait_for_bind(&srv);
+    int port = kl_http_server_bound_port(&srv);
+    ASSERT_TRUE(port > 0);
+    int fd = connect_to(port);
+    ASSERT_TRUE(fd >= 0);
+
+    for (int i = 0; i < 2; i++) {               /* the second on the kept-alive connection */
+        const char *rq = "GET /many HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        kl_test_sockwrite(fd, rq, strlen(rq));
+        char buf[8192];
+        read_one_response(fd, buf, sizeof buf, 2000);
+        EXPECT_TRUE(strncmp(buf, "HTTP/1.1 201", 12) == 0);
+        EXPECT_EQ(head_lines_with(buf, "X-App-"), 64);
+        EXPECT_EQ(head_lines_with(buf, "X-App-63:"), 1);
+        EXPECT_EQ(head_lines_with(buf, "X-App-64:"), 0);
+        EXPECT_EQ(head_lines_with(buf, "Content-Type: application/json"), 1);
+        EXPECT_TRUE(strstr(buf, "{\"refused\":6}") != NULL);
+    }
+
+    /* CORS after a middleware filled the response: 500, no Allow-Origin, the handler not run */
+    const char *rq = "GET /cors HTTP/1.1\r\nHost: localhost\r\nOrigin: https://a.example\r\n"
+                     "Connection: close\r\n\r\n";
+    kl_test_sockwrite(fd, rq, strlen(rq));
+    char buf[8192];
+    read_response(fd, buf, sizeof buf, 2000);
+    printf("---- H1 cors_at_limit ----\n%.*s\n", (int)(strstr(buf, "\r\n\r\n") ? strstr(buf, "\r\n\r\n") - buf : 0), buf);
+    EXPECT_TRUE(strncmp(buf, "HTTP/1.1 500", 12) == 0);
+    EXPECT_EQ(head_lines_with(buf, "X-Mw-"), 64);
+    EXPECT_EQ(head_lines_with(buf, "Access-Control-"), 0);
+    EXPECT_TRUE(strstr(buf, "{\"ok\":true}") == NULL);
+
+    kl_test_closesock(fd);
+    kl_http_server_stop(&srv);
+    kl_plat_thread_join(&tid);
+    kl_http_server_free(&srv);
+}
+
+/* ── CORS on a response an earlier middleware committed ──────────────────────────────────────── */
+
+/* A pre-body middleware begins a stream and continues: the handler is its producer. CORS, after
+ * it, cannot add its fields to the committed response nor answer 500: it fails the stream and
+ * short-circuits. The client sees the connection close (no terminating chunk, no handler output)
+ * promptly, never a stream left open. */
+static KlHttpResponseWriteFn g_cc_w;
+static void *g_cc_ctx;
+static int g_cc_handler_ran;                      /* written on the server thread: kl_atomic.h */
+static int cc_begin_mw(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)req; (void)ud;
+    if (kl_http_response_begin_stream(res, 200, &g_cc_w, &g_cc_ctx) < 0) return 1;
+    (void)g_cc_w(g_cc_ctx, "early;", 6);
+    return 0;
+}
+static void cc_producer(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
+    (void)req; (void)ctx;
+    kl_atomic_store_int(&g_cc_handler_ran, 1);
+    (void)g_cc_w(g_cc_ctx, "late", 4);
+    (void)kl_http_response_end_stream(res);
+}
+
+UTEST(server_integration, cors_on_a_committed_stream_fails_it) {
+    KlHttpServer srv;
+    KlHttpServerConfig cfg = { .port = 0 };
+    ASSERT_EQ(0, kl_http_server_init(&srv, &cfg));
+    kl_atomic_store_int(&g_cc_handler_ran, 0);
+    kl_http_server_route(&srv, "GET", "/p", cc_producer, NULL, NULL);
+    static KlHttpCorsConfig cors;
+    kl_http_cors_init(&cors);
+    kl_http_server_use(&srv, "*", "/p", cc_begin_mw, NULL);
+    kl_http_server_use(&srv, "*", "/p", kl_http_cors_middleware, &cors);
+    KlPlatThread tid;
+    kl_plat_thread_create(&tid, server_thread_fn, &srv);
+    wait_for_bind(&srv);
+    int port = kl_http_server_bound_port(&srv);
+    ASSERT_TRUE(port > 0);
+    int fd = connect_to(port);
+    ASSERT_TRUE(fd >= 0);
+    const char *rq = "GET /p HTTP/1.1\r\nHost: localhost\r\nOrigin: https://a.example\r\n\r\n";
+    kl_test_sockwrite(fd, rq, strlen(rq));
+    char buf[4096];
+    size_t total = 0;
+    int closed = 0;
+    for (;;) {                                   /* until the server closes, 5 s at most */
+        if (kl_test_poll1(fd, 0, 5000) <= 0) break;
+        long n = kl_test_sockread(fd, buf + total, sizeof buf - 1 - total);
+        if (n <= 0) { closed = 1; break; }
+        total += (size_t)n;
+        if (total >= sizeof buf - 1) break;
+    }
+    buf[total] = '\0';
+    printf("---- H1 cors_on_committed_stream ----\nclosed=%d bytes=%zu\n%s\n", closed, total, buf);
+    kl_test_closesock(fd);
+    kl_http_server_stop(&srv);
+    kl_plat_thread_join(&tid);
+    kl_http_server_free(&srv);
+    EXPECT_TRUE(closed);                          /* a deterministic close, not a hang */
+    EXPECT_EQ(kl_atomic_load_int(&g_cc_handler_ran), 0);
+    EXPECT_TRUE(strstr(buf, "0\r\n\r\n") == NULL); /* never presented as a complete body */
+    EXPECT_TRUE(strstr(buf, "late") == NULL);
+    EXPECT_TRUE(strstr(buf, "Access-Control-") == NULL);
+}
+
 /* ── Drain completes in-flight ──────────────────────────────────────── */
 
 UTEST(server_integration, drain_completes_inflight) {

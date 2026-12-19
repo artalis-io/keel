@@ -755,12 +755,13 @@ KEEL stamps each connection with a monotonic clock on every I/O event. A periodi
 ## Access Logging
 
 ```c
-void my_logger(const KlHttpRequest *req, int status,
+void my_logger(const KlHttpRequest *req, int status, KlHttpAccessOutcome outcome,
                size_t body_bytes, double duration_ms, void *user_data) {
-    fprintf(stderr, "%.*s %.*s %d %zu %.1fms\n",
+    fprintf(stderr, "%.*s %.*s %d %s %zu %.1fms\n",
             (int)req->method_len, req->method,
             (int)req->path_len, req->path,
-            status, body_bytes, duration_ms);
+            status, outcome == KL_HTTP_ACCESS_COMPLETED ? "ok" : "failed",
+            body_bytes, duration_ms);
 }
 
 KlHttpServerConfig cfg = {
@@ -770,7 +771,7 @@ KlHttpServerConfig cfg = {
 };
 ```
 
-Set a callback in `KlHttpServerConfig` and KEEL calls it after each response is fully sent. The callback receives the full request (method, path, headers), response status, body size, and wall-clock duration in milliseconds. Users implement their own formatting (JSON, CLF, custom). `NULL` = no logging, zero overhead.
+Set a callback in `KlHttpServerConfig` and KEEL calls it exactly once for every HTTP/1.x response whose head was committed, when its transmission ends. `outcome` is `KL_HTTP_ACCESS_COMPLETED` when the transport (the socket or the TLS session) accepted the whole response, which is not proof the client received it, and `KL_HTTP_ACCESS_FAILED` when the response was committed but did not complete (a failed send, a failed or unfinished stream, a hang-up, a timeout, a forced stop). Treat any other value as a failure. The callback also receives the full request (method, path, headers), the committed status, the declared body size (not the bytes sent; 0 for a stream) and the duration in milliseconds. A response that was never committed, the server's own raw rejections (400, 408, 413, 431, ...) and HTTP/2 traffic are not logged. Users implement their own formatting (JSON, CLF, custom). `NULL` = no logging, zero overhead.
 
 ## Custom Allocator
 
@@ -965,7 +966,7 @@ KEEL is a transport library: it handles sockets, parsing, routing, and response 
 
 - **Authentication / authorization**: Token validation, session management, OAuth flows, RBAC. These are policy decisions that vary per application. KEEL's middleware interface makes auth trivial to implement (see [Auth middleware example](#writing-custom-middleware)) but deliberately doesn't ship one. *[Hull](https://github.com/artalis-io/hull) provides session, JWT, and RBAC middleware.*
 
-- **Request logging**: Log format (JSON, CLF, custom), destination (stderr, file, syslog), and filtering are application choices. KEEL provides a pluggable `access_log` callback with method, path, status, body size, and duration; you bring the formatter. *Hull provides a structured JSON logger middleware.*
+- **Request logging**: Log format (JSON, CLF, custom), destination (stderr, file, syslog), and filtering are application choices. KEEL provides a pluggable `access_log` callback with method, path, status, transmission outcome, body size, and duration; you bring the formatter. *Hull provides a structured JSON logger middleware.*
 
 - **Request IDs / correlation IDs**: These are application-generated identifiers for tracing requests through your system. Use middleware to read/generate X-Request-ID headers and pass them to your logging/observability. *Hull generates and propagates request IDs automatically.*
 

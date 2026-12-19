@@ -75,8 +75,20 @@ int  kl_http_cors_is_allowed(const KlHttpCorsConfig *config, const char *origin,
  *
  *        For OPTIONS requests: sends 204 with preflight headers, short-circuits.
  *        For other requests: adds Access-Control-Allow-Origin and continues.
+ *        When the response cannot take every field it would add (it already holds close to
+ *        KL_HTTP_RESPONSE_MAX_HEADERS application fields, or an allocation fails), it answers
+ *        500 and short-circuits instead: the fields are counted before any is added, so at the
+ *        limit none of them is added. A field added before an allocation failure may stay on
+ *        the 500.
+ *        On a response already committed (an earlier middleware began a stream, or sent its
+ *        answer) it cannot add a field or answer 500: when it has a field to add it fails an open
+ *        stream (kl_http_response_stream_fail(): HTTP/1.x closes the connection, HTTP/2 resets the
+ *        stream) and short-circuits, so the request ends in a deterministic failure rather than a
+ *        response without its CORS fields or a stream nobody ends. With no field to add (no Origin
+ *        header and no allowlist) it continues as before.
  *
- * @return 0 to continue, 1 to short-circuit (OPTIONS preflight).
+ * @return 0 to continue, 1 to short-circuit (OPTIONS preflight, the 500, or a committed
+ *         response it could not complete).
  */
 int  kl_http_cors_middleware(KlHttpRequest *req, KlHttpResponse *res, void *user_data);
 

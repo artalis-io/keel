@@ -25,7 +25,7 @@
 \*         recorded "model unchanged" note; see verification/tla/README.md)
 \*   src/protocols/http/completion_http_server.c: kl_comp_post_recv kl_comp_post_send kl_comp_post_sendfile comp_post_recv_buf comp_send_response comp_start_body_read comp_drain_receive comp_after_send_complete comp_tlsq_kick comp_tlsq_idle comp_tlsq_settle kl_comp_tls_flush kl_comp_queue_write kl_comp_close kl_comp_close_after_output kl_comp_recv_after_output kl_http_comp_tls_finish kl_http_comp_linger comp_after_state comp_try_reading comp_drive_reading comp_drive_body comp_tls_drive comp_tls_drive_once comp_setup_accepted comp_on_read comp_tls_on_write comp_on_write comp_server_conn_dispatch kl_http_comp_resume kl_http_comp_post_read kl_http_comp_carry_drive kl_http_comp_run
 \*   src/protocols/http/http_server_core.c: kl_http_server_carry kl_http_server_carry_due kl_http_conn_carry_mark kl_http_conn_carry_clear kl_http_conn_carry_resumed kl_http_conn_resumed_this_iteration kl_http_conn_carry_drivable kl_http_server_run_completion_loop kl_http_server_conn_release kl_http_server_sweep_conn_timeouts kl_408_response
-\*   src/protocols/http/http_connection.c: kl_http_conn_acquire kl_http_conn_release conn_comp_tlsq_reset conn_keepalive_reset conn_send_complete kl_http_conn_begin_drain kl_http_conn_reject_final
+\*   src/protocols/http/http_connection.c: kl_http_conn_acquire kl_http_conn_release conn_comp_tlsq_reset conn_keepalive_reset conn_send_complete kl_http_conn_begin_drain kl_http_conn_reject_final kl_http_conn_idle kl_http_conn_note_head_bytes
 \*   src/protocols/http/http_conn_internal.h: comp_ops comp_closing comp_recv_posted comp_driven carry_due carry_resume_iter served_request comp_tlsq_then_close comp_tlsq_then_recv comp_gen
 \*   src/protocols/http/http_server.c: kl_http_server_run completion_loop server_accept_listener_start server_accept_on_accept
 \*   src/protocols/http/async.c: kl_async_complete kl_async_suspend kl_async_cancel_detached async_cancel_close async_on_hangup kl_async_cancel
@@ -42,14 +42,23 @@
 \*   CarryPass       kl_http_server_carry (http_server_core.c:722): carry_iter++ (a new iteration:
 \*                   resumed_this_iteration ends), then kl_http_comp_carry_drive of a marked,
 \*                   drivable slot (completion_http_server.c:1747), the mark cleared first
-\*   ReapRecv        comp_on_read (:1306) via comp_server_conn_dispatch, inside kl_comp_run's batch
+\*   ReapRecv        comp_on_read (:1306) via comp_server_conn_dispatch, inside kl_comp_run's batch;
+\*                   on a READING slot the bytes are a whole head (the dispatch) or only part of one
+\*                   (its plaintext stays in read_buf, read_len > 0: part, and a receive is posted
+\*                   again; with TLS, the plaintext comp_tls_drive decrypts into read_buf)
 \*   ReapSend        comp_on_write (:1584), comp_tls_on_write (:1470)
 \*   Resume          kl_async_complete (async.c:474): kl_http_conn_carry_resumed (:487), on_resume,
 \*                   then kl_http_comp_resume (completion_http_server.c:1636)
 \*   EndRun          the end of kl_http_comp_run's batch (the drain returned every completion queued)
 \*   SweepSite1      kl_http_server_sweep_conn_timeouts, the WebSocket close timeout of a connection
 \*                   the completion driver does not drive: kl_comp_cancel only (http_server_core.c:977)
-\*   SweepSite2      the same sweep, the drain's keep-alive close: kl_comp_cancel only (:1041-1045)
+\*   SweepSite2      the same sweep, the drain's keep-alive close: kl_comp_cancel only (:1041-1045);
+\*                   its guard is kl_http_conn_idle, so a slot holding part of its next request
+\*                   (part) is not idle and is left to its deadline
+\*   IdleClose       in SweepRest: an expired slot that is idle (kl_http_conn_idle: READING, no
+\*                   plaintext of a request received, read_len = 0 apart from the one ignored empty
+\*                   line, not marked for the carry pass): kl_http_server_conn_release, no 408 (closed quietly). The 408
+\*                   (Timeout408) is for a slot holding part of its request (part) or a body
 \*   SweepRest       the rest of the sweep for this slot (:910-1151): close-after-output's idle
 \*                   timeout (:920), DRAINING's deadline (:943-946), the driven WebSocket's close
 \*                   timeout (:970-975), the 408 (:1096-1130), the paused/parked body release
@@ -99,7 +108,7 @@ Phases  == {"carry", "run", "sweep"}
 
 BugNames == {"CountDeferred", "DeferNoMark", "Site2FreesSlot", "ReleaseIgnoresOps", "PostIgnoresClosing",
              "NoCarryGuard", "TlsKeepAliveNoMark", "UndrivenAccept", "WsNoThenRecv",
-             "ClosingNeverReleases"}
+             "ClosingNeverReleases", "IdleSends408", "PartialQuiet", "DrainPartQuiet"}
 
 ASSUME Tls \in BOOLEAN /\ MaxReq \in Nat /\ MaxTenants \in Nat \ {0}
 ASSUME Outcomes \subseteq {"answer", "close", "suspend", "body", "ws"} /\ Outcomes # {}
@@ -124,6 +133,10 @@ vars == <<phase, draining, c>>
      carry           c->carry_due
      resumed         kl_http_conn_resumed_this_iteration(c)
      held            the TLS engine holds the client's next request (pending() may not report it)
+     part            plaintext of the next request has been received and is held (read_len > 0
+                     beyond the one ignored empty line): the slot is not idle. Transport bytes (ciphertext of a record
+                     not yet complete, a handshake or non-application record) are not modelled as
+                     a receive: they neither set part nor reach this model's READING receive
      thenClose       c->comp_tlsq_then_close
      thenRecv        c->comp_tlsq_then_recv
      expired         the slot's current deadline has passed (Tick); progress restarts it
@@ -133,14 +146,17 @@ vars == <<phase, draining, c>>
      cin, inbox, fin the client: sends left, requests waiting in the socket (2: two pipelined,
                      TLS only), its FIN or reset
      gRel gStale gPost gEmpty gHeld   ghosts of the safety properties
-     w1a w2a w2b     ghosts of the F4 witnesses *)
+     gIdle408 gPartQuiet gIdleHeld   ghosts of the idle-close properties
+     w1a w2a w2b     ghosts of the F4 witnesses
+     wIdle wPart408  ghosts of the idle-close witnesses *)
 
 FreeRec == [state |-> "FREE", served |-> FALSE, driven |-> FALSE, ops |-> 0, rposted |-> FALSE,
-            closing |-> FALSE, carry |-> FALSE, resumed |-> FALSE, held |-> FALSE,
+            closing |-> FALSE, carry |-> FALSE, resumed |-> FALSE, held |-> FALSE, part |-> FALSE,
             thenClose |-> FALSE, thenRecv |-> FALSE, expired |-> FALSE,
             op |-> [k \in Kinds |-> "none"], tenant |-> 0, cin |-> 0, inbox |-> 0, fin |-> FALSE,
             gRel |-> FALSE, gStale |-> FALSE, gPost |-> FALSE, gEmpty |-> FALSE, gHeld |-> FALSE,
-            w1a |-> FALSE, w2a |-> FALSE, w2b |-> FALSE]
+            gIdle408 |-> FALSE, gPartQuiet |-> FALSE, gIdleHeld |-> FALSE,
+            w1a |-> FALSE, w2a |-> FALSE, w2b |-> FALSE, wIdle |-> FALSE, wPart408 |-> FALSE]
 
 NoOp(x)  == \A k \in Kinds : x.op[k] = "none"
 SendBusy(x) == x.op.send # "none"     \* !comp_tlsq_idle: a send in flight (its completion not yet reaped)
@@ -151,6 +167,7 @@ TypeOK ==
   /\ c.op \in [Kinds -> OpVals] /\ c.cin \in 0..MaxReq /\ c.inbox \in 0..2
   /\ c.served \in BOOLEAN /\ c.driven \in BOOLEAN /\ c.rposted \in BOOLEAN /\ c.closing \in BOOLEAN
   /\ c.carry \in BOOLEAN /\ c.resumed \in BOOLEAN /\ c.held \in BOOLEAN /\ c.expired \in BOOLEAN
+  /\ c.part \in BOOLEAN
 
 -----------------------------------------------------------------------------
 (* The code's helpers, each a function of the slot *)
@@ -159,7 +176,7 @@ TypeOK ==
 \* = 0). The provider's ops are not the slot's to reset: an op still posted is recorded (gRel).
 FreeSlot(x) ==
   [x EXCEPT !.state = "FREE", !.ops = 0, !.closing = FALSE, !.carry = FALSE, !.held = FALSE,
-            !.thenClose = FALSE, !.thenRecv = FALSE, !.expired = FALSE,
+            !.part = FALSE, !.thenClose = FALSE, !.thenRecv = FALSE, !.expired = FALSE,
             !.gRel = @ \/ ~NoOp(x)]
 
 \* kl_comp_cancel(fd): every op of the descriptor; a cancel retires nothing (completion_retire G3).
@@ -218,7 +235,7 @@ BodyOutcomes == Outcomes \cap {"answer", "close", "suspend"}
 \* keep-alive off (conn_send_complete), and then nothing outstanding means CLOSED.
 AfterSendComplete(x, k) ==
   IF k = "keep" /\ ~draining THEN
-    LET y == [x EXCEPT !.state = "READING", !.served = TRUE, !.expired = FALSE] IN   \* conn_keepalive_reset
+    LET y == [x EXCEPT !.state = "READING", !.served = TRUE, !.expired = FALSE, !.part = FALSE] IN   \* conn_keepalive_reset
     IF Tls /\ "TlsKeepAliveNoMark" \notin Bugs THEN Mark(y)
     ELSE IF y.rposted THEN y ELSE KlPostRecv(y)
   ELSE IF k = "drain" THEN
@@ -232,8 +249,9 @@ DoneClosing(y) ==
   ELSE IF y.ops = 0 THEN FreeSlot([y EXCEPT !.closing = FALSE])
   ELSE y
 
-\* comp_on_read with result r; o: the dispatch's outcome; d: the drain's receive ended the drain.
-OnRead(x, r, o, d) ==
+\* comp_on_read with result r; o: the dispatch's outcome; d: the drain's receive ended the drain;
+\* p: a READING slot's bytes are only part of a head (no dispatch: part, and the receive posted again).
+OnRead(x, r, o, d, p) ==
   LET y == [x EXCEPT !.rposted = FALSE, !.ops = @ - 1, !.op.recv = "none"] IN
   IF y.closing THEN DoneClosing(y)
   ELSE IF r \in {"reof", "rfail"} THEN
@@ -242,7 +260,8 @@ OnRead(x, r, o, d) ==
   ELSE IF y.state = "CLOSED" THEN (IF y.thenClose THEN y ELSE Release(y))
   ELSE LET a == [y EXCEPT !.expired = FALSE] IN
   CASE a.state = "DRAINING" -> IF d THEN CloseAfterOutput(a) ELSE KlPostRecv(a)
-    [] a.state = "READING"  -> Dispatch([a EXCEPT !.held = (r = "rdata2")], o)
+    [] a.state = "READING"  -> IF p /\ r = "rdata" THEN KlPostRecv([a EXCEPT !.part = TRUE])
+                               ELSE Dispatch([a EXCEPT !.held = (r = "rdata2"), !.part = FALSE], o)
     [] a.state = "BODY"     -> Dispatch(a, o)
     [] a.state = "WS"       -> KlPostRecv(a)                 \* the WebSocket drive reads on
     [] OTHER                -> a                             \* kl_http_conn_stray_input
@@ -281,12 +300,14 @@ DoResume(x, r) ==
 
 \* The sweep's two cancel-only sites (F4).
 Site1Cond(x) == x.state = "WS" /\ x.expired /\ ~x.driven
-Site2Cond(x) == draining /\ x.state = "READING" /\ x.served /\ (~x.carry \/ "NoCarryGuard" \in Bugs)
+Site2Cond(x) == draining /\ x.state = "READING" /\ x.served /\ (~x.part \/ "DrainPartQuiet" \in Bugs) /\
+                (~x.carry \/ "NoCarryGuard" \in Bugs)
 
 Site1(x) == Cancel([x EXCEPT !.gEmpty = @ \/ NoOp(x), !.w1a = @ \/ ~NoOp(x)])
 
 Site2(x) ==
-  LET y == [x EXCEPT !.gEmpty = @ \/ NoOp(x), !.gHeld = @ \/ (x.held /\ ~NoOp(x)), !.w2a = @ \/ ~NoOp(x)] IN
+  LET y == [x EXCEPT !.gEmpty = @ \/ NoOp(x), !.gHeld = @ \/ (x.held /\ ~NoOp(x)), !.w2a = @ \/ ~NoOp(x),
+                     !.gPartQuiet = @ \/ x.part] IN
   IF "Site2FreesSlot" \in Bugs THEN FreeSlot(Cancel(y)) ELSE Cancel(y)
 
 \* The 408 (http_server_core.c:1096-1130): reject_head / reject_final writes it, then the drive.
@@ -295,6 +316,16 @@ Timeout408(x) ==
   IF x.state = "READING" THEN CloseAfterOutput([y EXCEPT !.state = "CLOSED"])
   ELSE [y EXCEPT !.state = "DRAINING", !.expired = FALSE]    \* kl_http_comp_tls_finish(s, tc, 1)
 
+\* kl_http_conn_idle: READING, no byte of a request received (not part), not marked for the carry
+\* pass. A request held whole in the TLS engine (held) is kept from being idle by its carry mark
+\* alone, as in the code (pending() may not report it, and read_len is 0 after the keep-alive reset).
+Idle(x) == x.state = "READING" /\ ~x.carry /\ (~x.part \/ "PartialQuiet" \in Bugs)
+
+\* The idle close (the sweep's timed_out branch): an expired idle slot owes no response:
+\* kl_http_server_conn_release, no 408.
+IdleClose(x) ==
+  Release([x EXCEPT !.gPartQuiet = @ \/ x.part, !.gIdleHeld = @ \/ x.held, !.wIdle = @ \/ ~NoOp(x)])
+
 \* The rest of the sweep, for this slot.
 SweepConn(x) ==
   IF x.state = "CLOSED" /\ x.thenClose /\ ~x.closing /\ x.expired THEN Release(x)
@@ -302,8 +333,11 @@ SweepConn(x) ==
   ELSE IF x.state = "DRAINING" THEN (IF x.expired THEN Release(x) ELSE x)
   ELSE IF x.state = "WS" THEN (IF x.expired THEN CloseAfterOutput(x) ELSE x)  \* driven: tls_finish(0)
   ELSE IF ~x.expired THEN x
+  ELSE IF Idle(x) /\ "IdleSends408" \notin Bugs THEN IdleClose(x)
   ELSE IF x.state = "BODY" /\ ~x.rposted /\ ~x.carry THEN Release(x)
-  ELSE IF x.state \in {"READING", "BODY"} /\ x.driven THEN Timeout408(x)
+  ELSE IF x.state \in {"READING", "BODY"} /\ x.driven THEN
+    Timeout408([x EXCEPT !.gIdle408 = @ \/ (x.state = "READING" /\ ~x.part /\ ~x.carry),
+                         !.wPart408 = @ \/ (x.state = "READING" /\ x.part)])
   ELSE IF x.ops > 0 THEN Cancel(x)
   ELSE Release(x)
 
@@ -320,6 +354,7 @@ Accept ==
   /\ c' = KlPostRecv([c EXCEPT !.state = "READING", !.served = FALSE,
                          !.driven = ("UndrivenAccept" \notin Bugs), !.ops = 0, !.rposted = FALSE,
                          !.closing = FALSE, !.carry = FALSE, !.resumed = FALSE, !.held = FALSE,
+                         !.part = FALSE,
                          !.thenClose = FALSE, !.thenRecv = FALSE, !.expired = FALSE,
                          !.tenant = @ + 1, !.cin = MaxReq, !.inbox = 0, !.fin = FALSE])
   /\ UNCHANGED <<phase, draining>>
@@ -338,8 +373,9 @@ ReapRecv ==
   /\ phase = "run" /\ c.op.recv \in Results
   /\ IF c.state = "FREE"
      THEN c' = [c EXCEPT !.gStale = TRUE, !.op.recv = "none"]
-     ELSE \E o \in (IF c.state = "BODY" THEN BodyOutcomes ELSE Outcomes), d \in BOOLEAN :
-            c' = OnRead(c, c.op.recv, o, d)
+     ELSE \E o \in (IF c.state = "BODY" THEN BodyOutcomes ELSE Outcomes), d \in BOOLEAN,
+              p \in BOOLEAN :
+            c' = OnRead(c, c.op.recv, o, d, p)
   /\ UNCHANGED <<phase, draining>>
 
 ReapSend ==
@@ -499,6 +535,18 @@ CancelOnlyHasOp == ~c.gEmpty
 \* a request.
 QuietCloseHoldsNothing == ~c.gHeld
 
+\* The idle close: an expired idle slot (no byte of a request received) is closed with no 408.
+IdleNo408 == ~c.gIdle408
+
+\* A request that has started arriving (part of its head held as plaintext) is never released by the
+\* idle close nor by the drain's keep-alive close; its timeout takes the 408 path (queued, best
+\* effort).
+PartialAnswered == ~c.gPartQuiet
+
+\* The idle close never ends a connection whose TLS engine holds a request (its carry mark keeps it
+\* from being idle).
+IdleCloseHoldsNothing == ~c.gIdleHeld
+
 \* Site 1's reachability: every connection a completion loop holds is driven by it.
 DrivenOnCompletion == c.state # "FREE" => c.driven
 
@@ -512,8 +560,10 @@ WsHasOp == (c.state = "WS" /\ ~c.closing) => ~NoOp(c)
 Ends == (c.state # "FREE") ~> (c.state = "FREE")
 
 \* F4: in a drain, an idle kept-alive connection leaves READING (it is released, or its client's
-\* next request arrives) without any deadline passing (DrainSpec).
-DrainEndsIdle == (draining /\ c.state = "READING" /\ c.served) ~> (c.state # "READING")
+\* next request arrives, whole or in part) without any deadline passing (DrainSpec). A slot holding
+\* part of its next request is not idle: the drain leaves it to its deadline.
+DrainEndsIdle ==
+  (draining /\ c.state = "READING" /\ c.served /\ ~c.part) ~> (c.state # "READING" \/ c.part)
 
 -----------------------------------------------------------------------------
 (* Witnesses: each invariant is expected to fail (the situation is reachable) *)
@@ -524,5 +574,7 @@ W_Site1Op       == ~c.w1a      \* site 1 cancels with an op outstanding (a hypot
 W_ClosingWaits  == ~(c.closing /\ c.ops > 0 /\ c.state # "FREE")   \* a release waits for its op
 W_SlotReused    == ~(c.tenant = MaxTenants /\ MaxTenants > 1 /\ c.state = "READING" /\ c.served)
 W_HeldCarried   == ~(Tls /\ c.held /\ c.carry /\ c.state = "READING" /\ c.served /\ phase = "carry")
+W_IdleQuiet     == ~c.wIdle    \* the idle close ends a connection with its receive posted
+W_Part408       == ~c.wPart408 \* a slot holding part of its request is answered 408 at its deadline
 
 =============================================================================

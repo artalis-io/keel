@@ -373,7 +373,7 @@ void kl_http_conn_release(KlHttpConnPool *pool, KlHttpConn *c) {
 
 /* End every slot's protocol session (WebSocket, HTTP/2) and fire its terminal callbacks: the
  * WebSocket on_close (1006 unless a close frame was received) and each open HTTP/2 stream's close
- * notification (completed 0). kl_http_server_free calls this while its event context is still
+ * notification (completed 0); and log an HTTP/1.x response still in flight (access log, FAILED). kl_http_server_free calls this while its event context is still
  * alive, so those callbacks may use the loop (see kl_http_server_free for what they may do).
  *
  * Every slot is marked closing BEFORE the first callback runs: a callback that writes to another
@@ -392,6 +392,10 @@ void kl_http_conn_pool_end_sessions(KlHttpConnPool *pool) {
     for (int i = 0; i < pool->capacity; i++)
         pool->conns[i].comp_closing = 1;   /* nothing is posted while it is torn down */
     for (int i = 0; i < pool->capacity; i++) {
+        /* An HTTP/1.x response still in flight ends here: its access log entry (FAILED), while the
+         * request, its head copy and read_buf are still allocated (kl_http_conn_pool_free frees
+         * them later). A free slot, an idle one and an uncommitted response log nothing. */
+        kl_http_conn_log_ended(&pool->conns[i]);
         if (wsh && wsh->cleanup) wsh->cleanup(&pool->conns[i]);
         if (h2h && h2h->cleanup) h2h->cleanup(&pool->conns[i]);
     }
@@ -455,7 +459,16 @@ void kl_http_conn_pool_free(KlHttpConnPool *pool) {
     }
 }
 
-static void conn_log_access(KlHttpConn *c) {
+/* The access log entry of the current response: at most one per response (access_logged, cleared by
+ * conn_init_response), only for a committed one (so the status is the committed one, never one a
+ * later call could have changed, and never invented for a response that has none). Callers decide
+ * the outcome: conn_send_complete when the driver finishes the response, kl_http_conn_log_ended when
+ * the connection ends under it. body_bytes is the declared body size (KlHttpAccessLogFn), unchanged
+ * from 3.x: a buffered body's length (also on HEAD, which sends none), a file's size, 0 for a stream
+ * or an empty response; never the bytes that went out. */
+static void conn_log_access(KlHttpConn *c, KlHttpAccessOutcome outcome) {
+    if (c->access_logged || !kl_http_response_committed(&c->res)) return;
+    c->access_logged = 1;
     if (!c->access_log) return;
     size_t bytes = 0;
     if (c->res.body_mode == KL_HTTP_BODY_BUFFER) bytes = c->res.body_len;
@@ -463,7 +476,7 @@ static void conn_log_access(KlHttpConn *c) {
         bytes = (size_t)c->res.file_size;
     uint64_t now = kl_monotonic_ms();
     double duration = (double)(now - c->request_start_ms);
-    c->access_log(&c->req, c->res.status, bytes, duration, c->access_log_data);
+    c->access_log(&c->req, c->res.status, outcome, bytes, duration, c->access_log_data);
 }
 
 /* The owning server is in a graceful drain (kl_http_server_stop with drain_timeout_ms). */
@@ -547,6 +560,7 @@ void kl_http_conn_res_tls_failed(KlHttpResponse *res) {
 static int conn_init_response(KlHttpConn *c) {
     c->req._server_ctx = c;
     c->request_start_ms = kl_monotonic_ms();
+    c->access_logged = 0;   /* a new response: its own one entry */
     if (c->res.hdr_buf) {
         kl_http_response_reset(&c->res);
     } else {
@@ -733,10 +747,10 @@ static void conn_note_overrun(KlHttpConn *c, const char *excess, size_t len) {
  * unread (a pipelined request, an over-sent or unread body). Closing here instead released the slot
  * with a direct close whatever was unread, which resets the response away, and never reused the
  * connection for a stream that had ended cleanly. A stream that never got its head out, or failed,
- * has nothing to finish: it closes as before. */
+ * has nothing to finish: it closes as before. Its access log entry (FAILED, if it was committed) is
+ * written by the release (kl_http_conn_log_ended). */
 static KlHttpConnState conn_stream_handed_over(KlHttpConn *c) {
     if (c->res.stream_error || !c->res.headers_sent) {
-        conn_log_access(c);
         c->state = KL_HTTP_CONN_CLOSED;
         return c->state;
     }
@@ -765,11 +779,10 @@ static KlHttpConnState conn_process(KlHttpConn *c) {
     if (c->state == KL_HTTP_CONN_SUSPENDED)
         return KL_HTTP_CONN_SUSPENDED;
     /* Its op ended inside it with the connection closing: cancelled (no response), or a stream
-     * that failed or never got its head out (a completed stream is SENDING, finished below). */
-    if (c->state == KL_HTTP_CONN_CLOSED) {
-        if (c->res.body_mode == KL_HTTP_BODY_STREAM) conn_log_access(c);
+     * that failed or never got its head out (a completed stream is SENDING, finished below). The
+     * release logs a committed response (kl_http_conn_log_ended). */
+    if (c->state == KL_HTTP_CONN_CLOSED)
         return KL_HTTP_CONN_CLOSED;
-    }
 
     /* Streaming: the handler wrote it; the driver finishes it (conn_stream_handed_over). */
     if (c->res.body_mode == KL_HTTP_BODY_STREAM)
@@ -823,10 +836,8 @@ static KlHttpConnState conn_invoke_streaming_handler(KlHttpConn *c) {
 
     /* Yields keep the conn alive without transitioning to SENDING. */
     if (c->state == KL_HTTP_CONN_SUSPENDED) return KL_HTTP_CONN_SUSPENDED;
-    if (c->state == KL_HTTP_CONN_CLOSED) {   /* its op ended inside it: cancelled, or a failed stream */
-        if (c->res.body_mode == KL_HTTP_BODY_STREAM) conn_log_access(c);
-        return KL_HTTP_CONN_CLOSED;
-    }
+    if (c->state == KL_HTTP_CONN_CLOSED)   /* its op ended inside it: cancelled, or a failed stream */
+        return KL_HTTP_CONN_CLOSED;          /* (the release logs a committed response) */
     if (c->state == KL_HTTP_CONN_READING_BODY) return KL_HTTP_CONN_READING_BODY;
 
     /* Streaming response: handler already wrote chunks; the driver finishes it. */
@@ -1428,6 +1439,15 @@ static KlHttpConnState conn_dispatch_request_body(KlHttpConn *c, KlHttpRouter *r
     }
 }
 
+/* read_buf holds only one empty line ("\r\n", a bare "\n", or a "\r" still waiting for its "\n"):
+ * RFC 9112 2.2, a server SHOULD ignore at least one before a request-line, on any connection. */
+static int conn_lone_empty_line(const KlHttpConn *c) {
+    return ((c->stream.read_len == 1 &&
+             (c->stream.read_buf[0] == '\r' || c->stream.read_buf[0] == '\n')) ||
+            (c->stream.read_len == 2 &&
+             c->stream.read_buf[0] == '\r' && c->stream.read_buf[1] == '\n'));
+}
+
 KlHttp1ParseResult kl_http_conn_parse_headers(KlHttpConn *c, const char **rest, size_t *rest_len) {
     *rest = NULL;
     *rest_len = 0;
@@ -1452,15 +1472,11 @@ KlHttp1ParseResult kl_http_conn_parse_headers(KlHttpConn *c, const char **rest, 
         if (c->hdr_start_ms == 0 && c->stream.read_len > 0)
             c->hdr_start_ms = kl_monotonic_ms();
         /* RFC 9112 2.2: a server SHOULD ignore an empty line received before a request, so ONE empty
-         * line on an idle keep-alive connection ("\r\n", a bare "\n", or a "\r" still waiting for
-         * its "\n") does not start the next request's deadline. Anything else, a second empty line
-         * included, counts as the start of a request. */
-        if (c->served_request &&
-            ((c->stream.read_len == 1 &&
-              (c->stream.read_buf[0] == '\r' || c->stream.read_buf[0] == '\n')) ||
-             (c->stream.read_len == 2 &&
-              c->stream.read_buf[0] == '\r' && c->stream.read_buf[1] == '\n')))
-            c->hdr_start_ms = 0;
+         * line ("\r\n", a bare "\n", or a "\r" still waiting for its "\n") leaves any connection
+         * idle (kl_http_conn_idle), and on a keep-alive connection does not start the next request's
+         * deadline (a first request's runs from the accept whatever arrives). Anything else, a
+         * second empty line included, counts as the start of a request. */
+        if (c->served_request && conn_lone_empty_line(c)) c->hdr_start_ms = 0;
     } else {
         c->hdr_parsed = 0;                        /* header phase over (dispatched, or the conn closes) */
         c->hdr_start_ms = 0;                      /* the next request's head gets a fresh deadline */
@@ -1484,6 +1500,22 @@ int kl_http_conn_tls_body_pending(const KlHttpConn *c, KlHttpConnState st) {
 void kl_http_conn_note_head_bytes(KlHttpConn *c, uint64_t now) {
     if (c->state == KL_HTTP_CONN_READING && c->hdr_start_ms == 0)
         c->hdr_start_ms = now;
+}
+
+/* Idle is read from read_len, which holds exactly the plaintext of the head being read: every
+ * plaintext append while READING grows it (a readiness read, a completion receive, the decrypted
+ * append of comp_tls_drive), no path consumes read_buf while a head is read (the parser keeps its
+ * place in hdr_parsed; a grow keeps the bytes), and no received byte is dropped from it until the
+ * request ends (the keep-alive reset) or the body read takes the buffer over (no longer READING).
+ * Two other writes set it to 0 on a READING connection, comp_tls_drive_once when a handshake
+ * completes and kl_http_comp_resume when a handler yields without a response; both find it
+ * already 0, so neither discards input. Ciphertext never reaches it, and what the TLS engine holds
+ * decrypted is pending() below. */
+int kl_http_conn_idle(const KlHttpConn *c) {
+    if (c->state != KL_HTTP_CONN_READING || c->carry_due) return 0;
+    if (c->stream.read_len > 0 && !conn_lone_empty_line(c)) return 0;
+    if (c->tls && c->tls->pending && c->tls->pending(c->tls) > 0) return 0;
+    return 1;
 }
 
 KlHttpConnState kl_http_conn_on_readable(KlHttpConn *c, KlHttpRouter *router) {
@@ -1747,8 +1779,36 @@ static int conn_stream_given_up(const KlHttpConn *c) {
            !c->res.stream_ended && !kl_drain_pending(&c->res.drain);
 }
 
+/* The driver finished the response. COMPLETED unless it is a stream that failed, was left without
+ * its terminating chunk (given up; a HEAD answer has none to give) or still holds output the reset
+ * below discards: those did not complete, and the same three tests end keep-alive below.
+ *
+ * The last test (output pending in the drain) is defensive: no caller reaches it, and no test does.
+ * It can only change the outcome of an ENDED stream (an unended one is FAILED by the test before it),
+ * and no driver finishes an ended stream with output pending:
+ *   - readiness (kl_http_conn_on_writable): kl_http_response_send_driven returned 0, which for a
+ *     stream with a drain means kl_drain_flush emptied it and, after the drain's on_drain ran, the
+ *     drain is still empty and the stream ended; or conn_stream_given_up, which requires an empty
+ *     drain (and an unended stream);
+ *   - completion: comp_send_stream runs only for a stream with no drain; the queue's completion
+ *     (comp_tls_on_write) finishes only when a streamed response's drain is empty (its own test);
+ *     comp_tls_send_stream finishes only with the queue idle, after moving the drain onto the queue
+ *     with its bound lifted (comp_stream_flushing, so the move empties it or fails and closes), and
+ *     a producer's on_drain that then ends the stream gets one more such move, so an ended stream
+ *     leaves no backlog; a write an on_drain makes without ending the stream may stay in the drain,
+ *     but that stream is unended (FAILED already);
+ *   - a directly posted plaintext response (comp_on_write) is buffered or a file, never a stream.
+ * It keeps an unknown from reading as delivered should a later driver path change that. */
+static KlHttpAccessOutcome conn_finished_outcome(const KlHttpConn *c) {
+    if (c->res.stream_error) return KL_HTTP_ACCESS_FAILED;
+    if (c->res.body_mode != KL_HTTP_BODY_STREAM) return KL_HTTP_ACCESS_COMPLETED;
+    if (!c->res.stream_ended && !c->res.head_request) return KL_HTTP_ACCESS_FAILED;
+    if (c->res.drain_enabled && kl_drain_pending(&c->res.drain)) return KL_HTTP_ACCESS_FAILED;
+    return KL_HTTP_ACCESS_COMPLETED;
+}
+
 static KlHttpConnState conn_send_complete(KlHttpConn *c) {
-    conn_log_access(c);
+    conn_log_access(c, conn_finished_outcome(c));
     /* A chunked body that never got its terminating chunk has no end the client can see but the
      * connection's: never reuse it for another request. HEAD carries no body, so it is complete. */
     if (c->res.body_mode == KL_HTTP_BODY_STREAM && !c->res.stream_ended && !c->res.head_request) {
@@ -2351,6 +2411,39 @@ static int conn_committed_unsent(KlHttpConn *c) {
     if (c->res.body_mode == KL_HTTP_BODY_FILE)
         return !c->res.head_request && c->res.file_offset < c->res.file_size;
     return 0;
+}
+
+/* A committed response whose connection ends before the driver finished it (conn_send_complete):
+ * it did not complete, unless all of it was in fact accepted by the transport. That happens on a
+ * readiness loop only: a handler's own kl_http_response_send (or an ended stream it wrote inline)
+ * got everything out, and the connection then ended without the driver's finish (a body error's
+ * drain, a hang-up). A completion loop's output is the driver's alone (one output driver per
+ * response), and every response it finished went through conn_send_complete: anything it did not
+ * finish is FAILED. */
+static int conn_response_transmitted(KlHttpConn *c) {
+    if (!c->res.headers_sent || c->res.stream_error || c->comp_driven) return 0;
+    if (c->res.body_mode == KL_HTTP_BODY_STREAM)
+        return (c->res.stream_ended || c->res.head_request) &&
+               !(c->res.drain_enabled && kl_drain_pending(&c->res.drain));
+    /* Fail closed: a buffered response whose wire length cannot be assembled again is not known to
+     * be out, and an unknown must not read as delivered (conn_committed_unsent answers 0 there, for
+     * the rejection path, which then finishes nothing). */
+    if (c->res.body_mode == KL_HTTP_BODY_BUFFER || c->res.body_mode == KL_HTTP_BODY_NONE) {
+        char cl_buf[48];
+        KlIoVec iov[7];
+        size_t total = 0;
+        if (kl_http_response_build_iovec(&c->res, iov, 7, cl_buf, sizeof cl_buf, &total) < 0)
+            return 0;
+    }
+    return !conn_committed_unsent(c);
+}
+
+void kl_http_conn_log_ended(KlHttpConn *c) {
+    if (!c || c->access_logged) return;
+    /* An upgraded connection's 101 is not a response of this layer, and its traffic is not logged. */
+    if (c->state == KL_HTTP_CONN_WEBSOCKET || c->state == KL_HTTP_CONN_HTTP2) return;
+    conn_log_access(c, conn_response_transmitted(c) ? KL_HTTP_ACCESS_COMPLETED
+                                                    : KL_HTTP_ACCESS_FAILED);
 }
 
 KlHttpConnState kl_http_conn_reject_final(KlHttpConn *c, const char *resp, size_t len) {

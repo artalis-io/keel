@@ -119,4 +119,14 @@ struct KlHttp2ServerConn {
  * KlHttpConnState. Defined in http2_server.c. */
 KlHttpConnState kl_http2_server_comp_sent(KlHttpConn *c);
 
+/* The head assembly guard (http2_server.c): a response whose header block holds more lines than
+ * the answer's field arrays (KL_HDR_MAX_LINES) is never sent truncated. No response
+ * kl_http_response_header() accepted can reach it (the block is bounded by construction), so it is
+ * a defect when it trips: KEEL_DEBUG asserts. A test that forces it (white-box) sets
+ * kl_http2_head_guard_expected so a KEEL_DEBUG build lets it observe the release outcome; trips
+ * counts every trip. Test-only knobs: nothing else writes them. Both are read and written with the
+ * kl_atomic.h int helpers (kl_atomic_load_int, kl_atomic_store_int). */
+extern int kl_http2_head_guard_expected;
+extern int kl_http2_head_guard_trips;
+
 #endif /* KEEL_SRC_HTTP2_INTERNAL_H */

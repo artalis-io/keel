@@ -38,6 +38,7 @@ tests/protocols/http/test_http_proto_hooks.c
 tests/protocols/http/test_http_redirect.c
 tests/protocols/http/test_http_request.c
 tests/protocols/http/test_http_response.c
+tests/protocols/http/test_http_access_log.c
 tests/protocols/http/test_http_response_commit.c
 tests/protocols/http/test_http_response_headers.c
 tests/protocols/http/test_http_router.c

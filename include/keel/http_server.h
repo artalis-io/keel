@@ -28,16 +28,64 @@ typedef struct KlWsServerConfig KlWsServerConfig;
 /** @brief Factory function for creating request parsers. */
 typedef KlHttp1Parser *(*KlHttp1ParserFactory)(KlAllocator *alloc);
 
-/** @brief Access log callback: called after each response is fully sent. NULL = disabled.
+/** @brief How a logged response's transmission ended (see KlHttpAccessLogFn).
  *
- * "Sent" means every byte was accepted by the transport (the socket or the TLS session), not that
- * the peer received it. A buffered, empty or file response whose send failed is not logged (see
- * docs/contracts/streaming.md, "A send that fails on its transport is terminal"); a streamed
- * response is logged when the server finishes or closes it, with its head's status, also when the
- * stream failed after the head went out. */
+ * More values may be added later. An embedder must treat a value it does not recognize as
+ * unsuccessful (not completed), never as KL_HTTP_ACCESS_COMPLETED. */
+typedef enum {
+    /** The whole response was accepted by the transport (the socket provider or the TLS session):
+     *  its head and its whole body (a buffered body, a file to its size, a stream through its
+     *  terminating chunk; a HEAD answer's head). Local acceptance, not peer delivery: it does not
+     *  mean the client received or read it. */
+    KL_HTTP_ACCESS_COMPLETED = 0,
+    /** The head was committed but the response did not complete: a send failed on its transport
+     *  (a TLS terminal failure included), the stream failed, was aborted or was left without its
+     *  end, a file ended short, or the connection ended under it (a client hang-up, a timeout, a
+     *  cancelled async op, a forced stop, kl_http_server_free). */
+    KL_HTTP_ACCESS_FAILED = 1
+} KlHttpAccessOutcome;
+
+/** @brief Access log callback (HTTP/1.x). NULL = disabled.
+ *
+ * Called exactly once for every response whose head was committed (kl_http_response_committed()),
+ * when its transmission ends, and @p outcome says how it ended: KL_HTTP_ACCESS_COMPLETED (every
+ * byte of it accepted by the transport, which is not proof the peer received it) or
+ * KL_HTTP_ACCESS_FAILED. Treat an @p outcome value not listed in KlHttpAccessOutcome as
+ * unsuccessful.
+ *
+ * @p status is the status the head was committed with, which no later call can change; it is never
+ * 0. A response that was never committed (the connection ended before its head was committed, a
+ * begin that failed before any of its head left) is not logged: no status is invented for it. Not
+ * logged either: the server's own raw answers written instead of a response (400, 408, 413, 415,
+ * 431, 500 rejections of a request), HTTP/2 streams, and h2c and WebSocket upgrades.
+ *
+ * @p body_bytes is the body size the response declared, not the bytes transmitted, and it is the
+ * same whatever the outcome: a buffered body's length (its Content-Length; for a body set with
+ * kl_http_response_body_compress, the compressed length), a file's size, 0 for an empty response
+ * and for a stream (chunked, its length unknown up front). A HEAD answer reports the size its body
+ * would have had, though no body is sent. A FAILED entry reports the declared size, however much
+ * of it went out.
+ *
+ * @p duration_ms runs from the start of the request's handling to the call.
+ *
+ * Runs on the loop thread: when the send completes or fails, when the connection is released (a
+ * hang-up, a timeout, a cancelled async op, a forced stop), or from kl_http_server_free for a
+ * response still in flight there (FAILED, before the event context is freed). In every case @p req
+ * (its method, path, query, headers and params), the server and @p user_data are valid for the
+ * whole call; @p req is not valid after it returns. The callback must not call
+ * kl_http_server_run or kl_http_server_free, and must not write to the request's response.
+ * For a request that was suspended, the entry may run after its op's on_cancel (a cancel that ended
+ * the connection, kl_http_server_free's cancel pass). Keel-owned request storage (method, path,
+ * query, headers, params, the request struct itself) is still valid then; that does not make
+ * application-owned objects referenced through it (req->ctx, anything a header or the user data
+ * points the application to) alive: that on_cancel may already have released them.
+ *
+ * Changed in 4.0: the @p outcome parameter is new, and failed responses are logged (FAILED). 3.x
+ * passed no outcome, did not log a failed buffered or file response, logged some failed streams as
+ * sent, and logged a stream whose begin had failed with nothing committed. */
 typedef void (*KlHttpAccessLogFn)(const KlHttpRequest *req, int status,
-                               size_t body_bytes, double duration_ms,
-                               void *user_data);
+                                  KlHttpAccessOutcome outcome, size_t body_bytes,
+                                  double duration_ms, void *user_data);
 
 /** @brief Log levels (values match rxi/log.c for zero-cost bridging). @{ */
 #define KL_HTTP_SERVER_LOG_TRACE 0  /**< Trace */
@@ -118,7 +166,17 @@ typedef struct KlHttpServerConfig {
     int port;
     const char *bind_addr;      /**< default: "0.0.0.0" */
     int max_connections;        /**< default: KL_HTTP_SERVER_DEFAULT_MAX_CONNS */
-    int read_timeout_ms;        /**< default: KL_HTTP_SERVER_DEFAULT_READ_TIMEOUT. HTTP/2: a
+    int read_timeout_ms;        /**< default: KL_HTTP_SERVER_DEFAULT_READ_TIMEOUT. HTTP/1.1: a
+                                 *   connection that has received no plaintext byte of a request
+                                 *   since its accept or since its previous response completed
+                                 *   (one empty line before a request-line is ignored, RFC 9112
+                                 *   2.2; transport bytes alone, a TLS handshake or non-application
+                                 *   record or a PROXY header, do not count) is idle: its timeout,
+                                 *   like the header deadline's on it, closes it without a
+                                 *   response (no HTTP bytes; over TLS the close_notify is best
+                                 *   effort, as on any close). A request that has started
+                                 *   arriving (part of its head or body received as plaintext)
+                                 *   times out with 408, then close. HTTP/2: a
                                  *   connection with no stream open is ended (GOAWAY first, then
                                  *   the drain's lingering half-close) once it has been idle this
                                  *   long; with a session that reports stream activity (the
@@ -329,7 +387,8 @@ typedef struct KlHttpServerConfig {
                                *   no header deadline (the behaviour before this field existed).
                                *   Checked by the timeout sweep, which runs on every loop iteration
                                *   (an idle loop wakes at least once a second): 408 (a bare close
-                               *   during a TLS handshake or PROXY header), then close. */
+                               *   during a TLS handshake or PROXY header, or on an idle
+                               *   connection: see read_timeout_ms), then close. */
 } KlHttpServerConfig;
 
 /**
@@ -791,14 +850,16 @@ int  kl_http_server_draining(const KlHttpServer *s);
  * server, and not from inside a callback the server is running.
  *
  * Teardown order: it cancels every suspended op (on_cancel) and stops accepting (the listener is
- * closed and, on a completion loop, its posted accepts reaped), then ends the protocol sessions:
- * each WebSocket's on_close (code 1006 unless a close frame was received) and each open HTTP/2
- * stream's close notification (`completed` 0). All of these terminal callbacks run while the
+ * closed and, on a completion loop, its posted accepts reaped), then ends the connections' sessions:
+ * the access log entry (KL_HTTP_ACCESS_FAILED) of each HTTP/1.x response that was committed and is
+ * still in flight, each WebSocket's on_close (code 1006 unless a close frame was received) and each
+ * open HTTP/2 stream's close notification (`completed` 0). All of these terminal callbacks run while the
  * server's event context is still alive. Only then is the event context freed (a completion loop
  * reclaims the connections' posted operations without dispatching them), and after it the
  * connections, the router and the TLS / compression contexts.
  *
- * In every one of these terminal callbacks (on_cancel, on_close, the stream close notifications):
+ * In every one of these terminal callbacks (on_cancel, the access log, on_close, the stream close
+ * notifications):
  * - kl_timer_add / kl_timer_cancel and kl_watcher_add / _mod / _del on the server's context work.
  *   Nothing armed there is ever delivered: the context free releases it.
  * - kl_http_server_stop may be called (it sets flags and signals the stop wakeup).
@@ -820,8 +881,10 @@ int  kl_http_server_draining(const KlHttpServer *s);
  * - Writing to another connection is best effort: on a completion loop the send is posted and then
  *   reclaimed, undelivered, by the accept quiesce or the context free.
  *
- * The WebSocket on_close and HTTP/2 stream close notifications run once every connection is
- * marked closing:
+ * The access log entries, the WebSocket on_close and the HTTP/2 stream close notifications run once
+ * every connection is marked closing. An access log entry's request (its method, path, headers and
+ * params) is valid for the whole call: the connections' buffers are freed only after the event
+ * context. In these callbacks:
  * - Writing to another connection or stream is best effort. On a completion loop a posted send is
  *   refused; an HTTP/2 stream write is only queued, on either loop, and no loop tick runs to flush
  *   it. On readiness a WebSocket write goes to the still-open socket as far as the socket takes it

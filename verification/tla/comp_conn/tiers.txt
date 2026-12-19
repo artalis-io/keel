@@ -27,7 +27,11 @@ subset MC_Buggy_ClosingNeverReleases 4 control: the last completion of a closing
 subset MC_Buggy_CountDeferred 1 control: kl_comp_post_recv counts a deferred receive (comp_ops++ before the carry check): comp_ops no longer matches the posted ops
 subset MC_Buggy_DeferNoMark 1 control: kl_comp_post_recv defers without kl_http_conn_carry_mark: a connection waits for input with nothing posted and nothing marked
 subset MC_Buggy_DeferNoMarkDrain 3 control: the same mutation against F4's liveness: in a drain the keep-alive close cancels nothing on every sweep, and nothing ends the connection
+subset MC_Buggy_DrainPartQuiet 1 control: the drain's keep-alive close without kl_http_conn_idle's read_len test: it ends quietly a kept-alive connection holding part of its next request
+subset MC_Buggy_IdleSends408 1 control: the sweep without its idle close: an idle connection's timeout writes the 408 a request that never started is not owed
+subset MC_Buggy_IdleTlsKeepAliveNoMark 1 control: a kept-alive TLS connection posts its receive instead of being marked: the idle close ends it over a request its engine holds
 subset MC_Buggy_NoCarryGuard 1 control: site 2 without its !carry_due condition: it cancels a connection whose receive is deferred, with no op outstanding
+subset MC_Buggy_PartialQuiet 1 control: the idle test without its read_len test: a connection holding part of its request is closed quietly at its timeout instead of answered 408
 subset MC_Buggy_PostIgnoresClosing 2 control: the send posts ignore comp_closing: a producer's write posts on a connection being released
 subset MC_Buggy_ReleaseIgnoresOps 1 control: kl_http_server_conn_release without its comp_ops check: the slot goes back with an op posted, whose completion then lands on the free slot
 subset MC_Buggy_Site2FreesSlot 1 control: the drain's keep-alive close returns the slot right after its cancel (the cancel taken as the op's end): the slot goes back with the receive posted
@@ -53,6 +57,8 @@ subset MC_Main_Safety 2 ok: every safety property, plaintext, two connections in
 subset MC_Main_Safety_Tls 2 ok: every safety property with TLS: a pipelined request the engine holds, a kept-alive connection marked for the carry pass
 subset MC_Witness_ClosingWaits 1 witness: a release that finds an op posted marks the connection closing and waits for the op's completion
 subset MC_Witness_HeldCarried 1 witness: TLS: a pipelined request the engine holds after a kept-alive answer waits, marked, for the carry pass
+subset MC_Witness_IdleQuiet 1 witness: the idle close ends a connection whose receive is posted (release: comp_closing, the cancel, the completion returns the slot)
+subset MC_Witness_Part408 1 witness: a connection holding part of its request is answered 408 at its deadline, not closed quietly
 subset MC_Witness_Site1OpUndriven 1 witness: F4 site 1 case a, in the hypothetical variant only: the WebSocket close timeout cancels a connection with its receive posted
 subset MC_Witness_Site2Deferred 1 witness: F4 site 2 case b: a keep-alive receive deferred by the carry (a resume and the answer's send completion in one batch) reaches the sweep in a drain, marked and with no op; the site skips it
 subset MC_Witness_Site2Op 1 witness: F4 site 2 case a: the drain's keep-alive close cancels a connection whose receive is posted
@@ -71,6 +77,12 @@ subset MC_Witness_SlotReused 1 witness: the slot's next connection is served and
 #   Ends
 #     holds  subset: Hyp_UndrivenWs Live_Ends Live_Ends_Tls | full tier only: Live_EndsDeep_Tls
 #     fails  subset: Buggy_ClosingNeverReleases Limit_LoopStops Limit_NeverResumed Limit_NoTick | full tier only: -
+#   IdleCloseHoldsNothing
+#     holds  subset: Main_Safety Main_Safety_Tls | full tier only: Main_Deep Main_Deep_Tls
+#     fails  subset: Buggy_IdleTlsKeepAliveNoMark | full tier only: -
+#   IdleNo408
+#     holds  subset: Main_Safety Main_Safety_Tls | full tier only: Main_Deep Main_Deep_Tls
+#     fails  subset: Buggy_IdleSends408 | full tier only: -
 #   NoOrphanRead
 #     holds  subset: Hyp_NoCarryGuard Main_Safety Main_Safety_Tls | full tier only: Main_Deep Main_Deep_Tls
 #     fails  subset: Buggy_DeferNoMark | full tier only: -
@@ -86,6 +98,9 @@ subset MC_Witness_SlotReused 1 witness: the slot's next connection is served and
 #   OpsAccounted
 #     holds  subset: Hyp_UndrivenWs Main_Safety Main_Safety_Tls | full tier only: Main_Deep Main_Deep_Tls
 #     fails  subset: Buggy_CountDeferred | full tier only: -
+#   PartialAnswered
+#     holds  subset: Main_Safety Main_Safety_Tls | full tier only: Main_Deep Main_Deep_Tls
+#     fails  subset: Buggy_DrainPartQuiet Buggy_PartialQuiet | full tier only: -
 #   QuietCloseHoldsNothing
 #     holds  subset: Hyp_NoCarryGuard Main_Safety Main_Safety_Tls | full tier only: Main_Deep Main_Deep_Tls
 #     fails  subset: Buggy_TlsKeepAliveNoMark | full tier only: -

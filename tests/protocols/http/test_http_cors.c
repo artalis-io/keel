@@ -1,5 +1,8 @@
 #include "utest.h"
 #include <keel/http_cors.h>
+#include "http_response_internal.h"   /* kl_http_response_app_fields */
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* ── Config tests ───────────────────────────────────────────────────── */
@@ -333,6 +336,146 @@ UTEST(cors, middleware_null_user_data) {
     int rc = kl_http_cors_middleware(&req, &res, NULL);
     ASSERT_EQ(rc, 0);
 
+    kl_http_response_free(&res);
+}
+
+/* ── The application field limit (KL_HTTP_RESPONSE_MAX_HEADERS) ─────────────────────────────── */
+
+static int fill_app(KlHttpResponse *r, int n) {
+    int ok = 0;
+    for (int i = 0; i < n; i++) {
+        char name[32];
+        snprintf(name, sizeof name, "X-App-%02d", i);
+        ok += kl_http_response_header(r, name, "v") == 0;
+    }
+    return ok;
+}
+
+static int has_text(const KlHttpResponse *r, const char *t) {
+    char buf[4096];
+    size_t n = r->hdr_len < sizeof buf - 1 ? r->hdr_len : sizeof buf - 1;
+    memcpy(buf, r->hdr_buf, n);
+    buf[n] = '\0';
+    return strstr(buf, t) != NULL;
+}
+
+static void cors_req(KlHttpRequest *req, const char *method, const char *origin) {
+    memset(req, 0, sizeof *req);
+    req->method = method; req->method_len = strlen(method);
+    req->path = "/api"; req->path_len = 4;
+    if (origin) {
+        req->headers[0].name = "Origin"; req->headers[0].name_len = 6;
+        req->headers[0].value = origin; req->headers[0].value_len = strlen(origin);
+        req->num_headers = 1;
+    }
+}
+
+/* A preflight with an allowlist and credentials adds six fields (Vary, Allow-Origin,
+ * Allow-Credentials, Allow-Methods, Allow-Headers, Max-Age): with room for six it adds them all;
+ * with room for five it adds none and answers 500, short-circuiting. Never a partial set. */
+UTEST(cors_limit, preflight_all_or_500) {
+    KlHttpCorsConfig c;
+    kl_http_cors_init(&c);
+    kl_http_cors_add_origin(&c, "https://app.com");
+    c.allow_credentials = 1;
+    KlHttpRequest req;
+    cors_req(&req, "OPTIONS", "https://app.com");
+    KlAllocator a = kl_allocator_default();
+    for (int pre = 58; pre <= 59; pre++) {
+        KlHttpResponse res;
+        ASSERT_EQ(kl_http_response_init(&res, &a), 0);
+        ASSERT_EQ(fill_app(&res, pre), pre);
+        int rc = kl_http_cors_middleware(&req, &res, &c);
+        EXPECT_EQ(rc, 1);
+        if (pre == 58) {
+            EXPECT_EQ(res.status, 204);
+            EXPECT_EQ(kl_http_response_app_fields(&res), 64);
+            EXPECT_TRUE(has_text(&res, "Access-Control-Max-Age: 86400\r\n"));
+            EXPECT_TRUE(has_text(&res, "Vary: Origin\r\n"));
+        } else {
+            EXPECT_EQ(res.status, 500);
+            EXPECT_EQ(kl_http_response_app_fields(&res), 59);
+            EXPECT_FALSE(has_text(&res, "Access-Control-"));
+            EXPECT_FALSE(has_text(&res, "Vary: Origin"));
+            EXPECT_TRUE(has_text(&res, "Content-Type: text/plain"));
+            EXPECT_EQ(res.body_mode, KL_HTTP_BODY_BUFFER);
+        }
+        kl_http_response_free(&res);
+    }
+}
+
+/* A simple request: Allow-Origin fits in the last slot; at the limit the request is answered 500
+ * instead of reaching the handler without it. */
+UTEST(cors_limit, simple_request_at_the_limit) {
+    KlHttpCorsConfig c;
+    kl_http_cors_init(&c);                            /* wildcard: Allow-Origin only */
+    KlHttpRequest req;
+    cors_req(&req, "GET", "https://app.com");
+    KlAllocator a = kl_allocator_default();
+    for (int pre = 63; pre <= 64; pre++) {
+        KlHttpResponse res;
+        ASSERT_EQ(kl_http_response_init(&res, &a), 0);
+        ASSERT_EQ(fill_app(&res, pre), pre);
+        int rc = kl_http_cors_middleware(&req, &res, &c);
+        EXPECT_EQ(rc, (pre == 63 ? 0 : 1));
+        EXPECT_EQ(res.status, (pre == 63 ? 200 : 500));
+        EXPECT_EQ(has_text(&res, "Access-Control-Allow-Origin: *\r\n"), (pre == 63));
+        kl_http_response_free(&res);
+    }
+}
+
+/* With an allowlist every response gets Vary: Origin, a request without an Origin header included:
+ * at the limit that one is answered 500 too, rather than cached without it. */
+UTEST(cors_limit, vary_origin_at_the_limit) {
+    KlHttpCorsConfig c;
+    kl_http_cors_init(&c);
+    kl_http_cors_add_origin(&c, "https://app.com");
+    KlHttpRequest req;
+    cors_req(&req, "GET", NULL);
+    KlAllocator a = kl_allocator_default();
+    KlHttpResponse res;
+    ASSERT_EQ(kl_http_response_init(&res, &a), 0);
+    ASSERT_EQ(fill_app(&res, 64), 64);
+    EXPECT_EQ(kl_http_cors_middleware(&req, &res, &c), 1);
+    EXPECT_EQ(res.status, 500);
+    EXPECT_FALSE(has_text(&res, "Vary: Origin"));
+    kl_http_response_free(&res);
+}
+
+/* An allocation failure part way through (Vary fits, Allow-Origin needs the buffer to grow): the
+ * refusal is propagated, 500 and a short-circuit, never the handler with a partial set. With no room
+ * for the error's Content-Type either, the 500 is empty. */
+typedef struct { KlAllocator base; int fail; } FailAlloc;
+static void *fa_malloc(void *ctx, size_t n) { FailAlloc *f = ctx; return f->fail ? NULL : malloc(n); }
+static void *fa_realloc(void *ctx, void *p, size_t o, size_t n) {
+    FailAlloc *f = ctx; (void)o; return f->fail ? NULL : realloc(p, n);
+}
+static void fa_free(void *ctx, void *p, size_t n) { (void)ctx; (void)n; free(p); }
+UTEST(cors_limit, allocation_failure_part_way_is_500) {
+    FailAlloc fa = { { fa_malloc, fa_realloc, fa_free, NULL }, 0 };
+    fa.base.ctx = &fa;
+    KlHttpCorsConfig c;
+    kl_http_cors_init(&c);
+    kl_http_cors_add_origin(&c, "https://app.com");
+    KlHttpRequest req;
+    cors_req(&req, "GET", "https://app.com");
+    KlHttpResponse res;
+    ASSERT_EQ(kl_http_response_init(&res, &fa.base), 0);
+    /* leave room for exactly "Vary: Origin\r\n" (14 bytes) */
+    size_t want = res.hdr_cap - res.hdr_len - 14 - 9;  /* "X-Pad: " + value + CRLF */
+    char pad[1024];
+    ASSERT_LT(want, sizeof pad);
+    memset(pad, 'p', want);
+    pad[want] = '\0';
+    ASSERT_EQ(kl_http_response_header(&res, "X-Pad", pad), 0);
+    ASSERT_EQ(res.hdr_cap - res.hdr_len, (size_t)14);
+    fa.fail = 1;
+    EXPECT_EQ(kl_http_cors_middleware(&req, &res, &c), 1);
+    EXPECT_EQ(res.status, 500);
+    EXPECT_EQ(res.body_mode, KL_HTTP_BODY_BUFFER);
+    EXPECT_EQ(res.body_len, (size_t)0);
+    EXPECT_FALSE(has_text(&res, "Access-Control-"));
+    fa.fail = 0;
     kl_http_response_free(&res);
 }
 
