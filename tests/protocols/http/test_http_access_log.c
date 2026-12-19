@@ -292,6 +292,29 @@ static void h_sent_susp(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
     T_INC(g_handled);
 }
 
+/* Pre-body middleware ahead of CORS (the response header limit's refusals). fill_64_mw fills the
+ * response to KL_HTTP_RESPONSE_MAX_HEADERS, so CORS cannot add its fields and answers 500.
+ * cc_begin_mw commits the response (a begun stream) and continues, so CORS can neither add its
+ * fields nor answer 500 and fails the stream. Neither lets the handler run. */
+static int fill_64_mw(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)req; (void)ud;
+    for (int i = 0; i < KL_HTTP_RESPONSE_MAX_HEADERS; i++) {
+        char name[32];
+        snprintf(name, sizeof name, "X-Mw-%02d", i);
+        (void)kl_http_response_header(res, name, "v");
+    }
+    return 0;
+}
+static KlHttpResponseWriteFn g_cc_w;
+static void *g_cc_ctx;
+static int cc_begin_mw(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)req; (void)ud;
+    if (kl_http_response_begin_stream(res, 206, &g_cc_w, &g_cc_ctx) < 0) return 1;
+    (void)g_cc_w(g_cc_ctx, "early;", 6);
+    return 0;
+}
+static KlHttpCorsConfig g_cors;
+
 static void routes(KlHttpServer *s) {
     kl_http_server_route(s, "GET", "/buf", h_buf, NULL, NULL);
     kl_http_server_route(s, "HEAD", "/buf", h_buf, NULL, NULL);
@@ -313,6 +336,13 @@ static void routes(KlHttpServer *s) {
     kl_http_server_route(s, "GET", "/susp-stream", h_susp_stream, NULL, NULL);
     kl_http_server_route(s, "GET", "/susp-fail", h_susp_fail, NULL, NULL);
     kl_http_server_route(s, "GET", "/sent-susp", h_sent_susp, NULL, NULL);
+    kl_http_cors_init(&g_cors);
+    kl_http_server_route(s, "GET", "/cors-full", h_buf, NULL, NULL);
+    kl_http_server_use(s, "*", "/cors-full", fill_64_mw, NULL);
+    kl_http_server_use(s, "*", "/cors-full", kl_http_cors_middleware, &g_cors);
+    kl_http_server_route(s, "GET", "/cors-commit", h_stream, NULL, NULL);
+    kl_http_server_use(s, "*", "/cors-commit", cc_begin_mw, NULL);
+    kl_http_server_use(s, "*", "/cors-commit", kl_http_cors_middleware, &g_cors);
 }
 
 static KlWsServerConfig g_ws;
@@ -930,6 +960,105 @@ UTEST(access_log, a_websocket_upgrade_is_not_logged) {
     al_print("WebSocket upgrade");
     EXPECT_TRUE(strncmp(g_wire, "HTTP/1.1 101", 12) == 0);
     EXPECT_EQ(0, al_count());
+}
+
+/* ── Where the corrections meet ───────────────────────────────────────────────────────────────── */
+
+/* Read until the server closes (EOF or a reset) or `ms` pass; *closed tells which. */
+static size_t cl_until_close(KlSocketHandle fd, char *out, size_t cap, int ms, int *closed) {
+    size_t len = 0;
+    uint64_t start = kl_monotonic_ms();
+    out[0] = '\0';
+    *closed = 0;
+    while (len + 1 < cap && kl_monotonic_ms() - start < (uint64_t)ms) {
+        if (kl_test_poll1(fd, 0, 20) <= 0) continue;
+        long n = kl_test_sockread(fd, out + len, cap - 1 - len);
+        if (n <= 0) { *closed = 1; break; }
+        len += (size_t)n;
+        out[len] = '\0';
+    }
+    return len;
+}
+
+/* The idle close meets the access log: a kept-alive connection's read timeout closes it quietly (no
+ * 408, no bytes). The response it served is logged once, COMPLETED, when it was sent; the idle close
+ * logs nothing (the keep-alive reset left no committed response), and neither does the idle close of
+ * a connection that never sent a request. */
+UTEST(access_log, an_idle_close_after_a_keep_alive_response_logs_only_that_response) {
+    int port = al_start(300, 0, 0, 0);
+    ASSERT_GT(port, 0);
+    KlSocketHandle quiet = cl_connect(port, 0);       /* never sends a request */
+    ASSERT_TRUE(quiet != KL_INVALID_SOCKET);
+    KlSocketHandle fd = cl_connect(port, 0);
+    ASSERT_TRUE(fd != KL_INVALID_SOCKET);
+    cl_send(fd, "GET /buf HTTP/1.1\r\nHost: x\r\nX-Tag: kept\r\n\r\n");
+    cl_read(fd, g_wire, sizeof g_wire, 200);
+    EXPECT_TRUE(strncmp(g_wire, "HTTP/1.1 200", 12) == 0);
+    EXPECT_EQ(1, al_wait(1, 2000));
+    int closed = 0, quiet_closed = 0;
+    size_t after = cl_until_close(fd, g_wire, sizeof g_wire, 4000, &closed);
+    size_t quiet_after = cl_until_close(quiet, g_wire, sizeof g_wire, 4000, &quiet_closed);
+    kl_test_closesock(fd);
+    kl_test_closesock(quiet);
+    kl_test_sleep_ms(100);
+    al_stop();
+    al_print("idle close after a kept-alive response, and of a connection with no request");
+    printf("  after the response: closed=%d bytes=%zu; no request: closed=%d bytes=%zu\n", closed,
+           after, quiet_closed, quiet_after);
+    EXPECT_TRUE(closed);
+    EXPECT_EQ((size_t)0, after);                       /* no 408 */
+    EXPECT_TRUE(quiet_closed);
+    EXPECT_EQ((size_t)0, quiet_after);
+    ASSERT_EQ(1, al_count());
+    EXPECT_ENTRY(0, 200, KL_HTTP_ACCESS_COMPLETED, sizeof AL_BODY - 1);
+    EXPECT_STREQ("kept", g_al[0].tag);
+}
+
+/* CORS on a response an earlier middleware committed fails the stream (the response header limit's
+ * CORS change): the committed response did not complete, so it is logged once, FAILED, with the
+ * begun stream's status, whether the driver or the release writes the entry. */
+UTEST(access_log, cors_that_fails_a_committed_stream_is_failed_once) {
+    int port = al_start(0, 0, 0, 0);
+    ASSERT_GT(port, 0);
+    KlSocketHandle fd = cl_connect(port, 0);
+    ASSERT_TRUE(fd != KL_INVALID_SOCKET);
+    cl_send(fd, "GET /cors-commit HTTP/1.1\r\nHost: x\r\nOrigin: https://a.example\r\n"
+                "X-Tag: cors-commit\r\n\r\n");
+    int closed = 0;
+    cl_until_close(fd, g_wire, sizeof g_wire, 5000, &closed);
+    kl_test_closesock(fd);
+    al_wait(1, 2000);
+    kl_test_sleep_ms(100);
+    al_stop();
+    al_print("CORS fails a stream an earlier middleware began");
+    EXPECT_TRUE(closed);
+    EXPECT_EQ(0, T_LOAD(g_handled));                   /* the producer never ran */
+    EXPECT_TRUE(strstr(g_wire, "Access-Control-") == NULL);
+    ASSERT_EQ(1, al_count());
+    EXPECT_ENTRY(0, 206, KL_HTTP_ACCESS_FAILED, 0);
+    EXPECT_STREQ("cors-commit", g_al[0].tag);
+}
+
+/* CORS with no room left under the field limit answers 500 (a response of the application's request,
+ * not a raw rejection): logged once, COMPLETED, status 500, its declared body size. */
+UTEST(access_log, a_cors_500_at_the_field_limit_is_completed_once) {
+    int port = al_start(0, 0, 0, 0);
+    ASSERT_GT(port, 0);
+    one(port, "GET /cors-full HTTP/1.1\r\nHost: x\r\nOrigin: https://a.example\r\n"
+              "X-Tag: cors-full\r\n\r\n", g_wire, sizeof g_wire);
+    EXPECT_TRUE(strncmp(g_wire, "HTTP/1.1 500", 12) == 0);
+    EXPECT_TRUE(strstr(g_wire, "Access-Control-") == NULL);
+    const char *cl = strstr(g_wire, "Content-Length: ");
+    size_t declared = cl ? (size_t)strtoul(cl + 16, NULL, 10) : 0;
+    al_wait(1, 2000);
+    kl_test_sleep_ms(50);
+    al_stop();
+    al_print("CORS 500 at the field limit");
+    EXPECT_EQ(0, T_LOAD(g_handled));                   /* short-circuited before the handler */
+    EXPECT_GT(declared, (size_t)0);
+    ASSERT_EQ(1, al_count());
+    EXPECT_ENTRY(0, 500, KL_HTTP_ACCESS_COMPLETED, declared);
+    EXPECT_STREQ("cors-full", g_al[0].tag);
 }
 
 UTEST_MAIN();
