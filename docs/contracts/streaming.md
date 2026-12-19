@@ -607,6 +607,12 @@ on a response that was already ended writes nothing (no codec finish after the t
 releases the codec and returns -1. A connection is reused for another request only after the whole
 response framing was sent; a stream never ended is never kept alive.
 
+**A begun stream is the producer's to end.** A producer that begins a streamed response is
+responsible for eventually ending or failing it. Keel does not impose a response-production
+deadline. On HTTP/2, an abandoned response stream may remain open until the producer terminates it
+or the connection closes. Request-body and connection-idle timeouts do not provide a
+response-production deadline.
+
 **Lifetime: the response is the connection's, not the producer's.** Three separate rules govern a
 producer's use of a response or request, and a call is correct only when all three allow it: the
 storage's lifetime, the access authority the caller holds, and the call's own eligibility. Holding

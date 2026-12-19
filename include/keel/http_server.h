@@ -649,7 +649,11 @@ int  kl_http_server_set_max_body_size(KlHttpServer *s, size_t n);
  * under them. A call from another thread is refused at best effort only: registration is not
  * thread-safe, and the refusal's last_error is meaningful only to the loop thread, or before the
  * run (it is written without synchronization). A KEEL_DEBUG build asserts instead of returning. For routing that changes at run
- * time, register one wildcard route and dispatch from the application's own table.
+ * time, register before the run either a route whose pattern has a :param segment (a parameter
+ * matches exactly one path segment, never the remaining segments of the path) or a pre-body
+ * middleware with a prefix pattern ending in slash-star (kl_http_server_use) that answers and
+ * short-circuits, and dispatch from the application's own table. In a route pattern a star is a
+ * literal segment, not a wildcard; the slash-star prefix pattern is pre-body middleware syntax only.
  *
  * @return 0 on success, -1 on failure (see kl_http_router_add), or once the server has run.
  */

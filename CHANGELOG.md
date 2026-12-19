@@ -717,8 +717,10 @@ committed the response).
 
 - **Binary:** `KlHttpServer` has grown: `carry_due_count`, `carry_pass_running` and `carry_iter`
   (INTERNAL) are appended at its end. Code that allocates or embeds a `KlHttpServer` must be rebuilt
-  against the new headers. Measured: 1200 -> 1216 bytes on macOS arm64 (LP64), 1216 -> 1232 on
-  x86-64 Linux, 884 -> 900 on i386 Linux; other targets may differ.
+  against the new headers. Measured when the fields were added: 1200 -> 1216 bytes on macOS arm64
+  (LP64), 1216 -> 1232 on x86-64 Linux, 884 -> 900 on i386 Linux. On the release tree it is 1224
+  bytes on macOS arm64 and 1232 on x86-64 Linux (glibc, GCC 13), against 1168 and 1184 at v3.6.0;
+  i386 was not re-measured. Other targets may differ.
 
 - **Binary:** `KlHttpResponse`, `KlHttp2ServerSession` and `KlHttp2ServerCallbacks` have grown
   (appended fields, `KlHttp2ServerSession::stream_activity` and `receiving_headers` among them).

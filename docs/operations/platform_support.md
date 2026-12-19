@@ -24,6 +24,27 @@ minimum compiler version is promised beyond C11 conformance).
 - **Experimental or planned (not supported)**: present as a design direction or spike, with no support
   promise.
 
+### Release qualification categories (Keel 4)
+
+A release states each platform's category; the 4.0 classification and its evidence are in
+[qualification_matrix.md](../release/qualification_matrix.md).
+
+- **Qualified**: build, runtime and applicable regression evidence exists (standing CI, or a recorded
+  local run on the release commit).
+- **Best-effort**: some implementation or build evidence, but no full runtime qualification. Reports
+  are welcome; nothing is promised.
+- **Unsupported**: no compatibility commitment.
+
+Source that compiles is not runtime support. For 4.0: FreeBSD, OpenBSD and NetBSD are best-effort
+(an implementation basis exists: the build selects the kqueue backend on every non-Linux POSIX host,
+the POSIX platform files carry their peer-credential branches, and the allocator alignment table
+lists their C libraries; nothing has been built or run on them, and their `TCP_NOPUSH` cork is
+unchanged); other BSDs (DragonFly BSD among them) are unsupported. Cosmopolitan is Best-effort: it
+builds, and passes the example end-to-end smoke tests, on a Linux runner; no unit-suite regression coverage. It is classified by the host OS a binary runs on as well
+as by the build target: Linux-host evidence does not qualify macOS or Windows hosts. A Cosmopolitan
+binary run on macOS still corks with `TCP_NOPUSH` (the Apple exclusion is decided at compile time),
+and on Windows reports a full anonymous pipe writable (a tracked known defect).
+
 ## C11 compiler and tested toolchains
 
 Keel is C11. The public headers use only C11 and expose no compiler-specific type in the API. No minimum
@@ -37,7 +58,7 @@ and do not pin a version).
 | AppleClang (macOS) | Standing-CI tested | job `macOS (kqueue)` (`make`) |
 | MinGW-w64 GCC (Windows) | Standing-CI tested | job `Windows (MinGW, full core)` (`make OS=windows CC=gcc`) |
 | MSVC `cl.exe` (Windows) | Standing-CI tested | job `Windows (native MSVC, cl.exe)` (`source scripts/msvc-env.sh` then `make CC=cl`). Builds the library on both Windows backends and runs `make CC=cl test-msvc` on each: a suite set DERIVED from the Windows set minus one documented exclusion (an MSVC 19.44 ICE), gated by `make check-msvc-parity` so it stays derived. Also links a public-API-only consumer, asserts no MinGW runtime import, and compiles every public header standalone under `cl`. Examples stay MinGW-only (they call `pthread_create` in the example code). See [msvc_build.md](../msvc_build.md). |
-| Cosmopolitan `cosmocc` | Standing-CI tested | job `Cosmopolitan (APE)` (`make CC=cosmocc`) |
+| Cosmopolitan `cosmocc` | Standing-CI build and smoke (release category: Best-effort) | job `Cosmopolitan (APE)` (`make CC=cosmocc`, `make smoke CC=cosmocc`): builds, and passes the example end-to-end smoke tests, on a Linux runner; no unit-suite regression coverage |
 | Clang (Linux) | Standing-CI for fuzz + static analysis; full build+test is locally tested | `make fuzz CC=clang` (job `Fuzz Testing`), `make analyze` / `make cppcheck` (job `Static Analysis`); a full `make test CC=clang` is a documented local run, not a standing job |
 
 ## C++11 consumer linkage
@@ -206,10 +227,19 @@ coreutils-sensitive on MSYS; its header-self-containment half is platform-indepe
   binary ABI. Public configs and vtables evolve append-only with zero-default optional tails; callbacks
   and factories are frozen; `*_detail.h` layouts are not ABI-stable. Full contract:
   `docs/contracts/compatibility.md`. Migration from 2.x: `docs/migrations/2.x-to-3.0.md`.
-- 2.x maintenance: while 3.0 release candidates are active, the 2.9.x line remains the supported stable
-  line. After 3.0.0 final, 2.x receives critical security and correctness fixes for 90 days, then is
-  marked end-of-life; no general feature backports are promised (see
-  `docs/v3_release_version_policy_freeze.md`).
+- Keel 4: the version policy for the 3.6.x line, the 4.0.0 release candidates, 4.0.x and 4.1 onward
+  is [version_policy.md](../release/version_policy.md); the platforms a 4.0 candidate is qualified
+  on, and those it is not, are in [qualification_matrix.md](../release/qualification_matrix.md).
+- 3.6.x maintenance: 3.6.x is the current stable line until 4.0.0 is released, and is maintained for
+  12 months after the stable 4.0.0 release, then end-of-life. It receives fixes for security
+  vulnerabilities, memory-safety and resource-lifetime defects, and significant correctness and
+  interoperability defects; minor correctness issues at the maintainer's discretion. It does not
+  receive performance changes (except fixes for significant regressions), new features, or breaking
+  API or ABI changes. After end-of-life an exceptional correction remains at the maintainer's
+  discretion; no extension is promised.
+- 2.x: end-of-life since 2026-12-11; it receives no fixes. (After 3.0.0 it received critical
+  security and correctness fixes for 90 days, as `docs/release/v3_release_version_policy_freeze.md`,
+  historical, set out.)
 
 ## Unsupported or planned surfaces
 

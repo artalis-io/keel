@@ -1914,6 +1914,8 @@ check-public-coverage:
 	@sh tools/f2_public_inventory.sh --check
 	@echo "check-public-coverage: OK"
 
+# The release-readiness records (docs/release/) cite contracts, models and gates the same way.
+DOC_REF_FILES += $(sort $(wildcard docs/release/*.md))
 check-doc-refs:
 	@bad=0; \
 	for doc in $(DOC_REF_FILES); do \

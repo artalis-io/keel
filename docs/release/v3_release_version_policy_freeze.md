@@ -1,5 +1,9 @@
 # Keel v3 release-readiness: version-policy audit and design freeze (R3-0)
 
+> **Historical document.** This is the 3.0 release policy as accepted in 2026 and is kept unchanged
+> for reference. It no longer governs releases: the current policy is
+> [version_policy.md](version_policy.md). (Moved here from `docs/` with this note added.)
+
 Status: ACCEPTED. This is the frozen policy for how Keel 3.0.0 is versioned, what "3.x compatibility"
 promises, and the verified breaking-change surface. The decisions in section 5 were reviewed and
 ruled on; the accepted rulings are recorded in "Accepted rulings" immediately below and supersede the

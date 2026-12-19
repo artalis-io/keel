@@ -86,21 +86,25 @@ A release candidate is accepted for promotion to a final release only when ALL o
   Windows `Archive build` jobs all pass, so the deterministic source archive builds and tests from its
   extracted tree on every hosted OS.
 - There are no open release-blocking security or correctness findings.
-- At least seven clean calendar days have elapsed after the final RC tag with no new release-blocking
-  issue.
+- The minimum candidate exposure has elapsed with no new release-blocking issue: for 4.0, at least
+  14 consecutive days since the last candidate that carried a substantive implementation correction
+  (a documentation-only candidate does not restart it; `docs/release/version_policy.md`); 3.0 used
+  seven calendar days.
 
-Promotion to the final `3.0.0` then changes only version/prerelease metadata and release documentation;
-any functional change requires a new RC (see `docs/v3_release_version_policy_freeze.md`).
+Promotion to the final version then changes only version/prerelease metadata and release
+documentation; any functional change requires a new RC (see `docs/release/version_policy.md`; the
+historical 3.0 policy is `docs/release/v3_release_version_policy_freeze.md`).
 
 ## Where this sits in the release sequence
 
 Everything above builds and verifies artifacts; it publishes nothing. The sections below are the
 publication step, which is separately authorized every time. The version and maintenance policy is in
-`docs/v3_release_version_policy_freeze.md`.
+`docs/release/version_policy.md`.
 
 ## Choosing the version number
 
-`docs/v3_release_version_policy_freeze.md` is the frozen policy. Within a major version Keel promises
+`docs/release/version_policy.md` is the current policy (the 3.0 one,
+`docs/release/v3_release_version_policy_freeze.md`, is historical). Within a major version Keel promises
 **source** compatibility ("recompile-and-relink against a newer 3.y.z with no source edits") and
 explicitly does **not** promise a cross-version binary ABI.
 

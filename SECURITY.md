@@ -4,16 +4,25 @@
 
 Security fixes target the current stable line (3.6.x). The 2.x line received critical security and
 correctness fixes for 90 days after 3.0.0 final and has been end-of-life since 2026-12-11: it
-receives no further fixes, and users of 2.x should upgrade to the current 3.6.x release. The full
-version-support and maintenance policy is the single source at
-[docs/operations/platform_support.md](docs/operations/platform_support.md).
+receives no further fixes, and users of 2.x should upgrade to the current 3.6.x release. The
+version-support and maintenance policy is stated in
+[docs/operations/platform_support.md](docs/operations/platform_support.md) ("Version compatibility
+and maintenance") and, for the move to Keel 4, in
+[docs/release/version_policy.md](docs/release/version_policy.md); the two state the same 3.6.x
+policy.
 
 | Version | Security fixes |
 |---------|----------------|
 | `main` (unreleased) | Yes |
-| 3.6.x (current stable) | Yes |
+| 3.6.x (current stable) | Yes; maintained for 12 months after the stable 4.0.0 release, then end-of-life |
 | 3.0.x to 3.5.x | No |
 | 2.x     | No (end-of-life since 2026-12-11) |
+
+3.6.x maintenance after 4.0.0: security vulnerabilities, memory-safety and resource-lifetime defects,
+and significant correctness and interoperability defects are fixed; minor correctness issues at the
+maintainer's discretion. Performance changes (except fixes for significant regressions), new
+features and breaking API or ABI changes are not made on 3.6.x. After end-of-life an exceptional
+correction remains at the maintainer's discretion; no extension is promised.
 
 ## Reporting a Vulnerability
 
