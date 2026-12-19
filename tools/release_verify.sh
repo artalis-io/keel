@@ -78,7 +78,8 @@ run_verify() {
     fi
     # required inclusions (files + dirs).
     for req in VERSION include/keel/version.h keel.pc.in sbom.cdx.json LICENSE CHANGELOG.md \
-               docs/migrations/2.x-to-3.0.md Makefile tools/version_sync.sh tools/release_build.sh; do
+               docs/migrations/2.x-to-3.0.md docs/migrations/3.6-to-4.0.md Makefile \
+               tools/version_sync.sh tools/release_build.sh; do
         [ -f "$T/$req" ] || fail "archive is missing a required file: $req"
     done
     for d in include/keel src integrations examples tests tools; do
@@ -99,7 +100,7 @@ run_verify() {
         # open a POSIX path, and passing one turns into a false "invalid JSON".
         python3 -c "import json,sys; json.load(sys.stdin)" < "$T/sbom.cdx.json" 2>/dev/null || fail "SBOM is not valid JSON"
     fi
-    for f in LICENSE CHANGELOG.md docs/migrations/2.x-to-3.0.md; do
+    for f in LICENSE CHANGELOG.md docs/migrations/2.x-to-3.0.md docs/migrations/3.6-to-4.0.md; do
         [ -s "$T/$f" ] || fail "release document missing or empty: $f"
     done
 

@@ -7,6 +7,10 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ### Upgrade notes
 
+The consolidated checklist for moving from 3.6 to 4.0, one entry per breaking or behaviour change
+with what changed, why, how to migrate and the governing contract, is
+`docs/migrations/3.6-to-4.0.md`. The entries below and under "Breaking" remain the detailed record.
+
 #### 4.0: Streaming after setting a response body
 
 Beginning a stream now fails if a response body has already been set, including an explicitly empty
@@ -468,8 +472,13 @@ committed the response).
     a `KlHttpRoute` returned by `kl_http_router_match` is valid only until the next registration on
     that router, and registration is not thread-safe.
   - Migration: register every route and middleware before `kl_http_server_run`. Routing that
-    changes at run time uses one wildcard route (or a `/prefix/*` pre-body middleware) and dispatches
-    from the application's own table, which the application owns and synchronizes.
+    changes at run time is registered once, before the run, and dispatches from the application's
+    own table, which the application owns and synchronizes: either a route whose pattern has a
+    `:param` segment (a parameter matches exactly one path segment, never the remaining segments of
+    the path), or a pre-body middleware registered with a `/prefix/*` pattern that answers and
+    short-circuits. In a route pattern `*` is a literal segment, not a wildcard; `/prefix/*` is
+    pre-body middleware syntax only, and route parameters and middleware patterns are distinct
+    mechanisms.
 
 ### Added
 

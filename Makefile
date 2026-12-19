@@ -1868,7 +1868,12 @@ check-tier1-boundary:
 # only markdown links (`](target)`), and each target is resolved relative to the doc's directory
 # (so `../include/keel/stream.h`, `datagram_contract.md`, `audits/README.md` all check). External
 # (http/mailto) and pure `#anchor` links are skipped. Backstop for docs/architecture/invariants.md.
-DOC_REF_FILES = docs/architecture/overview.md docs/architecture/invariants.md
+# The release documents (CHANGELOG.md and the migration guides) are scanned too, and for them every
+# repository path written in backticks as `docs/...md` must also exist (resolved from the repository
+# root), so a release note cannot cite a guide or contract that is not in the tree.
+DOC_REF_FILES = docs/architecture/overview.md docs/architecture/invariants.md \
+                CHANGELOG.md $(sort $(wildcard docs/migrations/*.md))
+DOC_PATH_FILES = CHANGELOG.md $(sort $(wildcard docs/migrations/*.md))
 check-allocator-boundaries:
 	@sh tools/f2_allocator_boundaries.sh --selftest
 	@sh tools/f2_allocator_boundaries.sh
@@ -1924,8 +1929,13 @@ check-doc-refs:
 	    if [ ! -e "$$dir/$$path" ]; then echo "check-doc-refs: $$doc -> broken link: $$path"; bad=1; fi; \
 	  done; \
 	done; \
+	for doc in $(DOC_PATH_FILES); do \
+	  for path in `grep -oE '\`docs/[^\` ]+\.md' "$$doc" | sed 's/^\`//' | LC_ALL=C sort -u`; do \
+	    if [ ! -e "$$path" ]; then echo "check-doc-refs: $$doc -> missing document: $$path"; bad=1; fi; \
+	  done; \
+	done; \
 	if [ $$bad -ne 0 ]; then echo "check-doc-refs: FAILED"; exit 1; fi; \
-	echo "check-doc-refs: OK ($(words $(DOC_REF_FILES)) living-architecture docs, all in-repo links resolve)"
+	echo "check-doc-refs: OK ($(words $(DOC_REF_FILES)) docs, all in-repo links resolve; $(words $(DOC_PATH_FILES)) release docs, every cited docs/ path exists)"
 
 # Test-layout ownership gate (§9.6). Enforces the EXACT authorized test-source layout recorded in
 # tests/test-layout.manifest (basename→path map), so a protocol test cannot drift to the wrong home
