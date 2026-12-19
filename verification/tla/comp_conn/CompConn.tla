@@ -25,8 +25,8 @@
 \*         recorded "model unchanged" note; see verification/tla/README.md)
 \*   src/protocols/http/completion_http_server.c: kl_comp_post_recv kl_comp_post_send kl_comp_post_sendfile comp_post_recv_buf comp_send_response comp_start_body_read comp_drain_receive comp_after_send_complete comp_tlsq_kick comp_tlsq_idle comp_tlsq_settle kl_comp_tls_flush kl_comp_queue_write kl_comp_close kl_comp_close_after_output kl_comp_recv_after_output kl_http_comp_tls_finish kl_http_comp_linger comp_after_state comp_try_reading comp_drive_reading comp_drive_body comp_tls_drive comp_tls_drive_once comp_setup_accepted comp_on_read comp_tls_on_write comp_on_write comp_server_conn_dispatch kl_http_comp_resume kl_http_comp_post_read kl_http_comp_carry_drive kl_http_comp_run
 \*   src/protocols/http/http_server_core.c: kl_http_server_carry kl_http_server_carry_due kl_http_conn_carry_mark kl_http_conn_carry_clear kl_http_conn_carry_resumed kl_http_conn_resumed_this_iteration kl_http_conn_carry_drivable kl_http_server_run_completion_loop kl_http_server_conn_release kl_http_server_sweep_conn_timeouts kl_408_response
-\*   src/protocols/http/http_connection.c: kl_http_conn_acquire kl_http_conn_release conn_comp_tlsq_reset conn_keepalive_reset conn_send_complete kl_http_conn_begin_drain kl_http_conn_reject_final kl_http_conn_idle kl_http_conn_note_head_bytes kl_http_conn_note_head_plaintext
-\*   src/protocols/http/http_conn_internal.h: comp_ops comp_closing comp_recv_posted comp_driven carry_due carry_resume_iter served_request comp_tlsq_then_close comp_tlsq_then_recv comp_gen head_rx
+\*   src/protocols/http/http_connection.c: kl_http_conn_acquire kl_http_conn_release conn_comp_tlsq_reset conn_keepalive_reset conn_send_complete kl_http_conn_begin_drain kl_http_conn_reject_final kl_http_conn_idle kl_http_conn_note_head_bytes
+\*   src/protocols/http/http_conn_internal.h: comp_ops comp_closing comp_recv_posted comp_driven carry_due carry_resume_iter served_request comp_tlsq_then_close comp_tlsq_then_recv comp_gen
 \*   src/protocols/http/http_server.c: kl_http_server_run completion_loop server_accept_listener_start server_accept_on_accept
 \*   src/protocols/http/async.c: kl_async_complete kl_async_suspend kl_async_cancel_detached async_cancel_close async_on_hangup kl_async_cancel
 \*   src/completion_core.c: kl_comp_run comp_conn_dispatch
@@ -44,8 +44,8 @@
 \*                   drivable slot (completion_http_server.c:1747), the mark cleared first
 \*   ReapRecv        comp_on_read (:1306) via comp_server_conn_dispatch, inside kl_comp_run's batch;
 \*                   on a READING slot the bytes are a whole head (the dispatch) or only part of one
-\*                   (kl_http_conn_note_head_plaintext sets head_rx: part, and a receive is posted
-\*                   again; with TLS the mark is taken where comp_tls_drive appends plaintext)
+\*                   (its plaintext stays in read_buf, read_len > 0: part, and a receive is posted
+\*                   again; with TLS, the plaintext comp_tls_drive decrypts into read_buf)
 \*   ReapSend        comp_on_write (:1584), comp_tls_on_write (:1470)
 \*   Resume          kl_async_complete (async.c:474): kl_http_conn_carry_resumed (:487), on_resume,
 \*                   then kl_http_comp_resume (completion_http_server.c:1636)
@@ -55,9 +55,9 @@
 \*   SweepSite2      the same sweep, the drain's keep-alive close: kl_comp_cancel only (:1041-1045);
 \*                   its guard is kl_http_conn_idle, so a slot holding part of its next request
 \*                   (part) is not idle and is left to its deadline
-\*   IdleClose       in SweepRest: an expired slot that is idle (kl_http_conn_idle: READING, no byte
-\*                   of a request received, head_rx = 0 and read_len = 0, not marked for the carry
-\*                   pass): kl_http_server_conn_release, no 408 (closed quietly). The 408
+\*   IdleClose       in SweepRest: an expired slot that is idle (kl_http_conn_idle: READING, no
+\*                   plaintext of a request received, read_len = 0 apart from the one ignored empty
+\*                   line, not marked for the carry pass): kl_http_server_conn_release, no 408 (closed quietly). The 408
 \*                   (Timeout408) is for a slot holding part of its request (part) or a body
 \*   SweepRest       the rest of the sweep for this slot (:910-1151): close-after-output's idle
 \*                   timeout (:920), DRAINING's deadline (:943-946), the driven WebSocket's close
@@ -133,9 +133,8 @@ vars == <<phase, draining, c>>
      carry           c->carry_due
      resumed         kl_http_conn_resumed_this_iteration(c)
      held            the TLS engine holds the client's next request (pending() may not report it)
-     part            plaintext of the next request has been received and is held (c->head_rx, set
-                     only when plaintext lands in read_buf, or read_len > 0 beyond the one ignored
-                     empty line): the slot is not idle. Transport bytes (ciphertext of a record
+     part            plaintext of the next request has been received and is held (read_len > 0
+                     beyond the one ignored empty line): the slot is not idle. Transport bytes (ciphertext of a record
                      not yet complete, a handshake or non-application record) are not modelled as
                      a receive: they neither set part nor reach this model's READING receive
      thenClose       c->comp_tlsq_then_close
@@ -319,7 +318,7 @@ Timeout408(x) ==
 
 \* kl_http_conn_idle: READING, no byte of a request received (not part), not marked for the carry
 \* pass. A request held whole in the TLS engine (held) is kept from being idle by its carry mark
-\* alone, as in the code (pending() may not report it, and the keep-alive reset cleared head_rx).
+\* alone, as in the code (pending() may not report it, and read_len is 0 after the keep-alive reset).
 Idle(x) == x.state = "READING" /\ ~x.carry /\ (~x.part \/ "PartialQuiet" \in Bugs)
 
 \* The idle close (the sweep's timed_out branch): an expired idle slot owes no response:

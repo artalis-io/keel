@@ -1073,7 +1073,6 @@ static void comp_tls_drive_once(struct KlHttpServer *s, KlHttpConn *c) {
             if (kl_comp_post_recv(c) < 0) kl_comp_close(s, c);
             return;
         }
-        kl_http_conn_note_head_plaintext(c);           /* decrypted request bytes in read_buf */
         c->stream.read_len += (size_t)p;
         if (comp_try_reading(s, c) == 0) return;       /* dispatched / acted / closed */
         /* More headers needed: read again (as above, not pending(), which misses whole records
@@ -1349,10 +1348,6 @@ static void comp_on_read(struct KlHttpServer *s, const KlCompletionEvent *ev) {
     }
     c->last_active_ms = kl_monotonic_ms();      /* progress: an active transfer is not idle */
     kl_http_conn_note_head_bytes(c, c->last_active_ms);   /* a new request's bytes start its deadline */
-    /* Plaintext lands in read_buf directly; with TLS this is ciphertext, and only what comp_tls_drive
-     * decrypts into read_buf is a request's bytes (a handshake or another non-application record
-     * is not). */
-    if (!c->tls) kl_http_conn_note_head_plaintext(c);
     /* The rest of a rejected request's body, read while its streamed answer is sent: discard it
      * within the drain's bounds, then read on. TLS: ciphertext in comp_cipher, decrypted to read_buf
      * as the drain below does. */

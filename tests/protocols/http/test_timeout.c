@@ -3,6 +3,7 @@
 #include "net_compat.h"
 #include <string.h>
 #include "platform_thread.h"   /* Keel PAL threads: portable to MSVC */
+#include "../../../src/protocols/http/http_conn_internal.h"   /* white box: kl_http_conn_idle */
 #include <errno.h>
 
 /* Short timeout for fast tests */
@@ -512,6 +513,47 @@ UTEST(timeout, fresh_lone_empty_line_is_idle) {
         kl_plat_thread_join(&tid);
         kl_http_server_free(&timeout_server);
     }
+}
+
+/* White box: kl_http_conn_idle's conditions one by one, including the two no end-to-end test can
+ * hold open past a timeout: input marked for the carry pass, and plaintext pending in the TLS engine
+ * (on a live server the carry pass reads both within an iteration). */
+static size_t g_idle_pending;
+static size_t idle_pending(KlTls *self) { (void)self; return g_idle_pending; }
+
+UTEST(timeout, idle_predicate_white_box) {
+    static KlHttpConn c;
+    static char buf[16];
+    static KlTls tls;
+    memset(&c, 0, sizeof c);
+    memset(&tls, 0, sizeof tls);
+    tls.pending = idle_pending;
+    c.stream.read_buf = buf;
+    c.stream.read_cap = sizeof buf;
+    c.state = KL_HTTP_CONN_READING;
+    EXPECT_EQ(1, kl_http_conn_idle(&c));                 /* nothing received */
+    c.carry_due = 1;
+    EXPECT_EQ(0, kl_http_conn_idle(&c));                 /* input held for the carry pass */
+    c.carry_due = 0;
+    c.tls = &tls;
+    g_idle_pending = 5;
+    EXPECT_EQ(0, kl_http_conn_idle(&c));                 /* plaintext pending in the engine */
+    g_idle_pending = 0;
+    EXPECT_EQ(1, kl_http_conn_idle(&c));                 /* an engine holding nothing decrypted */
+    c.tls = NULL;
+    memcpy(buf, "\r\n", 2); c.stream.read_len = 2;
+    EXPECT_EQ(1, kl_http_conn_idle(&c));                 /* the one ignored empty line, fresh */
+    c.served_request = 1;
+    EXPECT_EQ(1, kl_http_conn_idle(&c));                 /* and kept alive */
+    memcpy(buf, "\n", 1); c.stream.read_len = 1;
+    EXPECT_EQ(1, kl_http_conn_idle(&c));
+    memcpy(buf, "\r\nG", 3); c.stream.read_len = 3;
+    EXPECT_EQ(0, kl_http_conn_idle(&c));                 /* a request byte */
+    memcpy(buf, "G", 1); c.stream.read_len = 1;
+    EXPECT_EQ(0, kl_http_conn_idle(&c));
+    c.stream.read_len = 0;
+    c.state = KL_HTTP_CONN_READING_BODY;
+    EXPECT_EQ(0, kl_http_conn_idle(&c));                 /* not waiting for a head */
 }
 
 /* ═══════════════════════════════════════════════════════════════════

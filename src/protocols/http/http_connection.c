@@ -186,7 +186,6 @@ KlHttpConn *kl_http_conn_acquire(KlHttpConnPool *pool, KlSocketHandle fd) {
     c->stream.read_len = 0;
     c->stream_write_watched = 0;
     c->served_request = 0;
-    c->head_rx = 0;
     c->hdr_parsed = 0;
     c->hdr_sent = 0;
     c->route = NULL;
@@ -1473,15 +1472,11 @@ KlHttp1ParseResult kl_http_conn_parse_headers(KlHttpConn *c, const char **rest, 
         if (c->hdr_start_ms == 0 && c->stream.read_len > 0)
             c->hdr_start_ms = kl_monotonic_ms();
         /* RFC 9112 2.2: a server SHOULD ignore an empty line received before a request, so ONE empty
-         * line ("\r\n", a bare "\n", or a "\r" still waiting for its "\n") leaves the connection
-         * idle, and on a keep-alive connection does not start the next request's deadline. Anything
-         * else, a second empty line included, counts as the start of a request. */
-        if (conn_lone_empty_line(c)) {
-            c->head_rx = 0;                       /* still idle: no byte of a request */
-            /* A keep-alive request's deadline has not started; a first request's runs from the
-             * accept whatever arrives. */
-            if (c->served_request) c->hdr_start_ms = 0;
-        }
+         * line ("\r\n", a bare "\n", or a "\r" still waiting for its "\n") leaves any connection
+         * idle (kl_http_conn_idle), and on a keep-alive connection does not start the next request's
+         * deadline (a first request's runs from the accept whatever arrives). Anything else, a
+         * second empty line included, counts as the start of a request. */
+        if (c->served_request && conn_lone_empty_line(c)) c->hdr_start_ms = 0;
     } else {
         c->hdr_parsed = 0;                        /* header phase over (dispatched, or the conn closes) */
         c->hdr_start_ms = 0;                      /* the next request's head gets a fresh deadline */
@@ -1507,12 +1502,14 @@ void kl_http_conn_note_head_bytes(KlHttpConn *c, uint64_t now) {
         c->hdr_start_ms = now;
 }
 
-void kl_http_conn_note_head_plaintext(KlHttpConn *c) {
-    if (c->state == KL_HTTP_CONN_READING) c->head_rx = 1;
-}
-
+/* Idle is read from read_len, which holds exactly the plaintext of the head being read: every
+ * plaintext append while READING grows it (a readiness read, a completion receive, the decrypted
+ * append of comp_tls_drive), no path consumes read_buf while a head is read (the parser keeps its
+ * place in hdr_parsed; a grow keeps the bytes), and it returns to 0 only when the request ends (the
+ * keep-alive reset) or the body read takes the buffer over (no longer READING). Ciphertext never
+ * reaches it, and what the TLS engine holds decrypted is pending() below. */
 int kl_http_conn_idle(const KlHttpConn *c) {
-    if (c->state != KL_HTTP_CONN_READING || c->head_rx || c->carry_due) return 0;
+    if (c->state != KL_HTTP_CONN_READING || c->carry_due) return 0;
     if (c->stream.read_len > 0 && !conn_lone_empty_line(c)) return 0;
     if (c->tls && c->tls->pending && c->tls->pending(c->tls) > 0) return 0;
     return 1;
@@ -1569,7 +1566,6 @@ read_more_headers: ;
             return c->state;
         }
         kl_http_conn_note_head_bytes(c, c->last_active_ms);
-        kl_http_conn_note_head_plaintext(c);   /* plaintext of a request is in read_buf */
         c->stream.read_len += (size_t)nr;
 
         /* HTTP/2 connection preface detection (before HTTP/1.1 parser) */
@@ -1748,7 +1744,6 @@ static KlHttpConnState conn_keepalive_reset(KlHttpConn *c) {
     c->hdr_parsed = 0;
     c->stream.read_len = 0;
     c->served_request = 1;   /* now an idle keep-alive connection until its next request */
-    c->head_rx = 0;          /* no byte of that request yet */
     /* Not under a receive still posted into it (completion). */
     if (c->stream.read_cap > KL_HTTP_CONN_READ_BUF_SIZE && !c->comp_recv_posted) {
         char *shrunk = kl_realloc(c->stream.alloc, c->stream.read_buf,
