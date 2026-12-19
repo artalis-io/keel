@@ -1839,4 +1839,129 @@ UTEST(response_file_owner, a_head_file_response_sent_again_over_tls_writes_no_bo
     head_file_sent_again_case(utest_result, 1);
 }
 
+/* ── A buffered or file response whose TLS send fails part way ──────────────────────────────────
+ * kl_http_response_send over a TLS session that fails (-1), or whose WANT_WRITE spin gives up, part
+ * way through a buffered or file response. The session's state is unknown from then on: a record may
+ * be partly out, and a fatal error means no more application data may be written to it. A partly
+ * sent response is not a delivered one, so the response is failed (stream_error) and no later send
+ * writes to that session again: not a handler's direct send followed by the server driver's, not a
+ * retry on a later writable event. Here the transport is made to take bytes again after the
+ * failure, as a session that does not latch its error would: a later send must still fail and write
+ * nothing (before: it wrote the rest, or the whole response again, and reported the response sent).
+ * "Committed" is headers_sent: a response whose head may be on the wire. */
+#define SF_FILE_BODY "FILE-BODY-0123456789"
+static const char SF_BODY[] = "a buffered body, long enough to halve";
+static char g_sf_file[64];
+/* The default allocator, set up on first use: the cases run in the order the platform's test
+ * registration gives them, so none may depend on another having run first. */
+static KlAllocator *sf_alloc(void) {
+    static KlAllocator a;
+    static int ready;
+    if (!ready) { a = kl_allocator_default(); ready = 1; }
+    return &a;
+}
+
+static int sf_files(void) {
+    if (g_sf_file[0]) return 0;
+    snprintf(g_sf_file, sizeof g_sf_file, "keel_sf_file_%u.tmp", (unsigned)rand());
+    return fo_write(g_sf_file, SF_FILE_BODY);
+}
+static void sf_files_remove(void) {
+    if (!g_sf_file[0]) return;
+    remove(g_sf_file);
+    g_sf_file[0] = '\0';
+}
+
+/* A TLS transport standing in for the socket: it takes g_bf_budget bytes, then blocks (0) or fails
+ * (-1), recording what it took. */
+static char g_bf_wire[4096];
+static size_t g_bf_wn, g_bf_budget;
+static int g_bf_then_fail, g_bf_tls_calls;
+static kl_ssize_t bf_tls_write(KlTls *tls, KlSocketHandle fd, const void *d, size_t n) {
+    (void)tls; (void)fd;
+    g_bf_tls_calls++;
+    if (g_bf_budget == 0) return g_bf_then_fail ? -1 : 0;
+    size_t k = n < g_bf_budget ? n : g_bf_budget;
+    if (k > sizeof g_bf_wire - g_bf_wn) k = sizeof g_bf_wire - g_bf_wn;
+    memcpy(g_bf_wire + g_bf_wn, d, k);
+    g_bf_wn += k;
+    g_bf_budget -= k;
+    return (kl_ssize_t)k;
+}
+
+enum { SF_BUFFER, SF_FILE };
+static size_t sf_file_head_len(void) {           /* the head a file response's send writes */
+    KlHttpResponse r;
+    if (kl_http_response_init(&r, sf_alloc()) < 0) return 0;
+    int fd = FO_OPEN(g_sf_file);
+    if (fd < 0) { kl_http_response_free(&r); return 0; }
+    kl_http_response_file(&r, fd, sizeof SF_FILE_BODY - 1);
+    char cl[48];
+    KlIoVec iov[7];
+    size_t total = 0;
+    if (kl_http_response_build_iovec(&r, iov, 7, cl, sizeof cl, &total) < 0) total = 0;
+    kl_http_response_free(&r);
+    return total;
+}
+static void sf_tls_case(int *utest_result, int mode, size_t budget, int then_fail) {
+    ASSERT_EQ(0, sf_files());
+    static KlTls tls;
+    memset(&tls, 0, sizeof tls);
+    tls.write = bf_tls_write;
+    g_bf_wn = 0;
+    g_bf_budget = budget;
+    g_bf_then_fail = then_fail;
+    g_bf_tls_calls = 0;
+    KlHttpResponse r;
+    ASSERT_EQ(0, kl_http_response_init(&r, sf_alloc()));
+    r.tls = &tls;
+    if (mode == SF_FILE) {
+        int fd = FO_OPEN(g_sf_file);
+        ASSERT_TRUE(fd >= 0);
+        kl_http_response_file(&r, fd, sizeof SF_FILE_BODY - 1);
+    } else {
+        ASSERT_EQ(0, kl_http_response_body_copy(&r, SF_BODY, sizeof SF_BODY - 1));
+    }
+    int rc, sends = 0;
+    do { rc = kl_http_response_send(&r); } while (rc == 1 && ++sends < 64);   /* event ticks */
+    size_t on_wire = g_bf_wn;
+    int failed = r.stream_error, committed = r.headers_sent;
+    int calls = g_bf_tls_calls;
+    g_bf_budget = sizeof g_bf_wire;                   /* the session would take anything now */
+    int later = kl_http_response_send(&r);           /* a later send: driver, writable event */
+    size_t later_wn = g_bf_wn;
+    int later_calls = g_bf_tls_calls - calls;
+    printf("  tls %s (budget %zu, %s): send %d, on wire %zu, committed %d, failed %d; "
+           "later send %d, %d session writes, on wire %zu\n",
+           mode == SF_FILE ? "file" : "buffered", budget, then_fail ? "then fails" : "then blocks",
+           rc, on_wire, committed, failed, later, later_calls, later_wn);
+    kl_http_response_free(&r);
+    sf_files_remove();
+    ASSERT_EQ(-1, rc);
+    ASSERT_EQ(1, committed);
+    ASSERT_EQ(1, failed);                             /* was 0: not failed */
+    ASSERT_EQ(-1, later);                             /* was 0 or 1: sent on a failed session */
+    ASSERT_EQ(0, later_calls);                        /* was >= 1: the failed session written */
+    ASSERT_EQ(on_wire, later_wn);                     /* nothing followed the failure */
+}
+
+UTEST(send_fail, tls_a_buffered_response_cut_off_by_a_session_failure_is_failed) {
+    sf_tls_case(utest_result, SF_BUFFER, 20, 1);     /* the status line and 3 header bytes */
+}
+UTEST(send_fail, tls_a_buffered_response_whose_session_failed_on_the_head_is_failed) {
+    sf_tls_case(utest_result, SF_BUFFER, 0, 1);
+}
+UTEST(send_fail, tls_a_file_head_whose_session_failed_on_its_first_byte_is_failed) {
+    sf_tls_case(utest_result, SF_FILE, 0, 1);
+}
+UTEST(send_fail, tls_a_file_head_whose_want_write_spin_gave_up_is_failed) {
+    sf_tls_case(utest_result, SF_FILE, 0, 0);        /* nothing counted: a record may be partly out */
+}
+UTEST(send_fail, tls_a_file_body_cut_off_by_a_session_failure_is_failed) {
+    ASSERT_EQ(0, sf_files());
+    size_t head = sf_file_head_len();
+    ASSERT_GT(head, (size_t)0);
+    sf_tls_case(utest_result, SF_FILE, head + 5, 1);  /* the head and 5 body bytes, then -1 */
+}
+
 UTEST_MAIN();

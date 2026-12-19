@@ -6,6 +6,7 @@
 #include <string.h>
 #include "platform_thread.h"   /* Keel PAL threads: portable to MSVC */
 #include "../../../src/event_caps.h"   /* kl_event_caps: is the server a completion loop? */
+#include "kl_atomic.h"   /* knobs and counters shared with the server thread */
 #include <errno.h>
 
 /* The passthrough TLS mock (identity, no crypto) now lives in tests/mock_tls.h and implements
@@ -1130,5 +1131,78 @@ UTEST(tls_integration, a_slow_handshake_within_the_deadline_is_served) {
     EXPECT_TRUE(ok);
     EXPECT_TRUE(strstr(buf, "200 OK") != NULL);
 }
+
+/* ── A buffered response whose TLS send failed part way is not delivered ────────────────────────
+ * A readiness loop's handler sends its buffered response itself: the status line goes out, then the
+ * session fails (-1) on the rest. A partly sent response is not a delivered one, and nothing more may
+ * be written to a session that failed: the server's driver must not resume the response on it, the
+ * access log must not report it sent, and the connection must not be reused. The mock takes bytes
+ * again after the failure, as a session that does not latch its error would (mbedTLS does not
+ * latch a transport send failure): only the server can keep the rest off the wire. Before: the
+ * driver resumed at send_offset on the failed session, the body went out, the access log said 200
+ * and the connection served the next request. A completion loop refuses the handler's direct send
+ * (it owns the output), so the case is a readiness one. */
+static KlHttpServer sf_srv;
+static int g_sf_logged_200, g_sf_rc1 = -9, g_sf_rc2 = -9;
+static void sf_access_log(const KlHttpRequest *req, int status, size_t bytes, double ms, void *ud) {
+    (void)req; (void)bytes; (void)ms; (void)ud;
+    if (status == 200) kl_atomic_store_int(&g_sf_logged_200, kl_atomic_load_int(&g_sf_logged_200) + 1);
+}
+static void handle_sf(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
+    (void)req; (void)ctx;
+    kl_http_response_json(res, 200, "{\"ok\":true}", 11);
+    if (g_sf_rc1 != -9) return;                            /* a later request: sent as usual */
+    g_sf_rc1 = kl_http_response_send(res);                 /* the status line: 1, more to send */
+    kl_atomic_store_int(&mock_tls_write_fail, 1);
+    g_sf_rc2 = kl_http_response_send(res);                 /* the session fails part way: -1 */
+    kl_atomic_store_int(&mock_tls_write_fail, 0);          /* ...and would take bytes again */
+}
+
+UTEST(tls_integration, a_response_cut_off_by_a_session_failure_is_not_delivered) {
+    KlTlsConfig tls_cfg = { .ctx = NULL, .factory = mock_tls_create };
+    KlHttpServerConfig cfg = { .port = 0, .tls = &tls_cfg, .max_connections = 4,
+                               .access_log = sf_access_log };
+    ASSERT_EQ(0, kl_http_server_init(&sf_srv, &cfg));
+    kl_http_server_route(&sf_srv, "GET", "/sf", handle_sf, NULL, NULL);
+    kl_atomic_store_int(&g_sf_logged_200, 0);
+    g_sf_rc1 = g_sf_rc2 = -9;
+    KlPlatThread tid;
+    kl_plat_thread_create(&tid, server_thread_fn, &sf_srv);
+    wait_for_bind(&sf_srv);
+    if (kl_event_caps(&kl_http_server_event_ctx(&sf_srv)->loop) & KL_EVENT_CAP_COMPLETION) {
+        kl_http_server_stop(&sf_srv);
+        kl_plat_thread_join(&tid);
+        kl_http_server_free(&sf_srv);
+        UTEST_SKIP("completion loop: the handler's direct send is refused (the driver owns output)");
+    }
+    char first[1024], second[1024];
+    first[0] = second[0] = '\0';
+    int fd = connect_to(kl_http_server_bound_port(&sf_srv));
+    if (fd >= 0) {
+        const char *rq = "GET /sf HTTP/1.1\r\nHost: x\r\n\r\n";      /* keep-alive */
+        (void)kl_test_sockwrite(fd, rq, strlen(rq));
+        (void)read_one_response(fd, first, sizeof first, 1000);
+        (void)kl_test_sockwrite(fd, rq, strlen(rq));                 /* the same connection again */
+        (void)read_response(fd, second, sizeof second, 500);
+        kl_test_closesock(fd);
+    }
+    kl_http_server_stop(&sf_srv);
+    kl_plat_thread_join(&tid);
+    kl_http_server_free(&sf_srv);
+    kl_atomic_store_int(&mock_tls_write_fail, 0);
+    int logged = kl_atomic_load_int(&g_sf_logged_200);
+    printf("  handler sends %d then %d; first read %zu bytes (body %s), 200 logged %d, "
+           "second request answered %s\n", g_sf_rc1, g_sf_rc2, strlen(first),
+           strstr(first, "{\"ok\":true}") ? "out" : "not out", logged,
+           strstr(second, "HTTP/1.1") ? "yes" : "no");
+    ASSERT_TRUE(fd >= 0);
+    ASSERT_EQ(1, g_sf_rc1);                                   /* the status line went out */
+    ASSERT_EQ(-1, g_sf_rc2);                                  /* the session failed */
+    ASSERT_TRUE(strncmp(first, "HTTP/1.1 200 OK\r\n", 17) == 0);
+    EXPECT_TRUE(strstr(first, "{\"ok\":true}") == NULL);     /* was: the rest on the failed session */
+    EXPECT_EQ(0, logged);                      /* was 2: reported sent, and the reuse's answer */
+    EXPECT_TRUE(strstr(second, "HTTP/1.1") == NULL);          /* was: the connection reused */
+}
+
 
 UTEST_MAIN();
