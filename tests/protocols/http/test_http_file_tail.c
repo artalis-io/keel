@@ -87,9 +87,14 @@ static int conn_info(int fd, struct tcp_connection_info *ti) {
     memset(ti, 0, sizeof *ti);
     return getsockopt(fd, IPPROTO_TCP, TCP_CONNECTION_INFO, ti, &len);
 }
+/* Bytes transmitted, each byte once: tcpi_txbytes also counts every retransmitted byte, and loopback
+ * does retransmit now and then (a single segment, whose ACK then arrives as usual). */
+static uint64_t sent_once(const struct tcp_connection_info *ti) {
+    return ti->tcpi_txbytes - ti->tcpi_txretransmitbytes;
+}
 static uint64_t tx_bytes(int fd) {
     struct tcp_connection_info ti;
-    return conn_info(fd, &ti) == 0 ? ti.tcpi_txbytes : 0;
+    return conn_info(fd, &ti) == 0 ? sent_once(&ti) : 0;
 }
 #elif defined(__linux__) && defined(SIOCOUTQ) && defined(SIOCOUTQNSD)
 #define FT_OBSERVABLE 1
@@ -115,13 +120,13 @@ static long send_queued(int fd) {
 
 /* Bytes sent and not yet acknowledged, or -1 when not observable. On macOS, from the counters: the
  * body started from an empty queue with g_tx_expect bytes queued in all by the uncork, of which
- * g_tx_expect - tcpi_snd_sbbytes are acknowledged, so tcpi_txbytes less that is in flight (loopback
- * retransmits nothing). */
+ * g_tx_expect - tcpi_snd_sbbytes are acknowledged, so the bytes sent (each counted once, see
+ * sent_once) less that are in flight. */
 static long in_flight(int fd) {
 #if FT_OBSERVABLE && defined(__APPLE__)
     struct tcp_connection_info ti;
     if (conn_info(fd, &ti) != 0) return -1;
-    return (long)((int64_t)ti.tcpi_txbytes + (int64_t)ti.tcpi_snd_sbbytes - (int64_t)g_tx_expect);
+    return (long)((int64_t)sent_once(&ti) + (int64_t)ti.tcpi_snd_sbbytes - (int64_t)g_tx_expect);
 #elif FT_OBSERVABLE
     int all = 0, unsent = 0;
     if (ioctl(fd, SIOCOUTQ, &all) != 0 || ioctl(fd, SIOCOUTQNSD, &unsent) != 0) return -1;
@@ -141,8 +146,20 @@ static void hold_until_zero(long (*probe)(int), int fd) {
         kl_test_sleep_ms(1);
         q = probe(fd);
     }
-    if (q == 0) g_holds = g_holds + 1;
-    else        g_hold_misses = g_hold_misses + 1;
+    if (q == 0) {
+        g_holds = g_holds + 1;
+    } else {
+        g_hold_misses = g_hold_misses + 1;
+#if FT_OBSERVABLE && defined(__APPLE__)
+        /* A miss explains itself: the retransmitted bytes and the send queue at the give-up. */
+        struct tcp_connection_info ti;
+        if (conn_info(fd, &ti) == 0)
+            fprintf(stderr, "  hold missed: probe %ld, txbytes %llu, txretransmitbytes %llu, "
+                            "snd_sbbytes %lu\n", q, (unsigned long long)ti.tcpi_txbytes,
+                    (unsigned long long)ti.tcpi_txretransmitbytes,
+                    (unsigned long)ti.tcpi_snd_sbbytes);
+#endif
+    }
 }
 
 static kl_ssize_t held_sendfile(void *ctx, KlSocketHandle out_fd, int in_fd, uint64_t *offset,
