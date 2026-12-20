@@ -62,6 +62,7 @@ kl_datagram_set_tos	datagram.h
 kl_datagram_socket_init	datagram.h
 kl_datagram_truncated	datagram.h
 kl_decompress_body	decompress.h
+kl_decompress_stream_feed	decompress.h
 kl_decompress_stream_free	decompress.h
 kl_decompress_stream_init	decompress.h
 kl_dns_parse_response	dns_resolver.h
@@ -100,6 +101,7 @@ kl_http1_chunked_decode	http1_chunked.h
 kl_http1_chunked_init	http1_chunked.h
 kl_http1_request_parser_llhttp	http1_parser.h
 kl_http1_response_parser_llhttp	http1_parser.h
+kl_http1_response_parser_llhttp_s	http_client.h
 kl_http2_client_close	http2_client.h
 kl_http2_client_connect	http2_client.h
 kl_http2_client_free	http2_client.h

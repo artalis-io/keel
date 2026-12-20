@@ -67,8 +67,12 @@ emit_functions() {
             my %seen;
             for my $st (split /[;{}]/, $s) {
                 next if $st =~ /\btypedef\b/;           # not a function decl
-                next if $st =~ /\(\s*\*/;               # function-pointer field: (*name)(
-                if ($st =~ /\b(kl_[A-Za-z0-9_]+)\s*\(/) {
+                # The declared name is the first kl_ identifier followed by "(" that does not open
+                # a declarator "(*": a function-pointer field or object, "T (*name)(...)", names
+                # its identifier inside "(*...)" and is not taken (nor is a kl_ return type, as in
+                # "kl_ssize_t (*read)(...)"), while a function whose parameters include a function
+                # pointer, "int kl_f(int (*cb)(void *), void *u)", still is.
+                if ($st =~ /\b(kl_[A-Za-z0-9_]+)\s*\((?!\s*\*)/) {
                     my $n = $1;
                     next unless $st =~ /\S\s+\Q$n\E\s*\(/ || $st =~ /\*\s*\Q$n\E\s*\(/;
                     $seen{$n} = 1;
@@ -183,6 +187,10 @@ kl_canary_multiline(
 int kl_canary_guarded(void);
 #endif
 int kl_canary_dup(void);
+int kl_canary_fnptr_param(int (*cb)(void *ctx, int n), void *ctx);   /* a function-pointer parameter */
+typedef struct { kl_canary_ssize_t (*read)(void *self); int (*kl_canary_field)(int); } KlCanaryOps;
+extern int (*kl_canary_fnptr_object)(int);                           /* a function-pointer object */
+extern kl_canary_ssize_t (*kl_canary_fnptr_object2)(int);           /* the same, with a kl_ return type */
 void keel__probe_internal(int x);   /* internal link-support symbol: must NOT enter the public inventory */
 /* int kl_canary_fake(void); struct KlCanaryFakeInComment { int x; } KlCanaryFakeInComment; */
 #endif
@@ -225,6 +233,11 @@ H
     expect_fn kl_canary_guarded                 # inside a preprocessor guard
     expect_fn kl_canary_dup
     expect_no_fn kl_canary_fake
+    expect_fn kl_canary_fnptr_param             # a function whose parameter is a function pointer
+    expect_no_fn kl_canary_field                # a function-pointer struct field
+    expect_no_fn kl_canary_fnptr_object         # a function-pointer object
+    expect_no_fn kl_canary_ssize_t              # a kl_ return type of a function-pointer field
+    expect_no_fn kl_canary_fnptr_object2        # needs the "(*" lookahead: without it the kl_ return type is taken
     expect_no_fn keel__probe_internal          # internal keel__ link-support excluded from the public inventory
     # duplicate across two headers: one unique name, two declarations
     dups=$(printf '%s\n' "$funcs" | awk -F'\t' '$1=="kl_canary_dup"' | wc -l | tr -d ' ')
