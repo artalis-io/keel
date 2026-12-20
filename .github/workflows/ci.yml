@@ -228,7 +228,7 @@ jobs:
           msystem: MINGW64
           release: false
           # openssl + nghttp2: the real-TLS drain e2e below (BYO libraries, MINGW64 builds).
-          install: mingw-w64-x86_64-gcc make mingw-w64-x86_64-pkgconf mingw-w64-x86_64-openssl mingw-w64-x86_64-nghttp2
+          install: mingw-w64-x86_64-gcc make perl mingw-w64-x86_64-pkgconf mingw-w64-x86_64-openssl mingw-w64-x86_64-nghttp2
 
       # Winsock select() event backend + Winsock provider. Builds and links the entire
       # library on Windows; TCP HTTP server + sync/async client, the UDP
@@ -379,7 +379,7 @@ jobs:
           msystem: MINGW64
           release: false
           # openssl + nghttp2: the real-TLS drain e2e below (BYO libraries, MINGW64 builds).
-          install: mingw-w64-x86_64-gcc make mingw-w64-x86_64-openssl mingw-w64-x86_64-nghttp2
+          install: mingw-w64-x86_64-gcc make perl mingw-w64-x86_64-openssl mingw-w64-x86_64-nghttp2
 
       # IOCP completion backend (BACKEND=iocp) on a real Windows runner. This job
       # provides native runtime coverage: it links the whole library with event_iocp.c
