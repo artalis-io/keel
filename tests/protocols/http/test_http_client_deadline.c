@@ -45,7 +45,7 @@ typedef struct {
 } Peer;
 
 static int peer_listen_family(Peer *p, int family) {
-    if (kl_plat_socket_runtime_init() != 0) return -1;
+    if (kl_internal_plat_socket_runtime_init() != 0) return -1;
     p->lfd = (KlSocketHandle)socket(family, SOCK_STREAM, 0);
     if (!kl_handle_valid(p->lfd)) return -1;
     if (family == AF_INET6) {
@@ -109,10 +109,10 @@ static void peer_thread(void *arg) {
     kl_test_closesock(fd);
 }
 
-static void peer_start(Peer *p) { (void)kl_plat_thread_create(&p->t, peer_thread, p); }
+static void peer_start(Peer *p) { (void)kl_internal_plat_thread_create(&p->t, peer_thread, p); }
 static void peer_join(Peer *p) {
     T_STORE(p->release, 1);
-    kl_plat_thread_join(&p->t);
+    kl_internal_plat_thread_join(&p->t);
     kl_test_closesock((int)p->lfd);
 }
 
@@ -180,12 +180,12 @@ static long run_watched(Run *r, Peer *p, unsigned watchdog_ms) {
     T_STORE(r->done, 0);
     uint64_t t0 = kl_monotonic_ms();
     peer_start(p);
-    if (kl_plat_thread_create(&r->t, run_thread, r) != 0) { peer_join(p); return -2; }
+    if (kl_internal_plat_thread_create(&r->t, run_thread, r) != 0) { peer_join(p); return -2; }
     while (!T_LOAD(r->done) && kl_monotonic_ms() - t0 < watchdog_ms)
         kl_test_sleep_ms(5);
     long took = T_LOAD(r->done) ? (long)(kl_monotonic_ms() - t0) : -1;
     peer_join(p);
-    kl_plat_thread_join(&r->t);
+    kl_internal_plat_thread_join(&r->t);
     return took;
 }
 

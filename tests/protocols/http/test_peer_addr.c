@@ -35,7 +35,7 @@ UTEST(peer_addr, tcp_ipv4) {
     kl_http_server_route(&srv, "GET", "/x", handle, NULL, NULL);
 
     KlPlatThread t;
-    ASSERT_EQ(0, kl_plat_thread_create(&t, srv_thread, &srv));
+    ASSERT_EQ(0, kl_internal_plat_thread_create(&t, srv_thread, &srv));
     for (int i = 0; i < 200 && kl_http_server_bound_port(&srv) == 0; i++) kl_test_sleep_ms(10);
     ASSERT_TRUE(kl_http_server_bound_port(&srv) > 0);
 
@@ -54,7 +54,7 @@ UTEST(peer_addr, tcp_ipv4) {
     kl_test_closesock(fd);
 
     kl_http_server_stop(&srv);
-    kl_plat_thread_join(&t);
+    kl_internal_plat_thread_join(&t);
     kl_http_server_free(&srv);
 
     ASSERT_EQ(0, g_rc);
@@ -70,10 +70,10 @@ UTEST(peer_addr, tcp_ipv6) {
 
     kl_http_server_route(&srv, "GET", "/x", handle, NULL, NULL);
     KlPlatThread t;
-    ASSERT_EQ(0, kl_plat_thread_create(&t, srv_thread, &srv));
+    ASSERT_EQ(0, kl_internal_plat_thread_create(&t, srv_thread, &srv));
     for (int i = 0; i < 200 && kl_http_server_bound_port(&srv) == 0; i++) kl_test_sleep_ms(10);
     if (kl_http_server_bound_port(&srv) <= 0) {
-        kl_http_server_stop(&srv); kl_plat_thread_join(&t); kl_http_server_free(&srv);
+        kl_http_server_stop(&srv); kl_internal_plat_thread_join(&t); kl_http_server_free(&srv);
         UTEST_SKIP("IPv6 bind failed");
     }
 
@@ -92,7 +92,7 @@ UTEST(peer_addr, tcp_ipv6) {
     if (fd >= 0) kl_test_closesock(fd);
 
     kl_http_server_stop(&srv);
-    kl_plat_thread_join(&t);
+    kl_internal_plat_thread_join(&t);
     kl_http_server_free(&srv);
 
     if (crc != 0)
@@ -123,7 +123,7 @@ UTEST(peer_addr, proxy_v1_trusted) {
     ASSERT_EQ(0, kl_http_server_init(&srv, &cfg));
     kl_http_server_route(&srv, "GET", "/x", handle, NULL, NULL);
     KlPlatThread t;
-    ASSERT_EQ(0, kl_plat_thread_create(&t, srv_thread, &srv));
+    ASSERT_EQ(0, kl_internal_plat_thread_create(&t, srv_thread, &srv));
     for (int i = 0; i < 200 && kl_http_server_bound_port(&srv) == 0; i++) kl_test_sleep_ms(10);
     ASSERT_TRUE(kl_http_server_bound_port(&srv) > 0);
 
@@ -136,7 +136,7 @@ UTEST(peer_addr, proxy_v1_trusted) {
     drain_response(fd);
     kl_test_closesock(fd);
 
-    kl_http_server_stop(&srv); kl_plat_thread_join(&t); kl_http_server_free(&srv);
+    kl_http_server_stop(&srv); kl_internal_plat_thread_join(&t); kl_http_server_free(&srv);
     ASSERT_EQ(0, g_rc);
     ASSERT_STREQ("203.0.113.7", g_ip);   /* header address, not 127.0.0.1 */
     ASSERT_EQ(5000, g_port);
@@ -150,7 +150,7 @@ UTEST(peer_addr, proxy_v2_trusted) {
     ASSERT_EQ(0, kl_http_server_init(&srv, &cfg));
     kl_http_server_route(&srv, "GET", "/x", handle, NULL, NULL);
     KlPlatThread t;
-    ASSERT_EQ(0, kl_plat_thread_create(&t, srv_thread, &srv));
+    ASSERT_EQ(0, kl_internal_plat_thread_create(&t, srv_thread, &srv));
     for (int i = 0; i < 200 && kl_http_server_bound_port(&srv) == 0; i++) kl_test_sleep_ms(10);
     ASSERT_TRUE(kl_http_server_bound_port(&srv) > 0);
 
@@ -173,7 +173,7 @@ UTEST(peer_addr, proxy_v2_trusted) {
     drain_response(fd);
     kl_test_closesock(fd);
 
-    kl_http_server_stop(&srv); kl_plat_thread_join(&t); kl_http_server_free(&srv);
+    kl_http_server_stop(&srv); kl_internal_plat_thread_join(&t); kl_http_server_free(&srv);
     ASSERT_EQ(0, g_rc);
     ASSERT_STREQ("198.51.100.9", g_ip);
     ASSERT_EQ(40000, g_port);
@@ -188,7 +188,7 @@ UTEST(peer_addr, proxy_trusted_no_header) {
     ASSERT_EQ(0, kl_http_server_init(&srv, &cfg));
     kl_http_server_route(&srv, "GET", "/x", handle, NULL, NULL);
     KlPlatThread t;
-    ASSERT_EQ(0, kl_plat_thread_create(&t, srv_thread, &srv));
+    ASSERT_EQ(0, kl_internal_plat_thread_create(&t, srv_thread, &srv));
     for (int i = 0; i < 200 && kl_http_server_bound_port(&srv) == 0; i++) kl_test_sleep_ms(10);
     ASSERT_TRUE(kl_http_server_bound_port(&srv) > 0);
 
@@ -199,7 +199,7 @@ UTEST(peer_addr, proxy_trusted_no_header) {
     drain_response(fd);
     kl_test_closesock(fd);
 
-    kl_http_server_stop(&srv); kl_plat_thread_join(&t); kl_http_server_free(&srv);
+    kl_http_server_stop(&srv); kl_internal_plat_thread_join(&t); kl_http_server_free(&srv);
     ASSERT_EQ(0, g_rc);
     ASSERT_STREQ("127.0.0.1", g_ip);
 }

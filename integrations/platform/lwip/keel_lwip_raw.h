@@ -27,7 +27,7 @@
  * SUPPORTED:
  *   - IPv4 TCP *server* (KlHttpServer): accept/recv/send over the loopback netif.
  *   - IPv4 TCP *client* (KlHttpClient): outbound connect via the COMPLETION connect primitive
- *     (kl_comp_post_connect → tcp_connect), plaintext HTTP/1.1, Happy-Eyeballs address
+ *     (the provider's post_connect completion op → tcp_connect), plaintext HTTP/1.1, Happy-Eyeballs address
  *     racing, and HTTPS. The client's send/recv ride an emulated readiness
  *     watcher over the raw loop.
  *   - HTTP/1.1 including keep-alive.

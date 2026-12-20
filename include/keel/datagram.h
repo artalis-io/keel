@@ -208,7 +208,7 @@ typedef enum {
  * want_rx_caps.
  */
 typedef struct KlDatagramSocketConfig {   /* named tag: the datagram provider seam (socket_dgram.h
-                                           * configure() + M0 kl_datagram_open) references it by tag */
+                                           * configure() and the datagram open path) reference it by tag */
     struct KlEventCtx             *ctx;        /* event loop (selects completion vs readiness) */
     const struct KlSocketProvider *sockets;    /* datagram-capable provider; NULL = ctx->sockets; if that
                                                 * is NULL too, the built-in default provider */

@@ -12,6 +12,6 @@
  * not be buffered: the bound or an allocation), else 0; a writer that claims more than it was
  * given counts as having taken all of it. A caller that has to know whether a write it gives up on
  * already reached the writer (a response head: http_response.c) reads it. */
-int kl_drain_write_taken(KlDrain *d, const char *data, size_t len, size_t *taken);
+int kl_internal_drain_write_taken(KlDrain *d, const char *data, size_t len, size_t *taken);
 
 #endif /* KEEL_SRC_DRAIN_INTERNAL_H */

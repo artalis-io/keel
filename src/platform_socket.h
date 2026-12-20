@@ -62,7 +62,7 @@
  * whatever its own contract already uses to report "this socket operation did not happen"; errno is
  * set so the POSIX-shaped error checks throughout Keel (and kl_sock_errno_to_error) stay coherent.
  */
-int kl_plat_socket_runtime_init(void);
+int kl_internal_plat_socket_runtime_init(void);
 
 /**
  * TEST SEAM. Reports what has happened to the one-time initialisation so far, so a test can assert
@@ -77,8 +77,8 @@ int kl_plat_socket_runtime_init(void);
  *
  * Deliberately NOT synchronised against a concurrent first initialisation: it reports a point-in-time
  * observation for a single-threaded assertion, and callers that need the runtime up call
- * kl_plat_socket_runtime_init() instead.
+ * kl_internal_plat_socket_runtime_init() instead.
  */
-int kl_plat_socket_runtime_status(void);
+int kl_internal_plat_socket_runtime_status(void);
 
 #endif /* KEEL_SRC_PLATFORM_SOCKET_H */

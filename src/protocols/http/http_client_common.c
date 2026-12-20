@@ -24,11 +24,11 @@
 #include "socket.h"     /* seam: kl_sock_* + KlSockAddr (no direct sockaddr) */
 #include "http_client_internal.h"
 #include "kl_cstr.h"    /* locale-free append builders + ASCII case compare */
-#include "url_internal.h"   /* kl_url_authority */
+#include "url_internal.h"   /* kl_internal_url_authority */
 
 /* ── CRLF injection guard ────────────────────────────────────────── */
 
-int kl_http_client_has_crlf(const char *s, size_t len)
+int kl_internal_http_client_has_crlf(const char *s, size_t len)
 {
     for (size_t i = 0; i < len; i++) {
         if (s[i] == '\r' || s[i] == '\n')
@@ -40,14 +40,14 @@ int kl_http_client_has_crlf(const char *s, size_t len)
 /* ── Authority (Host / absolute-form) ──────────────────────────────── */
 
 /* The one authority builder, shared with the WebSocket and HTTP/2 clients (src/url.c). */
-int kl_http_client_authority(const KlUrl *url, char *out, size_t cap)
+int kl_internal_http_client_authority(const KlUrl *url, char *out, size_t cap)
 {
-    return kl_url_authority(url, out, cap);
+    return kl_internal_url_authority(url, out, cap);
 }
 
 /* ── I/O abstraction (plain or TLS) ──────────────────────────────── */
 
-kl_ssize_t kl_http_client_io_write(const KlSocketProvider *p, KlSocketHandle fd, KlTls *tls,
+kl_ssize_t kl_internal_http_client_io_write(const KlSocketProvider *p, KlSocketHandle fd, KlTls *tls,
                               const void *buf, size_t len)
 {
     if (tls)
@@ -55,7 +55,7 @@ kl_ssize_t kl_http_client_io_write(const KlSocketProvider *p, KlSocketHandle fd,
     return kl_sock_send(p, fd, buf, len);
 }
 
-kl_ssize_t kl_http_client_io_read(const KlSocketProvider *p, KlSocketHandle fd, KlTls *tls,
+kl_ssize_t kl_internal_http_client_io_read(const KlSocketProvider *p, KlSocketHandle fd, KlTls *tls,
                              void *buf, size_t len)
 {
     if (tls)
@@ -65,14 +65,14 @@ kl_ssize_t kl_http_client_io_read(const KlSocketProvider *p, KlSocketHandle fd, 
 
 /* ── Build request into heap buffer ──────────────────────────────── */
 
-char *kl_http_client_build_request(KlAllocator *alloc,
+char *kl_internal_http_client_build_request(KlAllocator *alloc,
                               const char *method, const KlUrl *url,
                               const KlHttpClientHeader *headers, int num_headers,
                               const char *body, size_t body_len,
                               size_t *out_len, int keep_alive,
                               const char *absolute_url)
 {
-    if (kl_http_client_has_crlf(method, strlen(method)))
+    if (kl_internal_http_client_has_crlf(method, strlen(method)))
         return NULL;
     if (url->path_len > INT_MAX || url->host_len > INT_MAX)
         return NULL;
@@ -91,40 +91,40 @@ char *kl_http_client_build_request(KlAllocator *alloc,
     }
 
     char authority[KL_HTTP_CLIENT_HOSTNAME_MAX + 16];
-    int alen = kl_http_client_authority(url, authority, sizeof authority);
+    int alen = kl_internal_http_client_authority(url, authority, sizeof authority);
     if (alen < 0) return NULL;
     char buf[KL_HTTP_CLIENT_REQ_BUF_SIZE];
     size_t off = 0;
-    if (kl_buf_append(buf, sizeof(buf), &off, method) != 0 ||
-        kl_buf_append_n(buf, sizeof(buf), &off, " ", 1) != 0 ||
-        kl_buf_append_n(buf, sizeof(buf), &off, target, (size_t)target_len) != 0 ||
-        kl_buf_append(buf, sizeof(buf), &off, " HTTP/1.1\r\nHost: ") != 0 ||
-        kl_buf_append_n(buf, sizeof(buf), &off, authority, (size_t)alen) != 0 ||
-        kl_buf_append(buf, sizeof(buf), &off, "\r\n") != 0)
+    if (kl_internal_buf_append(buf, sizeof(buf), &off, method) != 0 ||
+        kl_internal_buf_append_n(buf, sizeof(buf), &off, " ", 1) != 0 ||
+        kl_internal_buf_append_n(buf, sizeof(buf), &off, target, (size_t)target_len) != 0 ||
+        kl_internal_buf_append(buf, sizeof(buf), &off, " HTTP/1.1\r\nHost: ") != 0 ||
+        kl_internal_buf_append_n(buf, sizeof(buf), &off, authority, (size_t)alen) != 0 ||
+        kl_internal_buf_append(buf, sizeof(buf), &off, "\r\n") != 0)
         return NULL;
 
     for (int i = 0; i < num_headers; i++) {
-        if (kl_http_client_has_crlf(headers[i].name, strlen(headers[i].name)) ||
-            kl_http_client_has_crlf(headers[i].value, strlen(headers[i].value)))
+        if (kl_internal_http_client_has_crlf(headers[i].name, strlen(headers[i].name)) ||
+            kl_internal_http_client_has_crlf(headers[i].value, strlen(headers[i].value)))
             return NULL;
-        if (kl_buf_append(buf, sizeof(buf), &off, headers[i].name) != 0 ||
-            kl_buf_append_n(buf, sizeof(buf), &off, ": ", 2) != 0 ||
-            kl_buf_append(buf, sizeof(buf), &off, headers[i].value) != 0 ||
-            kl_buf_append(buf, sizeof(buf), &off, "\r\n") != 0)
+        if (kl_internal_buf_append(buf, sizeof(buf), &off, headers[i].name) != 0 ||
+            kl_internal_buf_append_n(buf, sizeof(buf), &off, ": ", 2) != 0 ||
+            kl_internal_buf_append(buf, sizeof(buf), &off, headers[i].value) != 0 ||
+            kl_internal_buf_append(buf, sizeof(buf), &off, "\r\n") != 0)
             return NULL;
     }
 
     if (body && body_len > 0) {
-        if (kl_buf_append(buf, sizeof(buf), &off, "Content-Length: ") != 0 ||
-            kl_buf_append_u64(buf, sizeof(buf), &off, body_len) != 0 ||
-            kl_buf_append(buf, sizeof(buf), &off, "\r\n") != 0)
+        if (kl_internal_buf_append(buf, sizeof(buf), &off, "Content-Length: ") != 0 ||
+            kl_internal_buf_append_u64(buf, sizeof(buf), &off, body_len) != 0 ||
+            kl_internal_buf_append(buf, sizeof(buf), &off, "\r\n") != 0)
             return NULL;
     }
 
-    if (kl_buf_append(buf, sizeof(buf), &off, "Connection: ") != 0 ||
-        kl_buf_append(buf, sizeof(buf), &off,
+    if (kl_internal_buf_append(buf, sizeof(buf), &off, "Connection: ") != 0 ||
+        kl_internal_buf_append(buf, sizeof(buf), &off,
                       keep_alive ? "keep-alive" : "close") != 0 ||
-        kl_buf_append(buf, sizeof(buf), &off, "\r\n\r\n") != 0)
+        kl_internal_buf_append(buf, sizeof(buf), &off, "\r\n\r\n") != 0)
         return NULL;
 
     if (body_len > SIZE_MAX - (size_t)off)
@@ -144,7 +144,7 @@ char *kl_http_client_build_request(KlAllocator *alloc,
 
 /* headers + "Proxy-Authorization: <auth>" in a new array (*owned, *out_n entries; the caller frees it
  * at *out_n * sizeof). NULL on allocation failure. */
-const KlHttpClientHeader *kl_http_client_with_proxy_auth(KlAllocator *alloc,
+const KlHttpClientHeader *kl_internal_http_client_with_proxy_auth(KlAllocator *alloc,
                                                          const KlHttpClientHeader *headers,
                                                          int num_headers, const char *auth,
                                                          KlHttpClientHeader **owned, int *out_n)
@@ -167,14 +167,14 @@ const KlHttpClientHeader *kl_http_client_with_proxy_auth(KlAllocator *alloc,
 
 /* ── Build headers-only request into heap buffer (chunked TE) ────── */
 
-char *kl_http_client_build_request_headers_only(KlAllocator *alloc,
+char *kl_internal_http_client_build_request_headers_only(KlAllocator *alloc,
                                            const char *method, const KlUrl *url,
                                            const KlHttpClientHeader *headers,
                                            int num_headers, size_t *out_len,
                                            int keep_alive,
                                            const char *absolute_url)
 {
-    if (kl_http_client_has_crlf(method, strlen(method)))
+    if (kl_internal_http_client_has_crlf(method, strlen(method)))
         return NULL;
     if (url->path_len > INT_MAX || url->host_len > INT_MAX)
         return NULL;
@@ -193,34 +193,34 @@ char *kl_http_client_build_request_headers_only(KlAllocator *alloc,
     }
 
     char authority[KL_HTTP_CLIENT_HOSTNAME_MAX + 16];
-    int alen = kl_http_client_authority(url, authority, sizeof authority);
+    int alen = kl_internal_http_client_authority(url, authority, sizeof authority);
     if (alen < 0) return NULL;
     char buf[KL_HTTP_CLIENT_REQ_BUF_SIZE];
     size_t off = 0;
-    if (kl_buf_append(buf, sizeof(buf), &off, method) != 0 ||
-        kl_buf_append_n(buf, sizeof(buf), &off, " ", 1) != 0 ||
-        kl_buf_append_n(buf, sizeof(buf), &off, target, (size_t)target_len) != 0 ||
-        kl_buf_append(buf, sizeof(buf), &off, " HTTP/1.1\r\nHost: ") != 0 ||
-        kl_buf_append_n(buf, sizeof(buf), &off, authority, (size_t)alen) != 0 ||
-        kl_buf_append(buf, sizeof(buf), &off, "\r\n") != 0)
+    if (kl_internal_buf_append(buf, sizeof(buf), &off, method) != 0 ||
+        kl_internal_buf_append_n(buf, sizeof(buf), &off, " ", 1) != 0 ||
+        kl_internal_buf_append_n(buf, sizeof(buf), &off, target, (size_t)target_len) != 0 ||
+        kl_internal_buf_append(buf, sizeof(buf), &off, " HTTP/1.1\r\nHost: ") != 0 ||
+        kl_internal_buf_append_n(buf, sizeof(buf), &off, authority, (size_t)alen) != 0 ||
+        kl_internal_buf_append(buf, sizeof(buf), &off, "\r\n") != 0)
         return NULL;
 
     for (int i = 0; i < num_headers; i++) {
-        if (kl_http_client_has_crlf(headers[i].name, strlen(headers[i].name)) ||
-            kl_http_client_has_crlf(headers[i].value, strlen(headers[i].value)))
+        if (kl_internal_http_client_has_crlf(headers[i].name, strlen(headers[i].name)) ||
+            kl_internal_http_client_has_crlf(headers[i].value, strlen(headers[i].value)))
             return NULL;
-        if (kl_buf_append(buf, sizeof(buf), &off, headers[i].name) != 0 ||
-            kl_buf_append_n(buf, sizeof(buf), &off, ": ", 2) != 0 ||
-            kl_buf_append(buf, sizeof(buf), &off, headers[i].value) != 0 ||
-            kl_buf_append(buf, sizeof(buf), &off, "\r\n") != 0)
+        if (kl_internal_buf_append(buf, sizeof(buf), &off, headers[i].name) != 0 ||
+            kl_internal_buf_append_n(buf, sizeof(buf), &off, ": ", 2) != 0 ||
+            kl_internal_buf_append(buf, sizeof(buf), &off, headers[i].value) != 0 ||
+            kl_internal_buf_append(buf, sizeof(buf), &off, "\r\n") != 0)
             return NULL;
     }
 
-    if (kl_buf_append(buf, sizeof(buf), &off,
+    if (kl_internal_buf_append(buf, sizeof(buf), &off,
                       "Transfer-Encoding: chunked\r\nConnection: ") != 0 ||
-        kl_buf_append(buf, sizeof(buf), &off,
+        kl_internal_buf_append(buf, sizeof(buf), &off,
                       keep_alive ? "keep-alive" : "close") != 0 ||
-        kl_buf_append(buf, sizeof(buf), &off, "\r\n\r\n") != 0)
+        kl_internal_buf_append(buf, sizeof(buf), &off, "\r\n\r\n") != 0)
         return NULL;
 
     char *req = kl_malloc(alloc, (size_t)off);
@@ -233,20 +233,20 @@ char *kl_http_client_build_request_headers_only(KlAllocator *alloc,
 
 /* ── Response header helpers ──────────────────────────────────────── */
 
-const char *kl_http_client_find_header_value(const KlHttpClientResponse *resp,
+const char *kl_internal_http_client_find_header_value(const KlHttpClientResponse *resp,
                                         const char *name)
 {
     for (int i = 0; i < resp->num_headers; i++) {
-        if (kl_ascii_strcasecmp(resp->headers[i].name, name) == 0)
+        if (kl_internal_ascii_strcasecmp(resp->headers[i].name, name) == 0)
             return resp->headers[i].value;
     }
     return NULL;
 }
 
-void kl_http_client_remove_header(KlHttpClientResponse *resp, const char *name)
+void kl_internal_http_client_remove_header(KlHttpClientResponse *resp, const char *name)
 {
     for (int i = 0; i < resp->num_headers; i++) {
-        if (kl_ascii_strcasecmp(resp->headers[i].name, name) == 0) {
+        if (kl_internal_ascii_strcasecmp(resp->headers[i].name, name) == 0) {
             /* The array is allocated at exactly num_headers entries, and kl_http_client_response_free
              * frees it at that size. Shrinking the count alone would free it with the wrong size, so
              * move the survivors into an array of the new size. If that allocation fails, keep the
@@ -285,12 +285,12 @@ static int connection_has_close(const char *v)
     return 0;
 }
 
-int kl_http_client_server_wants_close(const KlHttpClientResponse *resp)
+int kl_internal_http_client_server_wants_close(const KlHttpClientResponse *resp)
 {
     if (resp->closes)                   /* what the parser derived (HTTP/1.0 rules included) */
         return 1;
     for (int i = 0; i < resp->num_headers; i++) {
-        if (kl_ascii_strcasecmp(resp->headers[i].name, "Connection") == 0 &&
+        if (kl_internal_ascii_strcasecmp(resp->headers[i].name, "Connection") == 0 &&
             connection_has_close(resp->headers[i].value))
             return 1;
     }
@@ -331,7 +331,7 @@ static int bounded_body_emit(void *ctx, const char *data, size_t n)
  * Post-process a buffered response: decompress body if Content-Encoding
  * matches the decompressor's encoding. Replaces body and removes header.
  */
-int kl_http_client_decompress_response_body(KlHttpClientResponse *resp,
+int kl_internal_http_client_decompress_response_body(KlHttpClientResponse *resp,
                                        KlDecompressConfig *dcfg, size_t max)
 {
     if (!dcfg || !dcfg->factory)
@@ -339,7 +339,7 @@ int kl_http_client_decompress_response_body(KlHttpClientResponse *resp,
     if (!resp->body || resp->body_len == 0)
         return 0;
 
-    const char *enc = kl_http_client_find_header_value(resp, "Content-Encoding");
+    const char *enc = kl_internal_http_client_find_header_value(resp, "Content-Encoding");
     if (!enc)
         return 0;  /* no encoding: nothing to do */
 
@@ -353,7 +353,7 @@ int kl_http_client_decompress_response_body(KlHttpClientResponse *resp,
     }
 
     const char *supported = decomp->encoding(decomp);
-    if (kl_ascii_strcasecmp(enc, supported) != 0) {
+    if (kl_internal_ascii_strcasecmp(enc, supported) != 0) {
         decomp->destroy(decomp);
         return 0;  /* encoding mismatch: leave body as-is */
     }
@@ -381,7 +381,7 @@ int kl_http_client_decompress_response_body(KlHttpClientResponse *resp,
         kl_free(&resp->alloc, resp->body, resp->body_len + 1);
         resp->body = b.buf;
         resp->body_len = b.len;
-        kl_http_client_remove_header(resp, "Content-Encoding");
+        kl_internal_http_client_remove_header(resp, "Content-Encoding");
         return 0;
     }
 
@@ -417,7 +417,7 @@ int kl_http_client_decompress_response_body(KlHttpClientResponse *resp,
     resp->body_len = out_len;
 
     /* Remove Content-Encoding header */
-    kl_http_client_remove_header(resp, "Content-Encoding");
+    kl_internal_http_client_remove_header(resp, "Content-Encoding");
 
     return 0;
 }
@@ -491,14 +491,14 @@ static int decomp_emit_to_user(void *ctx, const char *data, size_t len)
     return decomp_deliver(w, data, len);
 }
 
-int kl_http_client_decomp_on_headers(int status, const KlHttpClientHeader *headers,
+int kl_internal_http_client_decomp_on_headers(int status, const KlHttpClientHeader *headers,
                                 int num_headers, void *user_data)
 {
     DecompStreamWrap *w = user_data;
 
     /* Check if Content-Encoding matches our decompressor */
     for (int i = 0; i < num_headers; i++) {
-        if (kl_ascii_strcasecmp(headers[i].name, "Content-Encoding") == 0) {
+        if (kl_internal_ascii_strcasecmp(headers[i].name, "Content-Encoding") == 0) {
             /* Create session and check encoding */
             KlDecompress *decomp = w->dcfg->factory(w->dcfg->ctx,
                                                       w->ds.alloc);
@@ -510,7 +510,7 @@ int kl_http_client_decomp_on_headers(int status, const KlHttpClientHeader *heade
             }
             if (decomp) {
                 const char *supported = decomp->encoding(decomp);
-                if (kl_ascii_strcasecmp(headers[i].value, supported) == 0) {
+                if (kl_internal_ascii_strcasecmp(headers[i].value, supported) == 0) {
                     w->ds.decomp = decomp;
                     w->ds.error = 0;
                     w->active = 1;
@@ -606,7 +606,7 @@ static int decomp_feed(DecompStreamWrap *w, const char *data, size_t len)
     return 0;
 }
 
-int kl_http_client_decomp_on_body(const char *data, size_t len, void *user_data)
+int kl_internal_http_client_decomp_on_body(const char *data, size_t len, void *user_data)
 {
     DecompStreamWrap *w = user_data;
     if (w->active) {
@@ -625,7 +625,7 @@ int kl_http_client_decomp_on_body(const char *data, size_t len, void *user_data)
     return 0;
 }
 
-void kl_http_client_decomp_on_complete(void *user_data)
+void kl_internal_http_client_decomp_on_complete(void *user_data)
 {
     DecompStreamWrap *w = user_data;
     if (w->active) {
@@ -654,7 +654,7 @@ void kl_http_client_decomp_on_complete(void *user_data)
         w->user_on_complete(w->user_data);
 }
 
-int kl_http_client_decomp_resume(DecompStreamWrap *w)
+int kl_internal_http_client_decomp_resume(DecompStreamWrap *w)
 {
     w->paused = 0;
     /* 1. Output already decoded: in bounded fragments, stopping at the next pause. */
@@ -716,7 +716,7 @@ int kl_http_client_decomp_resume(DecompStreamWrap *w)
     return 0;
 }
 
-void kl_http_client_decomp_release(DecompStreamWrap *w)
+void kl_internal_http_client_decomp_release(DecompStreamWrap *w)
 {
     if (w->active) {
         kl_decompress_stream_free(&w->ds);

@@ -8,7 +8,7 @@
  *
  * The crux: lwIP's raw callbacks are not thread-safe and
  * must run on a single bare mainloop. KEEL's KlEventCtx run loop IS that mainloop:
- * each completion tick (kl_comp_drain) calls sys_check_timeouts() (retransmit /
+ * each completion tick (kl_internal_comp_drain) calls sys_check_timeouts() (retransmit /
  * TIME-WAIT / etc.) + netif_poll(loopif) (drains queued loopback/TX pbufs), and the
  * raw tcp_* callbacks fire inline on that one thread, so no locking is needed and
  * they map cleanly onto the completion driver (completion_core.c).
@@ -24,27 +24,27 @@
  *
  * Division of labour (mirrors event_pollcomp.c, the SIMPLEST completion backend):
  *   - THIS TU defines the completion.h/completion_io.h BACKEND primitives:
- *       kl_comp_drain / kl_comp_prime_accepts / kl_comp_post_{recv,send,accept,sendfile}
- *       / kl_comp_cancel / kl_comp_post_udp_{recv,send}
+ *       kl_internal_comp_drain / kl_internal_comp_prime_accepts / kl_internal_comp_post_{recv,send,accept,sendfile}
+ *       / kl_internal_comp_cancel / kl_comp_post_udp_{recv,send}
  *   - completion_core.c defines the GENERIC tick + seam entry points on top of them:
- *       kl_comp_run / kl_http_comp_run / kl_http_comp_resume /
- *       kl_http_comp_post_read
+ *       kl_internal_comp_run / kl_internal_http_comp_run / kl_internal_http_comp_resume /
+ *       kl_internal_http_comp_post_read
  *
  * CAPABILITIES (IPv4, loopback): listen/accept + recv/send/sendfile completion for a TCP
  * server, an outbound TCP client connect, and a UDP datagram data-plane
- * (datagram over raw): SOCK_DGRAM sockets create a udp_pcb, kl_comp_post_dgram_recv/send arm/send via
+ * (datagram over raw): SOCK_DGRAM sockets create a udp_pcb, kl_internal_comp_post_dgram_recv/send arm/send via
  * the glue, and the drain surfaces KL_COMP_DGRAM_RECV/SEND. The socket-provider primitives operate
  * on real tcp_pcb/udp_pcb handles via the glue. Unsupported operations fail EARLY and CLEARLY
  * (see the socket ops below): outbound connect on the READINESS path returns -1/ENOTSUP (the raw
  * client rides the completion post_connect), and non-IPv4 bind returns -1 (IPv4-only loopif). See
  * the Supported / Unsupported matrix in keel_lwip_raw.h.
  *
- * SEND: BOUNDED, zero-allocation send + backpressure + file send. kl_comp_post_send translates
+ * SEND: BOUNDED, zero-allocation send + backpressure + file send. kl_internal_comp_post_send translates
  * the response iovec into the seam-neutral KlLwrIoVec and hands it to the glue, which stores a
  * bounded COPY of the iov ARRAY (data referenced in place, small transient segments snapshotted)
  * and pumps it through a fixed PREALLOCATED per-conn TX window (KL_LWR_TX_WIN) across many
  * tcp_write/tcp_sent rounds honouring tcp_sndbuf (ERR_MEM = backpressure, resumed on tcp_sent).
- * kl_comp_post_sendfile passes the head the same way and the glue preads the file body
+ * kl_internal_comp_post_sendfile passes the head the same way and the glue preads the file body
  * chunk-by-chunk into that same window, never reading the file into memory whole. Transmit
  * memory is bounded by conn_cap * KL_LWR_TX_WIN, INDEPENDENT of response/file size, so response
  * size is unbounded-by-design. Either way the driver sees a SINGLE fully-completed KL_COMP_WRITE.
@@ -62,7 +62,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include <keel/event.h>
-#include <keel/event_ctx.h>    /* KlEventCtx: kl_comp_drain reaches loop._backend */
+#include <keel/event_ctx.h>    /* KlEventCtx: kl_internal_comp_drain reaches loop._backend */
 #include <keel/stream_detail.h>     /* KlStream layout: fd / ctx (opt-in, unstable provider detail) */
 #include <keel/http_server.h>       /* KlHttpServer: listen_fd (prime accepts) */
 #include <keel/allocator.h>    /* kl_malloc / kl_free */
@@ -72,8 +72,8 @@
 #include "lwip_raw_glue.h"     /* the lwIP seam (no lwIP types) */
 #include "socket.h"            /* KlSocketProvider + KL_SOCK_CAP_OVERLAPPED (src/) */
 #include "completion.h"        /* the abstract completion axis this TU implements (src/) */
-#include "completion_io.h"         /* kl_comp_post_dgram_* decls */
-#include "completion_life.h"     /* kl_comp_life_release: drop the caller-transferred ref */
+#include "completion_io.h"         /* kl_internal_comp_post_dgram_* decls */
+#include "completion_life.h"     /* kl_internal_comp_life_release: drop the caller-transferred ref */
 
 #include <string.h>
 #include <time.h>
@@ -108,7 +108,7 @@ typedef struct {
 /* ── recv-arming ───────────────────────────────────────────────────────────────
  * lwIP recv is passive: the tcp_recv callback retains received pbufs in the owning conn's slot
  * whenever data arrives. But the completion contract is pull-shaped; the driver posts one recv
- * (kl_comp_post_recv) and expects exactly one READ. So the backend gates: a READ is surfaced to
+ * (kl_internal_comp_post_recv) and expects exactly one READ. So the backend gates: a READ is surfaced to
  * the driver only when the owning conn is recv-armed (a per-conn slot flag, kl_lwr_conn_arm),
  * and arming is consumed on delivery (kl_lwr_conn_disarm). Because the arm flag lives in the
  * slot (fix #2), its capacity IS the slot capacity; no second, smaller limit. The drain
@@ -177,7 +177,7 @@ static int lwr_ev_del(KlEventLoop *loop, KlSocketHandle fd) {
     return 0;
 }
 
-/* A completion loop drives via kl_comp_drain (the completion seam), not this readiness
+/* A completion loop drives via kl_internal_comp_drain (the completion seam), not this readiness
  * wait: defined only because the KlEventLoop API requires it (same as event_pollcomp).
  * A NO_SYS=1 raw loop cannot block on an fd, so a positive timeout is a coarse sleep. */
 static int lwr_ev_wait(KlEventLoop *loop, KlEvent *out, int max, int timeout_ms) {
@@ -202,7 +202,7 @@ static void lwr_ev_close(KlEventLoop *loop) {
 }
 
 /* Completion loop over lwIP-raw. COMPLETION makes the capability negotiation
- * (kl_caps_compatible) require an OVERLAPPED socket provider: kl_socket_provider_lwip_raw
+ * (kl_internal_caps_compatible) require an OVERLAPPED socket provider: kl_socket_provider_lwip_raw
  * below. NOT native-fd: the raw loop has no OS descriptor to poll. */
 static unsigned lwr_ev_caps(const KlEventLoop *loop) {
     (void)loop;
@@ -303,7 +303,7 @@ static int lwr_sock_connect(void *c, KlSocketHandle fd, const KlSockAddr *a) {
 /* listen: tcp_listen relocates the pcb (frees the passed-in one, returns a smaller LISTEN
  * pcb) and the glue arms the accept callback + tracks the relocated pcb, releasing the socket's
  * slot. http_server.c still holds the socket's now-stale handle in s->listen_fd;
- * kl_comp_prime_accepts adopts the relocated pcb (kl_lwr_listen_pcb) so close() later targets the
+ * kl_internal_comp_prime_accepts adopts the relocated pcb (kl_lwr_listen_pcb) so close() later targets the
  * live listener (a close through the stale handle would be a no-op). */
 static int lwr_sock_listen(void *c, KlSocketHandle fd, int backlog) {
     (void)c; (void)backlog;
@@ -410,7 +410,7 @@ static kl_ssize_t lwr_sock_io(void *c, KlSocketHandle fd, void *b, size_t n) {
 
 /* ── Datagram data-plane (KlDatagramOps) ────────────────────────────────────
  * On a COMPLETION loop, udp.c drives recv/send through the completion primitives
- * (kl_comp_post_dgram_recv/send), NOT these ops, so send/recv are fail-stubs (the readiness /
+ * (kl_internal_comp_post_dgram_recv/send), NOT these ops, so send/recv are fail-stubs (the readiness /
  * source-pinned / TOS path that would call them never runs on this loop). The ONE op the machine
  * needs at init is configure(): kl_datagram_socket_init calls it to set socket options + learn which
  * per-datagram capture options (pktinfo/GRO/TOS) the stack accepted. For the raw loopback stack
@@ -425,12 +425,12 @@ static uint32_t lwr_dg_configure(void *ctx, KlSocketHandle fd, int family,
 static kl_ssize_t lwr_dg_send(void *ctx, KlSocketHandle fd, const void *data, size_t len,
                               const KlSockAddr *dest, const KlSockAddr *src, int tos) {
     (void)ctx; (void)fd; (void)data; (void)len; (void)dest; (void)src; (void)tos;
-    return -1;   /* completion loop uses kl_comp_post_dgram_send, not this readiness-path send */
+    return -1;   /* completion loop uses kl_internal_comp_post_dgram_send, not this readiness-path send */
 }
 static kl_ssize_t lwr_dg_recv(void *ctx, KlSocketHandle fd, void *buf, size_t buflen,
                               KlSockAddr *src, KlDgramRxMeta *meta) {
     (void)ctx; (void)fd; (void)buf; (void)buflen; (void)src; (void)meta;
-    return -1;   /* completion loop uses kl_comp_post_dgram_recv → drain, not this recv */
+    return -1;   /* completion loop uses kl_internal_comp_post_dgram_recv → drain, not this recv */
 }
 static const KlDatagramOps lwip_raw_dgram_ops = {
     .send = lwr_dg_send, .recv = lwr_dg_recv,
@@ -489,7 +489,7 @@ static int lwr_comp_prime_accepts(struct KlEventCtx *ctx, KlSocketHandle listen_
     if (cap > 0 && kl_lwr_ctx_ensure_cap(st->lwrctx, cap) < 0) return -1;
     st->primed = 1;
     /* tcp_listen relocated the listen pcb (freeing the one http_server.c bound); adopt the live
-     * handle so s->listen_fd is valid for the eventual close (kl_http_server_close_listener). */
+     * handle so s->listen_fd is valid for the eventual close (kl_internal_http_server_close_listener). */
     void *lp = kl_lwr_listen_pcb(st->lwrctx);
     if (lp) s->listen_fd = (KlSocketHandle)lp;
     /* The accept callback was armed by tcp_listen; accepts surface KL_LWR_ACCEPT via the drain's
@@ -570,7 +570,7 @@ static int lwr_comp_post_sendfile(KlStream *stream, const KlIoVec *head_iov, int
  * event_pollcomp.c: the conn is released ONLY through completion events, so we do NOT free the
  * KlHttpConn here. Instead we abort the connection (kl_lwr_tcp_abort: marks the slot dead,
  * detaches callbacks so lwIP's internal tcp_err isn't re-entered, RSTs the peer). Every op posted
- * on it then completes on the next kl_comp_drain: the send's WRITE fails, an armed recv's READ
+ * on it then completes on the next kl_internal_comp_drain: the send's WRITE fails, an armed recv's READ
  * fails, so the driver, which releases the conn after the last of them, always gets there. On a
  * connection that is already dead (or a stale handle) the abort is a no-op: its outstanding ops have
  * their failed completions owed already.
@@ -602,7 +602,7 @@ static int lwr_comp_post_dgram_recv(struct KlEventCtx *ctx, const KlDgramRecvOp 
     KlLwrState *st = ctx->loop._backend;
     if (!st || !kl_handle_valid(rop->fd)) return -1;   /* caller releases its transferred ref */
     int rc = kl_lwr_udp_post_recv(st->lwrctx, (void *)rop->fd, rop->life);
-    if (rc == 0) kl_comp_life_release(rop->life);      /* glue took its own ref → drop the transferred one */
+    if (rc == 0) kl_internal_comp_life_release(rop->life);      /* glue took its own ref → drop the transferred one */
     return rc;
 }
 static int lwr_comp_post_dgram_send(struct KlEventCtx *ctx, const KlDgramSendOp *sop) {
@@ -616,7 +616,7 @@ static int lwr_comp_post_dgram_send(struct KlEventCtx *ctx, const KlDgramSendOp 
     if (kl_sockaddr_family(sop->dest) != KL_AF_INET) return KL_COMP_POST_DROPPED;
     int rc = kl_lwr_udp_send(st->lwrctx, (void *)sop->fd, sop->life, sop->data, sop->len,
                              sop->dest->u.ip, kl_sockaddr_port(sop->dest));
-    if (rc == 0) kl_comp_life_release(sop->life);      /* glue took its own ref → drop the transferred one */
+    if (rc == 0) kl_internal_comp_life_release(sop->life);      /* glue took its own ref → drop the transferred one */
     if (rc == KL_LWR_UDP_SEND_DROPPED) return KL_COMP_POST_DROPPED;   /* this datagram only */
     return rc;
 }
@@ -713,7 +713,7 @@ static int lwr_comp_drain(struct KlEventCtx *ctx, KlCompletionEvent *out, int ma
 
     /* (b) READs for armed conns whose retained rx queue has data (or whose peer closed). Raw
      * recv is passive; bytes accumulate in the glue's per-conn slot independent of when the
-     * driver posts a recv, so a READ is delivered here once the conn is armed (kl_comp_post_
+     * driver posts a recv, so a READ is delivered here once the conn is armed (kl_internal_comp_post_
      * recv), consuming the arming. Also handles the fast-client race where data arrived in the
      * same tick as the accept, before the recv was posted: picked up on the next drain once
      * comp_on_accept has posted it. */

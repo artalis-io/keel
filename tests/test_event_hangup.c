@@ -22,7 +22,7 @@
 #include <stdint.h>
 #include <keel/clock.h>
 #include "net_compat.h"
-#include "../src/event_caps.h"   /* kl_event_caps */
+#include "../src/event_caps.h"   /* kl_internal_event_caps */
 
 #define REQ "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
 
@@ -83,7 +83,7 @@ static int scenario(int sc, KlEventMask *ready, int *calls, int *bytes_left) {
     KlAllocator alloc = kl_allocator_default();
     KlEventCtx ev;
     if (kl_event_ctx_init(&ev, &alloc) != 0) return -1;
-    if (!(kl_event_caps(&ev.loop) & KL_EVENT_CAP_HANGUP)) { kl_event_ctx_free(&ev); return 1; }
+    if (!(kl_internal_event_caps(&ev.loop) & KL_EVENT_CAP_HANGUP)) { kl_event_ctx_free(&ev); return 1; }
     int s, c;
     if (tcp_pair(&s, &c) != 0) { kl_event_ctx_free(&ev); return -1; }
     Watch w = { &ev, 0, 0, 1 };
@@ -144,7 +144,7 @@ UTEST(event_hangup, pipelined_bytes_never_reported_nor_consumed) {
     KlAllocator alloc = kl_allocator_default();
     KlEventCtx ev;
     ASSERT_EQ(kl_event_ctx_init(&ev, &alloc), 0);
-    if (!(kl_event_caps(&ev.loop) & KL_EVENT_CAP_HANGUP)) {
+    if (!(kl_internal_event_caps(&ev.loop) & KL_EVENT_CAP_HANGUP)) {
         kl_event_ctx_free(&ev);
         UTEST_SKIP("loop has no KL_EVENT_CAP_HANGUP");
     }
@@ -192,7 +192,7 @@ UTEST(event_hangup, any_udata_cookie_keeps_its_registration_kind) {
     KlAllocator alloc = kl_allocator_default();
     loop.alloc = &alloc;
     ASSERT_EQ(kl_event_init(&loop), 0);
-    unsigned caps = kl_event_caps(&loop);
+    unsigned caps = kl_internal_event_caps(&loop);
     if (caps & KL_EVENT_CAP_COMPLETION) { kl_event_close(&loop); UTEST_SKIP("completion loop"); }
     int rs, rc, hs, hc;
     ASSERT_EQ(tcp_pair(&rs, &rc), 0);
@@ -261,7 +261,7 @@ UTEST(event_hangup, write_readiness_survives_a_peer_half_close) {
     KlAllocator alloc = kl_allocator_default();
     KlEventCtx ev;
     ASSERT_EQ(kl_event_ctx_init(&ev, &alloc), 0);
-    if (kl_event_caps(&ev.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ev); UTEST_SKIP("completion loop"); }
+    if (kl_internal_event_caps(&ev.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ev); UTEST_SKIP("completion loop"); }
     int s, c;
     ASSERT_EQ(tcp_pair(&s, &c), 0);
     int rb = 4096, sb = 8192;
@@ -312,7 +312,7 @@ UTEST(event_hangup, an_urgent_byte_does_not_spin_a_waiting_writer) {
     KlAllocator alloc = kl_allocator_default();
     KlEventCtx ev;
     ASSERT_EQ(kl_event_ctx_init(&ev, &alloc), 0);
-    if (kl_event_caps(&ev.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ev); UTEST_SKIP("completion loop"); }
+    if (kl_internal_event_caps(&ev.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ev); UTEST_SKIP("completion loop"); }
     int s, c;
     ASSERT_EQ(tcp_pair(&s, &c), 0);
     int rb = 4096, sb = 8192;
@@ -355,7 +355,7 @@ static int conn_case(int refused, int *soerr_out, int *delivered_out) {
     KlAllocator alloc = kl_allocator_default();
     KlEventCtx ev;
     if (kl_event_ctx_init(&ev, &alloc) != 0) return -1;
-    if (kl_event_caps(&ev.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ev); return 1; }
+    if (kl_internal_event_caps(&ev.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ev); return 1; }
     struct sockaddr_in a;
     memset(&a, 0, sizeof a);
     a.sin_family = AF_INET;
@@ -451,7 +451,7 @@ UTEST(event_hangup, listeners_and_udp_sockets_behave) {
     KlAllocator alloc = kl_allocator_default();
     KlEventCtx ev;
     ASSERT_EQ(kl_event_ctx_init(&ev, &alloc), 0);
-    if (kl_event_caps(&ev.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ev); UTEST_SKIP("completion loop"); }
+    if (kl_internal_event_caps(&ev.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ev); UTEST_SKIP("completion loop"); }
     struct sockaddr_in la, ua, ca;
     memset(&la, 0, sizeof la);
     la.sin_family = AF_INET;

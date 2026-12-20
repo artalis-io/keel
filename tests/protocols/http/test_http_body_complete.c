@@ -436,7 +436,7 @@ static Result run_case(Case c) {
     routes |= kl_http_server_route_streaming_async(&g_srv, "GET", "/up", up_handler, NULL, rd_factory);
     routes |= kl_http_server_route(&g_srv, "GET", "/next", next_handler, NULL, NULL);
     KlPlatThread tid;
-    if (routes != 0 || kl_plat_thread_create(&tid, server_thread, NULL) != 0) {
+    if (routes != 0 || kl_internal_plat_thread_create(&tid, server_thread, NULL) != 0) {
         kl_http_server_free(&g_srv);
         return g_r;
     }
@@ -524,7 +524,7 @@ static Result run_case(Case c) {
     }
     in[got] = 0;
     kl_http_server_stop(&g_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&g_srv);
     mock_tls_read_max = mock_tls_sock_serve_max = 0;
     T_STORE(mock_tls_split_record, 0);
@@ -934,7 +934,7 @@ UTEST(http_body_complete, plain_route_await_is_answered) {
             routes |= kl_http_server_route(&g_srv, "POST", "/pa-plain", pa_handler, NULL, NULL);
             KlPlatThread tid;
             ASSERT_EQ(0, routes);
-            ASSERT_EQ(0, kl_plat_thread_create(&tid, server_thread, NULL));
+            ASSERT_EQ(0, kl_internal_plat_thread_create(&tid, server_thread, NULL));
             for (int i = 0; i < 400 && kl_http_server_bound_port(&g_srv) <= 0; i++) kl_test_sleep_ms(5);
             KlSocketHandle fd = dial(kl_http_server_bound_port(&g_srv));
             int first = 0, second = 0;
@@ -951,7 +951,7 @@ UTEST(http_body_complete, plain_route_await_is_answered) {
                 kl_test_closesock(fd);
             }
             kl_http_server_stop(&g_srv);
-            kl_plat_thread_join(&tid);
+            kl_internal_plat_thread_join(&tid);
             kl_http_server_free(&g_srv);
             EXPECT_EQ(1, first);
             EXPECT_EQ(1, second);
@@ -1061,7 +1061,7 @@ UTEST(http_body_complete, stale_report_is_not_a_hangup) {
     g_gathered = g_ended = 0;
     KlHttpServerConfig cfg = { .port = 0, .bind_addr = "127.0.0.1", .max_connections = 4 };
     ASSERT_EQ(0, kl_http_server_init(&g_srv, &cfg));
-    const int completion = (kl_event_caps(&g_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    const int completion = (kl_internal_event_caps(&g_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
     kl_http_server_route_streaming_async(&g_srv, "POST", "/up", up_handler, NULL, stale_factory);
     KlPlatThread tid;
     if (completion || kl_wakeup_open(&g_wk) != 0) {
@@ -1070,7 +1070,7 @@ UTEST(http_body_complete, stale_report_is_not_a_hangup) {
         ASSERT_TRUE(0);
     }
     (void)kl_watcher_add(kl_http_server_event_ctx(&g_srv), g_wk.rd, KL_EVENT_READ, stale_watcher, NULL);
-    if (kl_plat_thread_create(&tid, server_thread, NULL) != 0) {
+    if (kl_internal_plat_thread_create(&tid, server_thread, NULL) != 0) {
         kl_http_server_free(&g_srv);
         ASSERT_TRUE(0);
     }
@@ -1094,7 +1094,7 @@ UTEST(http_body_complete, stale_report_is_not_a_hangup) {
     }
     in[got] = 0;
     kl_http_server_stop(&g_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_watcher_del(kl_http_server_event_ctx(&g_srv), g_wk.rd);
     kl_wakeup_close(&g_wk);
     kl_http_server_free(&g_srv);

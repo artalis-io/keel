@@ -6,13 +6,13 @@
  */
 
 #include "platform.h"
-#include "platform_socket.h"   /* kl_plat_socket_runtime_init: the PAL socket-runtime invariant */
+#include "platform_socket.h"   /* kl_internal_plat_socket_runtime_init: the PAL socket-runtime invariant */
 
 #include "sockcompat.h"   /* winsock2.h before windows.h (avoids winsock.h v1 clash) */
 #include <windows.h>
 #include <bcrypt.h>
 #include <io.h>        /* _read / _lseeki64 / _open (CRT file descriptors) */
-#include <fcntl.h>     /* _O_RDONLY / _O_NOINHERIT: kl_plat_open_read */
+#include <fcntl.h>     /* _O_RDONLY / _O_NOINHERIT: kl_internal_plat_open_read */
 #include <limits.h>
 #include <string.h>
 
@@ -28,7 +28,7 @@ uint64_t kl_monotonic_ms(void) {
     return sec * 1000 + (rem * 1000) / q;
 }
 
-int kl_plat_open_read(const char *path) {
+int kl_internal_plat_open_read(const char *path) {
     return _open(path, _O_RDONLY | _O_NOINHERIT);
 }
 
@@ -47,14 +47,14 @@ int kl_plat_random(void *buf, size_t len) {
 /* kl_plat_wakeup_* live in platform_wakeup_win.c: an overridable seam mirroring
  * platform_wakeup_posix.c. */
 
-int kl_plat_cpu_count(void)
+int kl_internal_plat_cpu_count(void)
 {
     SYSTEM_INFO si;
     GetSystemInfo(&si);
     return si.dwNumberOfProcessors > 0 ? (int)si.dwNumberOfProcessors : 1;
 }
 
-long kl_plat_pid(void)
+long kl_internal_plat_pid(void)
 {
     return (long)GetCurrentProcessId();
 }
@@ -73,15 +73,15 @@ void kl_plat_file_close(int fd)
         _close(fd);
 }
 
-int kl_plat_poll1(KlSocketHandle fd, int events, int timeout_ms)
+int kl_internal_plat_poll1(KlSocketHandle fd, int events, int timeout_ms)
 {
-    if (kl_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant: WSAPoll needs ws2_32 up */
+    if (kl_internal_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant: WSAPoll needs ws2_32 up */
     WSAPOLLFD pfd;
     pfd.fd = (SOCKET)fd;
     pfd.events = (SHORT)(((events & KL_POLL_IN) ? POLLRDNORM : 0) |
                          ((events & KL_POLL_OUT) ? POLLWRNORM : 0));
     pfd.revents = 0;
     int r = WSAPoll(&pfd, 1, timeout_ms);
-    if (r == SOCKET_ERROR) { kl_wsa_set_errno(); return -1; }   /* errno for the caller */
+    if (r == SOCKET_ERROR) { kl_internal_wsa_set_errno(); return -1; }   /* errno for the caller */
     return r;
 }

@@ -15,7 +15,7 @@
  * pumped when it retires. A bounded-N>1 window would require a per-submission stable token so
  * out-of-order completions retire the exact slot; that is a future capability, not this API.
  *
- * INLINE COMPLETION SAFE. The submit hook MAY synchronously call kl_dgram_send_on_complete (the op
+ * INLINE COMPLETION SAFE. The submit hook MAY synchronously call kl_internal_dgram_send_on_complete (the op
  * is armed before submit); a synchronous readiness provider signals completion via DONE instead.
  *
  * CALLBACK DISCIPLINE. All state is updated before any callback fires; callbacks are deferred to
@@ -39,14 +39,14 @@
 #include <stddef.h>
 
 /* KlDatagramSendStatus (§1 accept/refuse contract), KL_DGRAM_CAP_* (send UNSUPPORTED mapping), and
- * KlDatagramMessage (one outbound datagram, copied before kl_dgram_send returns) are defined in the
+ * KlDatagramMessage (one outbound datagram, copied before kl_internal_dgram_send returns) are defined in the
  * public <keel/datagram.h>; this machine consumes them. */
 
 /* Result of one provider submit attempt. A provider is EITHER synchronous (readiness: DONE /
  * WOULD_BLOCK) OR asynchronous (completion: INFLIGHT), never both. */
 typedef enum {
     KL_DGRAM_SUBMIT_DONE = 0,    /* sent synchronously: retire now (readiness) */
-    KL_DGRAM_SUBMIT_INFLIGHT,    /* accepted async: retire via kl_dgram_send_on_complete (completion) */
+    KL_DGRAM_SUBMIT_INFLIGHT,    /* accepted async: retire via kl_internal_dgram_send_on_complete (completion) */
     KL_DGRAM_SUBMIT_WOULDBLOCK,  /* provider cannot accept now: keep queued (readiness EAGAIN) */
     KL_DGRAM_SUBMIT_ERROR,       /* the send side failed: sticky error; datagram retained */
     KL_DGRAM_SUBMIT_UNSUPPORTED, /* the op is unavailable on this fd (GSO whole-submit): the
@@ -57,7 +57,7 @@ typedef enum {
                                   * only), never latch the sticky error */
 } KlDgramSubmitResult;
 
-/* The `ok` argument of kl_dgram_send_on_complete: how the single in-flight send ended. */
+/* The `ok` argument of kl_internal_dgram_send_on_complete: how the single in-flight send ended. */
 #define KL_DGRAM_SEND_FAILED  0   /* the send side failed: sticky error (a batch slot is dropped) */
 #define KL_DGRAM_SEND_OK      1   /* sent */
 #define KL_DGRAM_SEND_DROPPED 2   /* this datagram was refused for a reason of its own: dropped */
@@ -113,7 +113,7 @@ typedef struct {
     unsigned          caps;          /* KL_DGRAM_CAP_* for UNSUPPORTED mapping */
     int               connected;     /* the ACTUAL connected state (set after a successful connect).
                                       * A peerless send needs BOTH (caps & CAP_CONNECTED) AND this: the
-                                      * single admission rule for kl_dgram_send / _enqueue / _enqueue_gso. */
+                                      * single admission rule for kl_internal_dgram_send / _enqueue / _enqueue_gso. */
     KlDgramSubmitFn   submit;   void *submit_ctx;
     KlDgramWritableFn on_writable; void *writable_ctx;
     KlDgramDrainFn    on_drain;  void *drain_ctx;
@@ -133,7 +133,7 @@ typedef struct {
     int               pend_drain;    /* a retirement emptied the queue (re-checked before firing) */
     int               in_submit;     /* a submit() call is on the stack (inline-completion window) */
     int               submit_retired;/* an inline on_complete retired the in-flight op */
-    int               direct_dropped;/* the last kl_dgram_send returned ERROR because its direct send
+    int               direct_dropped;/* the last kl_internal_dgram_send returned ERROR because its direct send
                                       * was refused for that datagram alone (not sticky, not a bad
                                       * argument); the facade reports it as KL_ERR_IO */
     size_t            dropped;       /* datagrams dropped by the recoverable per-datagram send-error
@@ -146,14 +146,14 @@ typedef struct {
  * model (1 = async submit/INFLIGHT, 0 = readiness sync submit/DONE). Single-flight (Tier-1).
  * Allocates only the FIFO ring (one init-time allocation). Returns 0, or -1 on bad argument /
  * overflow / allocation failure (object left zeroed, reusable). */
-int  kl_dgram_send_init(KlDgramSend *s, KlDgramSlots *slots, KlAllocator *ring_alloc,
+int  kl_internal_dgram_send_init(KlDgramSend *s, KlDgramSlots *slots, KlAllocator *ring_alloc,
                         int completion, unsigned caps, size_t byte_budget,
                         KlDgramSubmitFn submit, void *submit_ctx);
 
-void kl_dgram_send_set_writable_cb(KlDgramSend *s, KlDgramWritableFn cb, void *ctx);
-void kl_dgram_send_set_drain_cb(KlDgramSend *s, KlDgramDrainFn cb, void *ctx);
-void kl_dgram_send_set_drop_cb(KlDgramSend *s, KlDgramDropFn cb, void *ctx);
-void kl_dgram_send_set_gso_cbs(KlDgramSend *s, KlDgramSubmitGsoFn submit_gso, void *submit_ctx,
+void kl_internal_dgram_send_set_writable_cb(KlDgramSend *s, KlDgramWritableFn cb, void *ctx);
+void kl_internal_dgram_send_set_drain_cb(KlDgramSend *s, KlDgramDrainFn cb, void *ctx);
+void kl_internal_dgram_send_set_drop_cb(KlDgramSend *s, KlDgramDropFn cb, void *ctx);
+void kl_internal_dgram_send_set_gso_cbs(KlDgramSend *s, KlDgramSubmitGsoFn submit_gso, void *submit_ctx,
                                KlDgramGsoDoneFn on_gso_done, void *done_ctx);
 
 /* Atomically admit a GSO group of `nseg` contiguous segment slots (all-or-nothing against the
@@ -162,19 +162,19 @@ void kl_dgram_send_set_gso_cbs(KlDgramSend *s, KlDgramSubmitGsoFn submit_gso, vo
  * (GSO whole-submit) / 1 (FALLBACK per-segment). `owner` is the KlDatagramBatch whose gso_busy clears
  * when the group retires (on_gso_done). Returns ACCEPTED / WOULD_BLOCK (not enough free slots or byte
  * gate) / TOO_LARGE (nseg > slot count, or total > budget) / CLOSED / ERROR. Fires no callbacks. */
-KlDatagramSendStatus kl_dgram_send_enqueue_gso(KlDgramSend *s, const void *buf, size_t total,
+KlDatagramSendStatus kl_internal_dgram_send_enqueue_gso(KlDgramSend *s, const void *buf, size_t total,
                                                size_t seg, size_t nseg, const KlSockAddr *peer, int tos,
                                                int mode, void *owner);
 
 /* Accept or refuse one whole datagram (never partial). Copies data + metadata before returning. */
-KlDatagramSendStatus kl_dgram_send(KlDgramSend *s, const KlDatagramMessage *m);
+KlDatagramSendStatus kl_internal_dgram_send(KlDgramSend *s, const KlDatagramMessage *m);
 
 /* ENQUEUE-ONLY: the same up-front validation + byte-gate + slot-acquire + copy + FIFO enqueue
- * as kl_dgram_send, but with NO readiness fast path and NO submit/pump (fires no callbacks). Returns
+ * as kl_internal_dgram_send, but with NO readiness fast path and NO submit/pump (fires no callbacks). Returns
  * ACCEPTED / WOULD_BLOCK / TOO_LARGE / UNSUPPORTED / CLOSED / ERROR. The batch transaction admits an
- * accepted prefix via this, then drains once (kl_dgram_send_flush_batch on readiness, or
- * kl_dgram_send_flush single-flight on completion). */
-KlDatagramSendStatus kl_dgram_send_enqueue(KlDgramSend *s, const KlDatagramMessage *m);
+ * accepted prefix via this, then drains once (kl_internal_dgram_send_flush_batch on readiness, or
+ * kl_internal_dgram_send_flush single-flight on completion). */
+KlDatagramSendStatus kl_internal_dgram_send_enqueue(KlDgramSend *s, const KlDatagramMessage *m);
 
 /* READINESS batch-drain over the head-run. Stages up to min(descs_cap, count) contiguous
  * queued slots into the caller-owned `descs` scratch and submits them in one `submit_batch` call; then:
@@ -183,48 +183,48 @@ KlDatagramSendStatus kl_dgram_send_enqueue(KlDgramSend *s, const KlDatagramMessa
  * (`s->submit`): DONE retires it and continues; WOULD_BLOCK retains + returns; a hard error DROPS that
  * one head slot under the recoverable send-error policy (`dropped++`, NOT sticky `err`) and continues.
  * Readiness-only (synchronous; inflight_n stays 0). Returns 0, or -1 if a sticky error is set. */
-int  kl_dgram_send_flush_batch(KlDgramSend *s, KlDgramTxDesc *descs, int descs_cap,
+int  kl_internal_dgram_send_flush_batch(KlDgramSend *s, KlDgramTxDesc *descs, int descs_cap,
                                KlDgramSubmitBatchFn submit_batch, void *submit_ctx);
 
 /* Async retirement of the single in-flight send (completion mode; may be called inline from the
  * submit hook). `ok` is KL_DGRAM_SEND_OK / _DROPPED (dropped + reported via on_drop, not sticky) /
  * _FAILED (sticky error, or a drop for a batch slot). Returns 0, or -1 if a sticky error is set.
  * Spurious/duplicate completions (none in flight) are ignored. */
-int  kl_dgram_send_on_complete(KlDgramSend *s, int ok);
+int  kl_internal_dgram_send_on_complete(KlDgramSend *s, int ok);
 
 /* Readiness: retry draining queued datagrams after a WOULD_BLOCK, on a writable event. 0 / -1. */
-int  kl_dgram_send_flush(KlDgramSend *s);
+int  kl_internal_dgram_send_flush(KlDgramSend *s);
 
-/* Mark the send side closing (subsequent kl_dgram_send returns CLOSED). */
-void kl_dgram_send_set_closing(KlDgramSend *s, int closing);
+/* Mark the send side closing (subsequent kl_internal_dgram_send returns CLOSED). */
+void kl_internal_dgram_send_set_closing(KlDgramSend *s, int closing);
 
 /* Close hooks. on_activity(delta) brackets every public op that can retire or fire a
  * callback (+1 entry, -1 as the LAST action); the close coordinator counts frames and detaches
  * only when the outermost unwinds. When an activity cb is set, any on_drain callback MUST be
  * non-destructive (the coordinator's on_close is the sole destructive tail). */
-void kl_dgram_send_set_activity_cb(KlDgramSend *s, void (*cb)(void *ctx, int delta), void *ctx);
+void kl_internal_dgram_send_set_activity_cb(KlDgramSend *s, void (*cb)(void *ctx, int delta), void *ctx);
 /* Abortive close: discard every queued-but-UNSUBMITTED datagram (release their slots), keeping the
  * in-flight prefix (which the cancel hook retires). Fires no callbacks. */
-void kl_dgram_send_discard_queued(KlDgramSend *s);
+void kl_internal_dgram_send_discard_queued(KlDgramSend *s);
 
 /* Free the FIFO ring and zero the object (the borrowed slots pool is NOT freed here, but every
  * queued-but-unsubmitted slot is RELEASED back to it first (symmetric teardown), so reuse of the
  * pool sees full capacity). REFUSES with -1 while the in-flight send is outstanding (slot storage
  * must not be freed under the provider). */
-int  kl_dgram_send_free(KlDgramSend *s);
+int  kl_internal_dgram_send_free(KlDgramSend *s);
 
 /* Owner-destruction teardown (docs/archive/designs/datagram_sync_teardown_design.md): free the FIFO ring +
  * zero the machine REGARDLESS of inflight_n. Safe ONLY under the abandon preconditions: a dead life
  * token (no late completion re-enters send_on_complete) AND the frozen copy-at-submit contract
  * (no backend references a slot after submit). The borrowed slot pool is freed separately by the caller
- * (kl_dgram_slots_free), which reclaims any still-occupied in-flight slot; this touches only the ring.
- * The ordinary kl_dgram_send_free (with its inflight_n guard) is UNCHANGED for the confirmed-detachment
+ * (kl_internal_dgram_slots_free), which reclaims any still-occupied in-flight slot; this touches only the ring.
+ * The ordinary kl_internal_dgram_send_free (with its inflight_n guard) is UNCHANGED for the confirmed-detachment
  * path; abandon is an additional owner-destruction entry, never a substitute. */
-void kl_dgram_send_abandon(KlDgramSend *s);
+void kl_internal_dgram_send_abandon(KlDgramSend *s);
 
 /* Set the connected state (after a successful connect): governs peerless-send admission for all of
- * kl_dgram_send / _enqueue / _enqueue_gso. */
-void kl_dgram_send_set_connected(KlDgramSend *s, int on);
+ * kl_internal_dgram_send / _enqueue / _enqueue_gso. */
+void kl_internal_dgram_send_set_connected(KlDgramSend *s, int on);
 
 static inline size_t kl_dgram_send_inflight(const KlDgramSend *s) { return s ? s->inflight_n : 0; }
 static inline size_t kl_dgram_send_queued(const KlDgramSend *s)   { return s ? s->count : 0; }

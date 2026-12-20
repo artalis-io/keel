@@ -13,14 +13,14 @@
 \* are alive.
 \*
 \* Models:
-\*   src/protocols/http/http_server_core.c: kl_http_server_free accept_alive freeing kl_async_cancel_all kl_http_conn_pool_end_sessions stop_wake_rd kl_event_ctx_free kl_http_conn_pool_free kl_http_server_drain_progress kl_http_server_drain_wait server_drain_stop_listening kl_http_server_run_completion_loop kl_http_server_conn_release comp_ops
-\*   src/protocols/http/completion_http_server.c: kl_http_comp_quiesce_accepts kl_comp_drain KL_COMP_ACCEPT comp_on_read comp_on_write comp_ops comp_closing kl_http_comp_resume
-\*   src/protocols/http/http_server.c: server_run kl_http_server_stop kl_http_server_stop_claim kl_http_server_stop_publish stop_requested KL_HTTP_STOP_NONE KL_HTTP_STOP_CLAIMED KL_HTTP_STOP_ESTABLISHED drain_deadline_ms kl_timer_fire kl_async_sweep_deadlines
-\*   src/protocols/http/http_connection.c: kl_http_conn_pool_end_sessions kl_http_conn_pool_free kl_http_conn_release comp_closing kl_http_conn_log_ended conn_log_access conn_send_complete access_logged
-\*   src/protocols/http/async.c: kl_async_suspend kl_http_conn_in_driving_frame freeing comp_closing kl_async_cancel_all async_cancel_conn async_cancel_close async_lookup on_cancel kl_async_complete kl_async_cancel
-\*   src/protocols/websocket/http_server_ws.c: kl_ws_server_cleanup ws_handle_close close_received close_sent on_close
+\*   src/protocols/http/http_server_core.c: kl_http_server_free accept_alive freeing kl_internal_async_cancel_all kl_internal_http_conn_pool_end_sessions stop_wake_rd kl_event_ctx_free kl_internal_http_conn_pool_free kl_internal_http_server_drain_progress kl_internal_http_server_drain_wait server_drain_stop_listening kl_internal_http_server_run_completion_loop kl_internal_http_server_conn_release comp_ops
+\*   src/protocols/http/completion_http_server.c: kl_internal_http_comp_quiesce_accepts kl_internal_comp_drain KL_COMP_ACCEPT comp_on_read comp_on_write comp_ops comp_closing kl_internal_http_comp_resume
+\*   src/protocols/http/http_server.c: server_run kl_http_server_stop kl_internal_http_server_stop_claim kl_internal_http_server_stop_publish stop_requested KL_HTTP_STOP_NONE KL_HTTP_STOP_CLAIMED KL_HTTP_STOP_ESTABLISHED drain_deadline_ms kl_timer_fire kl_internal_async_sweep_deadlines
+\*   src/protocols/http/http_connection.c: kl_internal_http_conn_pool_end_sessions kl_internal_http_conn_pool_free kl_internal_http_conn_release comp_closing kl_internal_http_conn_log_ended conn_log_access conn_send_complete access_logged
+\*   src/protocols/http/async.c: kl_async_suspend kl_http_conn_in_driving_frame freeing comp_closing kl_internal_async_cancel_all async_cancel_conn async_cancel_close async_lookup on_cancel kl_async_complete kl_async_cancel
+\*   src/protocols/websocket/http_server_ws.c: kl_internal_ws_server_cleanup ws_handle_close close_received close_sent on_close
 \*   src/protocols/http2/http2_server.c: kl_http2_server_cleanup h2_streams_release_all h2_stream_closed h2_cb_on_stream_reset h2_sink_write h2_schedule_flush streaming stream_ended h2_stream_create h2_stream_destroy kl_http_response_init kl_http_response_free h2_submit_response head_committed response_submitted h2_sink_begin h2_answer_and_release h2_request_timeout h2_sink_fail h2_sink_abort h2_stream_fail eof_sent
-\*   src/protocols/http/http_response.c: kl_http_response_stream_closed stream_close_fn kl_http_response_committed headers_sent head_committed kl_http_response_begin_stream kl_http_response_stream_can_begin kl_http_response_status kl_http_response_header kl_http_response_file kl_http_response_error kl_http_response_stream_fail kl_http_response_stream_error stream_error kl_http_response_init kl_http_response_free
+\*   src/protocols/http/http_response.c: kl_internal_http_response_stream_closed stream_close_fn kl_http_response_committed headers_sent head_committed kl_http_response_begin_stream kl_internal_http_response_stream_can_begin kl_http_response_status kl_http_response_header kl_http_response_file kl_http_response_error kl_http_response_stream_fail kl_internal_http_response_stream_error stream_error kl_http_response_init kl_http_response_free
 \*   include/keel/http_response.h: kl_http_response_committed head_committed
 \*   src/protocols/http/http_conn_internal.h: kl_http_conn_in_driving_frame dispatch_depth
 \*   src/event_ctx.c: kl_event_ctx_free dispatch_depth kl_event_close
@@ -29,17 +29,17 @@
 \* Action map.
 \*   Run: RunStore = server_run's `running = 1` (and `draining = 0`) store; RunRecheck = its re-read
 \*   of stop_requested; LoopTop = the `while (running)` test; EndTick = the sweeps at the end of a
-\*   tick, last kl_http_server_drain_progress (stops when nothing is active, a slot with ops still
+\*   tick, last kl_internal_http_server_drain_progress (stops when nothing is active, a slot with ops still
 \*   posted counting as active, or the deadline passed); Tick = time passing the drain deadline
 \*   (drain_deadline_ms).
 \*   Stop: StopCall = kl_http_server_stop's decision; StopStep = its second store
-\*   (kl_http_server_stop_publish: deadline, draining, ESTABLISHED; or `running = 0`). The code's
-\*   decision is a compare-and-swap (kl_http_server_stop_claim) and, when it fails, a separate load
+\*   (kl_internal_http_server_stop_publish: deadline, draining, ESTABLISHED; or `running = 0`). The code's
+\*   decision is a compare-and-swap (kl_internal_http_server_stop_claim) and, when it fails, a separate load
 \*   of stop_requested; StopCall takes both as one step at the load. That is sound because
 \*   stop_requested only moves forward (NONE, CLAIMED, ESTABLISHED) and a failed compare-and-swap
 \*   writes nothing, so the outcome is a function of the one load (ESTABLISHED: force; CLAIMED: only
 \*   wake), and every value that load can return is a value the merged step can read.
-\*   Connections during the run: ConnEnd (any end of a connection: kl_http_server_conn_release; on a
+\*   Connections during the run: ConnEnd (any end of a connection: kl_internal_http_server_conn_release; on a
 \*   completion loop the release is always deferred, comp_closing set, until OpsRetire: the last
 \*   completion in comp_on_read / comp_on_write sees comp_ops reach 0), WsCloseFrame
 \*   (ws_handle_close), StreamReset (h2_cb_on_stream_reset), Suspend (kl_async_suspend from the
@@ -49,15 +49,15 @@
 \*   AcceptRetire (the drain's listener close, its cancelled accepts reaped by the ordinary loop),
 \*   ArmTimer (a timer or watcher still armed when the run returns; kl_timer_fire during the run is
 \*   not modeled: no property reads it).
-\*   Free: FreeBegin (accept_alive = 0); FCancel / FCancelDone (kl_async_cancel_all: one on_cancel per
+\*   Free: FreeBegin (accept_alive = 0); FCancel / FCancelDone (kl_internal_async_cancel_all: one on_cancel per
 \*   step, until the list is empty); FQuiesceAccept / FQuiesceReap / FQuiesce
-\*   (kl_http_comp_quiesce_accepts, completion only, while accepts are posted: kl_comp_drain reaps
+\*   (kl_internal_http_comp_quiesce_accepts, completion only, while accepts are posted: kl_internal_comp_drain reaps
 \*   raw completions, KL_COMP_ACCEPT goes to the listener, every other kind is dropped
-\*   undispatched); FMark (kl_http_conn_pool_end_sessions marks every slot comp_closing);
-\*   SessWs / SessSeal / SessNotify / SessDestroy (per slot: kl_ws_server_cleanup, then
+\*   undispatched); FMark (kl_internal_http_conn_pool_end_sessions marks every slot comp_closing);
+\*   SessWs / SessSeal / SessNotify / SessDestroy (per slot: kl_internal_ws_server_cleanup, then
 \*   kl_http2_server_cleanup's h2_streams_release_all: seal, notify, destroy); FWake (stop wakeup
 \*   closed); FCtx (kl_event_ctx_free: timers and watchers dropped undelivered, a completion loop's
-\*   posted operations reclaimed undispatched); FPool (kl_http_conn_pool_free: its own end_sessions
+\*   posted operations reclaimed undispatched); FPool (kl_internal_http_conn_pool_free: its own end_sessions
 \*   call, then the slots' buffers freed). CbBody = what a terminal callback does in its one step.
 \*   Response commit (Commit # "off", HTTP/2 streams): H2Open = h2_stream_create taking a free stream
 \*   slot and kl_http_response_init (a fresh response lifetime); H2Begin = kl_http_response_begin_stream
@@ -73,9 +73,9 @@
 \*   (h2_stream_closed's completed: eof_sent and no error) or failed.
 \*   Access log (Alog # "off", HTTP/1.1 slots): H1Sent = conn_send_complete's entry (the driver
 \*   finished the committed response: COMPLETED); ConnEnd writes the entry of a committed response
-\*   not yet logged at the release's first call (kl_http_server_conn_release -> kl_http_conn_log_ended:
+\*   not yet logged at the release's first call (kl_internal_http_server_conn_release -> kl_internal_http_conn_log_ended:
 \*   FAILED), OpsRetire is the release's last call on a completion loop (finds it written); SessLog =
-\*   kl_http_conn_pool_end_sessions' kl_http_conn_log_ended for the slot, before its WebSocket and
+\*   kl_internal_http_conn_pool_end_sessions' kl_internal_http_conn_log_ended for the slot, before its WebSocket and
 \*   HTTP/2 cleanup (FAILED), a terminal callback like the others (CbBody).
 \*
 \* Synchronization: the run loop, every callback and kl_http_server_free run on the loop thread, so
@@ -101,7 +101,7 @@ CONSTANTS
   BugStopNoClaim,            \* a stop publishes unless the drain is established (no claim)
   BugDeadlineIgnored,        \* the drain stops only when nothing is active
   BugNoStartupRecheck,       \* the run does not re-read stop_requested after `running = 1`
-  BugCancelSinglePass,       \* kl_async_cancel_all walks the list once, as it was at the start
+  BugCancelSinglePass,       \* kl_internal_async_cancel_all walks the list once, as it was at the start
   BugWakeFirst,              \* the stop wakeup is closed before the terminal callbacks run
   BugActiveOpenOnly,         \* the drain counts only open slots, not ones with ops still posted
   BugFreeingAfterCancel,     \* kl_http_server_free sets `freeing` only after its cancel pass
@@ -109,7 +109,7 @@ CONSTANTS
                  \* "main" (the shipped code), and one regression per property: "double" (the
                  \* release's last call ignores access_logged and logs again), "skipfree" (the
                  \* session-end pass writes no entry: a response in flight at the free is never
-                 \* logged), "late" (the entry is written by kl_http_conn_pool_free's own end_sessions
+                 \* logged), "late" (the entry is written by kl_internal_http_conn_pool_free's own end_sessions
                  \* call, after kl_event_ctx_free), "afterpool" (written once the pool free has
                  \* released the slots' buffers, which the request points into)
   Commit         \* the HTTP/2 stream response commit: "off" (not modelled: every commit field constant,
@@ -124,7 +124,7 @@ CONSTANTS
 ASSUME Commit \in {"off", "main", "nogate", "release", "transfer", "failunmark", "nomark", "okafterfail"}
 ASSUME Alog \in {"off", "main", "double", "skipfree", "late", "afterpool"}
 
-(* The kind of each slot, in pool order (the order kl_http_conn_pool_end_sessions walks). *)
+(* The kind of each slot, in pool order (the order kl_internal_http_conn_pool_end_sessions walks). *)
 Kinds == CASE Layout = "ws_h1_h2" -> <<"ws", "h1", "h2">>
            [] Layout = "h1"       -> <<"h1">>
            [] Layout = "h1_h1"    -> <<"h1", "h1">>
@@ -258,7 +258,7 @@ Posted(i) == Model = "C" /\ ~reclaimed /\
              (ph[i] = "closing" \/ (ph[i] = "open" /\ (outQ[i] \/ ~inFin[i])))
 LoopErr == IF ctxAlive THEN {} ELSE {"loop_after_free"}
 
-(* The release cleanup of slot i during the run (kl_http_conn_release's hooks). *)
+(* The release cleanup of slot i during the run (kl_internal_http_conn_release's hooks). *)
 CleanupWs(i) ==
   /\ wsClosed' = IF wsSess[i] /\ (~wsRecv[i] \/ BugWsIgnoresCloseReceived)
                    THEN [wsClosed EXCEPT ![i] = @ + 1] ELSE wsClosed
@@ -303,7 +303,7 @@ EndTick ==
   /\ running' = IF draining /\ (Active = {} \/ (past /\ ~BugDeadlineIgnored)) THEN FALSE ELSE running
   /\ UNCHANGED <<draining, stopReq, past, dlWrites, stp, connV, wsV, h2V, h1V, loopV, curV, ev>>
 
-(* Time passes the drain deadline, during the loop's wait (kl_http_server_drain_wait bounds it). *)
+(* Time passes the drain deadline, during the loop's wait (kl_internal_http_server_drain_wait bounds it). *)
 Tick ==
   /\ pc = "tick" /\ draining /\ ~past /\ past' = TRUE
   /\ UNCHANGED <<pc, running, draining, stopReq, dlWrites, stp, connV, wsV, h2V, h1V, loopV, curV, ev>>
@@ -344,7 +344,7 @@ ConnEnd(i) ==
             /\ UNCHANGED closing
        ELSE /\ ph' = [ph EXCEPT ![i] = "closing"] /\ closing' = [closing EXCEPT ![i] = TRUE]
             /\ UNCHANGED <<wsSess, wsClosed, h2Sess, stOpen, stOwed, stNote, rsp>>
-  \* kl_http_server_conn_release's first call: the access log entry of a committed response
+  \* kl_internal_http_server_conn_release's first call: the access log entry of a committed response
   /\ LogNow(i, FALSE) /\ UNCHANGED hres
   /\ UNCHANGED <<runV, outQ, inFin, wsRecv, stSealed, h1Op, loopV, curV, ev>>
 
@@ -410,7 +410,7 @@ DoneFn(i) ==
   /\ IF opPend[i] /\ pc \in {"tick", "returned"}
        THEN /\ opPend' = [opPend EXCEPT ![i] = FALSE] /\ opTerm' = [opTerm EXCEPT ![i] = @ + 1]
             /\ hph' = [hph EXCEPT ![i] = "idle"]
-            \* kl_http_comp_resume: a completion loop posts the resumed connection's I/O
+            \* kl_internal_http_comp_resume: a completion loop posts the resumed connection's I/O
             /\ outQ' = IF Model = "C" THEN [outQ EXCEPT ![i] = TRUE] ELSE outQ
             /\ ev' = ev \cup (IF pc = "returned" THEN {"resumeAfterReturn"} ELSE {})
        ELSE /\ ev' = ev \cup (IF pc = "done" THEN {"lateDone"} ELSE {})
@@ -489,7 +489,7 @@ H2Timeout(i, s) ==
 
 (* A failure the stream's transport acts on (kl_http_response_stream_fail, _error, an abort, a refused
  * sink write: h2_stream_fail, stream_error; a request body refused after the response began:
- * h2_refuse_begun), or one the response layer only records (kl_http_response_stream_error on an
+ * h2_refuse_begun), or one the response layer only records (kl_internal_http_response_stream_error on an
  * ended stream: stream_error, no reset): the stream is reset by the next flush, if a reset is owed,
  * and stays open until the session reports its close (StreamReset). The close reports a failed stream not completed whatever its error code
  * (FailureFinal): h2_cb_on_stream_reset passes eof_sent && error_code == 0 && !res.stream_error &&
@@ -520,7 +520,7 @@ FreeBegin ==
   /\ UNCHANGED <<running, draining, stopReq, past, dlWrites, stp, connV, wsV, h2V, h1V, loopV,
                  sc, sst, cb, ev>>
 
-(* kl_async_cancel_all: while the list is not empty, cancel its head (async_cancel_conn). *)
+(* kl_internal_async_cancel_all: while the list is not empty, cancel its head (async_cancel_conn). *)
 FCancel(i) ==
   /\ pc = "f_cancel" /\ cb = NoCb /\ opPend[i]
   /\ BugCancelSinglePass => i \in snap
@@ -536,13 +536,13 @@ FCancelDone ==
   /\ UNCHANGED <<running, draining, stopReq, past, dlWrites, stp, connV, wsV, h2V, h1V, loopV,
                  sc, sst, cb, ev>>
 
-(* kl_http_comp_quiesce_accepts, while an accept is still posted: an accept completion goes to the
+(* kl_internal_http_comp_quiesce_accepts, while an accept is still posted: an accept completion goes to the
  * listener (which retires it). *)
 FQuiesceAccept ==
   /\ pc = "f_quiesce" /\ cb = NoCb /\ acc /\ acc' = FALSE /\ ev' = ev \cup LoopErr
   /\ UNCHANGED <<runV, connV, wsV, h2V, h1V, ctxAlive, reclaimed, bufFreed, wakeOpen, timer, curV>>
 
-(* ... any other completion kl_comp_drain reaps (a slot's receive or send) is dropped undispatched.
+(* ... any other completion kl_internal_comp_drain reaps (a slot's receive or send) is dropped undispatched.
  * BugQuiesceLiveTick dispatches it: the HTTP step runs (an HTTP/1.1 body completion's handler may
  * suspend its connection: no slot is closing yet). *)
 FQuiesceReap(i) ==
@@ -579,9 +579,9 @@ FMark ==
 
 Skip(i) == BugSkipClosing /\ ph[i] = "closing"
 
-(* kl_http_conn_pool_end_sessions, per slot before its cleanup hooks: kl_http_conn_log_ended writes
+(* kl_internal_http_conn_pool_end_sessions, per slot before its cleanup hooks: kl_internal_http_conn_log_ended writes
  * the entry of a committed response not yet logged (FAILED), a terminal callback that takes its own
- * step (CbBody). "skipfree" writes none; "late" leaves it to kl_http_conn_pool_free (FPool). *)
+ * step (CbBody). "skipfree" writes none; "late" leaves it to kl_internal_http_conn_pool_free (FPool). *)
 SessLog ==
   LET i == sc  fire == Logs(sc, FALSE) /\ Alog \notin {"skipfree", "late", "afterpool"} IN
   /\ pc = "f_sess" /\ cb = NoCb /\ sst = "log" /\ sst' = "ws"
@@ -592,7 +592,7 @@ SessLog ==
             ELSE ev
   /\ UNCHANGED <<runV, connV, wsV, h2V, h1Op, hres, loopV, sc, snap>>
 
-(* kl_ws_server_cleanup on slot sc: close_sent is set (a frame on_close sends fails), on_close (1006)
+(* kl_internal_ws_server_cleanup on slot sc: close_sent is set (a frame on_close sends fails), on_close (1006)
  * unless a close frame was received, and c->ws cleared, all in this step. *)
 SessWs ==
   LET i == sc  fire == wsSess[i] /\ ~Skip(i) /\ (~wsRecv[i] \/ BugWsIgnoresCloseReceived) IN
@@ -615,7 +615,7 @@ SessSeal ==
   /\ UNCHANGED <<runV, connV, wsV, h2Sess, stOpen, stOwed, stNote, rsp, h1V, loopV, sc, cb, snap, ev>>
 
 (* h2_stream_closed: the notification is owed (streaming) and cleared before the producer runs;
- * kl_http_response_stream_closed clears its fn before calling it. *)
+ * kl_internal_http_response_stream_closed clears its fn before calling it. *)
 SessNotify(s) ==
   LET i == sc IN
   /\ pc = "f_sess" /\ cb = NoCb /\ sst = "notify"
@@ -656,7 +656,7 @@ FCtx ==
   /\ UNCHANGED <<running, draining, stopReq, past, dlWrites, stp, connV, wsV, h2V, h1V, bufFreed,
                  wakeOpen, acc, curV>>
 
-(* kl_http_conn_pool_free: its own end_sessions call (a no-op once every session was ended and
+(* kl_internal_http_conn_pool_free: its own end_sessions call (a no-op once every session was ended and
  * cleared), then the slots' sockets and buffers. *)
 FPool ==
   LET again(i) == wsSess[i] /\ ~Skip(i) /\ (~wsRecv[i] \/ BugWsIgnoresCloseReceived)
@@ -684,7 +684,7 @@ FPool ==
  * on_cancel only: kl_async_complete / kl_async_cancel of another pending suspension.
  * No act begins a stream. A close notification's begin on another stream of its connection is
  * refused: h2_streams_release_all seals every in-use stream, begun or not (stream_ended), before its
- * notification pass, and kl_http_response_stream_can_begin refuses a sealed response (README, "Not
+ * notification pass, and kl_internal_http_response_stream_can_begin refuses a sealed response (README, "Not
  * modelled"). *)
 Acts(c) ==
   {<<"none">>, <<"timer">>} \cup {<<"susp", j>> : j \in H1}
@@ -768,7 +768,7 @@ CbBody ==
                           \* "body"), which a later callback of the free may then suspend ("susp")
                           THEN /\ \E h \in {"idle", "body"} : hph' = [hph EXCEPT ![j] = h]
                                /\ UNCHANGED <<ph, closing>>
-                               \* kl_http_comp_resume: a completion loop posts its I/O
+                               \* kl_internal_http_comp_resume: a completion loop posts its I/O
                                /\ outQ' = IF Model = "C" THEN [outQ EXCEPT ![j] = TRUE] ELSE outQ
                           ELSE \* async_cancel_close: CLOSED and released (deferred on completion)
                                /\ UNCHANGED <<hph, outQ>>
@@ -797,7 +797,7 @@ Spec == Init /\ [][Next]_vars
 
 (* The run and the stoppers make progress; time passes; clients and the free do not have to.
  * Assumed: every loop wait returns (it is bounded by KL_POLL_TIMEOUT_MS and
- * kl_http_server_drain_wait), so the tick's end (EndTick) is always reached. *)
+ * kl_internal_http_server_drain_wait), so the tick's end (EndTick) is always reached. *)
 Fair == /\ WF_vars(RunStore) /\ WF_vars(RunRecheck) /\ WF_vars(LoopTop) /\ WF_vars(EndTick)
         /\ SF_vars(Tick)
         /\ \A k \in Stoppers : WF_vars(StopStep(k))
@@ -824,7 +824,7 @@ TerminalsComplete ==
 CallbacksWhileLoopAlive == "loop_after_free" \notin ev
 (* Once the free began, nothing is dispatched: no timer, watcher or connection completion. *)
 NothingDeliveredInFree == "delivered" \notin ev
-(* No suspension is pending after kl_async_cancel_all finished: none would ever get its on_cancel. *)
+(* No suspension is pending after kl_internal_async_cancel_all finished: none would ever get its on_cancel. *)
 NoSuspensionOutlivesCancel == AfterCancel(pc) => \A i \in Slots : ~opPend[i]
 (* The documented teardown contract: an on_cancel (or a callback it runs) that suspends another
  * connection handling a request is accepted, though no frame of it is on the stack. *)

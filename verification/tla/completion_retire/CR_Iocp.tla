@@ -5,15 +5,15 @@
 \* (Foreign). Every user-space step runs on the loop thread, one at a time.
 \*
 \* Models:
-\*   src/event_iocp.c: kl_event_close_builtin iocp_quiesce_port_for_close iocp_only_probes_left KL_IOCP_QUIESCE_STALL_MS quiescing iocp_shutdown_accepts iocp_comp_drain iocp_comp_cancel send_cancelled iocp_comp_cancel_dgram iocp_op_register iocp_op_owned iocp_op_free iocp_pipe_issue iocp_pipe_complete kl_comp_pipe_cancel pipe_err pipe_cancelled PostQueuedCompletionStatus iocp_connect_untrack iocp_accept_untrack watch_rearm watcher_removed
-\*   src/completion_dispatch.c: kl_comp_drain kl_comp_cancel kl_comp_cancel_dgram kl_comp_shutdown_accepts_raw
+\*   src/event_iocp.c: kl_event_close_builtin iocp_quiesce_port_for_close iocp_only_probes_left KL_IOCP_QUIESCE_STALL_MS quiescing iocp_shutdown_accepts iocp_comp_drain iocp_comp_cancel send_cancelled iocp_comp_cancel_dgram iocp_op_register iocp_op_owned iocp_op_free iocp_pipe_issue iocp_pipe_complete kl_internal_comp_pipe_cancel pipe_err pipe_cancelled PostQueuedCompletionStatus iocp_connect_untrack iocp_accept_untrack watch_rearm watcher_removed
+\*   src/completion_dispatch.c: kl_internal_comp_drain kl_internal_comp_cancel kl_internal_comp_cancel_dgram kl_internal_comp_shutdown_accepts_raw
 \* End of models.
 \*
 \* Action map (src/event_iocp.c at 26a31684, unchanged since 9f64a984; since 28591cc7 only
 \* KL_STATIC_ASSERT_ALLOC_ALIGN lines were appended at its end):
 \*   Post            iocp_comp_post_recv :814, _send :838 (_sendfile :972), _accept :867,
 \*                   _dgram_recv :1065, _connect :1352, a probe's arm; all registered by
-\*                   iocp_op_register :760. A pipe op (kl_comp_pipe_post) is issued by
+\*                   iocp_op_register :760. A pipe op (kl_internal_comp_pipe_post) is issued by
 \*                   iocp_pipe_issue :1192, which queues its own packet when the OS fails the issue
 \*                   at once (pipe_err; PostQueuedCompletionStatus :1211): SelfQueue
 \*   Complete        the OS ends the op and queues its packet on this port (K8)
@@ -21,12 +21,12 @@
 \*   ReapRun         iocp_comp_drain :1594 (pipes: iocp_pipe_complete :1217); a partial send re-posts
 \*                   unless send_cancelled or quiescing; the quiescing drop set
 \*   Cancel          iocp_comp_cancel :1487 (send_cancelled :1497, then CancelIoEx(fd, NULL), whose
-\*                   result is not used) / iocp_comp_cancel_dgram / kl_comp_pipe_cancel :1308
+\*                   result is not used) / iocp_comp_cancel_dgram / kl_internal_comp_pipe_cancel :1308
 \*   WatcherDel      kl_watcher_del (event_ctx.c) on a connect's watcher while the connect is
 \*                   posted: Cancel's effects (watcher_removed, CancelIoEx) unless already
 \*                   cancelled, then the watcher freed; DelNoCancel: the delete without the cancel
 \*   ShutdownAccepts iocp_shutdown_accepts :2008 (quiescing; the listen socket closed first cancels
-\*                   the AcceptEx); QuiesceEnd kl_http_comp_quiesce_accepts returning
+\*                   the AcceptEx); QuiesceEnd kl_internal_http_comp_quiesce_accepts returning
 \*   CloseBegin      kl_event_close_builtin :691 -> iocp_quiesce_port_for_close :1936
 \*   Prep            the re-arm-waiting probes freed (:1943-1952), CancelIoEx every registered op (:1953)
 \*   CloseReap       a dequeued packet of this loop's op: freed after its dequeue (:1983-1997); any
@@ -123,7 +123,7 @@ StaleReap(o) ==
   /\ UNCHANGED <<neut, inval, abort, kill, csq, ccq>> /\ UNCHANGED <<uv, lv, pv>>
   /\ UNCHANGED <<child, intf, stale, ev>> /\ UNCHANGED tv /\ UNCHANGED xv
 
-(* kl_comp_cancel / _cancel_dgram / kl_comp_pipe_cancel: the mark, then CancelIoEx, which returns at
+(* kl_internal_comp_cancel / _cancel_dgram / kl_internal_comp_pipe_cancel: the mark, then CancelIoEx, which returns at
    once (the acknowledgement). It reaches only an op still in the kernel; a self-queued or already
    completed op's packet is on the port and completes it regardless. ReclaimOnAck: the op record is
    freed as soon as CancelIoEx reports it found the I/O, before its packet is dequeued. *)

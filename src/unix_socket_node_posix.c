@@ -211,7 +211,7 @@ static int create_and_bind(const KlSocketProvider *sockets,
     memcpy(addr.sun_path, path, path_len + 1);
     socklen_t addr_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + path_len + 1);
 
-    /* The node is created under the process umask; kl_unix_socket_node_bind then sets the exact
+    /* The node is created under the process umask; kl_internal_unix_socket_node_bind then sets the exact
      * mode with fchmodat. The umask is process-wide, so changing it here would race every other
      * thread that creates a file. Until the fchmodat the node may be more permissive than the
      * configured mode, but nothing can connect through it yet: connect() on a socket node that is
@@ -228,13 +228,13 @@ static int create_and_bind(const KlSocketProvider *sockets,
 
 /* ── Public contract ───────────────────────────────────────────────────────────────────────── */
 
-void kl_unix_socket_node_init(void *state) {
+void kl_internal_unix_socket_node_init(void *state) {
     KlUnixNodeState *ns = state;
     memset(ns, 0, sizeof(*ns));   /* dir_open = 0 => not open; explicit init is optional */
     ns->dirfd = -1;
 }
 
-KlUnixNodeStatus kl_unix_socket_node_bind(const KlUnixNodePolicy *policy,
+KlUnixNodeStatus kl_internal_unix_socket_node_bind(const KlUnixNodePolicy *policy,
                                           const KlSocketProvider *sockets,
                                           KlAllocator *alloc, void *state,
                                           KlSocketHandle *out_fd, int *out_errno) {
@@ -364,7 +364,7 @@ fail_unlink:
     return KL_UNIX_NODE_ERR_BIND;
 }
 
-KlUnixNodeStatus kl_unix_socket_node_teardown(void *state, int unlink_stale) {
+KlUnixNodeStatus kl_internal_unix_socket_node_teardown(void *state, int unlink_stale) {
     KlUnixNodeState *ns = state;
     KlUnixNodeStatus rc = KL_UNIX_NODE_OK;
     if (unlink_stale && ns->dir_open && ns->base[0] != '\0' && ns->node_captured) {

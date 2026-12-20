@@ -197,7 +197,7 @@ The parent end is wrapped by the existing `pipe_new(ctx, h, …)` (`pipe_stream.
 overlapped `ReadFile` / `WriteFile`, `KlCompLife`, `KL_COMP_PIPE_*` routing, cancel, quiesce and final
 release as the named-pipe client. `pipe_new` gains a direction argument so it installs one facet.
 Named pipes pass duplex. **No new I/O code and no new lifetime token.** The creation code (§4.2) is new
-PAL code in `platform_pipe_win.c` (`kl_plat_pipe_create_pair`), beside `kl_plat_pipe_create_instance`,
+PAL code in `platform_pipe_win.c` (`kl_internal_plat_pipe_create_pair`), beside `kl_internal_plat_pipe_create_instance`,
 and sharing its DACL and name helpers.
 
 ### 4.4 Hull's actual Windows target: cosmocc (the POSIX path on a Windows host)
@@ -239,7 +239,7 @@ growing, and it is evidence for Hull's own decision about a native Windows/IOCP 
 | Owner object | `KlPipeStream` | **same** `KlPipeStream` |
 | Stream I/O, lifetime (Windows) | `pipe_new`, `completion_pipe.h`, `KlCompLife` | **same**, direction-parameterized |
 | Stream I/O (POSIX) | n/a (unsupported) | new readiness adapter |
-| Endpoint creation | `kl_plat_pipe_open_client` / `_create_instance` | new `kl_plat_pipe_create_pair` (Windows), `pipe2` (POSIX) |
+| Endpoint creation | `kl_internal_plat_pipe_open_client` / `_create_instance` | new `kl_internal_plat_pipe_create_pair` (Windows), `pipe2` (POSIX) |
 | Public creation | `kl_pipe_connect` / `kl_pipe_listen` | new `kl_anon_pipe_create` (§11) |
 | `KlListener` | yes (object family) | **no**: a pair is not accepted |
 
@@ -466,7 +466,7 @@ Each step is its own PR:
 4. **F3: the `KlStream` writable-again edge**, generic, with its own tests over sockets and named
    pipes. If implementation shows it does not belong in `KlStream` after all, the reason is recorded
    here before anything pipe-specific is added.
-5. **Windows anonymous pairs.** `kl_plat_pipe_create_pair`, direction in `pipe_new`,
+5. **Windows anonymous pairs.** `kl_internal_plat_pipe_create_pair`, direction in `pipe_new`,
    `kl_anon_pipe_create`, `KlAnonPipeEnd`, and tests (IOCP; MinGW and MSVC). The pair construction
    without `ConnectNamedPipe` (§16) is verified by `test_anon_pipe`. `check-pipe-seam` gains the
    process-management rule (§14.3) and the stdio / protocol tokens (§14.5).

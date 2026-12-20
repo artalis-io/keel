@@ -160,7 +160,7 @@ UTEST(request, header_case_insensitive) {
     kl_http_server_route(&req_server, "GET", "/hdr", handle_headers, NULL, NULL);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread, NULL);
+    kl_internal_plat_thread_create(&tid, server_thread, NULL);
     wait_for_bind(&req_server);
     int port = kl_http_server_bound_port(&req_server);
 
@@ -175,7 +175,7 @@ UTEST(request, header_case_insensitive) {
     ASSERT_TRUE(memcmp(test_state.found_host, "localhost", 9) == 0);
 
     kl_http_server_stop(&req_server);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&req_server);
 }
 
@@ -185,7 +185,7 @@ UTEST(request, header_missing_returns_null) {
     kl_http_server_route(&req_server, "GET", "/hdr", handle_headers, NULL, NULL);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread, NULL);
+    kl_internal_plat_thread_create(&tid, server_thread, NULL);
     wait_for_bind(&req_server);
     int port = kl_http_server_bound_port(&req_server);
 
@@ -198,7 +198,7 @@ UTEST(request, header_missing_returns_null) {
     ASSERT_TRUE(test_state.found_missing == NULL);
 
     kl_http_server_stop(&req_server);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&req_server);
 }
 
@@ -208,7 +208,7 @@ UTEST(request, header_with_len) {
     kl_http_server_route(&req_server, "GET", "/hdr", handle_headers, NULL, NULL);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread, NULL);
+    kl_internal_plat_thread_create(&tid, server_thread, NULL);
     wait_for_bind(&req_server);
     int port = kl_http_server_bound_port(&req_server);
 
@@ -222,7 +222,7 @@ UTEST(request, header_with_len) {
     ASSERT_EQ(test_state.found_host_len, (size_t)15);
 
     kl_http_server_stop(&req_server);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&req_server);
 }
 
@@ -232,7 +232,7 @@ UTEST(request, header_empty_value) {
     kl_http_server_route(&req_server, "GET", "/hdr", handle_headers, NULL, NULL);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread, NULL);
+    kl_internal_plat_thread_create(&tid, server_thread, NULL);
     wait_for_bind(&req_server);
     int port = kl_http_server_bound_port(&req_server);
 
@@ -247,7 +247,7 @@ UTEST(request, header_empty_value) {
     ASSERT_EQ(test_state.found_empty_len, (size_t)0);
 
     kl_http_server_stop(&req_server);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&req_server);
 }
 
@@ -262,7 +262,7 @@ UTEST(request, param_basic) {
                     NULL, NULL);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread, NULL);
+    kl_internal_plat_thread_create(&tid, server_thread, NULL);
     wait_for_bind(&req_server);
     int port = kl_http_server_bound_port(&req_server);
 
@@ -277,7 +277,7 @@ UTEST(request, param_basic) {
     ASSERT_TRUE(memcmp(test_state.found_id, "42", 2) == 0);
 
     kl_http_server_stop(&req_server);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&req_server);
 }
 
@@ -288,7 +288,7 @@ UTEST(request, param_multi) {
                     handle_params, NULL, NULL);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread, NULL);
+    kl_internal_plat_thread_create(&tid, server_thread, NULL);
     wait_for_bind(&req_server);
     int port = kl_http_server_bound_port(&req_server);
 
@@ -307,7 +307,7 @@ UTEST(request, param_multi) {
     ASSERT_TRUE(memcmp(test_state.found_pid, "99", 2) == 0);
 
     kl_http_server_stop(&req_server);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&req_server);
 }
 
@@ -318,7 +318,7 @@ UTEST(request, param_missing) {
                     handle_params, NULL, NULL);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread, NULL);
+    kl_internal_plat_thread_create(&tid, server_thread, NULL);
     wait_for_bind(&req_server);
     int port = kl_http_server_bound_port(&req_server);
 
@@ -332,7 +332,7 @@ UTEST(request, param_missing) {
     ASSERT_EQ(test_state.found_missing_param_len, (size_t)0);
 
     kl_http_server_stop(&req_server);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&req_server);
 }
 
@@ -346,7 +346,7 @@ UTEST(request, query_basic) {
     kl_http_server_route(&req_server, "GET", "/q", handle_query, NULL, NULL);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread, NULL);
+    kl_internal_plat_thread_create(&tid, server_thread, NULL);
     wait_for_bind(&req_server);
     int port = kl_http_server_bound_port(&req_server);
 
@@ -361,7 +361,7 @@ UTEST(request, query_basic) {
     ASSERT_TRUE(memcmp(test_state.query, "foo=bar", 7) == 0);
 
     kl_http_server_stop(&req_server);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&req_server);
 }
 
@@ -371,7 +371,7 @@ UTEST(request, query_empty) {
     kl_http_server_route(&req_server, "GET", "/q", handle_query, NULL, NULL);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread, NULL);
+    kl_internal_plat_thread_create(&tid, server_thread, NULL);
     wait_for_bind(&req_server);
     int port = kl_http_server_bound_port(&req_server);
 
@@ -385,7 +385,7 @@ UTEST(request, query_empty) {
     ASSERT_EQ(test_state.query_len, (size_t)0);
 
     kl_http_server_stop(&req_server);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&req_server);
 }
 
@@ -395,7 +395,7 @@ UTEST(request, query_absent) {
     kl_http_server_route(&req_server, "GET", "/q", handle_query, NULL, NULL);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread, NULL);
+    kl_internal_plat_thread_create(&tid, server_thread, NULL);
     wait_for_bind(&req_server);
     int port = kl_http_server_bound_port(&req_server);
 
@@ -409,7 +409,7 @@ UTEST(request, query_absent) {
     ASSERT_EQ(test_state.query_len, (size_t)0);
 
     kl_http_server_stop(&req_server);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&req_server);
 }
 
@@ -423,7 +423,7 @@ UTEST(request, header_null_terminated) {
     kl_http_server_route(&req_server, "GET", "/nultest", handle_nulterm, NULL, NULL);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread, NULL);
+    kl_internal_plat_thread_create(&tid, server_thread, NULL);
     wait_for_bind(&req_server);
     int port = kl_http_server_bound_port(&req_server);
 
@@ -437,7 +437,7 @@ UTEST(request, header_null_terminated) {
     ASSERT_EQ(strcmp(test_state.nt_host, "localhost"), 0);
 
     kl_http_server_stop(&req_server);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&req_server);
 }
 
@@ -447,7 +447,7 @@ UTEST(request, method_null_terminated) {
     kl_http_server_route(&req_server, "GET", "/nultest", handle_nulterm, NULL, NULL);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread, NULL);
+    kl_internal_plat_thread_create(&tid, server_thread, NULL);
     wait_for_bind(&req_server);
     int port = kl_http_server_bound_port(&req_server);
 
@@ -461,7 +461,7 @@ UTEST(request, method_null_terminated) {
     ASSERT_EQ(strcmp(test_state.nt_method, "GET"), 0);
 
     kl_http_server_stop(&req_server);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&req_server);
 }
 
@@ -471,7 +471,7 @@ UTEST(request, path_null_terminated) {
     kl_http_server_route(&req_server, "GET", "/nultest", handle_nulterm, NULL, NULL);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread, NULL);
+    kl_internal_plat_thread_create(&tid, server_thread, NULL);
     wait_for_bind(&req_server);
     int port = kl_http_server_bound_port(&req_server);
 
@@ -485,7 +485,7 @@ UTEST(request, path_null_terminated) {
     ASSERT_EQ(strcmp(test_state.nt_path, "/nultest"), 0);
 
     kl_http_server_stop(&req_server);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&req_server);
 }
 
@@ -495,7 +495,7 @@ UTEST(request, query_null_terminated) {
     kl_http_server_route(&req_server, "GET", "/nultest", handle_nulterm, NULL, NULL);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread, NULL);
+    kl_internal_plat_thread_create(&tid, server_thread, NULL);
     wait_for_bind(&req_server);
     int port = kl_http_server_bound_port(&req_server);
 
@@ -509,7 +509,7 @@ UTEST(request, query_null_terminated) {
     ASSERT_EQ(strcmp(test_state.nt_query, "a=1"), 0);
 
     kl_http_server_stop(&req_server);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&req_server);
 }
 

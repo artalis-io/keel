@@ -97,7 +97,7 @@ static int run_once(KlHttpServerConfig *cfg) {
         return -1;
     kl_http_server_route(&srv, "GET", "/x", handle, NULL, NULL);
     KlPlatThread t;
-    if (kl_plat_thread_create(&t, srv_thread, &srv) != 0) {
+    if (kl_internal_plat_thread_create(&t, srv_thread, &srv) != 0) {
         kl_http_server_free(&srv);
         return -1;
     }
@@ -117,7 +117,7 @@ static int run_once(KlHttpServerConfig *cfg) {
     }
 
     kl_http_server_stop(&srv);
-    kl_plat_thread_join(&t);
+    kl_internal_plat_thread_join(&t);
     kl_http_server_free(&srv);
     return rc;
 }

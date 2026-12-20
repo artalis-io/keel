@@ -14,7 +14,7 @@
 #include "socket.h"       /* seam: kl_sock_* + KlSockAddr (no direct sockaddr) */
 #include "event_caps.h"   /* event↔socket capability negotiation */
 #include "completion_io.h"    /* completion-loop tick dispatch (IOCP) */
-#include "completion_http.h"  /* kl_http_comp_accept_setup: a completion loop's accept path */
+#include "completion_http.h"  /* kl_internal_http_comp_accept_setup: a completion loop's accept path */
 #include "http_server_plat.h"  /* AF_UNIX bind, peer creds, signals: per-platform, no #ifdef here */
 #include "platform.h"     /* KlPlatWakeup: self-pipe so kl_http_server_stop wakes the run loop */
 #ifdef KEEL_DEBUG
@@ -30,7 +30,7 @@
 #define KL_POLL_TIMEOUT_MS 1000
 
 
-void kl_http_server_log(KlHttpServer *s, int level, const char *fmt, ...) {
+void kl_internal_http_server_log(KlHttpServer *s, int level, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     if (s->config.log_fn) {
@@ -43,15 +43,15 @@ void kl_http_server_log(KlHttpServer *s, int level, const char *fmt, ...) {
     va_end(ap);
 }
 
-void kl_http_server_log_errno(KlHttpServer *s, int level, const char *msg) {
-    kl_http_server_log(s, level, "%s: %s", msg, strerror(errno));
+void kl_internal_http_server_log_errno(KlHttpServer *s, int level, const char *msg) {
+    kl_internal_http_server_log(s, level, "%s: %s", msg, strerror(errno));
 }
 
 static int kl_http_server_bind_tcp(KlHttpServer *s, int *port) {
     /* Parse the numeric bind address (IPv4/IPv6 literal); no DNS. */
     KlSockAddr bind_sa;
     if (kl_sockaddr_parse(&bind_sa, s->config.bind_addr, (uint16_t)s->config.port) != 0) {
-        kl_http_server_log(s, KL_HTTP_SERVER_LOG_ERROR, "invalid bind address '%s'", s->config.bind_addr);
+        kl_internal_http_server_log(s, KL_HTTP_SERVER_LOG_ERROR, "invalid bind address '%s'", s->config.bind_addr);
         s->last_error = KL_ERR_INVALID_ARG;
         return -1;
     }
@@ -59,7 +59,7 @@ static int kl_http_server_bind_tcp(KlHttpServer *s, int *port) {
 
     s->listen_fd = kl_sock_socket(s->ev.sockets, family, SOCK_STREAM, 0);
     if (!kl_handle_valid(s->listen_fd)) {
-        kl_http_server_log_errno(s, KL_HTTP_SERVER_LOG_ERROR, "socket");
+        kl_internal_http_server_log_errno(s, KL_HTTP_SERVER_LOG_ERROR, "socket");
         s->last_error = KL_ERR_SOCKET;
         return -1;
     }
@@ -73,7 +73,7 @@ static int kl_http_server_bind_tcp(KlHttpServer *s, int *port) {
         (void)kl_sock_set_ipv6only(s->ev.sockets, s->listen_fd, 0);
 
     if (kl_sock_bind(s->ev.sockets, s->listen_fd, &bind_sa) < 0) {
-        kl_http_server_log_errno(s, KL_HTTP_SERVER_LOG_ERROR, "bind");
+        kl_internal_http_server_log_errno(s, KL_HTTP_SERVER_LOG_ERROR, "bind");
         s->last_error = KL_ERR_BIND;
         kl_sock_close(s->ev.sockets, s->listen_fd);
         s->listen_fd = KL_INVALID_SOCKET;
@@ -100,7 +100,7 @@ static int kl_http_server_adopt_fd(KlHttpServer *s, int *port) {
 
     KlSockAddr la;
     if (kl_sock_get_local_addr(s->ev.sockets, s->listen_fd, &la) != 0) {
-        kl_http_server_log_errno(s, KL_HTTP_SERVER_LOG_ERROR, "getsockname on adopted fd");
+        kl_internal_http_server_log_errno(s, KL_HTTP_SERVER_LOG_ERROR, "getsockname on adopted fd");
         s->last_error = KL_ERR_SOCKET;
         s->listen_fd = KL_INVALID_SOCKET;
         return -1;
@@ -127,14 +127,14 @@ static int kl_http_server_bind_listener(KlHttpServer *s, int *port) {
     if (s->config.listen_fd > 0)
         return kl_http_server_adopt_fd(s, port);
     if (s->config.transport == KL_HTTP_SERVER_TRANSPORT_UNIX)
-        return kl_http_server_plat_bind_unix(s);
+        return kl_internal_http_server_plat_bind_unix(s);
     return kl_http_server_bind_tcp(s, port);
 }
 
 /* Fail closed off the built-in provider: the handle of an lwIP, UEFI or injected transport is not a
  * host descriptor, and querying it as one could report an unrelated host socket's identity. */
-int kl_http_conn_peer_cred(const KlHttpConn *c, KlPeerCred *out) {
-    if (!c || !kl_http_server_plat_peer_cred_readable(conn_provider(c)))
+int kl_internal_http_conn_peer_cred(const KlHttpConn *c, KlPeerCred *out) {
+    if (!c || !kl_internal_http_server_plat_peer_cred_readable(conn_provider(c)))
         return -1;
     return kl_peer_cred_fd(c->stream.fd, out);
 }
@@ -142,7 +142,7 @@ int kl_http_conn_peer_cred(const KlHttpConn *c, KlPeerCred *out) {
 int kl_http_request_peer_cred(const KlHttpRequest *req, KlPeerCred *out) {
     if (!req)
         return -1;
-    return kl_http_conn_peer_cred(kl_http_request_conn(req), out);
+    return kl_internal_http_conn_peer_cred(kl_http_request_conn(req), out);
 }
 
 int kl_http_request_peer_label(const KlHttpRequest *req, char *buf, size_t buflen) {
@@ -150,10 +150,10 @@ int kl_http_request_peer_label(const KlHttpRequest *req, char *buf, size_t bufle
         return -1;
     const KlHttpConn *conn = kl_http_request_conn(req);
     if (!conn || !kl_handle_valid(conn->stream.fd) ||
-        !kl_http_server_plat_peer_cred_readable(conn_provider(conn)))
+        !kl_internal_http_server_plat_peer_cred_readable(conn_provider(conn)))
         return -1;
 
-    return kl_http_server_plat_peer_label_fd(conn->stream.fd, buf, buflen);
+    return kl_internal_http_server_plat_peer_label_fd(conn->stream.fd, buf, buflen);
 }
 
 const KlSockAddr *kl_http_request_peer_sockaddr(const KlHttpRequest *req) {
@@ -200,15 +200,15 @@ int kl_http_request_peer_cert(const KlHttpRequest *req, KlPeerCert *out) {
 
 /* Non-static so the freestanding kl_http_server_free (http_server_core.c) can call it on the
  * hosted path (it needs the AF_UNIX unlink); declared in internal.h. */
-void kl_http_server_close_listener(KlHttpServer *s) {
+void kl_internal_http_server_close_listener(KlHttpServer *s) {
     if (kl_handle_valid(s->listen_fd)) {
         kl_sock_close(s->ev.sockets, s->listen_fd);
         s->listen_fd = KL_INVALID_SOCKET;
     }
-    kl_http_server_plat_unlink_owned_unix(s);   /* POSIX: lstat+S_ISSOCK+unlink; Win: DeleteFile */
+    kl_internal_http_server_plat_unlink_owned_unix(s);   /* POSIX: lstat+S_ISSOCK+unlink; Win: DeleteFile */
 }
 
-/* kl_http_server_conn_release lives in the freestanding-safe server core (http_server_core.c):
+/* kl_internal_http_server_conn_release lives in the freestanding-safe server core (http_server_core.c):
  * the completion sweeps there call it, so the archive needs it in-core.
  *
  * kl_http_server_init (+ its stop-wakeup self-pipe helpers) also live in http_server_core.c, so
@@ -231,11 +231,11 @@ void kl_http_server_close_listener(KlHttpServer *s) {
  * adapter over the same listener. */
 static int server_accept_reserve(void *ctx) {
     KlHttpServer *s = ctx;
-    return kl_http_conn_pool_reserve(&s->pool);
+    return kl_internal_http_conn_pool_reserve(&s->pool);
 }
 static void server_accept_release(void *ctx) {
     KlHttpServer *s = ctx;
-    kl_http_conn_pool_return_credit(&s->pool);               /* free_credits++ ... */
+    kl_internal_http_conn_pool_return_credit(&s->pool);               /* free_credits++ ... */
     kl_listener_notify_slot_free(&s->accept_listener);  /* ...then resume the accept if paused */
 }
 static int server_accept_arm(void *ctx) {
@@ -259,14 +259,14 @@ static void server_accept_backoff_check(KlHttpServer *s) {
     s->accept_backoff_until = 0;
     if (kl_listener_state(&s->accept_listener) != KL_LISTENER_STATE_LISTENING) return;
     if (server_accept_arm(s) < 0)
-        kl_http_server_log(s, KL_HTTP_SERVER_LOG_ERROR, "accept: cannot re-arm the listen socket");
+        kl_internal_http_server_log(s, KL_HTTP_SERVER_LOG_ERROR, "accept: cannot re-arm the listen socket");
 }
 static void server_accept_dispose(void *ctx, KlSocketHandle fd) {
     kl_sock_close(((KlHttpServer *)ctx)->ev.sockets, fd);   /* no local var: read-only, keep ctx void* */
 }
 static void server_accept_on_accept(void *ctx, KlSocketHandle fd, KlSlotLease lease) {
     KlHttpServer *s = ctx;
-    KlHttpConn *nc = kl_http_conn_acquire(&s->pool, fd);         /* commit; credit already reserved */
+    KlHttpConn *nc = kl_internal_http_conn_acquire(&s->pool, fd);         /* commit; credit already reserved */
     if (!nc) {
         /* Invariant failure (credit-backed accept but no free KlHttpConn): dispose the descriptor and
          * consume the lease to return the credit. free_credits+reserved+active==capacity guarantees
@@ -276,7 +276,7 @@ static void server_accept_on_accept(void *ctx, KlSocketHandle fd, KlSlotLease le
         return;
     }
     nc->slot_lease = lease;                             /* consumed once on close (after conn return) */
-    kl_http_conn_carry_clear(s, nc);                   /* a slot never starts marked */
+    kl_internal_http_conn_carry_clear(s, nc);                   /* a slot never starts marked */
     nc->peer_source = KL_HTTP_PEER_SOCKET;
     nc->stream.peer_addr = s->accept_pending_peer;
     nc->res.alloc = &s->alloc_storage;
@@ -285,14 +285,14 @@ static void server_accept_on_accept(void *ctx, KlSocketHandle fd, KlSlotLease le
         nc->tls_want = KL_EVENT_READ;
     }
     /* PROXY protocol from a trusted source: read the header first (before TLS/HTTP). */
-    const KlProxyHooks *ph = kl_proxy_hooks();
+    const KlProxyHooks *ph = kl_internal_proxy_hooks();
     if (s->proxy_cidr_count > 0 && ph && ph->cidr_match &&
         kl_sockaddr_family(&s->accept_pending_peer) != KL_AF_UNSPEC &&
         ph->cidr_match(s->proxy_cidrs, s->proxy_cidr_count, &s->accept_pending_peer)) {
         nc->state = KL_HTTP_CONN_PROXY_HEADER;
     }
     if (kl_event_add(&s->ev.loop, fd, KL_EVENT_READ, &nc->stream) < 0)  /* identity = raw stream */
-        kl_http_server_conn_release(s, nc);                 /* releases the conn AND consumes the lease */
+        kl_internal_http_server_conn_release(s, nc);                 /* releases the conn AND consumes the lease */
 }
 
 #ifdef KEEL_HTTP_SERVER_TEST_HOOKS
@@ -333,13 +333,13 @@ static int server_run(KlHttpServer *s);
  * bytes kept across a suspension) marks the connection for the next carry pass; the drive never
  * reads on to a further request itself. */
 static void server_conn_transition(KlHttpServer *s, KlHttpConn *c, KlHttpConnState new_state) {
-    kl_http_conn_carry_mark_held(c, new_state);
+    kl_internal_http_conn_carry_mark_held(c, new_state);
     switch (new_state) {
     case KL_HTTP_CONN_TLS_HANDSHAKE: {
         if (kl_event_mod(&s->ev.loop, c->stream.fd,
                          (KlEventMask)c->tls_want, &c->stream) < 0) {
             kl_event_del(&s->ev.loop, c->stream.fd);
-            kl_http_server_conn_release(s,c);
+            kl_internal_http_server_conn_release(s,c);
         }
         break;
     }
@@ -351,29 +351,29 @@ static void server_conn_transition(KlHttpServer *s, KlHttpConn *c, KlHttpConnSta
                              ((c->reject_discard && !c->reject_input_done) ? KL_EVENT_READ : 0)),
                          &c->stream) < 0) {
             kl_event_del(&s->ev.loop, c->stream.fd);
-            kl_http_server_conn_release(s,c);
+            kl_internal_http_server_conn_release(s,c);
         }
         break;
     }
     case KL_HTTP_CONN_WEBSOCKET: {
         KlEventMask ws_mask = KL_EVENT_READ;
-        const KlWsServerHooks *wsh = kl_ws_server_hooks();
+        const KlWsServerHooks *wsh = kl_internal_ws_server_hooks();
         if (wsh && wsh->drain_pending && wsh->drain_pending(c))
             ws_mask = (KlEventMask)(KL_EVENT_READ | KL_EVENT_WRITE);
         if (kl_event_mod(&s->ev.loop, c->stream.fd, ws_mask, &c->stream) < 0) {
             kl_event_del(&s->ev.loop, c->stream.fd);
-            kl_http_server_conn_release(s,c);
+            kl_internal_http_server_conn_release(s,c);
         }
         break;
     }
     case KL_HTTP_CONN_HTTP2: {
         KlEventMask mask = KL_EVENT_READ;
-        const KlHttp2ServerHooks *h2h = kl_http2_server_hooks();
+        const KlHttp2ServerHooks *h2h = kl_internal_http2_server_hooks();
         if (h2h && h2h->want_write && h2h->want_write(c))
             mask = (KlEventMask)(KL_EVENT_READ | KL_EVENT_WRITE);
         if (kl_event_mod(&s->ev.loop, c->stream.fd, mask, &c->stream) < 0) {
             kl_event_del(&s->ev.loop, c->stream.fd);
-            kl_http_server_conn_release(s,c);
+            kl_internal_http_server_conn_release(s,c);
         }
         break;
     }
@@ -389,7 +389,7 @@ static void server_conn_transition(KlHttpServer *s, KlHttpConn *c, KlHttpConnSta
                              ? 0 : KL_EVENT_READ;
         if (kl_event_mod(&s->ev.loop, c->stream.fd, rm, &c->stream) < 0) {
             kl_event_del(&s->ev.loop, c->stream.fd);
-            kl_http_server_conn_release(s,c);
+            kl_internal_http_server_conn_release(s,c);
         }
         break;
     }
@@ -399,10 +399,10 @@ static void server_conn_transition(KlHttpServer *s, KlHttpConn *c, KlHttpConnSta
          * deadline, so a client that simply stops sending still gets closed. */
         /* A lingering drain past its cap reads no more: only the hang-up is watched (where
          * the loop can), else no interest at all until the deadline. */
-        if (kl_event_mod(&s->ev.loop, c->stream.fd, kl_http_server_drain_mask(s, c),
+        if (kl_event_mod(&s->ev.loop, c->stream.fd, kl_internal_http_server_drain_mask(s, c),
                          &c->stream) < 0) {
             kl_event_del(&s->ev.loop, c->stream.fd);
-            kl_http_server_conn_release(s, c);
+            kl_internal_http_server_conn_release(s, c);
         }
         break;
     }
@@ -413,7 +413,7 @@ static void server_conn_transition(KlHttpServer *s, KlHttpConn *c, KlHttpConnSta
     }
     case KL_HTTP_CONN_CLOSED: {
         kl_event_del(&s->ev.loop, c->stream.fd);
-        kl_http_server_conn_release(s,c);
+        kl_internal_http_server_conn_release(s,c);
         break;
     }
     case KL_HTTP_CONN_PROCESSING:
@@ -440,18 +440,18 @@ static void server_carry_drive(KlHttpServer *s, KlHttpConn *c) {
     switch (c->state) {
     case KL_HTTP_CONN_READING:
     case KL_HTTP_CONN_READING_BODY: {
-        KlHttpConnState st = kl_http_conn_on_readable(c, &s->router);
-        if (st == KL_HTTP_CONN_SENDING) st = kl_http_conn_on_writable(c);
+        KlHttpConnState st = kl_internal_http_conn_on_readable(c, &s->router);
+        if (st == KL_HTTP_CONN_SENDING) st = kl_internal_http_conn_on_writable(c);
         server_conn_transition(s, c, st);
         return;
     }
     case KL_HTTP_CONN_WEBSOCKET: {
-        const KlWsServerHooks *wsh = kl_ws_server_hooks();
+        const KlWsServerHooks *wsh = kl_internal_ws_server_hooks();
         server_conn_transition(s, c, wsh ? (KlHttpConnState)wsh->on_readable(c) : KL_HTTP_CONN_CLOSED);
         return;
     }
     case KL_HTTP_CONN_HTTP2: {
-        const KlHttp2ServerHooks *h2h = kl_http2_server_hooks();
+        const KlHttp2ServerHooks *h2h = kl_internal_http2_server_hooks();
         server_conn_transition(s, c, h2h ? (KlHttpConnState)h2h->on_readable(c) : KL_HTTP_CONN_CLOSED);
         return;
     }
@@ -473,7 +473,7 @@ int kl_http_server_run(KlHttpServer *s) {
 #ifdef KEEL_DEBUG
     const int bind = s && !kl_atomic_load_int(&s->run_started);   /* a refused second run must not unbind the first */
     if (bind) {
-        kl_atomic_store_u64_relaxed(&s->exec_owner_tag, kl_plat_thread_tag());
+        kl_atomic_store_u64_relaxed(&s->exec_owner_tag, kl_internal_plat_thread_tag());
         kl_atomic_store_int(&s->exec_depth, 0);
         kl_atomic_store_int(&s->exec_bound, 1);
     }
@@ -505,15 +505,15 @@ KlHttpServerExecOwner kl_http_server_exec_transfer_in(KlHttpServer *s) {
     /* Frame authority goes with the context: the receiving thread acts inside the frame the loop
      * thread is blocked in (that server's innermost frame), until transfer_out restores its own. */
     struct KlHttpConn *published = (s && s->pool.conns) ? s->pool.conns[0].frame_top : NULL;
-    prev.frame = kl_http_frame_innermost;
-    kl_http_frame_innermost = published ? published : &http_frame_none;
-    prev.installed = kl_http_frame_innermost;
+    prev.frame = kl_internal_http_frame_innermost;
+    kl_internal_http_frame_innermost = published ? published : &http_frame_none;
+    prev.installed = kl_internal_http_frame_innermost;
 #ifdef KEEL_DEBUG
     if (!s || !kl_atomic_load_int(&s->exec_bound))
         return prev;
     prev.tag = kl_atomic_load_u64_relaxed(&s->exec_owner_tag);
     prev.depth = kl_atomic_load_int(&s->exec_depth);
-    kl_atomic_store_u64_relaxed(&s->exec_owner_tag, kl_plat_thread_tag());
+    kl_atomic_store_u64_relaxed(&s->exec_owner_tag, kl_internal_plat_thread_tag());
     kl_atomic_store_int(&s->exec_depth, prev.depth + 1);
 #else
     (void)s;
@@ -527,14 +527,14 @@ void kl_http_server_exec_transfer_out(KlHttpServer *s, KlHttpServerExecOwner pre
      * (hand-offs ended out of order, an inner transfer_in on this thread left unmatched) it is left
      * in no frame rather than in a stale one. Only this thread's value is compared: a transfer_out
      * never called, or called on another thread, is not seen here (http_server.h). */
-    if (kl_http_frame_innermost == (struct KlHttpConn *)previous.installed)
-        kl_http_frame_innermost = (struct KlHttpConn *)previous.frame;
+    if (kl_internal_http_frame_innermost == (struct KlHttpConn *)previous.installed)
+        kl_internal_http_frame_innermost = (struct KlHttpConn *)previous.frame;
     else
-        kl_http_frame_innermost = NULL;
+        kl_internal_http_frame_innermost = NULL;
 #ifdef KEEL_DEBUG
     if (!s || !kl_atomic_load_int(&s->exec_bound))
         return;
-    assert(kl_atomic_load_u64_relaxed(&s->exec_owner_tag) == kl_plat_thread_tag() &&
+    assert(kl_atomic_load_u64_relaxed(&s->exec_owner_tag) == kl_internal_plat_thread_tag() &&
            "kl_http_server_exec_transfer_out from a thread that does not hold the context");
     assert(kl_atomic_load_int(&s->exec_depth) > 0 &&
            previous.depth + 1 == kl_atomic_load_int(&s->exec_depth) &&
@@ -548,7 +548,7 @@ void kl_http_server_exec_transfer_out(KlHttpServer *s, KlHttpServerExecOwner pre
 
 /* KEEL_DEBUG: at the top of each loop tick no hand-off may still be in effect: the loop thread is
  * running, so it did not block until control came back. */
-void kl_http_server_exec_tick_check(const KlHttpServer *s) {
+void kl_internal_http_server_exec_tick_check(const KlHttpServer *s) {
 #ifdef KEEL_DEBUG
     assert(kl_atomic_load_int(&s->exec_depth) == 0 &&
            "the server loop ran a tick while its execution context was handed off "
@@ -566,9 +566,9 @@ static int server_run(KlHttpServer *s) {
      * config.listen_fd could listen on, register and later close an unrelated socket now holding that
      * number; a rerun after a plain stop would leak the first listener. Refused before any state or
      * descriptor is touched, so a running first run is undisturbed. Claiming the run also closes
-     * route and middleware registration (kl_http_server_open_run), before anything below makes the
+     * route and middleware registration (kl_internal_http_server_open_run), before anything below makes the
      * server observable from another thread. */
-    if (kl_http_server_open_run(s) < 0) {
+    if (kl_internal_http_server_open_run(s) < 0) {
         s->last_error = KL_ERR_INVALID_ARG;
         return -1;
     }
@@ -596,38 +596,38 @@ static int server_run(KlHttpServer *s) {
 
     /* An adopted fd (socket activation) is already listening; don't re-listen. */
     if (s->config.listen_fd <= 0 && kl_sock_listen(s->ev.sockets, s->listen_fd, KL_LISTEN_BACKLOG) < 0) {
-        kl_http_server_log_errno(s, KL_HTTP_SERVER_LOG_ERROR, "listen");
+        kl_internal_http_server_log_errno(s, KL_HTTP_SERVER_LOG_ERROR, "listen");
         s->last_error = KL_ERR_LISTEN;
-        kl_http_server_close_listener(s);
+        kl_internal_http_server_close_listener(s);
         return server_start_failed(s);
     }
 
     if (kl_sock_set_nonblocking(s->ev.sockets, s->listen_fd) < 0) {
-        kl_http_server_log_errno(s, KL_HTTP_SERVER_LOG_ERROR, "fcntl");
+        kl_internal_http_server_log_errno(s, KL_HTTP_SERVER_LOG_ERROR, "fcntl");
         s->last_error = KL_ERR_SOCKET;
-        kl_http_server_close_listener(s);
+        kl_internal_http_server_close_listener(s);
         return server_start_failed(s);
     }
 
     /* Register listen socket for read events */
     if (kl_event_add(&s->ev.loop, s->listen_fd, KL_EVENT_READ, NULL) < 0) {
-        kl_http_server_log_errno(s, KL_HTTP_SERVER_LOG_ERROR, "event_add listen");
+        kl_internal_http_server_log_errno(s, KL_HTTP_SERVER_LOG_ERROR, "event_add listen");
         s->last_error = KL_ERR_EVENT_ADD;
-        kl_http_server_close_listener(s);
+        kl_internal_http_server_close_listener(s);
         return server_start_failed(s);
     }
     s->listen_registered = 1;   /* the readiness listener's arm hook treats this as already armed */
 
     if (s->config.transport == KL_HTTP_SERVER_TRANSPORT_UNIX) {
         /* An adopted fd (socket activation) has no path we own. */
-        kl_http_server_log(s, KL_HTTP_SERVER_LOG_INFO, "listening on unix:%s",
+        kl_internal_http_server_log(s, KL_HTTP_SERVER_LOG_INFO, "listening on unix:%s",
                s->config.unix_socket_path ? s->config.unix_socket_path
                                           : "(inherited fd)");
     } else if (s->config.listen_fd > 0) {
-        kl_http_server_log(s, KL_HTTP_SERVER_LOG_INFO, "listening on inherited fd %d (port %d)",
+        kl_internal_http_server_log(s, KL_HTTP_SERVER_LOG_INFO, "listening on inherited fd %d (port %d)",
                (int)s->listen_fd, port);
     } else {
-        kl_http_server_log(s, KL_HTTP_SERVER_LOG_INFO, "listening on %s:%d",
+        kl_internal_http_server_log(s, KL_HTTP_SERVER_LOG_INFO, "listening on %s:%d",
                s->config.bind_addr, port);
     }
 
@@ -640,10 +640,10 @@ static int server_run(KlHttpServer *s) {
      * comparison on every toolchain that promises lock-freedom at compile time. */
     if (!kl_atomic_int_is_lock_free(&s->running)) {
         s->last_error = KL_ERR_UNSUPPORTED;
-        kl_http_server_close_listener(s);
+        kl_internal_http_server_close_listener(s);
         return server_start_failed(s);
     }
-    kl_http_server_plat_signals_install(s);
+    kl_internal_http_server_plat_signals_install(s);
 
     /* running / draining were set at entry, before the server could be seen to start. */
     KlEvent events[KL_EVENTS_PER_TICK];
@@ -663,17 +663,17 @@ static int server_run(KlHttpServer *s) {
      * (completion seam); the completion concept never enters the
      * readiness path. Never true on readiness backends, so that path is unchanged. */
     const int completion_loop =
-        (kl_event_caps(&s->ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
+        (kl_internal_event_caps(&s->ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
 
     /* Readiness loops drive the accept path through the embedded KlListener; the
      * completion path drives its own accept adapter over the same listener. */
     if (!completion_loop) {
         if (server_accept_listener_start(s) < 0) {
             s->last_error = KL_ERR_EVENT_ADD;
-            kl_http_server_close_listener(s);
+            kl_internal_http_server_close_listener(s);
             /* The handlers installed above point at this server: a run that never started must not
              * leave them behind, or a later SIGTERM stops a server the caller may have freed. */
-            kl_http_server_plat_signals_restore(s);
+            kl_internal_http_server_plat_signals_restore(s);
             return server_start_failed(s);
         }
         s->accept_via_listener = 1;
@@ -684,7 +684,7 @@ static int server_run(KlHttpServer *s) {
     /* A completion loop sets up its accept path (prime the accepts, start the accept listener) here,
      * before the port is published, rather than in its first tick. A failure takes the same exit a
      * failed first tick did. */
-    if (completion_loop && kl_http_comp_accept_setup(s) < 0)
+    if (completion_loop && kl_internal_http_comp_accept_setup(s) < 0)
         run_failed = 1;
 
     /* Startup has succeeded: the socket listens and is registered with the loop, its accept path is
@@ -697,32 +697,32 @@ static int server_run(KlHttpServer *s) {
     while (!run_failed && kl_atomic_load_int(&s->running)) {
         /* KEEL_DEBUG: no hand-off may be in effect while the loop itself ticks, readiness or
          * completion (a no-op in a release build). */
-        kl_http_server_exec_tick_check(s);
+        kl_internal_http_server_exec_tick_check(s);
         if (completion_loop) {
             /* One completion-loop tick: factored into the freestanding-safe server
              * core (http_server_core.c) so a freestanding EFI server shares it verbatim
-             * (through kl_http_server_run_completion_loop, which also closes registration;
+             * (through kl_internal_http_server_run_completion_loop, which also closes registration;
              * this run closed it before the loop). */
-            if (kl_http_server_completion_tick(s) < 0) {
+            if (kl_internal_http_server_completion_tick(s) < 0) {
                 run_failed = 1;
                 break;
             }
             continue;
         }
-        kl_http_server_carry_check(s);
+        kl_internal_http_server_carry_check(s);
         /* The pre-wait block, in order: the carry pass (held input marked in the previous
          * iteration, one drive per marked connection), the HTTP/2 settle pass, the stream write
          * watch, then the due checks, last, so a mark a callback of those passes sets keeps the wait
          * from blocking (docs/architecture/dispatch_carry.md, 4.3). */
-        kl_http_server_carry(s, server_carry_drive);
+        kl_internal_http_server_carry(s, server_carry_drive);
         /* Everything that can write ran in the previous tick (dispatch, sweep, deadlines, timers)
          * or in the carry pass, so a suspended stream whose output is waiting is now watched for
          * writability, and one whose output went is not. HTTP/2 output written outside its
          * connection's events is flushed first, since a producer it notifies may write. */
-        kl_http_server_settle_h2(s);
-        kl_async_sync_stream_interest(s);
-        const int h2_due = kl_http_server_settle_h2_due(s);
-        const int carry_due = kl_http_server_carry_due(s);
+        kl_internal_http_server_settle_h2(s);
+        kl_internal_async_sync_stream_interest(s);
+        const int h2_due = kl_internal_http_server_settle_h2_due(s);
+        const int carry_due = kl_internal_http_server_carry_due(s);
 
         /* Compute dynamic timeout based on nearest async op deadline */
         server_accept_backoff_check(s);
@@ -744,7 +744,7 @@ static int server_run(KlHttpServer *s) {
 
         if (h2_due || carry_due) wait_timeout = 0;
         wait_timeout = kl_timer_next_timeout(&s->ev, wait_timeout);
-        wait_timeout = kl_http_server_drain_wait(s, now, wait_timeout);
+        wait_timeout = kl_internal_http_server_drain_wait(s, now, wait_timeout);
 
         /* Open the batch bracket BEFORE kl_event_wait and hold it through the file-I/O
          * completion callbacks AND watcher/connection dispatch. Those file-I/O callbacks run while a
@@ -753,7 +753,7 @@ static int server_run(KlHttpServer *s) {
          * file-I/O → dispatch → end on EVERY exit (timeout, error, EINTR, normal iteration). If begin
          * fails (max nesting, an unbalanced-bracket bug), fail-stop the run loop. */
         if (kl_event_ctx_dispatch_begin(&s->ev) < 0) {
-            kl_http_server_log(s, KL_HTTP_SERVER_LOG_ERROR, "dispatch nesting overflow");
+            kl_internal_http_server_log(s, KL_HTTP_SERVER_LOG_ERROR, "dispatch nesting overflow");
             run_failed = 1;
             break;
         }
@@ -763,7 +763,7 @@ static int server_run(KlHttpServer *s) {
         if (n < 0) {
             kl_event_ctx_dispatch_end(&s->ev);
             if (errno == EINTR) continue;
-            kl_http_server_log_errno(s, KL_HTTP_SERVER_LOG_ERROR, "event_wait");
+            kl_internal_http_server_log_errno(s, KL_HTTP_SERVER_LOG_ERROR, "event_wait");
             run_failed = 1;
             break;
         }
@@ -784,7 +784,7 @@ static int server_run(KlHttpServer *s) {
                                        KL_EVENTS_PER_TICK);
             for (int fi = 0; fi < nf; fi++) {
                 KlHttpConn *fc = fio_results[fi].udata;
-                KlHttpConnState fstate = kl_http_conn_on_file_complete(
+                KlHttpConnState fstate = kl_internal_http_conn_on_file_complete(
                     fc, fio_results[fi].result, fio_results[fi].zero_copy);
                 if (fstate == KL_HTTP_CONN_SENDING) {
                     if (fc->file_io_phase == 1) {
@@ -795,13 +795,13 @@ static int server_run(KlHttpServer *s) {
                     }
                 } else if (fstate == KL_HTTP_CONN_READING) {
                     kl_event_mod(&s->ev.loop, fc->stream.fd, KL_EVENT_READ, &fc->stream);
-                    kl_http_conn_carry_mark_held(fc, fstate);   /* the next request, held in the engine */
+                    kl_internal_http_conn_carry_mark_held(fc, fstate);   /* the next request, held in the engine */
                 } else if (fstate == KL_HTTP_CONN_DRAINING) {
-                    kl_event_mod(&s->ev.loop, fc->stream.fd, kl_http_server_drain_mask(s, fc),
+                    kl_event_mod(&s->ev.loop, fc->stream.fd, kl_internal_http_server_drain_mask(s, fc),
                                  &fc->stream);
                 } else if (fstate == KL_HTTP_CONN_CLOSED) {
                     kl_event_del(&s->ev.loop, fc->stream.fd);
-                    kl_http_server_conn_release(s, fc);
+                    kl_internal_http_server_conn_release(s, fc);
                 }
             }
         }
@@ -837,17 +837,17 @@ static int server_run(KlHttpServer *s) {
                          * wake every tick and fail again (a busy loop). Drop its interest and
                          * restore it once a short delay has passed (server_accept_backoff_check). */
                         if (ast == KL_IO_RESOURCE_EXHAUSTED) {
-                            kl_http_server_log(s, KL_HTTP_SERVER_LOG_ERROR,
+                            kl_internal_http_server_log(s, KL_HTTP_SERVER_LOG_ERROR,
                                                "accept: out of descriptors or memory, backing off");
                             s->accept_backoff_until = kl_monotonic_ms() + KL_HTTP_ACCEPT_RETRY_MS;
                             server_accept_disarm(s);
                         } else if (!s->ev.sockets) {
                             /* The default hosted provider reports through errno too. */
-                            kl_http_server_log_errno(s, KL_HTTP_SERVER_LOG_ERROR, "accept");
+                            kl_internal_http_server_log_errno(s, KL_HTTP_SERVER_LOG_ERROR, "accept");
                         } else {
                             /* A custom provider may report through its status alone: errno
                              * would be stale. */
-                            kl_http_server_log(s, KL_HTTP_SERVER_LOG_ERROR,
+                            kl_internal_http_server_log(s, KL_HTTP_SERVER_LOG_ERROR,
                                                "accept: failed (I/O status %d)", (int)ast);
                         }
                         break;
@@ -893,7 +893,7 @@ rearm_listen:
 
             /* PROXY protocol header: read before TLS/HTTP */
             if (c->state == KL_HTTP_CONN_PROXY_HEADER) {
-                int pr = kl_http_conn_read_proxy_header(c);
+                int pr = kl_internal_http_conn_read_proxy_header(c);
                 if (pr < 0) {
                     new_state = KL_HTTP_CONN_CLOSED;
                     goto transition;
@@ -921,7 +921,7 @@ rearm_listen:
 
             /* TLS handshake: handle before normal read/write */
             if (c->state == KL_HTTP_CONN_TLS_HANDSHAKE) {
-                new_state = kl_http_conn_on_handshake(c);
+                new_state = kl_internal_http_conn_on_handshake(c);
                 goto transition;
             }
 
@@ -929,7 +929,7 @@ rearm_listen:
              * the completion path's KlWsCompHooks; the conn only reached this state via a
              * ws upgrade, so the hooks are installed). */
             if (c->state == KL_HTTP_CONN_WEBSOCKET) {
-                const KlWsServerHooks *wsh = kl_ws_server_hooks();
+                const KlWsServerHooks *wsh = kl_internal_ws_server_hooks();
                 if (!wsh) { new_state = KL_HTTP_CONN_CLOSED; goto transition; }
                 if (events[i].ready & KL_EVENT_READ)
                     new_state = (KlHttpConnState)wsh->on_readable(c);
@@ -947,10 +947,10 @@ rearm_listen:
                 /* Writable: a close_notify the full socket refused goes out, then the half-close.
                  * A report that is writability alone carries nothing about the input. */
                 KlEventMask rd = (KlEventMask)(events[i].ready & ~KL_EVENT_WRITE);
-                if (events[i].ready & KL_EVENT_WRITE) (void)kl_http_conn_drain_on_writable(c);
+                if (events[i].ready & KL_EVENT_WRITE) (void)kl_internal_http_conn_drain_on_writable(c);
                 if (rd)
-                    new_state = c->answer_linger_stopped ? kl_http_conn_drain_hangup(c, rd)
-                                                         : kl_http_conn_drain_step(c, kl_monotonic_ms());
+                    new_state = c->answer_linger_stopped ? kl_internal_http_conn_drain_hangup(c, rd)
+                                                         : kl_internal_http_conn_drain_step(c, kl_monotonic_ms());
                 else
                     new_state = c->state;
                 goto transition;
@@ -958,7 +958,7 @@ rearm_listen:
 
             /* HTTP/2: handle read/write events through the h2 seam. */
             if (c->state == KL_HTTP_CONN_HTTP2) {
-                const KlHttp2ServerHooks *h2h = kl_http2_server_hooks();
+                const KlHttp2ServerHooks *h2h = kl_internal_http2_server_hooks();
                 if (!h2h) { new_state = KL_HTTP_CONN_CLOSED; goto transition; }
                 if (events[i].ready & KL_EVENT_READ)
                     new_state = (KlHttpConnState)h2h->on_readable(c);
@@ -973,7 +973,7 @@ rearm_listen:
              * on_complete is still owed (the read paused) had none: it gets its on_error. */
             if (event_parked[i] && c->state == KL_HTTP_CONN_READING_BODY && kl_http_conn_body_done(c)) {
                 c->state = new_state = KL_HTTP_CONN_CLOSED;
-                if (c->body_complete_owed) kl_http_conn_body_cut(c);
+                if (c->body_complete_owed) kl_internal_http_conn_body_cut(c);
                 goto transition;
             }
 
@@ -981,7 +981,7 @@ rearm_listen:
              * its body, read and discarded within the drain's bounds, never parsed. */
             if (c->state == KL_HTTP_CONN_SENDING && c->reject_discard) {
                 if (events[i].ready & (KL_EVENT_READ | KL_EVENT_HANGUP | KL_EVENT_ERROR))
-                    new_state = kl_http_conn_discard_step(c, kl_monotonic_ms());
+                    new_state = kl_internal_http_conn_discard_step(c, kl_monotonic_ms());
                 if (new_state == KL_HTTP_CONN_CLOSED) goto transition;
             } else if (events[i].ready & KL_EVENT_READ) {
                 /* Resumed in this iteration (its pre-wait block resumed it, after the batch was
@@ -991,23 +991,23 @@ rearm_listen:
                  * error on a registration with no interest) and becomes a mark the same way; the
                  * transition re-arms the registration, the loop reports the reset again, and the next
                  * iteration's read sees it (the reader's on_error then). */
-                if (kl_http_conn_resumed_this_iteration(c) &&
+                if (kl_internal_http_conn_resumed_this_iteration(c) &&
                     (c->state == KL_HTTP_CONN_READING || c->state == KL_HTTP_CONN_READING_BODY)) {
                     c->carry_read = 1;
-                    kl_http_conn_carry_mark(c);
+                    kl_internal_http_conn_carry_mark(c);
                 } else {
-                    new_state = kl_http_conn_on_readable(c, &s->router);
+                    new_state = kl_internal_http_conn_on_readable(c, &s->router);
                 }
             }
 
             if (events[i].ready & KL_EVENT_WRITE) {
                 if (new_state == KL_HTTP_CONN_SENDING || c->state == KL_HTTP_CONN_SENDING)
-                    new_state = kl_http_conn_on_writable(c);
+                    new_state = kl_internal_http_conn_on_writable(c);
             }
 
             /* Try immediate send after read→parse→handle */
             if (new_state == KL_HTTP_CONN_SENDING) {
-                new_state = kl_http_conn_on_writable(c);
+                new_state = kl_internal_http_conn_on_writable(c);
             }
 
 transition:
@@ -1020,19 +1020,19 @@ transition:
          * complete, so connection states are stable.  Newly acquired slots
          * have fresh last_active_ms and won't be timed out. */
         now = kl_monotonic_ms();
-        kl_http_server_sweep_conn_timeouts(s, now, 0);
+        kl_internal_http_server_sweep_conn_timeouts(s, now, 0);
 
         /* Sweep async op deadlines */
-        kl_async_sweep_deadlines(s, now);
+        kl_internal_async_sweep_deadlines(s, now);
 
         /* Fire expired timers */
         kl_timer_fire(&s->ev);
 
         /* Graceful drain: stop when all connections are idle or the deadline hits. */
-        kl_http_server_drain_progress(s, now);
+        kl_internal_http_server_drain_progress(s, now);
     }
 
-    kl_http_server_plat_signals_restore(s);
+    kl_internal_http_server_plat_signals_restore(s);
 
     /* Stopped by an error: a server that is no longer serving does not read as running, and the
      * caller hears of the failure (the header's contract: -1 on fatal error). */
@@ -1050,11 +1050,11 @@ transition:
  *   ESTABLISHED  the drain (or a plain stop) is in effect; the caller forces an immediate stop.
  * So overlapping calls cannot rewrite the deadline (the claimer is its only writer) or escalate a drain
  * that has not begun, while a second stop issued once the drain is established still stops at once. */
-int kl_http_server_stop_claim(KlHttpServer *s) {
+int kl_internal_http_server_stop_claim(KlHttpServer *s) {
     return kl_atomic_cas_int(&s->stop_requested, KL_HTTP_STOP_NONE, KL_HTTP_STOP_CLAIMED);
 }
 
-void kl_http_server_stop_publish(KlHttpServer *s) {
+void kl_internal_http_server_stop_publish(KlHttpServer *s) {
     /* The deadline is written before the flag is published (seq-cst stores): a loop tick that sees
      * draining also sees its deadline, never the 0 that would end the drain at once. A caller that
      * sees ESTABLISHED sees draining set. */
@@ -1069,8 +1069,8 @@ void kl_http_server_stop(KlHttpServer *s) {
     if (s->config.drain_timeout_ms <= 0) {
         kl_atomic_store_int(&s->stop_requested, KL_HTTP_STOP_ESTABLISHED);
         kl_atomic_store_int(&s->running, 0);
-    } else if (kl_http_server_stop_claim(s)) {
-        kl_http_server_stop_publish(s);      /* enter drain mode: stop accepting, let in-flight finish */
+    } else if (kl_internal_http_server_stop_claim(s)) {
+        kl_internal_http_server_stop_publish(s);      /* enter drain mode: stop accepting, let in-flight finish */
     } else if (kl_atomic_load_int(&s->stop_requested) == KL_HTTP_STOP_ESTABLISHED) {
         kl_atomic_store_int(&s->running, 0); /* a second stop of an established drain ends it now */
     }

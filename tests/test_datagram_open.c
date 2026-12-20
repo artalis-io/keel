@@ -2,7 +2,7 @@
  * test_datagram_open.c: provider-neutral datagram socket-preparation helper
  * (docs/archive/designs/datagram_consolidation_design.md §2).
  *
- * kl_datagram_open() reproduces the datagram socket create/configure/bind prep, minus the send/receive machine, and
+ * kl_internal_datagram_open() reproduces the datagram socket create/configure/bind prep, minus the send/receive machine, and
  * hands the caller a prepared+bound fd plus the capture-option mask configure() enabled. This suite
  * proves what the helper owes:
  *
@@ -27,7 +27,7 @@
 #include <keel/error.h>        /* KlError */
 #include <keel/socket_dgram.h> /* KL_DGRAM_RX_* */
 
-#include "../src/datagram_open.h"   /* kl_datagram_open + KlDatagramPrep: the unit under test */
+#include "../src/datagram_open.h"   /* kl_internal_datagram_open + KlDatagramPrep: the unit under test */
 #include "../src/socket.h"          /* KlSocketProvider / KlSocketOps + kl_sock_* seam (real close) */
 
 #include <string.h>
@@ -113,14 +113,14 @@ static KlDatagramSocketConfig cfg_bound(const char *addr, uint16_t port) {
 UTEST(datagram_open, null_out_rejected) {
     ms_reset();
     KlDatagramSocketConfig c = cfg_unbound(AF_INET);
-    ASSERT_EQ(-1, kl_datagram_open(&MS_SP, &c, NULL));   /* no out → nothing to do */
+    ASSERT_EQ(-1, kl_internal_datagram_open(&MS_SP, &c, NULL));   /* no out → nothing to do */
     ASSERT_EQ(0, g_ms.socket_calls);
 }
 
 UTEST(datagram_open, null_cfg_rejected) {
     ms_reset();
     KlDatagramPrep p;
-    ASSERT_EQ(-1, kl_datagram_open(&MS_SP, NULL, &p));
+    ASSERT_EQ(-1, kl_internal_datagram_open(&MS_SP, NULL, &p));
     ASSERT_FALSE(kl_handle_valid(p.fd));
     ASSERT_EQ((int)KL_ERR_INVALID_ARG, (int)p.err);
     ASSERT_EQ((uint32_t)0, p.rx_caps);
@@ -132,7 +132,7 @@ UTEST(datagram_open, provider_without_datagram_rejected) {
     ms_reset();
     KlDatagramSocketConfig c = cfg_unbound(AF_INET);
     KlDatagramPrep p;
-    ASSERT_EQ(-1, kl_datagram_open(&MS_SP_NODG, &c, &p));
+    ASSERT_EQ(-1, kl_internal_datagram_open(&MS_SP_NODG, &c, &p));
     ASSERT_FALSE(kl_handle_valid(p.fd));
     ASSERT_EQ((int)KL_ERR_INVALID_ARG, (int)p.err);
     ASSERT_EQ(0, g_ms.socket_calls);   /* rejected before create */
@@ -143,7 +143,7 @@ UTEST(datagram_open, provider_with_partial_vtable_rejected) {
     ms_reset();
     KlDatagramSocketConfig c = cfg_unbound(AF_INET);
     KlDatagramPrep p;
-    ASSERT_EQ(-1, kl_datagram_open(&MS_SP_PARTIAL, &c, &p));   /* .dgram non-NULL but .configure NULL */
+    ASSERT_EQ(-1, kl_internal_datagram_open(&MS_SP_PARTIAL, &c, &p));   /* .dgram non-NULL but .configure NULL */
     ASSERT_FALSE(kl_handle_valid(p.fd));
     ASSERT_EQ((int)KL_ERR_INVALID_ARG, (int)p.err);
     ASSERT_EQ(0, g_ms.socket_calls);   /* rejected BEFORE create → no configure() crash */
@@ -155,7 +155,7 @@ UTEST(datagram_open, bad_bind_address_rejected) {
     ms_reset();
     KlDatagramSocketConfig c = cfg_bound("not-an-ip-address", 53);   /* numeric parse fails */
     KlDatagramPrep p;
-    ASSERT_EQ(-1, kl_datagram_open(&MS_SP, &c, &p));
+    ASSERT_EQ(-1, kl_internal_datagram_open(&MS_SP, &c, &p));
     ASSERT_FALSE(kl_handle_valid(p.fd));
     ASSERT_EQ((int)KL_ERR_INVALID_ARG, (int)p.err);
     ASSERT_EQ(0, g_ms.socket_calls);   /* rejected before create */
@@ -167,7 +167,7 @@ UTEST(datagram_open, socket_failure_creates_nothing) {
     g_ms.socket_fail = 1;
     KlDatagramSocketConfig c = cfg_unbound(AF_INET);
     KlDatagramPrep p;
-    ASSERT_EQ(-1, kl_datagram_open(&MS_SP, &c, &p));
+    ASSERT_EQ(-1, kl_internal_datagram_open(&MS_SP, &c, &p));
     ASSERT_FALSE(kl_handle_valid(p.fd));
     ASSERT_EQ((int)KL_ERR_SOCKET, (int)p.err);
     ASSERT_EQ(1, g_ms.socket_calls);
@@ -181,7 +181,7 @@ UTEST(datagram_open, nonblocking_failure_closes_fd_once) {
     g_ms.nonblock_fail = 1;
     KlDatagramSocketConfig c = cfg_unbound(AF_INET);
     KlDatagramPrep p;
-    ASSERT_EQ(-1, kl_datagram_open(&MS_SP, &c, &p));
+    ASSERT_EQ(-1, kl_internal_datagram_open(&MS_SP, &c, &p));
     ASSERT_FALSE(kl_handle_valid(p.fd));
     ASSERT_EQ((int)KL_ERR_SOCKET, (int)p.err);
     ASSERT_EQ(1, g_ms.socket_calls);
@@ -197,7 +197,7 @@ UTEST(datagram_open, bind_failure_closes_fd_once) {
     g_ms.configure_ret = KL_DGRAM_RX_PKTINFO;          /* configure ran, but bind fails after it */
     KlDatagramSocketConfig c = cfg_bound("127.0.0.1", 0);
     KlDatagramPrep p;
-    ASSERT_EQ(-1, kl_datagram_open(&MS_SP, &c, &p));
+    ASSERT_EQ(-1, kl_internal_datagram_open(&MS_SP, &c, &p));
     ASSERT_FALSE(kl_handle_valid(p.fd));
     ASSERT_EQ((int)KL_ERR_BIND, (int)p.err);
     ASSERT_EQ((uint32_t)0, p.rx_caps);                 /* mask cleared on failure */
@@ -214,7 +214,7 @@ UTEST(datagram_open, success_hands_off_fd_without_closing) {
     ms_reset();
     KlDatagramSocketConfig c = cfg_bound("127.0.0.1", 0);
     KlDatagramPrep p; memset(&p, 0xEE, sizeof(p));     /* poison to prove every field is written */
-    ASSERT_EQ(0, kl_datagram_open(&MS_SP, &c, &p));
+    ASSERT_EQ(0, kl_internal_datagram_open(&MS_SP, &c, &p));
     ASSERT_TRUE(kl_handle_valid(p.fd));
     ASSERT_EQ(MOCK_FAKE_FD, p.fd);                     /* the exact fd socket() produced */
     ASSERT_EQ((int)KL_ERR_NONE, (int)p.err);
@@ -235,7 +235,7 @@ UTEST(datagram_open, surfaces_configure_capture_mask) {
     g_ms.configure_ret = KL_DGRAM_RX_PKTINFO | KL_DGRAM_RX_TOS;   /* provider enabled pktinfo + TOS */
     KlDatagramSocketConfig c = cfg_unbound(AF_INET);
     KlDatagramPrep p;
-    ASSERT_EQ(0, kl_datagram_open(&MS_SP, &c, &p));
+    ASSERT_EQ(0, kl_internal_datagram_open(&MS_SP, &c, &p));
     ASSERT_TRUE(kl_handle_valid(p.fd));
     ASSERT_EQ((uint32_t)(KL_DGRAM_RX_PKTINFO | KL_DGRAM_RX_TOS), p.rx_caps);   /* surfaced verbatim */
     (void)kl_sock_close(&MS_SP, p.fd);
@@ -245,7 +245,7 @@ UTEST(datagram_open, configure_receives_bind_family) {
     ms_reset();
     KlDatagramSocketConfig c = cfg_unbound(AF_INET6);
     KlDatagramPrep p;
-    ASSERT_EQ(0, kl_datagram_open(&MS_SP, &c, &p));
+    ASSERT_EQ(0, kl_internal_datagram_open(&MS_SP, &c, &p));
     ASSERT_TRUE(kl_handle_valid(p.fd));
     ASSERT_EQ(1, g_ms.configure_calls);
     ASSERT_EQ(AF_INET6, g_ms.configure_family);        /* family threaded through create→configure */
@@ -257,7 +257,7 @@ UTEST(datagram_open, configure_receives_bind_family) {
 UTEST(datagram_open, default_provider_binds_real_socket) {
     KlDatagramSocketConfig c = cfg_bound("127.0.0.1", 0);   /* ephemeral port */
     KlDatagramPrep p;
-    ASSERT_EQ(0, kl_datagram_open(NULL, &c, &p));
+    ASSERT_EQ(0, kl_internal_datagram_open(NULL, &c, &p));
     ASSERT_TRUE(kl_handle_valid(p.fd));
     ASSERT_EQ((int)KL_ERR_NONE, (int)p.err);
     /* prove it is actually bound: the kernel assigned a concrete local port */
@@ -271,7 +271,7 @@ UTEST(datagram_open, default_provider_binds_real_socket) {
 UTEST(datagram_open, default_provider_unbound_socket) {
     KlDatagramSocketConfig c = cfg_unbound(AF_INET);        /* no bind address → unbound datagram socket */
     KlDatagramPrep p;
-    ASSERT_EQ(0, kl_datagram_open(NULL, &c, &p));
+    ASSERT_EQ(0, kl_internal_datagram_open(NULL, &c, &p));
     ASSERT_TRUE(kl_handle_valid(p.fd));
     ASSERT_EQ((int)KL_ERR_NONE, (int)p.err);
     ASSERT_EQ(0, kl_sock_close(NULL, p.fd));

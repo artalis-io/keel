@@ -28,7 +28,7 @@
 #include "socket.h"
 #include "resolve_sync.h" /* kl_resolve_sync: blocking name resolution -> KlSockAddr */
 #include "platform.h"
-#include "url_internal.h"   /* kl_url_authority: the Host header */
+#include "url_internal.h"   /* kl_internal_url_authority: the Host header */
 
 /* ── Connection states ──────────────────────────────────────────── */
 
@@ -239,7 +239,7 @@ static int wsc_build_upgrade(KlWsClientConn *ws, const KlUrl *url,
 {
     /* Host carries the port when it is not the scheme's default, and brackets an IPv6 literal. */
     char authority[300];
-    int alen = kl_url_authority(url, authority, sizeof authority);
+    int alen = kl_internal_url_authority(url, authority, sizeof authority);
     if (alen < 0) return -1;
 
     /* Estimate buffer size */

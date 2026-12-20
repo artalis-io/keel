@@ -14,7 +14,7 @@
  * synchronously (the op is pre-armed and an iterative trampoline bounds the C stack). Duplicate /
  * spurious completions are dropped without disturbing held data. The delivery callback may
  * pause/stop, but MUST NOT free or re-init the object before the confirmed-detachment
- * callback; kl_dgram_recv_free refuses while a receive is outstanding.
+ * callback; kl_internal_dgram_recv_free refuses while a receive is outstanding.
  *
  * UNIFORM RECEIVE CONTRACT, enforced in the machine regardless of provider/backend:
  *  - The delivered `len` is the CAPTURED-PREFIX length and never exceeds inbound_payload_capacity.
@@ -45,7 +45,7 @@
 #include <stddef.h>
 
 /* Arm the next receive: completion = post ONE recv op into the inbound slot (may synchronously call
- * kl_dgram_recv_on_complete); readiness = add READ interest. Returns 0 armed/posted, -1 on failure. */
+ * kl_internal_dgram_recv_on_complete); readiness = add READ interest. Returns 0 armed/posted, -1 on failure. */
 typedef int  (*KlDgramRecvArmFn)(void *ctx);
 /* Readiness only: remove READ interest (idempotent at the provider). */
 typedef void (*KlDgramRecvDisarmFn)(void *ctx);
@@ -77,7 +77,7 @@ typedef struct {
  * and the cursor is drained, refill via one recv_batch / single recv; when NOT allow_refill (the resume
  * held-drain), yield ONLY already-buffered datagrams and return 0 once the cursor is empty (no
  * kernel read). Returns 1 = a datagram, 0 = drained (would-block / cursor empty), -1 = fatal. When set
- * (kl_dgram_recv_set_view_pull), the readiness readable loop + resume drive this INSTEAD of `pull`. */
+ * (kl_internal_dgram_recv_set_view_pull), the readiness readable loop + resume drive this INSTEAD of `pull`. */
 typedef int  (*KlDgramRecvViewFn)(void *ctx, KlDgramRxView *v, int allow_refill);
 
 typedef struct {
@@ -91,7 +91,7 @@ typedef struct {
     KlDgramRecvDeliverFn deliver; void *deliver_ctx;
     /* state */
     int    inited;
-    int    started;                   /* kl_dgram_recv_start was called (regardless of callback) */
+    int    started;                   /* kl_internal_dgram_recv_start was called (regardless of callback) */
     int    paused;
     int    stopped;                   /* logical stop (no future delivery/re-arm) */
     int    error;                     /* a failed/contract-violating receive (exposed to the close coordinator) */
@@ -111,44 +111,44 @@ typedef struct {
 /* Wire the receive machine over a borrowed KlDgramInbound (the dedicated inbound slot). `completion`
  * selects the model. Requires deliver + arm; readiness additionally requires disarm + pull. No
  * allocation. 0 / -1. */
-int  kl_dgram_recv_init(KlDgramRecv *r, KlDgramInbound *inbound, int completion,
+int  kl_internal_dgram_recv_init(KlDgramRecv *r, KlDgramInbound *inbound, int completion,
                         KlDgramRecvDeliverFn deliver, void *deliver_ctx,
                         KlDgramRecvArmFn arm, KlDgramRecvDisarmFn disarm,
                         KlDgramRecvPullFn pull, void *hook_ctx);
 
 /* Enable the readiness borrowed-view batch mode: the readable loop + resume yield logical
  * datagrams via `view_pull` (from the batch cursor) instead of the inbound slot. Readiness only; NULL
- * reverts to the inbound-slot path. Set BEFORE kl_dgram_recv_start (at batch attach). */
-void kl_dgram_recv_set_view_pull(KlDgramRecv *r, KlDgramRecvViewFn view_pull, void *ctx);
+ * reverts to the inbound-slot path. Set BEFORE kl_internal_dgram_recv_start (at batch attach). */
+void kl_internal_dgram_recv_set_view_pull(KlDgramRecv *r, KlDgramRecvViewFn view_pull, void *ctx);
 
 /* Begin receiving (arm the first receive). 0 / -1. */
-int  kl_dgram_recv_start(KlDgramRecv *r);
+int  kl_internal_dgram_recv_start(KlDgramRecv *r);
 
 /* Completion-mode: a posted recv finished with `len` bytes in the inbound slot (ok=0 = failed).
  * May be called inline from the arm hook. Duplicate/spurious (none in flight) are dropped. 0 / -1. */
-int  kl_dgram_recv_on_complete(KlDgramRecv *r, size_t len, int ok);
+int  kl_internal_dgram_recv_on_complete(KlDgramRecv *r, size_t len, int ok);
 
 /* Readiness-mode: a READ event fired; drain serially (pull→deliver), re-checking paused/stopped
  * after every delivery. 0 / -1. */
-int  kl_dgram_recv_on_readable(KlDgramRecv *r);
+int  kl_internal_dgram_recv_on_readable(KlDgramRecv *r);
 
 /* Strict pause: readiness drops interest (nothing completes); completion leaves a posted recv in
  * flight (held on completion). Idempotent (incl. from the delivery callback). */
-void kl_dgram_recv_pause(KlDgramRecv *r);
+void kl_internal_dgram_recv_pause(KlDgramRecv *r);
 /* Resume: deliver a held datagram exactly once, then re-arm. Idempotent. 0 / -1. */
-int  kl_dgram_recv_resume(KlDgramRecv *r);
+int  kl_internal_dgram_recv_resume(KlDgramRecv *r);
 
 /* Logical stop: no future delivery/re-arm; discard any held datagram; readiness drops interest.
  * A physically-outstanding completion recv retires on its (dropped) completion. Idempotent. */
-void kl_dgram_recv_stop(KlDgramRecv *r);
+void kl_internal_dgram_recv_stop(KlDgramRecv *r);
 
 /* Close: on_activity(delta) brackets every public op that can retire or deliver (+1 entry,
  * -1 as the LAST action); the coordinator detaches only once the outermost frame unwinds. */
-void kl_dgram_recv_set_activity_cb(KlDgramRecv *r, void (*cb)(void *ctx, int delta), void *ctx);
+void kl_internal_dgram_recv_set_activity_cb(KlDgramRecv *r, void (*cb)(void *ctx, int delta), void *ctx);
 
 /* Free/zero the object (borrows no heap). REFUSES with -1 while a receive is outstanding (a posted
  * completion op / armed readiness interest references the inbound slot). */
-int  kl_dgram_recv_free(KlDgramRecv *r);
+int  kl_internal_dgram_recv_free(KlDgramRecv *r);
 
 static inline int kl_dgram_recv_started(const KlDgramRecv *r)  { return (r && r->started) ? 1 : 0; }
 static inline int kl_dgram_recv_held(const KlDgramRecv *r)     { return (r && r->held) ? 1 : 0; }

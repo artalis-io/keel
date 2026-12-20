@@ -53,7 +53,7 @@ static int close_send_drained(const KlDgramClose *c) {
  * op is confirmed RETIRED → DETACHED. With one: any QUARANTINED op ⇒ QUARANTINED (retain its life ref
  * forever); else a transport error with ALL ops RETIRED ⇒ CLOSE_ERROR; else DETACHED. A classifier
  * that still reports PENDING ⇒ KL_DGRAM_CLOSE_NONE (stay CLOSING; re-run via a machine retirement OR
- * an explicit kl_dgram_close_retry() from the backend drain path).
+ * an explicit kl_internal_dgram_close_retry() from the backend drain path).
  * CLOSE_ERROR is legal ONLY when every op is RETIRED, so a failed close never frees storage whose
  * ownership is unknown (that is what QUARANTINED is for). */
 static KlDatagramCloseResult close_join_result(KlDgramClose *c) {
@@ -76,11 +76,11 @@ static KlDatagramCloseResult close_join_result(KlDgramClose *c) {
 }
 
 /* Abortive cleanup: discard queued-but-unsubmitted output and request cancellation of any
- * physically-outstanding op, each AT MOST ONCE. Used by kl_dgram_close_cancel and by the graceful
+ * physically-outstanding op, each AT MOST ONCE. Used by kl_internal_dgram_close_cancel and by the graceful
  * send-error escalation. Nested machine ops keep busy > 0, so they cannot detach mid-cleanup. */
 static void close_abort_cleanup(KlDgramClose *c) {
     c->abort = 1;
-    if (c->send) kl_dgram_send_discard_queued(c->send);
+    if (c->send) kl_internal_dgram_send_discard_queued(c->send);
     if (c->send && kl_dgram_send_inflight(c->send) &&
         c->cancel_send && !c->send_cancel_requested) {
         c->send_cancel_requested = 1;
@@ -149,14 +149,14 @@ static void close_activity(void *ctx, int delta) {
 
 /* Public frame bracket for a caller (the readiness dispatch) that runs send/recv ops AND then touches the
  * owning handle afterwards: holding the frame keeps `busy > 0` for the whole dispatch, so a teardown
- * requested from within a delivery callback defers its terminal to `kl_dgram_close_release` (the LAST
+ * requested from within a delivery callback defers its terminal to `kl_internal_dgram_close_release` (the LAST
  * action) instead of firing inside the inner recv/send leave (which would free the handle mid-dispatch).
  * `release` may run the terminal (and, for an abandon, free the object), so it must be the caller's last
  * touch of any state reachable through this close machine. */
-void kl_dgram_close_hold(KlDgramClose *c)    { if (c) close_enter(c); }
-void kl_dgram_close_release(KlDgramClose *c) { if (c) close_leave(c); }
+void kl_internal_dgram_close_hold(KlDgramClose *c)    { if (c) close_enter(c); }
+void kl_internal_dgram_close_release(KlDgramClose *c) { if (c) close_leave(c); }
 
-int kl_dgram_close_init(KlDgramClose *c, KlDgramSend *send, KlDgramRecv *recv,
+int kl_internal_dgram_close_init(KlDgramClose *c, KlDgramSend *send, KlDgramRecv *recv,
                         KlDgramCloseFn on_close, void *close_ctx) {
     if (!c || (!send && !recv))
         return -1;
@@ -166,12 +166,12 @@ int kl_dgram_close_init(KlDgramClose *c, KlDgramSend *send, KlDgramRecv *recv,
     c->on_close  = on_close;
     c->close_ctx = close_ctx;
     c->state     = KL_DGRAM_CLOSE_OPEN;
-    if (send) kl_dgram_send_set_activity_cb(send, close_activity, c);
-    if (recv) kl_dgram_recv_set_activity_cb(recv, close_activity, c);
+    if (send) kl_internal_dgram_send_set_activity_cb(send, close_activity, c);
+    if (recv) kl_internal_dgram_recv_set_activity_cb(recv, close_activity, c);
     return 0;
 }
 
-int kl_dgram_close_set_cancel(KlDgramClose *c, KlDgramCancelFn cancel_recv,
+int kl_internal_dgram_close_set_cancel(KlDgramClose *c, KlDgramCancelFn cancel_recv,
                               KlDgramCancelFn cancel_send, void *ctx) {
     if (!c) return -1;
     if (c->state != KL_DGRAM_CLOSE_OPEN) return -1;   /* frozen once closing begins */
@@ -181,7 +181,7 @@ int kl_dgram_close_set_cancel(KlDgramClose *c, KlDgramCancelFn cancel_recv,
     return 0;
 }
 
-int kl_dgram_close_set_retire(KlDgramClose *c, KlDgramRetireFn retire, void *ctx) {
+int kl_internal_dgram_close_set_retire(KlDgramClose *c, KlDgramRetireFn retire, void *ctx) {
     if (!c) return -1;
     if (c->state != KL_DGRAM_CLOSE_OPEN) return -1;   /* frozen once closing begins */
     c->retire     = retire;
@@ -189,7 +189,7 @@ int kl_dgram_close_set_retire(KlDgramClose *c, KlDgramRetireFn retire, void *ctx
     return 0;
 }
 
-int kl_dgram_close_set_backend_close(KlDgramClose *c, KlDgramBackendCloseFn fn, void *ctx) {
+int kl_internal_dgram_close_set_backend_close(KlDgramClose *c, KlDgramBackendCloseFn fn, void *ctx) {
     if (!c) return -1;
     if (c->state != KL_DGRAM_CLOSE_OPEN) return -1;   /* frozen once closing begins */
     c->backend_close = fn;
@@ -205,8 +205,8 @@ static int close_common(KlDgramClose *c, int abort) {
     if (abort) c->abort = 1;                            /* graceful → abortive escalation allowed */
     if (c->state == KL_DGRAM_CLOSE_OPEN) {
         c->state = KL_DGRAM_CLOSE_CLOSING;
-        if (c->send) kl_dgram_send_set_closing(c->send, 1);   /* refuse new sends */
-        if (c->recv) kl_dgram_recv_stop(c->recv);             /* stop receiving (readiness disarms) */
+        if (c->send) kl_internal_dgram_send_set_closing(c->send, 1);   /* refuse new sends */
+        if (c->recv) kl_internal_dgram_recv_stop(c->recv);             /* stop receiving (readiness disarms) */
     }
     if (c->abort)
         close_abort_cleanup(c);
@@ -214,15 +214,15 @@ static int close_common(KlDgramClose *c, int abort) {
     return 0;
 }
 
-int kl_dgram_close_begin(KlDgramClose *c)  { return close_common(c, /*abort=*/0); }
-int kl_dgram_close_cancel(KlDgramClose *c) { return close_common(c, /*abort=*/1); }
+int kl_internal_dgram_close_begin(KlDgramClose *c)  { return close_common(c, /*abort=*/0); }
+int kl_internal_dgram_close_cancel(KlDgramClose *c) { return close_common(c, /*abort=*/1); }
 
 /* Owner-destruction abandon (see datagram_close.h §4a). Arms the `abandon` flag, then requests the
  * terminal through close_common, reusing the busy handshake so the forced (silent) terminal fires
  * immediately if no frame is active, or is DEFERRED to the outermost leave if invoked from within a
  * delivery frame. No machine state is freed here (the terminal's destructive-tail reclaim does that at
  * the safe point). */
-int kl_dgram_close_abandon(KlDgramClose *c) {
+int kl_internal_dgram_close_abandon(KlDgramClose *c) {
     if (!c) return -1;
     if (c->state == KL_DGRAM_CLOSE_CLOSED) return 0;   /* already terminal; idempotent */
     c->abandon = 1;
@@ -232,7 +232,7 @@ int kl_dgram_close_abandon(KlDgramClose *c) {
 /* Backend-drain PROGRESS hook (§4.3): re-run the terminal logic when a PENDING op's retirement may
  * have resolved out-of-band. Uses the busy handshake so it composes with any in-flight frame (a
  * reentrant call defers to the outermost unwind). Idempotent; a no-op unless CLOSING. */
-int kl_dgram_close_retry(KlDgramClose *c) {
+int kl_internal_dgram_close_retry(KlDgramClose *c) {
     if (!c) return -1;
     if (c->state != KL_DGRAM_CLOSE_CLOSING) return 0;
     close_enter(c);
@@ -240,17 +240,17 @@ int kl_dgram_close_retry(KlDgramClose *c) {
     return 0;
 }
 
-KlDgramCloseState kl_dgram_close_state(const KlDgramClose *c) {
+KlDgramCloseState kl_internal_dgram_close_state(const KlDgramClose *c) {
     return c ? (KlDgramCloseState)c->state : KL_DGRAM_CLOSE_CLOSED;
 }
-int kl_dgram_close_is_detached(const KlDgramClose *c) {
+int kl_internal_dgram_close_is_detached(const KlDgramClose *c) {
     return (c && c->notified) ? 1 : 0;
 }
-KlDatagramCloseResult kl_dgram_close_result(const KlDgramClose *c) {
+KlDatagramCloseResult kl_internal_dgram_close_result(const KlDgramClose *c) {
     return c ? c->result : KL_DGRAM_CLOSE_NONE;
 }
 
-int kl_dgram_close_free(KlDgramClose *c) {
+int kl_internal_dgram_close_free(KlDgramClose *c) {
     if (!c)
         return 0;
     if (c->state != KL_DGRAM_CLOSE_CLOSED)

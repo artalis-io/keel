@@ -216,7 +216,7 @@ UTEST(stream_transport, framed_echo_roundtrip) {
     ASSERT_EQ(st_listen(&g_ev), 0);
 
     KlPlatThread tid;
-    ASSERT_EQ(kl_plat_thread_create(&tid, st_srv_thread, NULL), 0);
+    ASSERT_EQ(kl_internal_plat_thread_create(&tid, st_srv_thread, NULL), 0);
 
     int fd = -1;
     for (int i = 0; i < 100 && fd < 0; i++) { fd = st_connect(); if (fd < 0) st_nap(5); }
@@ -242,7 +242,7 @@ UTEST(stream_transport, framed_echo_roundtrip) {
     kl_test_closesock(fd);
     st_nap(120);          /* let the server observe the peer close and reap the conn */
     g_stop = 1;
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
 
     /* Server-side teardown: close listener, then free ctx (frees any watchers). */
     if (kl_handle_valid(g_listener)) {

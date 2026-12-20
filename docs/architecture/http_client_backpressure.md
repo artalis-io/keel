@@ -50,7 +50,7 @@ pass llhttp's empty end-of-buffer span flushes through; it no longer does).
   with zero bytes after a pause on the final body byte fires message-complete. Re-executing with zero
   bytes while a body span was open at the previous buffer end re-fires `on_body` with length 0 (the
   reason empty spans are now dropped). So the parser can stop exactly at a body-callback boundary.
-- **Decompression** (`http_client_common.c`, `kl_http_client_decomp_on_body`): one `dfeed` call per
+- **Decompression** (`http_client_common.c`, `kl_internal_http_client_decomp_on_body`): one `dfeed` call per
   body span, emitting through `decomp_emit_to_user`. The `KlDecompress.dfeed` vtable has no partial
   consumption: an emit that returns non-zero fails the stream (the miniz backend returns -1). So the
   decoder cannot stop mid-input without a vtable change. The shipped backend (miniz) decodes `gzip`

@@ -10,7 +10,7 @@
  * TLS handshake would parse a success; the discriminator for fail-closed client behavior.
  */
 #include "net_compat.h"
-#include "platform_socket.h"   /* kl_plat_socket_runtime_init: raw native calls below */
+#include "platform_socket.h"   /* kl_internal_plat_socket_runtime_init: raw native calls below */
 #include <string.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -68,7 +68,7 @@ static void listener_thread(void *arg)
 
 static int listener_start(Listener *l)
 {
-    if (kl_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant */
+    if (kl_internal_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant */
     memset(l, 0, sizeof(*l));
     l->listen_fd = (int)socket(AF_INET, SOCK_STREAM, 0);
     if (l->listen_fd < 0) return -1;
@@ -83,7 +83,7 @@ static int listener_start(Listener *l)
     if (listen(l->listen_fd, 8) < 0) goto fail;
     if (getsockname(l->listen_fd, (struct sockaddr *)&addr, &sl) < 0) goto fail;
     l->port = ntohs(addr.sin_port);
-    if (kl_plat_thread_create(&l->tid, listener_thread, l) != 0) goto fail;
+    if (kl_internal_plat_thread_create(&l->tid, listener_thread, l) != 0) goto fail;
     return 0;
 fail:
     kl_test_closesock(l->listen_fd);
@@ -93,7 +93,7 @@ fail:
 
 static void listener_stop(Listener *l)
 {
-    if (kl_plat_socket_runtime_init() != 0) return;   /* PAL invariant */
+    if (kl_internal_plat_socket_runtime_init() != 0) return;   /* PAL invariant */
     l->stop = 1;
     /* Kick accept() by connecting once. */
     int fd = (int)socket(AF_INET, SOCK_STREAM, 0);
@@ -104,7 +104,7 @@ static void listener_stop(Listener *l)
         connect(fd, (struct sockaddr *)&addr, sizeof(addr));
         kl_test_closesock(fd);
     }
-    kl_plat_thread_join(&l->tid);
+    kl_internal_plat_thread_join(&l->tid);
     for (int i = 0; i < l->n_accepted; i++) kl_test_closesock(l->accepted[i]);
     kl_test_closesock(l->listen_fd);
 }

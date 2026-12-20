@@ -7,7 +7,7 @@
  * KlHttpClient on the loop thread), but now the client is handed a MULTI-ADDRESS resolver so its
  * Happy-Eyeballs layer (src/http_client_async.c: he_new_attempt/he_win/he_on_connect_result + the Connection-
  * Attempt-Delay + overall-deadline timers) races/fails-over several concurrent tcp_connect pcbs
- * natively. The winning pcb is adopted; every losing/connecting pcb is aborted (kl_comp_cancel ->
+ * natively. The winning pcb is adopted; every losing/connecting pcb is aborted (kl_internal_comp_cancel ->
  * kl_lwr_tcp_abort) and its glue slot freed: the memory-safety surface this test hardens.
  *
  * Cases (all in-process over loopback, NO_SYS=1):
@@ -21,7 +21,7 @@
  *      routes out the default (loopback) netif but that answers neither SYN-ACK nor RST: the SYN
  *      is simply dropped, so the connect neither completes nor refuses). Both attempts stay
  *      in-flight (connecting) until the client's OWN overall deadline fires (he_on_deadline), which
- *      aborts EVERY in-flight connecting pcb (kl_comp_cancel per attempt) and completes the request
+ *      aborts EVERY in-flight connecting pcb (kl_internal_comp_cancel per attempt) and completes the request
  *      with an error. Proves: no hang, no leak, exactly-one terminal, the deadline reclaims
  *      half-open connecting pcbs cleanly.
  *

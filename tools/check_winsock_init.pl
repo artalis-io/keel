@@ -4,7 +4,7 @@
 # On Windows, ws2_32 must be started before any of its functions will do anything but return
 # WSANOTINITIALISED. Keel used to arrange that with a GCC/Clang load-time constructor; MSVC has no
 # equivalent, so the invariant is now stated in the code, once per native boundary, by calling
-# kl_plat_socket_runtime_init() (see src/platform_socket.h).
+# kl_internal_plat_socket_runtime_init() (see src/platform_socket.h).
 #
 # That turns a guarantee the compiler used to provide into a convention, and a convention nobody
 # enforces is one somebody will forget: a new Winsock call added to any of these TUs would compile,
@@ -13,7 +13,7 @@
 # wrong errno on an unrelated operation. This gate is what keeps the convention true.
 #
 # A function that calls an init-requiring ws2_32 API must either:
-#   1. call kl_plat_socket_runtime_init() itself, or
+#   1. call kl_internal_plat_socket_runtime_init() itself, or
 #   2. live in a TU whose header declares   PAL-gate: dominated-by <function>
 #      where <function> is a gated function IN THAT TU that every path here must pass through first.
 #
@@ -79,7 +79,7 @@ my @API = qw(
 );
 my $API = join '|', map { quotemeta } @API;
 
-my $GATE = 'kl_plat_socket_runtime_init';
+my $GATE = 'kl_internal_plat_socket_runtime_init';
 my ($bad, $checked, $gated, $exempt) = (0, 0, 0, 0);
 
 for my $path (@ARGV) {
@@ -143,7 +143,7 @@ for my $path (@ARGV) {
 
 if ($bad) {
     print STDERR "\nEvery native socket-runtime boundary must state the PAL invariant:\n"
-               . "    if (kl_plat_socket_runtime_init() != 0) return <this op did not happen>;\n"
+               . "    if (kl_internal_plat_socket_runtime_init() != 0) return <this op did not happen>;\n"
                . "as its first statement (src/platform_socket.h). If the call is genuinely dominated by\n"
                . "another gated function IN THE SAME TU, declare it in the file header comment:\n"
                . "    PAL-gate: dominated-by <that function>\n";

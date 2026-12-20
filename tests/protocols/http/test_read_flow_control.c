@@ -112,7 +112,7 @@ UTEST(read_flow_control, pause_midbody_then_resume) {
     kl_http_server_route(&g_srv, "POST", "/p", rfc_handler, NULL, rfc_factory);
 
     KlPlatThread tid;
-    ASSERT_EQ(0, kl_plat_thread_create(&tid, rfc_srv_thread, NULL));
+    ASSERT_EQ(0, kl_internal_plat_thread_create(&tid, rfc_srv_thread, NULL));
     for (int i = 0; i < 200 && kl_http_server_bound_port(&g_srv) == 0; i++) rfc_nap(5);
     ASSERT_TRUE(kl_http_server_bound_port(&g_srv) > 0);
 
@@ -155,7 +155,7 @@ UTEST(read_flow_control, pause_midbody_then_resume) {
 
     kl_test_closesock(fd);
     kl_http_server_stop(&g_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&g_srv);
 }
 
@@ -191,7 +191,7 @@ UTEST(read_flow_control, shutdown_while_paused) {
     kl_http_server_route(&g_srv, "POST", "/p", rfc_handler, NULL, rfc_pause_forever_factory);
 
     KlPlatThread tid;
-    ASSERT_EQ(0, kl_plat_thread_create(&tid, rfc_srv_thread, NULL));
+    ASSERT_EQ(0, kl_internal_plat_thread_create(&tid, rfc_srv_thread, NULL));
     for (int i = 0; i < 200 && kl_http_server_bound_port(&g_srv) == 0; i++) rfc_nap(5);
     ASSERT_TRUE(kl_http_server_bound_port(&g_srv) > 0);
 
@@ -212,7 +212,7 @@ UTEST(read_flow_control, shutdown_while_paused) {
     /* Tear down with the conn still paused mid-body. join must return (no hang). */
     kl_test_closesock(fd);
     kl_http_server_stop(&g_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&g_srv);
 }
 
@@ -275,7 +275,7 @@ static size_t rfc_early_answer_run(int mode, int port) {
     if (kl_http_server_init(&g_srv, &cfg) != 0) return 0;
     kl_http_server_route_streaming_async(&g_srv, "POST", "/up", rfc_ea_handler, NULL, rfc_ea_factory);
     KlPlatThread tid;
-    if (kl_plat_thread_create(&tid, rfc_srv_thread, NULL) != 0) { kl_http_server_free(&g_srv); return 0; }
+    if (kl_internal_plat_thread_create(&tid, rfc_srv_thread, NULL) != 0) { kl_http_server_free(&g_srv); return 0; }
     for (int i = 0; i < 200 && g_srv.bound_port == 0; i++) rfc_nap(5);
     size_t body = 0;
     int fd = rfc_connect(g_srv.bound_port);
@@ -307,7 +307,7 @@ static size_t rfc_early_answer_run(int mode, int port) {
         kl_test_closesock(fd);
     }
     kl_http_server_stop(&g_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&g_srv);
     free(g_big);
     g_big = NULL;

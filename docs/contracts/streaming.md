@@ -33,7 +33,7 @@ buffered setter (`kl_http_response_body_borrow`, `kl_http_response_body_copy`,
 - *A body refuses a begin.* Once any setter has set a body, an explicitly empty one (`len` 0)
   included, every begin is refused (-1): in a frame of the request or out of frame through the
   suspension's token, over HTTP/1.x and HTTP/2, and for SSE and compressed streaming before they add
-  a header (all three share one check, `kl_http_response_stream_can_begin`). A refused begin
+  a header (all three share one check, `kl_internal_http_response_stream_can_begin`). A refused begin
   preserves the response: its body, status and headers are unchanged and its out-parameters are
   left untouched, so the buffered response is what is sent (a HEAD request gets its head). A file
   body's descriptor stays the response's and is closed once, when the response is reset or freed.
@@ -196,8 +196,8 @@ never arrive. A transport failure never makes a response mutable again.
 
 | Path | Committed when |
 |------|----------------|
-| HTTP/1.x buffered or empty, readiness | its head is assembled for its first send (`kl_http_response_build_iovec`: a handler's `kl_http_response_send`, or the server's send after the handler), before any byte goes out |
-| HTTP/1.x buffered or empty, completion | the server assembles its head for the posted send (`kl_http_response_build_iovec`) |
+| HTTP/1.x buffered or empty, readiness | its head is assembled for its first send (`kl_internal_http_response_build_iovec`: a handler's `kl_http_response_send`, or the server's send after the handler), before any byte goes out |
+| HTTP/1.x buffered or empty, completion | the server assembles its head for the posted send (`kl_internal_http_response_build_iovec`) |
 | HTTP/1.x file | its head is assembled for sending: the readiness send, or the completion loop's assembly before the zero-copy file send |
 | HTTP/1.x stream (`kl_http_response_begin_stream`, `kl_http_sse_begin`, `kl_http_compress_stream_begin`) | the begin succeeds (its head written or queued), or fails after any byte of its head may have left (committed and failed) |
 | HTTP/2 stream | the begin submits the stream's HEADERS |
@@ -286,7 +286,7 @@ An embedder treats any outcome value it does not recognize as unsuccessful, so a
 compatible. The entry is written by whichever ending comes first, once per response (an internal
 per-request flag, cleared when the next request's response is initialised): the driver finishing the
 response (`conn_send_complete`: COMPLETED, or FAILED for a stream given up or with output still
-pending), the connection's release (`kl_http_server_conn_release`, on its first call: FAILED, or
+pending), the connection's release (`kl_internal_http_server_conn_release`, on its first call: FAILED, or
 COMPLETED for a readiness response a handler's own send had already put out in full), or
 `kl_http_server_free` for a response still in flight (FAILED, in its session-ending pass, before the
 event context is freed). In each the request, its headers, the server and the callback's user data
@@ -352,11 +352,11 @@ response:
   suspended connection's write watch on readiness, the in-flight send's completion on completion).
   A refusal is remembered while no callback is installed, and a callback installed later, even after
   the output has gone, is told from a progress point without the producer polling. On readiness the
-  loop arms the write watch for it before its next wait (`kl_async_sync_stream_interest`) and the edge
+  loop arms the write watch for it before its next wait (`kl_internal_async_sync_stream_interest`) and the edge
   fires from the writable report: at once if the socket has room, otherwise once the client reads (an
   empty outbound buffer does not mean the kernel's send buffer has room). On a completion loop no send
   may be left to complete, so the loop's next iteration fires it before it waits, with no transport
-  event pending (`kl_http_comp_stream_edges`). Never from inside the install, and never once the op was
+  event pending (`kl_internal_http_comp_stream_edges`). Never from inside the install, and never once the op was
   completed or cancelled first.
 - *End of stream.* `kl_http_response_end_stream` is never refused by the bound: its 5-byte terminal
   chunk goes behind everything accepted, outside the admission check.
@@ -449,7 +449,7 @@ response:
     bounded API: the legacy writer is not refused by it.
   - *The legacy compressed writer's failure.* `kl_http_compress_stream_write` or
     `kl_http_compress_stream_end` whose codec fails (or whose output the response's stream refuses)
-    returns -1 and fails the response's stream as well (`kl_http_response_stream_error`), as a
+    returns -1 and fails the response's stream as well (`kl_internal_http_response_stream_error`), as a
     bounded write's codec failure does: the codec may have advanced, so the body could only ever end
     in a truncated member. So does `kl_http_compress_stream_write` with NULL data and a length,
     refused as invalid before the codec is fed (and before the HEAD shortcut), as
@@ -933,7 +933,7 @@ chunks. `on_data` returns `0` to continue or `-1` to **abort** (→ 413 / connec
   the read buffer, in order, and fed first on the resume.
 - *resume*: `kl_http_request_resume_body(req)`: re-enable reading. Idempotent (a no-op unless a pause is
   in effect). Input kept while paused goes to the reader first; then readiness re-arms READ and
-  completion posts a fresh recv (`kl_http_comp_post_read`).
+  completion posts a fresh recv (`kl_internal_http_comp_post_read`).
 - *abort*: `on_data` → -1.
 
 - *over*: once the body has ended (`on_complete` ran, or the request has none), nothing the client
@@ -980,7 +980,7 @@ failed after the head; a write of its own could not be completed), fails it with
 `kl_http_response_stream_fail`. It puts the response in the failed state Keel's response-layer
 failures leave (a codec failure, a write refused as invalid) and the handling of that state applies.
 On HTTP/2 that state is told to the stream's sink, by this call as by those failures
-(`kl_http_response_stream_error`, the one place the response layer records a failure), and the sink
+(`kl_internal_http_response_stream_error`, the one place the response layer records a failure), and the sink
 resets the stream. Unlike a transport or allocation failure inside the outbound buffer, which ends the
 connection and cancels a pending suspension itself, it cancels nothing: the suspension stays the
 producer's to complete.
@@ -996,17 +996,17 @@ producer's to complete.
   the handover; a completion loop delivers what it queued. A stream that fails after the handover
   (from `on_drain`, while the connection sends what is still buffered) ends with the same outcome
   on both event models (no terminating chunk, the connection not reused), by each model's own
-  path. Readiness: `on_drain` runs inside the driven send (`kl_http_response_send_driven`), which
+  path. Readiness: `on_drain` runs inside the driven send (`kl_internal_http_response_send_driven`), which
   then answers -1 and the connection closes, with what was sent before delivered. Completion:
   `on_drain` runs from the completion send path (`comp_tls_send_stream`, `comp_tls_on_write`), the
-  stream is never ended, and once its queued output is out `kl_http_conn_send_complete` ends the
+  stream is never ended, and once its queued output is out `kl_internal_http_conn_send_complete` ends the
   connection (an unended stream is never kept alive) through the bounded drain
-  (`kl_http_conn_begin_drain`). This is the handover of
+  (`kl_internal_http_conn_begin_drain`). This is the handover of
   every failed stream, whatever failed it: this call, or a failure the response layer records (a
   write refused as invalid, a codec failure on a bounded or legacy compressed write or finish, a
   transport or allocation failure in the outbound buffer). Enforced by `conn_stream_handed_over`
   (the handler returns), `kl_async_complete` (the op completes) and, after the handover,
-  `kl_http_response_send_driven` (readiness) or `kl_http_conn_send_complete` (completion). So a client reading the chunked framing always sees a truncated body and
+  `kl_internal_http_response_send_driven` (readiness) or `kl_internal_http_conn_send_complete` (completion). So a client reading the chunked framing always sees a truncated body and
   the connection's end, never a clean end of a body that failed.
 - *HEAD.* A HEAD response has no body to fail, so this call refuses it. Neither compressed writer
   runs the codec on HEAD, so a codec cannot fail one: a valid compressed HEAD stream completes and

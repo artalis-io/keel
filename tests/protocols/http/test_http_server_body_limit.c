@@ -25,8 +25,8 @@
 #include "net_compat.h"
 #include "platform_thread.h"   /* Keel PAL threads: portable to MSVC */
 #include "atomic_flags.h"
-#include "event_caps.h"        /* kl_event_caps: is the loop a completion loop? */
-#include "http_internal.h"     /* kl_http_server_run_completion_loop: the freestanding run entry */
+#include "event_caps.h"        /* kl_internal_event_caps: is the loop a completion loop? */
+#include "http_internal.h"     /* kl_internal_http_server_run_completion_loop: the freestanding run entry */
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -172,7 +172,7 @@ static void sb_thread(void *a) { (void)a; kl_http_server_run(&sb_srv); }
 static void sb_join(void) {
     if (!sb_live) return;
     kl_http_server_stop(&sb_srv);
-    kl_plat_thread_join(&sb_tid);
+    kl_internal_plat_thread_join(&sb_tid);
     sb_live = 0;
 }
 
@@ -203,7 +203,7 @@ static int sb_init(size_t init_limit, int max_conns, int h2) {
 }
 
 static int sb_run(void) {
-    if (kl_plat_thread_create(&sb_tid, sb_thread, NULL) != 0) return -1;
+    if (kl_internal_plat_thread_create(&sb_tid, sb_thread, NULL) != 0) return -1;
     sb_live = 1;
     for (int i = 0; i < 400 && kl_http_server_bound_port(&sb_srv) == 0; i++) kl_test_sleep_ms(5);
     sb_port = kl_http_server_bound_port(&sb_srv);
@@ -575,16 +575,16 @@ UTEST(server_body_limit, refused_after_a_run_that_failed_to_start) {
     kl_http_server_free(&sb_srv);
 }
 
-/* The freestanding run entry: the first tick of kl_http_server_run_completion_loop starts serving,
+/* The freestanding run entry: the first tick of kl_internal_http_server_run_completion_loop starts serving,
  * as kl_http_server_run does. Completion loops only (a readiness build skips). */
 UTEST(server_body_limit, refused_after_the_first_freestanding_tick) {
     ASSERT_EQ(0, sb_init(1000, 4, 0));
-    if (!(kl_event_caps(&sb_srv.ev.loop) & KL_EVENT_CAP_COMPLETION)) {
+    if (!(kl_internal_event_caps(&sb_srv.ev.loop) & KL_EVENT_CAP_COMPLETION)) {
         kl_http_server_free(&sb_srv);
         UTEST_SKIP("a readiness loop: the completion loop is not its run");
     }
     ASSERT_EQ(kl_http_server_set_max_body_size(&sb_srv, 1200), 0);
-    (void)kl_http_server_run_completion_loop(&sb_srv);
+    (void)kl_internal_http_server_run_completion_loop(&sb_srv);
     sb_srv.last_error = KL_ERR_NONE;
     EXPECT_EQ(kl_http_server_set_max_body_size(&sb_srv, 9000), -1);
     EXPECT_EQ(sb_srv.last_error, KL_ERR_INVALID_ARG);

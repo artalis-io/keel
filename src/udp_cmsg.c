@@ -1,7 +1,7 @@
 /*
  * udp_cmsg.c: the shared POSIX UDP control-message parsers (udp_cmsg.h).
  *
- * kl_udp_parse_local / kl_udp_parse_gro are used by the POSIX completion backends
+ * kl_internal_udp_parse_local / kl_internal_udp_parse_gro are used by the POSIX completion backends
  * (event_iouring.c, event_pollcomp.c) to extract the pktinfo local address and the
  * UDP_GRO segment size from a received msghdr's control data. The datagram data-plane
  * is folded onto the socket providers (KlDatagramOps); these shared parsers live here
@@ -28,7 +28,7 @@
 #endif
 #endif
 
-socklen_t kl_udp_parse_local(struct msghdr *msg, struct sockaddr_storage *out) {
+socklen_t kl_internal_udp_parse_local(struct msghdr *msg, struct sockaddr_storage *out) {
     for (struct cmsghdr *cm = CMSG_FIRSTHDR(msg); cm; cm = CMSG_NXTHDR(msg, cm)) {
 #if defined(IP_PKTINFO)
         if (cm->cmsg_level == IPPROTO_IP && cm->cmsg_type == IP_PKTINFO &&
@@ -56,7 +56,7 @@ socklen_t kl_udp_parse_local(struct msghdr *msg, struct sockaddr_storage *out) {
     return 0;
 }
 
-int kl_udp_parse_gro(struct msghdr *msg) {
+int kl_internal_udp_parse_gro(struct msghdr *msg) {
 #if defined(__linux__) && defined(UDP_GRO)
     for (struct cmsghdr *cm = CMSG_FIRSTHDR(msg); cm; cm = CMSG_NXTHDR(msg, cm)) {
         if (cm->cmsg_level == IPPROTO_UDP && cm->cmsg_type == UDP_GRO &&
@@ -75,7 +75,7 @@ int kl_udp_parse_gro(struct msghdr *msg) {
 /* Read the received TOS/Traffic-Class byte (IP_TOS / IPV6_TCLASS cmsg), or -1 if none present. Mirrors
  * the readiness provider's dgram_parse_tos (socket_dgram_posix.c) so the two event models stay
  * byte-identical. A 1-byte or int-sized cmsg payload is accepted (platforms differ). */
-int kl_udp_parse_tos(struct msghdr *msg) {
+int kl_internal_udp_parse_tos(struct msghdr *msg) {
 #if defined(IP_TOS) || defined(IPV6_TCLASS)
     for (struct cmsghdr *cm = CMSG_FIRSTHDR(msg); cm; cm = CMSG_NXTHDR(msg, cm)) {
         int is_tos = 0;
@@ -105,7 +105,7 @@ static int ctrl_fits(size_t used, size_t space, size_t bufsz) {
     return used <= bufsz && space <= bufsz - used;
 }
 
-int kl_udp_build_control(unsigned char *buf, size_t bufsz,
+int kl_internal_udp_build_control(unsigned char *buf, size_t bufsz,
                          const struct sockaddr *src, int tos, int family, size_t *out_len) {
     *out_len = 0;
     size_t used = 0;   /* bytes written so far; the next cmsg starts at buf + used (CMSG_SPACE-aligned) */
@@ -178,7 +178,7 @@ int kl_udp_build_control(unsigned char *buf, size_t bufsz,
     return 0;
 }
 
-int kl_udp_send_family(int fd, const struct sockaddr *dest, const struct sockaddr *src) {
+int kl_internal_udp_send_family(int fd, const struct sockaddr *dest, const struct sockaddr *src) {
     if (dest && (dest->sa_family == AF_INET || dest->sa_family == AF_INET6))
         return dest->sa_family;
     if (src && (src->sa_family == AF_INET || src->sa_family == AF_INET6))

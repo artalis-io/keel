@@ -29,8 +29,8 @@
 \* Models: (a source file, then the symbols in it this spec abstracts; tools/check_tla_sync.sh fails
 \*         when one no longer exists in its file, and when a file changes without this spec or a
 \*         recorded "model unchanged" note; see verification/tla/README.md)
-\*   src/protocols/http/http_connection.c: kl_http_conn_pool_init kl_http_conn_pool_reserve kl_http_conn_pool_return_credit kl_http_conn_acquire kl_http_conn_release conn_comp_tlsq_reset conn_init_response conn_keepalive_reset _server_ctx comp_gen pool_slot free_list next_free active_count free_credits
-\*   src/protocols/http/http_server_core.c: kl_http_server_conn_release kl_http_server_sweep_conn_timeouts request_handling_conn kl_http_request_await_body kl_http_request_send_response kl_http_request_end_keepalive kl_http_request_pause_body kl_http_request_resume_body kl_http_server_stats listen_paused accept_via_listener
+\*   src/protocols/http/http_connection.c: kl_internal_http_conn_pool_init kl_internal_http_conn_pool_reserve kl_internal_http_conn_pool_return_credit kl_internal_http_conn_acquire kl_internal_http_conn_release conn_comp_tlsq_reset conn_init_response conn_keepalive_reset _server_ctx comp_gen pool_slot free_list next_free active_count free_credits
+\*   src/protocols/http/http_server_core.c: kl_internal_http_server_conn_release kl_internal_http_server_sweep_conn_timeouts request_handling_conn kl_http_request_await_body kl_http_request_send_response kl_http_request_end_keepalive kl_http_request_pause_body kl_http_request_resume_body kl_http_server_stats listen_paused accept_via_listener
 \*   src/protocols/http/http_server.c: server_accept_reserve server_accept_release server_accept_arm server_accept_disarm server_accept_on_accept server_accept_listener_start event_gen kl_http_request_peer_cred kl_http_request_peer_label kl_http_request_peer_sockaddr kl_http_request_peer_addr kl_http_request_peer_cert
 \*   src/protocols/http/completion_http_server.c: comp_accept_reserve comp_accept_release comp_accept_arm comp_accept_on_accept comp_accept_listener_start comp_setup_accepted comp_on_accept comp_on_read comp_on_write
 \*   src/listener.c: kl_slot_lease_release l_reserve l_release_credit l_pump l_on_accepted kl_listener_on_accepted kl_listener_on_accept_failed kl_listener_notify_slot_free
@@ -49,13 +49,13 @@
 \*   DispatchConn    R: one connection event of the batch, skipped when its slot's comp_gen moved
 \*                   (http_server.c:891); otherwise the connection's I/O (ConnStep)
 \*   DispatchListen  R: the listen fd's event: accept, kl_listener_on_accepted -> l_on_accepted ->
-\*                   server_accept_on_accept -> kl_http_conn_acquire, then l_pump (re-arm or PAUSE).
+\*                   server_accept_on_accept -> kl_internal_http_conn_acquire, then l_pump (re-arm or PAUSE).
 \*                   The code accepts in a loop while the listener stays LISTENING
 \*                   (http_server.c:827-878); the model takes one accept per listen event and
 \*                   reaches the next through the next Poll (an abstraction: the accepts of one event
 \*                   are the same steps with no other event between them)
 \*   AcceptC         C: a posted accept completes: comp_on_accept -> kl_listener_on_accepted ->
-\*                   comp_accept_on_accept -> comp_setup_accepted -> kl_http_conn_acquire
+\*                   comp_accept_on_accept -> comp_setup_accepted -> kl_internal_http_conn_acquire
 \*                   (completion_http_server.c:1086), the first receive posted (:1137)
 \*   AcceptFailC     C: a posted accept completes failed (comp_on_accept :1220-1232):
 \*                   kl_listener_on_accept_failed returns its credit and pumps
@@ -65,12 +65,12 @@
 \*                   closing slot is released by its last completion (:1310-1312); otherwise the
 \*                   connection's I/O (ConnStep)
 \*   TimeoutRelease  the sweep's release of a slot whose deadline passed
-\*                   (kl_http_server_sweep_conn_timeouts, http_server_core.c:894); CLOSED (a free
+\*                   (kl_internal_http_server_sweep_conn_timeouts, http_server_core.c:894); CLOSED (a free
 \*                   slot) and SUSPENDED are skipped (:925-929); R: after the batch
 \*   Hangup          a suspension ended by a cancel KEEL makes (the hang-up watch, the deadline
-\*                   sweep): async_cancel_close -> kl_http_server_conn_release
+\*                   sweep): async_cancel_close -> kl_internal_http_server_conn_release
 \*   SweepNotify     C: the sweep's kl_listener_notify_slot_free on every tick (http_server_core.c:905-909;
-\*                   the sweep runs once per kl_http_server_completion_tick, :815)
+\*                   the sweep runs once per kl_internal_http_server_completion_tick, :815)
 \*   ArmFailOn/Off   C: a post of an accept fails for a moment (comp_accept_arm returns
 \*                   KL_LISTENER_ARM_RETRY: no memory, a full submission queue, the back-off)
 \*   HolderTok       a done_fn / timer / on_deadline presents a copied KlAsyncToken:
@@ -84,15 +84,15 @@
 \*                   request (a handler, a body reader's on_data, an on_resume reading a global)
 \*
 \* Operators (the code they stand for):
-\*   Acquire         kl_http_conn_acquire (http_connection.c:175-218): pop the free list's head,
+\*   Acquire         kl_internal_http_conn_acquire (http_connection.c:175-218): pop the free list's head,
 \*                   active_count++, async_op = NULL, req memset (_server_ctx NULL)
-\*   Release         kl_http_server_conn_release (http_server_core.c:831-867): comp_closing returns
+\*   Release         kl_internal_http_server_conn_release (http_server_core.c:831-867): comp_closing returns
 \*                   (:838); a suspension cancelled (:844); comp_ops > 0 defers (:846-850); else
 \*                   FreeSlot, then the lease (:851-859)
-\*   FreeSlot        kl_http_conn_release (http_connection.c:314-370): comp_gen++ (:347),
+\*   FreeSlot        kl_internal_http_conn_release (http_connection.c:314-370): comp_gen++ (:347),
 \*                   async_op NULL (:361), _server_ctx NULL (:366), pushed on the free list (:367-368)
 \*   ReturnCredit    kl_slot_lease_release (listener.c:18) -> server_accept_release /
-\*                   comp_accept_release: kl_http_conn_pool_return_credit, kl_listener_notify_slot_free
+\*                   comp_accept_release: kl_internal_http_conn_pool_return_credit, kl_listener_notify_slot_free
 \*   Pump            l_pump (listener.c:114-179): reserve one credit per accept posted up to the window;
 \*                   no credit with nothing posted PAUSEs; ARM_RETRY returns the credit and, with
 \*                   nothing posted, PAUSEs
@@ -401,7 +401,7 @@ RawFacts(v, h, api, inFrame) ==
       \* until the next request's conn_init_response binds them again (:526-527). So a kept
       \* pointer's kl_http_response_send is refused on readiness by res_has_wire
       \* (http_response.c:417, read at :670), as a completion-driven slot refuses it by
-      \* kl_http_comp_owns_output (:661): nothing reaches the idle connection, the write stays in
+      \* kl_internal_http_comp_owns_output (:661): nothing reaches the idle connection, the write stays in
       \* the response and the next request's conn_init_response resets it (a lost write).
       between == v.st[s] = "idle" /\ v.own[s].r > 0
       F == IF ~acc THEN (IF api = "ctx" /\ v.st[s] = "idle" THEN {"ctxRefusedIdle"}
@@ -450,7 +450,7 @@ Spec == Init /\ [][Next]_vars
 LoopFair == WF_vars(Poll) /\ WF_vars(DispatchConn) /\ WF_vars(DispatchListen)
 \* Every slot taken is eventually given back. Two assumptions under one formula, by driver (README,
 \* "Liveness"): on completion (C, A) comp_conn's G-SP4; on readiness (R) A-R-END, the readiness
-\* sweep's read, header and body deadlines (kl_http_server_sweep_conn_timeouts with
+\* sweep's read, header and body deadlines (kl_internal_http_server_sweep_conn_timeouts with
 \* completion_loop 0, called every iteration, http_server.c:1023) and a suspension ended by the
 \* application, its deadline or the hang-up; comp_conn does not cover readiness. Strong: on readiness
 \* the sweep that ends it runs only between batches, so the end is enabled intermittently.

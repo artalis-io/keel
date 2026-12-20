@@ -113,9 +113,9 @@ int kl_http_compress_stream_begin(KlHttpResponse *res, KlCompressConfig *cfg,
  *
  * A failure (-1, sticky): NULL data with a length, the codec's feed failed, or the response's
  * stream refused its output. The codec may have advanced, or the body is not the one the producer
- * meant to send, so the stream can never finish: the response's stream fails with it
- * (kl_http_response_stream_error), as for a bounded write. The call writes nothing more and runs
- * nothing. HTTP/1.x: no terminating chunk is ever written; the connection ends at the handover (the
+ * meant to send, so the stream can never finish: the response's stream fails with it,
+ * as for a bounded write. The call writes nothing more and runs nothing. HTTP/1.x: no
+ * terminating chunk is ever written; the connection ends at the handover (the
  * handler returns, or the op holding the connection completes), or once its buffered output is
  * handled if the handover already happened (a write from on_drain), and is never kept alive. The
  * client reads a truncated

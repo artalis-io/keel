@@ -13,7 +13,7 @@
  */
 #include "utest.h"
 #include "../src/socket.h"
-#include "../src/event_caps.h"   /* kl_event_caps: the completion axis substitutes the provider */
+#include "../src/event_caps.h"   /* kl_internal_event_caps: the completion axis substitutes the provider */
 
 #include <keel/http_client.h>
 #include <keel/http_server.h>
@@ -24,7 +24,7 @@
 #include <keel/websocket.h>          /* KL_WS_MAGIC_GUID */
 #include <keel/websocket_client.h>
 #include <keel/http2_client.h>
-#include "../src/platform_socket.h"  /* kl_plat_socket_runtime_init */
+#include "../src/platform_socket.h"  /* kl_internal_plat_socket_runtime_init */
 #include "../src/sha1.h"
 #include "../src/base64.h"
 #include <stdio.h>
@@ -198,7 +198,7 @@ UTEST(iostatus, async_client_consults_io_status_end_to_end) {
     ASSERT_EQ(0, kl_http_server_init(&srv, &scfg));
     kl_http_server_route(&srv, "GET", "/ok", iod_handler, NULL, NULL);
     KlPlatThread tid;
-    ASSERT_EQ(0, kl_plat_thread_create(&tid, iod_server_thread, &srv));
+    ASSERT_EQ(0, kl_internal_plat_thread_create(&tid, iod_server_thread, &srv));
     for (int i = 0; i < 200 && kl_http_server_bound_port(&srv) == 0; i++) kl_test_sleep_ms(10);
     ASSERT_GT(kl_http_server_bound_port(&srv), 0);
     g_iod_port = kl_http_server_bound_port(&srv);
@@ -228,12 +228,12 @@ UTEST(iostatus, async_client_consults_io_status_end_to_end) {
      * fixture that turns any assertion failure into a SIGSEGV, hiding the assertion it was trying to
      * report. Same class as #267. */
     int done = x.done, status = x.status, io_calls = g_cdeco.io_status_calls;
-    int completion = (kl_event_caps(&ev.loop) & KL_EVENT_CAP_COMPLETION) ? 1 : 0;
+    int completion = (kl_internal_event_caps(&ev.loop) & KL_EVENT_CAP_COMPLETION) ? 1 : 0;
 
     kl_http_client_free(c);
     kl_event_ctx_free(&ev);
     kl_http_server_stop(&srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&srv);
 
     ASSERT_TRUE(done);
@@ -320,7 +320,7 @@ static const KlSocketProvider PZ_PROV = { &PZ_OPS, NULL, KL_SOCK_CAP_NATIVE_FD, 
 /* A loopback listener the test drives by hand (no thread): returns the port, or -1. */
 static KlSocketHandle g_pz_lfd = KL_INVALID_SOCKET;
 static int pz_listen(void) {
-    if (kl_plat_socket_runtime_init() != 0) return -1;
+    if (kl_internal_plat_socket_runtime_init() != 0) return -1;
     KlSocketHandle fd = (KlSocketHandle)socket(AF_INET, SOCK_STREAM, 0);
     if (!kl_handle_valid(fd)) return -1;
     struct sockaddr_in a;
@@ -342,7 +342,7 @@ static void pz_unlisten(void) {
 }
 
 static int pz_completion_ctx(KlEventCtx *ev) {
-    return (kl_event_caps(&ev->loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    return (kl_internal_event_caps(&ev->loop) & KL_EVENT_CAP_COMPLETION) != 0;
 }
 
 static KlHttp2ClientSession *pz_no_session(KlAllocator *a) { (void)a; return NULL; }
@@ -491,13 +491,13 @@ UTEST(iostatus, accept_loop_backs_off_on_provider_resource_exhausted) {
     scfg.bind_addr = "127.0.0.1";
     scfg.sockets = &PZ_PROV;
     ASSERT_EQ(0, kl_http_server_init(&g_pz_srv, &scfg));
-    if (kl_event_caps(&g_pz_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) {
+    if (kl_internal_event_caps(&g_pz_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) {
         kl_http_server_free(&g_pz_srv);
         UTEST_SKIP("readiness only: the completion accept path does not call the provider's accept");
     }
     kl_http_server_route(&g_pz_srv, "GET", "/ok", iod_handler, NULL, NULL);
     KlPlatThread tid;
-    ASSERT_EQ(0, kl_plat_thread_create(&tid, pz_srv_thread, &g_pz_srv));
+    ASSERT_EQ(0, kl_internal_plat_thread_create(&tid, pz_srv_thread, &g_pz_srv));
     for (int i = 0; i < 200 && kl_http_server_bound_port(&g_pz_srv) == 0; i++) kl_test_sleep_ms(10);
     int port = kl_http_server_bound_port(&g_pz_srv);
 
@@ -526,7 +526,7 @@ UTEST(iostatus, accept_loop_backs_off_on_provider_resource_exhausted) {
     }
     if (kl_handle_valid(cfd)) kl_test_closesock(cfd);
     kl_http_server_stop(&g_pz_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&g_pz_srv);
 
     ASSERT_GT(port, 0);

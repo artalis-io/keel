@@ -9,7 +9,7 @@
  * rather than from utest's registration order. Everything order-independent lives in
  * tests/test_socket_runtime.c.
  *
- * The oracle is deliberately the native error code, not errno: kl_wsa_set_errno() maps both
+ * The oracle is deliberately the native error code, not errno: kl_internal_wsa_set_errno() maps both
  * WSAENOTSOCK and WSANOTINITIALISED to EIO, so errno cannot tell the two apart and would pass either
  * way. Without the gate in kl_sockdef_recv this test fails with 10093 (WSANOTINITIALISED) where it
  * expects 10038 (WSAENOTSOCK) -- the exact regression that made the whole test_datagram_public suite
@@ -26,9 +26,9 @@ UTEST(socket_runtime_first_use, first_native_socket_call_initialises_the_runtime
     /* Nothing in this process has touched a socket yet, and no compiler constructor remains to do it
      * behind our back: that is what makes the observation below meaningful. */
 #if defined(_WIN32)
-    ASSERT_EQ(0, kl_plat_socket_runtime_status());   /* not yet attempted */
+    ASSERT_EQ(0, kl_internal_plat_socket_runtime_status());   /* not yet attempted */
 #else
-    ASSERT_EQ(1, kl_plat_socket_runtime_status());   /* no runtime to start; always up */
+    ASSERT_EQ(1, kl_internal_plat_socket_runtime_status());   /* no runtime to start; always up */
 #endif
 
     /* A provider that supplies no recv op, over a handle it never created. kl_sock_recv falls through
@@ -56,7 +56,7 @@ UTEST(socket_runtime_first_use, first_native_socket_call_initialises_the_runtime
     ASSERT_NE(WSANOTINITIALISED, WSAGetLastError());
     ASSERT_EQ(WSAENOTSOCK, WSAGetLastError());
     /* ...and the first use is what brought the runtime up. */
-    ASSERT_GT(kl_plat_socket_runtime_status(), 0);
+    ASSERT_GT(kl_internal_plat_socket_runtime_status(), 0);
 #else
     /* POSIX needs no runtime, so there is nothing to observe beyond the failure itself. The errno is
      * left unasserted on purpose: a never-opened descriptor number is EBADF, not ENOTSOCK, and which

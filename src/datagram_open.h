@@ -11,7 +11,7 @@ struct KlSocketProvider;          /* src/socket.h: the socket axis provider */
 struct KlDatagramSocketConfig;    /* keel/datagram.h: the datagram socket-option config (borrowed) */
 
 /*
- * Result of kl_datagram_open: the prepared fd plus the capture options the provider's configure()
+ * Result of kl_internal_datagram_open: the prepared fd plus the capture options the provider's configure()
  * ACTUALLY enabled. configure() folds reuse/bufs/broadcast/TOS/multicast setup AND turns on per-datagram
  * pktinfo/GRO/TOS capture, reporting (as a KL_DGRAM_RX_* bitmask) which of the capture options the kernel
  * accepted. That mask cannot be reconstructed after the fact by inspecting the vtable or re-running
@@ -53,14 +53,14 @@ typedef struct {
  * socket-option knobs); NULL is rejected with KL_ERR_INVALID_ARG.
  *
  */
-int kl_datagram_open(const struct KlSocketProvider *sockets,
+int kl_internal_datagram_open(const struct KlSocketProvider *sockets,
                      const struct KlDatagramSocketConfig *cfg,
                      KlDatagramPrep *out);
 
 struct KlDatagram;   /* keel/datagram.h (opaque layout in keel/datagram_detail.h) */
 
 /* Reclaim callback: frees the object that EMBEDS the KlDatagram (e.g. the resolver). Invoked exactly
- * once by kl_datagram_teardown when the datagram has been reclaimed: synchronously if no busy frame is
+ * once by kl_internal_datagram_teardown when the datagram has been reclaimed: synchronously if no busy frame is
  * active, or at the outermost busy-frame leave otherwise. NULL if the handle is caller-managed (e.g.
  * stack-allocated), in which case only the datagram's own heap state is reclaimed. */
 typedef void (*KlDatagramReclaimFn)(void *ctx);
@@ -72,7 +72,7 @@ typedef void (*KlDatagramReclaimFn)(void *ctx);
  *
  * The public lifecycle (kl_datagram_close_begin/cancel then kl_datagram_free) is confirmed-detachment: on
  * a completion backend the recv op's cancel terminal drains on a LATER loop tick, so `free` is refused
- * until then; the object cannot be reclaimed synchronously. kl_datagram_teardown instead ABANDONS any
+ * until then; the object cannot be reclaimed synchronously. kl_internal_datagram_teardown instead ABANDONS any
  * in-flight op and reclaims immediately. It is safe because: a recv op's inbound buffer is
  * life-token-owned (freed on the token's final release when the op is finally reaped, or intentionally
  * pinned by an EFI-quarantined recv OR send); a send op's payload is a backend-owned copy, so
@@ -88,6 +88,6 @@ typedef void (*KlDatagramReclaimFn)(void *ctx);
  * IDEMPOTENT: a NULL/already-reclaimed handle is a no-op success (returns 0, `reclaim` NOT invoked).
  * Returns 0, or -1 only for a NULL `dg`. The ordinary confirmed-detachment path is unchanged.
  */
-int kl_datagram_teardown(struct KlDatagram *dg, KlDatagramReclaimFn reclaim, void *reclaim_ctx);
+int kl_internal_datagram_teardown(struct KlDatagram *dg, KlDatagramReclaimFn reclaim, void *reclaim_ctx);
 
 #endif /* KEEL_SRC_DATAGRAM_OPEN_H */

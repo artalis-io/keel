@@ -1,5 +1,5 @@
 #include <keel/http_compress.h>
-#include "http_response_internal.h"   /* kl_http_response_stream_admit, _committed, _drop_file */
+#include "http_response_internal.h"   /* kl_internal_http_response_stream_admit, _committed, _drop_file */
 #include <stdint.h>
 #include <string.h>
 
@@ -18,7 +18,7 @@ static int compress_vtable_valid(const KlCompress *c) {
  * reinterpreted: compressing a body the application labelled would encode it twice, or under a label
  * that does not describe it. */
 static int app_encoding(const KlHttpResponse *res) {
-    return kl_http_response_app_holds(res, KL_HDR_DRV_CE);
+    return kl_internal_http_response_app_holds(res, KL_HDR_DRV_CE);
 }
 
 int kl_http_response_body_compress(KlHttpResponse *res, KlCompressConfig *cfg,
@@ -27,7 +27,7 @@ int kl_http_response_body_compress(KlHttpResponse *res, KlCompressConfig *cfg,
     if (len > 0 && !data) return -1;
     /* Refused before the codec is made or anything changes: a committed response (a begun stream
      * included) keeps its body, and so does one whose application set its own Content-Encoding. */
-    if (kl_http_response_released(res) || kl_http_response_committed(res)) return -1;
+    if (kl_internal_http_response_released(res) || kl_http_response_committed(res)) return -1;
     if (app_encoding(res)) return -1;
 
     KlAllocator *alloc = res->alloc;
@@ -35,8 +35,8 @@ int kl_http_response_body_compress(KlHttpResponse *res, KlCompressConfig *cfg,
     /* Empty body: an empty buffer body, with no encoding. Replacing the body takes the previous
      * body's derived headers with it (nothing to add: cannot fail). */
     if (len == 0) {
-        (void)kl_http_response_derive(res, NULL);
-        kl_http_response_drop_file(res);
+        (void)kl_internal_http_response_derive(res, NULL);
+        kl_internal_http_response_drop_file(res);
         res->body_mode = KL_HTTP_BODY_BUFFER;
         res->body = "";
         res->body_len = 0;
@@ -70,7 +70,7 @@ int kl_http_response_body_compress(KlHttpResponse *res, KlCompressConfig *cfg,
     }
 
     const KlHttpDerived d = { .content_encoding = comp->encoding(comp), .vary_accept_encoding = 1 };
-    if (!d.content_encoding || kl_http_response_derive(res, &d) < 0) {
+    if (!d.content_encoding || kl_internal_http_response_derive(res, &d) < 0) {
         kl_free(alloc, out, out_len);
         comp->destroy(comp);
         return -1;
@@ -82,7 +82,7 @@ int kl_http_response_body_compress(KlHttpResponse *res, KlCompressConfig *cfg,
     }
     res->body_owned = out;
     res->body_owned_size = out_len;
-    kl_http_response_drop_file(res);
+    kl_internal_http_response_drop_file(res);
     res->body_mode = KL_HTTP_BODY_BUFFER;
     res->body = res->body_owned;
     res->body_len = out_len;
@@ -132,7 +132,7 @@ static int stage_emit(void *ctx, const char *data, size_t len) {
  * cannot decode (a later write through the response itself is refused too). */
 static KlHttpStreamStatus bounded_fail(KlHttpCompressStream *cs) {
     cs->error = 1;
-    kl_http_response_stream_error(cs->res);   /* the sink, if any, is told */
+    kl_internal_http_response_stream_error(cs->res);   /* the sink, if any, is told */
     return KL_HTTP_STREAM_ERROR;
 }
 
@@ -141,11 +141,11 @@ static KlHttpStreamStatus bounded_fail(KlHttpCompressStream *cs) {
  * on a codec without flush_bound): the response's stream fails with it, as for a bounded write, so
  * it can never be ended cleanly around a truncated codec member. HTTP/1.x closes the connection at
  * the handover; HTTP/2 resets the stream once, after the failing call returns
- * (kl_http_response_stream_error runs nothing from inside it). A response whose stream is over
+ * (kl_internal_http_response_stream_error runs nothing from inside it). A response whose stream is over
  * (ended, reset or released) is not this stream's to fail: it is left as is. */
 static void stream_fail_open(KlHttpCompressStream *cs) {
     cs->error = 1;
-    if (kl_http_response_stream_open(cs->res)) kl_http_response_stream_error(cs->res);
+    if (kl_internal_http_response_stream_open(cs->res)) kl_internal_http_response_stream_error(cs->res);
 }
 
 /* Admit the codec's worst case for (len, final), then feed it, flushing, into the staging buffer and
@@ -153,7 +153,7 @@ static void stream_fail_open(KlHttpCompressStream *cs) {
 static KlHttpStreamStatus bounded_feed(KlHttpCompressStream *cs, const char *data, size_t len,
                                        int final) {
     size_t bound = cs->comp->flush_bound(cs->comp, len, final);
-    KlHttpStreamStatus st = kl_http_response_stream_admit(cs->res, bound);
+    KlHttpStreamStatus st = kl_internal_http_response_stream_admit(cs->res, bound);
     if (st != KL_HTTP_STREAM_ACCEPTED) {
         if (st == KL_HTTP_STREAM_ERROR) cs->error = 1;
         return st;
@@ -261,7 +261,7 @@ int kl_http_compress_stream_begin(KlHttpResponse *res, KlCompressConfig *cfg,
     if (!res || !cfg || !cfg->factory || !cs) return -1;
     /* Refused before the codec is made or a header added: the response already has a stream, or a
      * body (any body setter), which it keeps. */
-    if (!kl_http_response_stream_can_begin(res)) return -1;
+    if (!kl_internal_http_response_stream_can_begin(res)) return -1;
     if (app_encoding(res)) return -1;   /* an application Content-Encoding is not reinterpreted */
 
     KlAllocator *alloc = res->alloc;
@@ -280,7 +280,7 @@ int kl_http_compress_stream_begin(KlHttpResponse *res, KlCompressConfig *cfg,
     const size_t mark = res->hdr_len;
     const int marks = res->hdr_derived;
     const KlHttpDerived d = { .content_encoding = comp->encoding(comp), .vary_accept_encoding = 1 };
-    if (!d.content_encoding || kl_http_response_derive(res, &d) < 0) {
+    if (!d.content_encoding || kl_internal_http_response_derive(res, &d) < 0) {
         comp->destroy(comp);
         return -1;
     }
@@ -321,7 +321,7 @@ int kl_http_compress_stream_write(KlHttpCompressStream *cs, const char *data,
     }
     /* The response's stream ended (or was reset or released): nothing may be appended to it, and
      * the codec is not fed input whose output could never be sent. */
-    if (!kl_http_response_stream_open(cs->res)) return -1;
+    if (!kl_internal_http_response_stream_open(cs->res)) return -1;
     if (len == 0) return 0;
     /* No body leaves a HEAD response: the codec is not fed (its output could never be sent), as a
      * bounded write on HEAD does not run it. The response's own answer for an empty write: 0, or -1
@@ -344,7 +344,7 @@ int kl_http_compress_stream_end(KlHttpCompressStream *cs) {
      * ended (kl_http_response_end_stream called directly) or was reset or released: the codec's
      * finish would follow the terminating chunk on the wire, where the client reads it as the start
      * of the next response. The body the client got is then a truncated member, so this fails. */
-    if (!kl_http_response_stream_open(cs->res)) {
+    if (!kl_internal_http_response_stream_open(cs->res)) {
         cs->error = 1;
         rc = -1;
     } else if (!cs->error) {

@@ -12,7 +12,7 @@
  * completion.h post/drain mechanics; no connection logic (that stays in
  * completion_core.c), no Win32.
  *
- * Model: each post_* records a pending op (fd + kind + buffer/target). kl_comp_drain
+ * Model: each post_* records a pending op (fd + kind + buffer/target). kl_internal_comp_drain
  * builds a pollfd set from the pending ops, polls once, and for each ready op performs
  * the single syscall it represents (accept / recv / send / sendfile / recvfrom /
  * sendto), synthesising a platform-independent KlCompletionEvent. It is the completion
@@ -20,10 +20,10 @@
  * source to the readiness interface.
  *
  * DUAL ROLE: this TU is a PURE runtime provider: static KlEventOps +
- * KlCompletionOps hung off a KlEventProvider (kl_event_provider_pollcomp), with NO
+ * KlCompletionOps hung off a KlEventProvider (kl_internal_event_provider_pollcomp), with NO
  * kl_event_*_builtin / kl_comp_ops_builtin (which would clash with a default backend's
  * own _builtin when pollcomp is injected into a default libkeel at runtime). Its event
- * ops + completion table are named (non-static, kl_pollcomp_*) and declared in
+ * ops + completion table are named (non-static, kl_internal_pollcomp_*) and declared in
  * event_pollcomp_internal.h so the compiled-in glue (event_pollcomp_builtin.c, linked
  * only for BACKEND=pollcomp) can wrap them as the _builtin symbols the default-path
  * dispatch expects. See event_lwip.c (the pure-provider template) + event_dispatch.c.
@@ -35,7 +35,7 @@
 #include "event_pollcomp_internal.h"
 #include <keel/event_ctx.h>      /* KlEventCtx (->loop._backend): neutral accept/dgram ctx */
 #include <keel/stream_detail.h>  /* KlStream layout: fd / alloc / ctx (recv/send/sendfile) */
-#include "udp_cmsg.h"            /* KL_UDP_RX_CTRL_SIZE, kl_udp_parse_local: pktinfo local addr (POSIX) */
+#include "udp_cmsg.h"            /* KL_UDP_RX_CTRL_SIZE, kl_internal_udp_parse_local: pktinfo local addr (POSIX) */
 #include "dgram_send_classify.h" /* kl_dgram_send_err_is_per_datagram: a failed send's own errno */
 #include "event_caps.h"
 #include "event_turn.h"
@@ -99,7 +99,7 @@ typedef struct KlPcOp {
 
 /* A registered readiness watch. kl_event_add stores these for TAGGED udata
  * (KlWatcher pointers, LSB=1: the shared watcher convention); connection fds (untagged)
- * are driven by posted ops and need no readiness watch. kl_comp_drain polls them
+ * are driven by posted ops and need no readiness watch. kl_internal_comp_drain polls them
  * alongside the ops and surfaces ready ones as KL_COMP_WATCHER, which the driver routes
  * back through kl_event_dispatch; so thread-pool wakeups, timers, etc. work here. */
 typedef struct KlPcWatch {
@@ -122,7 +122,7 @@ typedef struct {
 
 /* ── KlEventLoop lifecycle (provider ops; the glue wraps these as *_builtin) ── */
 
-int kl_pollcomp_ev_init(KlEventLoop *loop) {
+int kl_internal_pollcomp_ev_init(KlEventLoop *loop) {
     KlPcState *st = kl_malloc(loop->alloc, sizeof(*st));
     if (!st) return -1;
     memset(st, 0, sizeof(*st));
@@ -134,10 +134,10 @@ int kl_pollcomp_ev_init(KlEventLoop *loop) {
 
 /* Connection fds are driven by posted overlapped ops, not readiness; for those (untagged
  * udata) add/mod/del are inert, as on IOCP. But a TAGGED udata is a KlWatcher (thread-pool
- * wakeup, timer, generic FD watcher); register it so kl_comp_drain relays its readiness as
+ * wakeup, timer, generic FD watcher); register it so kl_internal_comp_drain relays its readiness as
  * a KL_COMP_WATCHER event. This keys on the shared LSB watcher tag, not on any
  * pollcomp/IOCP specific; the same convention kl_event_dispatch uses. */
-int kl_pollcomp_ev_add(KlEventLoop *loop, KlSocketHandle fd, KlEventMask mask, void *udata) {
+int kl_internal_pollcomp_ev_add(KlEventLoop *loop, KlSocketHandle fd, KlEventMask mask, void *udata) {
     if (!((uintptr_t)udata & 1)) return 0;   /* connection: posted ops, no readiness watch */
     KlPcState *st = loop->_backend;
     KlPcWatch **tail = &st->watches;
@@ -153,14 +153,14 @@ int kl_pollcomp_ev_add(KlEventLoop *loop, KlSocketHandle fd, KlEventMask mask, v
     *tail = w;
     return 0;
 }
-int kl_pollcomp_ev_mod(KlEventLoop *loop, KlSocketHandle fd, KlEventMask mask, void *udata) {
+int kl_internal_pollcomp_ev_mod(KlEventLoop *loop, KlSocketHandle fd, KlEventMask mask, void *udata) {
     if (!((uintptr_t)udata & 1)) return 0;
     KlPcState *st = loop->_backend;
     for (KlPcWatch *w = st->watches; w; w = w->next)
         if (w->fd == fd) { w->mask = mask; w->udata = udata; return 0; }
-    return kl_pollcomp_ev_add(loop, fd, mask, udata);   /* not yet watched: add it */
+    return kl_internal_pollcomp_ev_add(loop, fd, mask, udata);   /* not yet watched: add it */
 }
-int kl_pollcomp_ev_del(KlEventLoop *loop, KlSocketHandle fd) {
+int kl_internal_pollcomp_ev_del(KlEventLoop *loop, KlSocketHandle fd) {
     KlPcState *st = loop->_backend;
     for (KlPcWatch **link = &st->watches; *link; link = &(*link)->next)
         if ((*link)->fd == fd) {
@@ -172,15 +172,15 @@ int kl_pollcomp_ev_del(KlEventLoop *loop, KlSocketHandle fd) {
     return 0;   /* not watched (a connection fd): nothing to do */
 }
 
-int kl_pollcomp_ev_wait(KlEventLoop *loop, KlEvent *out, int max, int timeout_ms) {
-    /* The server drives a completion loop via kl_comp_drain (completion seam), not this
+int kl_internal_pollcomp_ev_wait(KlEventLoop *loop, KlEvent *out, int max, int timeout_ms) {
+    /* The server drives a completion loop via kl_internal_comp_drain (completion seam), not this
      * readiness call. Defined because the KlEventLoop API requires it. */
     (void)loop; (void)out; (void)max;
     if (timeout_ms > 0) poll(NULL, 0, timeout_ms);
     return 0;
 }
 
-void kl_pollcomp_ev_close(KlEventLoop *loop) {
+void kl_internal_pollcomp_ev_close(KlEventLoop *loop) {
     KlPcState *st = loop->_backend;
     if (!st) return;
     KlPcOp *op = st->ops;
@@ -189,7 +189,7 @@ void kl_pollcomp_ev_close(KlEventLoop *loop) {
         /* Release the datagram op's stable-token reference (loop teardown drops a never-reaped op
          * WITHOUT emitting an event); its final release frees the receive storage. Non-datagram ops
          * have op->life == NULL. */
-        if (op->life) kl_comp_life_release(op->life);
+        if (op->life) kl_internal_comp_life_release(op->life);
         if (op->sendbuf) kl_free(op->alloc, op->sendbuf, op->send_total ? op->send_total : 1);
         kl_free(op->alloc, op, sizeof(*op));
         op = next;
@@ -205,8 +205,8 @@ void kl_pollcomp_ev_close(KlEventLoop *loop) {
 }
 
 /* A completion loop over native fds. COMPLETION makes the capability negotiation require
- * an OVERLAPPED provider (kl_socket_provider_pollcomp, below). */
-unsigned kl_pollcomp_ev_caps(const KlEventLoop *loop) {
+ * an OVERLAPPED provider (kl_internal_socket_provider_pollcomp, below). */
+unsigned kl_internal_pollcomp_ev_caps(const KlEventLoop *loop) {
     (void)loop;
     return KL_EVENT_CAP_COMPLETION | KL_EVENT_CAP_NATIVE_FD |
            (KL_PC_HANGUP ? KL_EVENT_CAP_HANGUP : 0u);
@@ -214,16 +214,16 @@ unsigned kl_pollcomp_ev_caps(const KlEventLoop *loop) {
 
 /* The overlapped provider this completion loop needs: auto-wired by the server/client
  * when the caller configured none, so the pollcomp backend is a source-compatible drop-in. */
-const struct KlSocketProvider *kl_pollcomp_ev_native_provider(const KlEventLoop *loop) {
+const struct KlSocketProvider *kl_internal_pollcomp_ev_native_provider(const KlEventLoop *loop) {
     (void)loop;
-    return kl_socket_provider_pollcomp();
+    return kl_internal_socket_provider_pollcomp();
 }
 
 /* The overlapped socket provider: reuse the POSIX control-plane ops (close, send used
  * by comp_tls_flush, tcp_nodelay, …) and add the OVERLAPPED capability the negotiation
  * keys on; so completion_core.c's kl_sock_* calls behave normally while the loop
  * advertises completion. */
-const KlSocketProvider *kl_socket_provider_pollcomp(void) {
+const KlSocketProvider *kl_internal_socket_provider_pollcomp(void) {
     static KlSocketProvider prov;
     const KlSocketProvider *posix = kl_socket_provider_posix();
     prov.ops = posix->ops;
@@ -245,7 +245,7 @@ static void pc_op_free(KlPcOp *op) {
      * post-failure unwind or loop teardown) releases it here. Emit paths transfer the ref to the
      * event and NULL op->life first, so this does not double-release. */
     if (op->life)
-        kl_comp_life_release(op->life);
+        kl_internal_comp_life_release(op->life);
     /* send_total is set to the sendbuf allocation size on every path that allocates one
      * (WRITE/SENDFILE/UDP = total, or 1 when total==0 since the alloc is `total ? total : 1`).
      * Fall back to 1 for a zero-length send, else a sized custom allocator mis-buckets the
@@ -381,9 +381,9 @@ static int pc_comp_post_dgram_send(struct KlEventCtx *ctx, const KlDgramSendOp *
         const struct sockaddr *src_sa = NULL;
         if (sop->src && kl_sockaddr_family(sop->src) != KL_AF_UNSPEC && kl_sockaddr_to_native(sop->src, &sss))
             src_sa = (const struct sockaddr *)&sss;
-        int fam = kl_udp_send_family((int)op->fd, op->dest_len ? (struct sockaddr *)&op->dest : NULL, src_sa);
+        int fam = kl_internal_udp_send_family((int)op->fd, op->dest_len ? (struct sockaddr *)&op->dest : NULL, src_sa);
         if (fam < 0) { pc_op_free(op); return -1; }   /* undeterminable family → fail the post */
-        if (kl_udp_build_control(op->send_ctrl, sizeof(op->send_ctrl), src_sa, sop->tos, fam,
+        if (kl_internal_udp_build_control(op->send_ctrl, sizeof(op->send_ctrl), src_sa, sop->tos, fam,
                                  &op->send_ctrllen) != 0) {
             pc_op_free(op); return -1;   /* requested source-pin/TOS could not be built → fail the post */
         }
@@ -647,7 +647,7 @@ static int pc_complete(KlPcOp *op, KlCompletionEvent *ev) {
                                           msg.msg_namelen);
         if (n >= 0 && op->dg_pktinfo) {           /* local (dest) addr via pktinfo cmsg */
             struct sockaddr_storage local_ss;
-            socklen_t local_len = kl_udp_parse_local(&msg, &local_ss);
+            socklen_t local_len = kl_internal_udp_parse_local(&msg, &local_ss);
             if (local_len)
                 (void)kl_sockaddr_from_native(&ev->local,
                                               (struct sockaddr *)&local_ss, local_len);
@@ -655,9 +655,9 @@ static int pc_complete(KlPcOp *op, KlCompletionEvent *ev) {
         ev->tos = -1;                              /* default "none"; parse only if requested */
         if (n >= 0) {
             if (op->dg_gro)                       /* GRO coalesced segment size */
-                ev->gro_seg = kl_udp_parse_gro(&msg);
+                ev->gro_seg = kl_internal_udp_parse_gro(&msg);
             if (op->dg_tos)                        /* received TOS/Traffic-Class byte */
-                ev->tos = kl_udp_parse_tos(&msg);
+                ev->tos = kl_internal_udp_parse_tos(&msg);
             if (msg.msg_flags & MSG_TRUNC)         /* datagram truncated to recv_buf */
                 ev->truncated = 1;
         }
@@ -728,7 +728,7 @@ static int pc_comp_drain(struct KlEventCtx *ctx, KlCompletionEvent *out, int max
     KlPcState *st = ctx->loop._backend;
     int count = 0;
 
-    /* Deliver cancelled ops (kl_comp_cancel) as error completions first, so the driver
+    /* Deliver cancelled ops (kl_internal_comp_cancel) as error completions first, so the driver
      * releases the idle-timed-out connection through its normal completion path. */
     KlPcOp **link = &st->ops;
     while (*link && count < max) {
@@ -864,7 +864,7 @@ static int pc_comp_drain(struct KlEventCtx *ctx, KlCompletionEvent *out, int max
 }
 
 /* Teardown accept-side force-completion. Does NOT reap; the server drives the
- * drain (kl_comp_run) so every dequeued op gets its normal routing. This only marks each posted
+ * drain (kl_internal_comp_run) so every dequeued op gets its normal routing. This only marks each posted
  * accept aborted, so the next pc_comp_drain's abort pass (pc_emit_abort) emits a KL_COMP_ACCEPT
  * ok=0 that retires the listener. Synchronous → always succeeds. */
 static int pc_shutdown_accepts(struct KlEventCtx *ctx) {
@@ -880,7 +880,7 @@ static int pc_shutdown_accepts(struct KlEventCtx *ctx) {
  * or, on the compiled-in BACKEND=pollcomp path, via the glue's kl_comp_ops_builtin()
  * (event_pollcomp_builtin.c), which just returns this same table. Named (non-static)
  * so the glue can reference it; declared in event_pollcomp_internal.h. */
-const KlCompletionOps kl_pollcomp_completion_ops = {
+const KlCompletionOps kl_internal_pollcomp_completion_ops = {
     pc_comp_drain, pc_comp_prime_accepts, pc_comp_post_recv, pc_comp_post_send,
     pc_comp_post_accept, pc_comp_post_sendfile, pc_comp_cancel,
     pc_comp_post_dgram_recv, pc_comp_post_dgram_send,
@@ -897,15 +897,15 @@ const KlCompletionOps kl_pollcomp_completion_ops = {
  * kl_event_*_builtin / kl_comp_ops_builtin appear in THIS TU, so it never
  * clashes with the default backend's compiled-in symbols. Mirrors event_lwip.c. */
 static const KlEventOps pollcomp_event_ops = {
-    .init = kl_pollcomp_ev_init, .add = kl_pollcomp_ev_add, .mod = kl_pollcomp_ev_mod,
-    .del = kl_pollcomp_ev_del, .wait = kl_pollcomp_ev_wait, .close = kl_pollcomp_ev_close,
-    .caps = kl_pollcomp_ev_caps, .native_provider = kl_pollcomp_ev_native_provider,
-    .completion = &kl_pollcomp_completion_ops,   /* carry the completion axis */
+    .init = kl_internal_pollcomp_ev_init, .add = kl_internal_pollcomp_ev_add, .mod = kl_internal_pollcomp_ev_mod,
+    .del = kl_internal_pollcomp_ev_del, .wait = kl_internal_pollcomp_ev_wait, .close = kl_internal_pollcomp_ev_close,
+    .caps = kl_internal_pollcomp_ev_caps, .native_provider = kl_internal_pollcomp_ev_native_provider,
+    .completion = &kl_internal_pollcomp_completion_ops,   /* carry the completion axis */
 };
 
 static const KlEventProvider pollcomp_event_provider = { &pollcomp_event_ops, "pollcomp" };
 
-const KlEventProvider *kl_event_provider_pollcomp(void) { return &pollcomp_event_provider; }
+const KlEventProvider *kl_internal_event_provider_pollcomp(void) { return &pollcomp_event_provider; }
 
 /* Every object type this file places in memory obtained from a KlAllocator. */
 KL_STATIC_ASSERT_ALLOC_ALIGN(KlPcOp);

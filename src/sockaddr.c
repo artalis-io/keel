@@ -222,7 +222,7 @@ static int fmt_ipv6(const uint8_t ip[16], char *buf, size_t n) {
             buf[off++] = ':';
         }
         char hx[4];   /* a 16-bit group is at most 4 hex digits */
-        size_t r = kl_u64_to_hex(hx, sizeof(hx), g[i]);
+        size_t r = kl_internal_u64_to_hex(hx, sizeof(hx), g[i]);
         /* require the digits to fit AND leave >=1 byte for the closing NUL */
         if (r == 0 || r >= n - off) return -1;
         memcpy(buf + off, hx, r);
@@ -244,8 +244,8 @@ int kl_sockaddr_format_ip(const KlSockAddr *a, char *buf, size_t n) {
         /* canonical dotted-quad, byte-identical to "%u.%u.%u.%u" */
         size_t off = 0;
         for (int i = 0; i < 4; i++) {
-            if (i != 0 && kl_buf_append_n(buf, n, &off, ".", 1) != 0) return -1;
-            if (kl_buf_append_u64(buf, n, &off, a->u.ip[i]) != 0) return -1;
+            if (i != 0 && kl_internal_buf_append_n(buf, n, &off, ".", 1) != 0) return -1;
+            if (kl_internal_buf_append_u64(buf, n, &off, a->u.ip[i]) != 0) return -1;
         }
         return (int)off;
     }
@@ -253,7 +253,7 @@ int kl_sockaddr_format_ip(const KlSockAddr *a, char *buf, size_t n) {
         return fmt_ipv6(a->u.ip, buf, n);
     if (a->family == KL_AF_UNIX) {
         size_t off = 0;
-        if (kl_buf_append_n(buf, n, &off, a->u.path, a->addr_len) != 0)
+        if (kl_internal_buf_append_n(buf, n, &off, a->u.path, a->addr_len) != 0)
             return -1;
         return (int)off;
     }
@@ -268,9 +268,9 @@ int kl_sockaddr_format(const KlSockAddr *a, char *buf, size_t n) {
         int iplen = kl_sockaddr_format_ip(a, ip, sizeof ip);
         if (iplen < 0) return -1;
         size_t off = 0;
-        if (kl_buf_append_n(buf, n, &off, ip, (size_t)iplen) != 0) return -1;
-        if (kl_buf_append_n(buf, n, &off, ":", 1) != 0) return -1;
-        if (kl_buf_append_u64(buf, n, &off, a->port) != 0) return -1;
+        if (kl_internal_buf_append_n(buf, n, &off, ip, (size_t)iplen) != 0) return -1;
+        if (kl_internal_buf_append_n(buf, n, &off, ":", 1) != 0) return -1;
+        if (kl_internal_buf_append_u64(buf, n, &off, a->port) != 0) return -1;
         return (int)off;
     }
     if (a->family == KL_AF_INET6) {
@@ -278,10 +278,10 @@ int kl_sockaddr_format(const KlSockAddr *a, char *buf, size_t n) {
         int iplen = kl_sockaddr_format_ip(a, ip, sizeof ip);
         if (iplen < 0) return -1;
         size_t off = 0;
-        if (kl_buf_append_n(buf, n, &off, "[", 1) != 0) return -1;
-        if (kl_buf_append_n(buf, n, &off, ip, (size_t)iplen) != 0) return -1;
-        if (kl_buf_append_n(buf, n, &off, "]:", 2) != 0) return -1;
-        if (kl_buf_append_u64(buf, n, &off, a->port) != 0) return -1;
+        if (kl_internal_buf_append_n(buf, n, &off, "[", 1) != 0) return -1;
+        if (kl_internal_buf_append_n(buf, n, &off, ip, (size_t)iplen) != 0) return -1;
+        if (kl_internal_buf_append_n(buf, n, &off, "]:", 2) != 0) return -1;
+        if (kl_internal_buf_append_u64(buf, n, &off, a->port) != 0) return -1;
         return (int)off;
     }
     if (a->family == KL_AF_UNIX)

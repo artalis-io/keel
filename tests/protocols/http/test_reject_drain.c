@@ -46,7 +46,7 @@ static void rd_echo(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
 
 /* A body reader that produces the FINAL response from inside on_data, while the declared body is
  * still outstanding. This is the other way into the drain: not a rejection, but a handler deciding
- * mid-stream that it has seen enough. It reaches teardown through kl_http_conn_send_complete()
+ * mid-stream that it has seen enough. It reaches teardown through kl_internal_http_conn_send_complete()
  * rather than through the rejection helper, which is a genuinely different code path on the
  * completion axis (a write completion, not a dispatch return). #270 was exactly this path being
  * closed instead of drained. */
@@ -136,7 +136,7 @@ static int rd_start(size_t drain_bytes, uint32_t drain_ms) {
     kl_http_server_route_streaming(&rd_server, "POST", "/early", rd_early_handler, NULL,
                                    rd_early_factory);
     if (kl_test_stats_probe_init(&rd_probe, &rd_server) != 0) return -1;
-    if (kl_plat_thread_create(&rd_tid, rd_thread, NULL) != 0) return -1;
+    if (kl_internal_plat_thread_create(&rd_tid, rd_thread, NULL) != 0) return -1;
     rd_live = 1;
     for (int i = 0; i < 400 && kl_http_server_bound_port(&rd_server) == 0; i++) kl_test_sleep_ms(5);
     rd_port = kl_http_server_bound_port(&rd_server);
@@ -146,7 +146,7 @@ static int rd_start(size_t drain_bytes, uint32_t drain_ms) {
 static void rd_stop(void) {
     if (!rd_live) return;
     kl_http_server_stop(&rd_server);
-    kl_plat_thread_join(&rd_tid);
+    kl_internal_plat_thread_join(&rd_tid);
     rd_live = 0;
     kl_test_stats_probe_free(&rd_probe);
     kl_http_server_free(&rd_server);
@@ -545,7 +545,7 @@ UTEST(reject_drain, chunked_terminal_chunk_ends_drain_before_deadline) {
 }
 
 /* The send-complete path into the drain, on both axes. The handler answers from inside on_data with
- * most of the declared body still outstanding, so teardown is decided by kl_http_conn_send_complete()
+ * most of the declared body still outstanding, so teardown is decided by kl_internal_http_conn_send_complete()
  * after the write is retired. On the completion axis that is a write completion, and treating
  * anything-but-keep-alive as "close now" there closed on top of unread bytes and destroyed the
  * response (#270: the readiness axis delivered all 75 bytes, the completion axis delivered 0 and the
@@ -641,7 +641,7 @@ UTEST(reject_drain, over_send_past_declared_length_is_drained) {
 
 /* The adjacent gate: framing ALREADY COMPLETE, with excess bytes queued (#281).
  *
- * kl_http_conn_begin_drain() used to skip the drain outright when the declared framing was complete
+ * kl_internal_http_conn_begin_drain() used to skip the drain outright when the declared framing was complete
  * or the declared remainder was zero. Both are derived from Content-Length, which is a statement
  * about the PROTOCOL, not about the socket: a peer that over-sends satisfies the framing while
  * leaving bytes in the receive queue, and the server then closed straight on top of them. The gate
@@ -818,7 +818,7 @@ UTEST(reject_drain, both_set_are_both_honoured) {
 }
 
 UTEST(reject_drain, disable_flag_turns_the_drain_off) {
-    /* Zeroed bounds are how the runtime gate (kl_http_conn_begin_drain) sees "disabled"; init
+    /* Zeroed bounds are how the runtime gate (kl_internal_http_conn_begin_drain) sees "disabled"; init
      * normalises every other zero to a default, so zero here can only mean the flag was set. */
     KlHttpServer s;
     KlHttpServerConfig cfg = {0};
@@ -882,7 +882,7 @@ UTEST(reject_drain, a_drain_with_its_framing_complete_frees_the_slot) {
     kl_http_server_route(&fr_srv, "POST", "/echo", rd_echo,
                          (void *)(size_t)(64 * 1024), kl_http_body_reader_buffer);
     KlPlatThread tid;
-    ASSERT_EQ(0, kl_plat_thread_create(&tid, fr_thread, NULL));
+    ASSERT_EQ(0, kl_internal_plat_thread_create(&tid, fr_thread, NULL));
     for (int i = 0; i < 400 && kl_http_server_bound_port(&fr_srv) == 0; i++) kl_test_sleep_ms(5);
     rd_port = kl_http_server_bound_port(&fr_srv);
 
@@ -913,7 +913,7 @@ UTEST(reject_drain, a_drain_with_its_framing_complete_frees_the_slot) {
     }
     if (fd >= 0) kl_test_closesock(fd);
     kl_http_server_stop(&fr_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&fr_srv);
     ASSERT_TRUE(strstr(buf, "200") != NULL);    /* was (completion): the slot held to the 5 s deadline */
 }

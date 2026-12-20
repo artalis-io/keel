@@ -33,8 +33,13 @@ The following work is complete and CI-protected; treat it as history rather than
 - Integration-owned tests live under each backend's `tests/` directory.
 - The UEFI integration lives under `integrations/platform/uefi/` with production separated from test
   machinery; the live EFI ABI headers are promoted into the backend and `spikes/` is removed (former S3.5).
-- The freestanding client, server, datagram, and DNS compositions link and run under CI; the
-  `kl_comp_life_*` composition gap is resolved (former F1).
+- In CI, the freestanding client, server and DNS archives are built and their undefined symbols are
+  gated (`freestanding-lib-selfcontained`, `freestanding-lib-server-selfcontained`,
+  `freestanding-lib-dns-selfcontained`), the datagram and DNS compositions are also linked
+  (`freestanding-dgram`, `freestanding-dns`), and the only host harness CI runs is the DNS one
+  (`freestanding-dns-harness`). The client harness, the CRT-less `freestanding-link` and every
+  execution of the server are local only (see docs/operations/platform_support.md). The
+  completion-lifetime (`KlCompLife`) composition gap is resolved (former F1).
 
 Do not preserve this chronology in active source comments. The final architecture documentation should
 describe the resulting system directly.

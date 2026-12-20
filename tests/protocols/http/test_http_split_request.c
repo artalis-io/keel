@@ -59,7 +59,7 @@ static int srv_start_alloc(Srv *s, size_t max_header_size, KlAllocator *alloc) {
     cfg.alloc = alloc;
     if (kl_http_server_init(&s->srv, &cfg) != 0) return -1;
     kl_http_server_route(&s->srv, "GET", "/echo", handle_echo, NULL, NULL);
-    if (kl_plat_thread_create(&s->t, server_thread_fn, &s->srv) != 0) return -1;
+    if (kl_internal_plat_thread_create(&s->t, server_thread_fn, &s->srv) != 0) return -1;
     for (int i = 0; i < 300 && kl_http_server_bound_port(&s->srv) == 0; i++) kl_test_sleep_ms(10);
     s->port = kl_http_server_bound_port(&s->srv);
     return s->port > 0 ? 0 : -1;
@@ -69,7 +69,7 @@ static int srv_start(Srv *s, size_t max_header_size) { return srv_start_alloc(s,
 
 static void srv_stop(Srv *s) {
     kl_http_server_stop(&s->srv);
-    kl_plat_thread_join(&s->t);
+    kl_internal_plat_thread_join(&s->t);
     kl_http_server_free(&s->srv);
 }
 

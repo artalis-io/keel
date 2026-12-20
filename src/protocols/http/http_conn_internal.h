@@ -108,9 +108,9 @@ struct KlHttpConn {
     uint64_t request_start_ms;
     uint64_t body_start_ms;
     /* Header deadline: when the current request's head began (0 = none pending). The first request's
-     * is the accept (kl_http_conn_acquire), so it spans the TLS handshake and a PROXY header; a
-     * keep-alive request's is the arrival of its first bytes (kl_http_conn_note_head_bytes, or
-     * kl_http_conn_parse_headers for bytes already buffered). Cleared once the head is parsed and by
+     * is the accept (kl_internal_http_conn_acquire), so it spans the TLS handshake and a PROXY header; a
+     * keep-alive request's is the arrival of its first bytes (kl_internal_http_conn_note_head_bytes, or
+     * kl_internal_http_conn_parse_headers for bytes already buffered). Cleared once the head is parsed and by
      * the keep-alive reset; checked by the timeout sweep against header_timeout_ms before dispatch. */
     uint64_t hdr_start_ms;
     /* Request-body framing progress. The post-rejection drain terminates on FRAMING COMPLETION, not
@@ -143,19 +143,19 @@ struct KlHttpConn {
     int      comp_recv_posted;          /* completion: a recv is posted (a paused body read has none) */
     int      comp_in_body_drive;        /* completion: the body core is consuming read_buf right now */
     int      body_cut;                  /* this request's body ended in an error, cut short
-                                         * (kl_http_conn_body_cut) or refused as it was read
+                                         * (kl_internal_http_conn_body_cut) or refused as it was read
                                          * (conn_body_error): its reader had its one on_error; body
                                          * processing has ended: kl_http_request_await_body is
                                          * refused for the rest of the request (request_handling_conn) */
     int      body_error_status;         /* the status the server answers a body refused as it was
                                          * read with where no suspension is involved (413, or 500
                                          * for a head copy that failed; 0 for a cut or a lost
-                                         * connection): kl_http_conn_answer_refused_body */
+                                         * connection): kl_internal_http_conn_answer_refused_body */
     int      await_refused;             /* an op's on_resume asked for the body
                                          * (kl_http_request_await_body) and was refused because the
                                          * body ended in an error (body_cut). Cleared when each
                                          * on_resume starts and with the request's body state; read
-                                         * only by kl_http_conn_answer_refused_body. It records
+                                         * only by kl_internal_http_conn_answer_refused_body. It records
                                          * that refused ask, nothing about who built the response */
     int      keepalive_ended;           /* kl_http_request_end_keepalive was accepted for this
                                          * request: the connection is not reused after it, and
@@ -171,17 +171,17 @@ struct KlHttpConn {
      * while a streaming-async handler that suspended at dispatch waits on its op, the rest of a
      * feed a reader callback stopped (it suspended, answered, closed or paused the read), or input
      * received while the read was paused. Fed to the body core before anything more is read: when
-     * the connection resumes into READING_BODY, or the read is un-paused (kl_http_conn_resume_body).
+     * the connection resumes into READING_BODY, or the read is un-paused (kl_internal_http_conn_resume_body).
      * 0 = none. */
     size_t   body_kept;
     /* The body's framing ended (request_body_complete) while body delivery was stopped (a reader
      * callback suspended, answered or paused): the reader's on_complete is owed, and delivered once
-     * by kl_http_conn_resume_body, after any kept bytes. A body cut short while it is owed gets
-     * on_error instead (kl_http_conn_body_cut); a release drops it (the reader gets its destroy). */
+     * by kl_internal_http_conn_resume_body, after any kept bytes. A body cut short while it is owed gets
+     * on_error instead (kl_internal_http_conn_body_cut); a release drops it (the reader gets its destroy). */
     int      body_complete_owed;
     uint64_t drain_deadline_ms;   /* DRAINING: absolute deadline (0 = not draining) */
     uint32_t drain_window_ms;     /* DRAINING: its time bound, counted from when its output is out
-                                   * (kl_http_conn_drain_restart) */
+                                   * (kl_internal_http_conn_drain_restart) */
     size_t   drain_budget;        /* DRAINING: remaining byte budget */
     size_t   reject_drain_max_bytes;   /* per-conn copy of the server config */
     uint32_t reject_drain_timeout_ms;
@@ -193,7 +193,7 @@ struct KlHttpConn {
     int tls_shutdown_sent;      /* close_notify attempted by a drain, before its half-close (the
                                  * release does not repeat it); delivered unless abandoned. Also
                                  * set, with abandoned, when a write on the session failed
-                                 * (kl_http_conn_tls_failed): then it was never attempted */
+                                 * (kl_internal_http_conn_tls_failed): then it was never attempted */
     int tls_shutdown_abandoned; /* ... but not delivered: the engine refused it for good or
                                  * returned KL_TLS_ERROR, or a write failed before it and it was
                                  * never attempted; the FIN went without it (never a clean TLS
@@ -201,9 +201,9 @@ struct KlHttpConn {
                                  * shutdown error on a working session to KL_TLS_OK, so with them
                                  * this records a refusal given up on or a failed session. */
     int tls_shutdown_pending;   /* readiness: close_notify refused by a full socket; the half-close
-                                 * waits for it (kl_http_conn_drain_on_writable) */
+                                 * waits for it (kl_internal_http_conn_drain_on_writable) */
     int tls_shutdown_tries;     /* writable events that close_notify was refused on (capped) */
-    int tls_failed;             /* a write on the session failed (kl_http_conn_tls_failed): no
+    int tls_failed;             /* a write on the session failed (kl_internal_http_conn_tls_failed): no
                                  * further TLS I/O, read or write, by the core; cleared at release */
     int tls_want;               /* KL_EVENT_READ or KL_EVENT_WRITE during handshake */
     char *comp_cipher;          /* Completion-mode TLS ciphertext scratch (driver-owned) */
@@ -232,7 +232,7 @@ struct KlHttpConn {
     unsigned       comp_ws_refused;        /* WebSocket writes refused at the queue bound (only grows) */
     int            comp_ops;               /* completion: posted recv/send ops not yet completed */
     int            comp_closing;           /* released with ops outstanding: the last completion releases */
-    int            comp_edge_fired;        /* its writable edge fired in the current kl_http_comp_stream_edges pass */
+    int            comp_edge_fired;        /* its writable edge fired in the current kl_internal_http_comp_stream_edges pass */
     unsigned       comp_gen;               /* bumped at every release (a caller can tell it was released; the
                                             * readiness dispatch drops a batched event of a released conn) */
     int            comp_tls_driving;       /* comp_tls_drive is running for this connection */
@@ -241,10 +241,10 @@ struct KlHttpConn {
     /* Dispatch carry (http_server_core.c; docs/architecture/dispatch_carry.md). carry_due: the
      * connection may hold input (in its TLS engine, or body bytes kept across a suspension) that no
      * socket readiness and no posted receive will report; the carry pass drives it once it is
-     * drivable. Written only by kl_http_conn_carry_mark / kl_http_conn_carry_clear, which keep the
+     * drivable. Written only by kl_internal_http_conn_carry_mark / kl_internal_http_conn_carry_clear, which keep the
      * server's carry_due_count with it. carry_fired: not eligible again in the current carry pass (it
      * was carried in it, or resumed during it); cleared for every slot at each pass's start, and when
-     * the slot is acquired (kl_http_conn_acquire). */
+     * the slot is acquired (kl_internal_http_conn_acquire). */
     int            carry_due;
     int            carry_fired;
     /* The loop iteration in which a resume entry point last reached this connection (the server's
@@ -293,7 +293,7 @@ struct KlHttpConn {
     /* This server's innermost driving frame, on the pool's first slot only (frame_anchor of every
      * slot points there): the connection of this server whose frame was entered last and not yet
      * left, on whichever thread holds the server's execution context. Not the authority (that is the
-     * calling thread's kl_http_frame_innermost); it is what kl_http_server_exec_transfer_in installs
+     * calling thread's kl_internal_http_frame_innermost); it is what kl_http_server_exec_transfer_in installs
      * on a thread the loop hands its execution context to. */
     struct KlHttpConn *frame_top;
     struct KlHttpConn *frame_anchor;   /* the pool's first slot (frame_top); NULL outside a pool */
@@ -319,55 +319,55 @@ struct KlHttpConn {
 /* Pool management (server-internal) -------------------------------------------------------------- */
 
 /* Initialize a pre-allocated connection pool. Returns 0 on success, -1 on failure. */
-int     kl_http_conn_pool_init(KlHttpConnPool *pool, int capacity, KlAllocator *alloc);
+int     kl_internal_http_conn_pool_init(KlHttpConnPool *pool, int capacity, KlAllocator *alloc);
 
 /* Reserve one admission credit before posting/arming an accept (step 6B). Returns 1 (taken), 0 (none
  * -> listener backpressure), -1 on NULL pool. */
-int     kl_http_conn_pool_reserve(KlHttpConnPool *pool);
+int     kl_internal_http_conn_pool_reserve(KlHttpConnPool *pool);
 
 /* Return one admission credit to the pool (capped at capacity). No-op on NULL pool. */
-void    kl_http_conn_pool_return_credit(KlHttpConnPool *pool);
+void    kl_internal_http_conn_pool_return_credit(KlHttpConnPool *pool);
 
 /* Acquire a connection slot from the pool. Returns NULL if full. */
-KlHttpConn *kl_http_conn_acquire(KlHttpConnPool *pool, KlSocketHandle fd);
+KlHttpConn *kl_internal_http_conn_acquire(KlHttpConnPool *pool, KlSocketHandle fd);
 
 /* Release a connection back to the pool (closes fd). */
-void    kl_http_conn_release(KlHttpConnPool *pool, KlHttpConn *c);
+void    kl_internal_http_conn_release(KlHttpConnPool *pool, KlHttpConn *c);
 
 /* End every slot's WebSocket / HTTP-2 session, firing their terminal callbacks; marks every slot
  * closing first. Idempotent. kl_http_server_free runs it before the event context is freed. */
-void    kl_http_conn_pool_end_sessions(KlHttpConnPool *pool);
+void    kl_internal_http_conn_pool_end_sessions(KlHttpConnPool *pool);
 
 /* The access log of a response that ends with its connection: FAILED for a committed response not
  * logged yet (KL_HTTP_ACCESS_COMPLETED when it was in fact transmitted in full), nothing for an
  * uncommitted one or an upgraded (WebSocket, HTTP/2) connection. Called on the first release
- * (kl_http_server_conn_release) and from kl_http_conn_pool_end_sessions, while the request, its
+ * (kl_internal_http_server_conn_release) and from kl_internal_http_conn_pool_end_sessions, while the request, its
  * head copy and read_buf are still allocated. Idempotent (access_logged). */
-void    kl_http_conn_log_ended(KlHttpConn *c);
+void    kl_internal_http_conn_log_ended(KlHttpConn *c);
 
 /* Free all pool resources (ends any session still open first). */
-void    kl_http_conn_pool_free(KlHttpConnPool *pool);
+void    kl_internal_http_conn_pool_free(KlHttpConnPool *pool);
 
 /* Readiness/completion driver entry points (server-internal) ------------------------------------- */
 
 /* Process TLS handshake on a connection. Returns the new connection state. */
-KlHttpConnState kl_http_conn_on_handshake(KlHttpConn *c);
+KlHttpConnState kl_internal_http_conn_on_handshake(KlHttpConn *c);
 
 /* Read/parse a PROXY protocol header (readiness path, MSG_PEEK). 1 = done, 0 = need more, -1 = close. */
-int kl_http_conn_read_proxy_header(KlHttpConn *c);
+int kl_internal_http_conn_read_proxy_header(KlHttpConn *c);
 
 /* Ingest a PROXY header from bytes already in read_buf (completion path). Header bytes to consume
  * (0 = not a PROXY header), -1 = malformed/close, -2 = need more. */
-int kl_http_conn_ingest_proxy(KlHttpConn *c, size_t len);
+int kl_internal_http_conn_ingest_proxy(KlHttpConn *c, size_t len);
 
 /* Process readable data on a connection (parse headers/body, invoke handler). Returns the new state. */
-KlHttpConnState kl_http_conn_on_readable(KlHttpConn *c, KlHttpRouter *router);
+KlHttpConnState kl_internal_http_conn_on_readable(KlHttpConn *c, KlHttpRouter *router);
 
 /* Process a writable event (send response data). Returns the new state. */
-KlHttpConnState kl_http_conn_on_writable(KlHttpConn *c);
+KlHttpConnState kl_internal_http_conn_on_writable(KlHttpConn *c);
 
 /* Handle async file I/O completion (called from the server tick loop). Returns the new state. */
-KlHttpConnState kl_http_conn_on_file_complete(KlHttpConn *c, kl_ssize_t result, int zero_copy);
+KlHttpConnState kl_internal_http_conn_on_file_complete(KlHttpConn *c, kl_ssize_t result, int zero_copy);
 
 /* Model-blind protocol core (shared by readiness + completion) ----------------------------------- */
 
@@ -377,12 +377,12 @@ KlHttpConnState kl_http_conn_on_file_complete(KlHttpConn *c, kl_ssize_t result, 
  * seen (see hdr_parsed). Both event models call this after appending a read; it is the one place the
  * header parser runs. On KL_HTTP1_PARSE_HEADERS_OK, *rest / *rest_len are the bytes after the header
  * block (the start of the body, if any). */
-KlHttp1ParseResult kl_http_conn_parse_headers(KlHttpConn *c, const char **rest, size_t *rest_len);
+KlHttp1ParseResult kl_internal_http_conn_parse_headers(KlHttpConn *c, const char **rest, size_t *rest_len);
 /* Bytes arrived on a READING connection (any transport, before decryption): start the header
  * deadline of the request they begin, if it has not started. Ciphertext counts here, so a dripped
- * record is bounded by the deadline; it does not make the connection busy (kl_http_conn_idle reads
+ * record is bounded by the deadline; it does not make the connection busy (kl_internal_http_conn_idle reads
  * the plaintext in read_buf). */
-void kl_http_conn_note_head_bytes(KlHttpConn *c, uint64_t now);
+void kl_internal_http_conn_note_head_bytes(KlHttpConn *c, uint64_t now);
 /* 1 if the connection is idle: READING with no plaintext of a request received since the accept or
  * the previous response's completion (nothing in read_buf but the one empty line RFC 9112 2.2 lets
  * a client send before a request-line, no plaintext pending in the TLS engine, no input held for the
@@ -391,17 +391,17 @@ void kl_http_conn_note_head_bytes(KlHttpConn *c, uint64_t now);
  * is owed: its read timeout (or header deadline) and a graceful drain close it without a response.
  * A byte of a request in plaintext makes it not idle, and its timeout is a request timing out
  * (408). */
-int kl_http_conn_idle(const KlHttpConn *c);
+int kl_internal_http_conn_idle(const KlHttpConn *c);
 
-KlHttpConnState kl_http_conn_dispatch_request(KlHttpConn *c, KlHttpRouter *router,
+KlHttpConnState kl_internal_http_conn_dispatch_request(KlHttpConn *c, KlHttpRouter *router,
                                      const char *leftover, size_t leftover_len);
 
 /* Body fully consumed: run post-body middleware and the handler. Returns the next state. */
-KlHttpConnState kl_http_conn_run_post_body(KlHttpConn *c, KlHttpRouter *router);
+KlHttpConnState kl_internal_http_conn_run_post_body(KlHttpConn *c, KlHttpRouter *router);
 
 /* Feed `nread` freshly-received request-body bytes (in read_buf[0..nread]) to the chunked decoder /
  * body reader. Returns the next state (KL_HTTP_CONN_READING_BODY = need more). */
-KlHttpConnState kl_http_conn_ingest_body(KlHttpConn *c, size_t nread);
+KlHttpConnState kl_internal_http_conn_ingest_body(KlHttpConn *c, size_t nread);
 
 /* The request's body has ended: all of it was read, or the request has none (no Content-Length and
  * not chunked). Whatever the client sends next is not this request's. */
@@ -413,12 +413,12 @@ static inline int kl_http_conn_body_done(const KlHttpConn *c) {
  * the connection reads neither a head nor its body (suspended, or sending): never parsed. Keep-alive
  * ends. Bytes of a body that is not over are kept for a resume that awaits it (body_kept); anything
  * else is accounted as an overrun. */
-void kl_http_conn_stray_input(KlHttpConn *c, size_t n);
+void kl_internal_http_conn_stray_input(KlHttpConn *c, size_t n);
 
 /* kl_http_request_end_keepalive's effect, once the caller is accepted: the request's response is
  * the connection's last (req.keep_alive 0; while the head is uncommitted, res.keep_alive 0 and the
  * Connection: close notice), and neither upgrade is taken for the request (keepalive_ended). */
-void kl_http_conn_end_keepalive_request(KlHttpConn *c);
+void kl_internal_http_conn_end_keepalive_request(KlHttpConn *c);
 
 /* A write on the connection's TLS session failed: tls->write returned an error (-1, KL_TLS_ERROR),
  * terminal for the session by the KlTls contract, or a WANT_WRITE spin was given up with a record
@@ -429,7 +429,7 @@ void kl_http_conn_end_keepalive_request(KlHttpConn *c);
  * neither a drain's half-close, its writable retry, the release nor the pool's teardown calls
  * tls->shutdown on it. The session is still reset and destroyed and the socket closed as usual.
  * Only stores; idempotent. */
-void kl_http_conn_tls_failed(KlHttpConn *c);
+void kl_internal_http_conn_tls_failed(KlHttpConn *c);
 
 /* READING_BODY, but no input may be read for the body: it is paused (kl_http_request_pause_body), or
  * it is over and the connection only waits for the application's answer. What the client sends
@@ -452,11 +452,11 @@ static inline int kl_http_conn_body_read_stopped(const KlHttpConn *c) {
 #else
 #define KL_HTTP_THREAD_LOCAL _Thread_local
 #endif
-extern KL_HTTP_THREAD_LOCAL struct KlHttpConn *kl_http_frame_innermost;
+extern KL_HTTP_THREAD_LOCAL struct KlHttpConn *kl_internal_http_frame_innermost;
 
 /* What a frame entry replaced: the thread's innermost frame and the server's published one. */
 typedef struct KlHttpFrame {
-    struct KlHttpConn *outer;       /* kl_http_frame_innermost before */
+    struct KlHttpConn *outer;       /* kl_internal_http_frame_innermost before */
     struct KlHttpConn *outer_pub;   /* the pool's frame_top before */
 } KlHttpFrame;
 
@@ -465,16 +465,16 @@ typedef struct KlHttpFrame {
  * published innermost frame, each restored on the way out. */
 static inline KlHttpFrame kl_http_conn_frame_enter(KlHttpConn *c) {
     KlHttpFrame f;
-    f.outer = kl_http_frame_innermost;
+    f.outer = kl_internal_http_frame_innermost;
     f.outer_pub = c->frame_anchor ? c->frame_anchor->frame_top : NULL;
-    kl_http_frame_innermost = c;
+    kl_internal_http_frame_innermost = c;
     if (c->frame_anchor) c->frame_anchor->frame_top = c;
     c->dispatch_depth++;
     return f;
 }
 static inline void kl_http_conn_frame_leave(KlHttpConn *c, KlHttpFrame f) {
     c->dispatch_depth--;
-    kl_http_frame_innermost = f.outer;
+    kl_internal_http_frame_innermost = f.outer;
     if (c->frame_anchor) c->frame_anchor->frame_top = f.outer_pub;
 }
 
@@ -486,9 +486,9 @@ static inline void kl_http_conn_frame_leave(KlHttpConn *c, KlHttpFrame f) {
  * Outside every one (a timer, a watcher, a done_fn, on_deadline, on_cancel) and inside a frame of
  * another connection, of this server or another, even one entered on top of a frame of this
  * connection (an on_resume run by a kl_async_complete the handler made), no frame acts on this
- * connection when it returns. The innermost frame is the calling thread's (kl_http_frame_innermost). */
+ * connection when it returns. The innermost frame is the calling thread's (kl_internal_http_frame_innermost). */
 static inline int kl_http_conn_in_driving_frame(const KlHttpConn *c) {
-    return c->dispatch_depth > 0 && kl_http_frame_innermost == c;
+    return c->dispatch_depth > 0 && kl_internal_http_frame_innermost == c;
 }
 
 /* The request body was cut short (the client's end of input or reset, a failed read, the body
@@ -505,39 +505,39 @@ static inline int kl_http_conn_in_driving_frame(const KlHttpConn *c) {
  * the response and the read buffer stay valid during the call: the caller releases the connection
  * afterwards, and outstanding I/O retires through its own completion. The destroy follows at
  * release. A second call for the same request does nothing. */
-void kl_http_conn_body_cut(KlHttpConn *c);
+void kl_internal_http_conn_body_cut(KlHttpConn *c);
 /* After an on_resume: answer a refused body that the resume asked for and did not answer. */
-void kl_http_conn_answer_refused_body(KlHttpConn *c);
+void kl_internal_http_conn_answer_refused_body(KlHttpConn *c);
 
 /* A suspended connection resumed (kl_async_complete) into READING_BODY, or its paused body read was
  * resumed: refresh its idle clock and feed the body bytes kept across the suspend or the pause
  * (body_kept) to the body core before either axis reads or posts, then deliver an owed on_complete
  * (body_complete_owed). Returns the next state; READING_BODY means read on (unless the bytes were
  * kept again, or the read is still paused). Any other entry state is returned unchanged. */
-KlHttpConnState kl_http_conn_resume_body(KlHttpConn *c);
+KlHttpConnState kl_internal_http_conn_resume_body(KlHttpConn *c);
 
 /* Readiness: 1 if `st` (just returned by a dispatch or a resume) leaves a TLS connection reading a
  * body whose engine already holds decrypted input (pending() > 0). The socket will not report
- * those bytes, so the caller reads on (kl_http_conn_on_readable) instead of waiting for readiness.
+ * those bytes, so the caller reads on (kl_internal_http_conn_on_readable) instead of waiting for readiness.
  * A paused read too: the pause takes hold at the record boundary, where that read stops. */
-int kl_http_conn_tls_body_pending(const KlHttpConn *c, KlHttpConnState st);
+int kl_internal_http_conn_tls_body_pending(const KlHttpConn *c, KlHttpConnState st);
 
 /* Post-rejection teardown (#278). ONE ownership point for a final response that intentionally
  * terminates a request: writes the response, then chooses between DRAINING (request input may
  * still be unread, so closing now would RST the response away) and CLOSED. Ordinary keep-alive
  * completions never come through here. */
-KlHttpConnState kl_http_conn_reject_final(KlHttpConn *c, const char *resp, size_t len);
-/* kl_http_conn_reject_final for a rejection before the request head was parsed (a 431, a 408 on a
+KlHttpConnState kl_internal_http_conn_reject_final(KlHttpConn *c, const char *resp, size_t len);
+/* kl_internal_http_conn_reject_final for a rejection before the request head was parsed (a 431, a 408 on a
  * partial head). There is no framing yet, so the zero Content-Length must not read as "nothing more
  * is coming": the request's remaining bytes are unknown and may still be in flight. The drain runs
  * on its bounds alone, and the peer's EOF, so a client still sending gets the response rather than
  * a reset that discards it. */
-KlHttpConnState kl_http_conn_reject_head(KlHttpConn *c, const char *resp, size_t len);
+KlHttpConnState kl_internal_http_conn_reject_head(KlHttpConn *c, const char *resp, size_t len);
 
 /* Begin drain teardown for a connection whose final response is ALREADY fully flushed (the
- * send path's counterpart to kl_http_conn_reject_final). On a completion backend the caller must
+ * send path's counterpart to kl_internal_http_conn_reject_final). On a completion backend the caller must
  * only call this once the write is physically retired. Returns DRAINING or CLOSED. */
-KlHttpConnState kl_http_conn_begin_drain(KlHttpConn *c);
+KlHttpConnState kl_internal_http_conn_begin_drain(KlHttpConn *c);
 
 /* End a connection whose protocol finished it (a done HTTP/2 session: its GOAWAY out, no stream
  * left) without a reset: a close over unread input (the client's frames that crossed the GOAWAY) is
@@ -548,7 +548,7 @@ KlHttpConnState kl_http_conn_begin_drain(KlHttpConn *c);
  * reject_drain_disable turns it off: CLOSED then, as for a fd already gone. Readiness half-closes
  * here; a completion-driven connection marks it for its output queue (comp_tlsq_then_shutwr), and
  * the caller puts the queued output (and a TLS engine's) on its way and keeps a receive posted
- * (kl_http_comp_linger). */
+ * (kl_internal_http_comp_linger). */
 typedef enum {
     /* The protocol's last output is something the client is owed (the end of responses): the
      * answer's bounds, reject_drain_max_bytes and read_timeout_ms. */
@@ -557,52 +557,52 @@ typedef enum {
      * reject_drain_max_bytes and reject_drain_timeout_ms. */
     KL_HTTP_LINGER_NOTICE
 } KlHttpLingerKind;
-KlHttpConnState kl_http_conn_begin_linger(KlHttpConn *c, KlHttpLingerKind kind);
+KlHttpConnState kl_internal_http_conn_begin_linger(KlHttpConn *c, KlHttpLingerKind kind);
 
 /* Readiness, DRAINING: the socket is writable. A close_notify the full socket refused when the drain
  * began is sent now, and the half-close follows it. Returns the state (DRAINING). */
-KlHttpConnState kl_http_conn_drain_on_writable(KlHttpConn *c);
+KlHttpConnState kl_internal_http_conn_drain_on_writable(KlHttpConn *c);
 
 /* Readiness, DRAINING: the interest to register. READ while it reads; past the linger's cap the
  * hang-up only (`can_hangup`: the loop has KL_EVENT_CAP_HANGUP) or nothing; WRITE as well while a
  * close_notify is still to go out. */
-KlEventMask kl_http_conn_drain_interest(const KlHttpConn *c, int can_hangup);
+KlEventMask kl_internal_http_conn_drain_interest(const KlHttpConn *c, int can_hangup);
 /* The drain's time bound counts from when its output is out. A completion loop's output can still be
  * queued when the drain starts (a done HTTP/2 session's last frames, a 408 in the queue): the driver
  * restarts the bound once that output is out and the half-close behind it done (comp_tlsq_settle),
  * and the sweep restarts it while that output still moves (a send that made progress since the last
  * sweep). Output that does not move leaves the bound set when the drain started, so a client that
  * never reads is released at that deadline. No-op unless DRAINING. */
-void kl_http_conn_drain_restart(KlHttpConn *c, uint64_t now_ms);
+void kl_internal_http_conn_drain_restart(KlHttpConn *c, uint64_t now_ms);
 /* Completion: a posted send that moved since the last look (stream.send_progress past
  * comp_progress_seen) is activity: last_active_ms is now, and a drain whose output is still queued
  * ahead of its half-close (comp_tlsq_then_shutwr) restarts its deadline. The one rule for the sweep
  * and for the drain's receive, both of which check the deadline. 1 if it moved. */
-int kl_http_conn_comp_note_progress(KlHttpConn *c, uint64_t now_ms);
+int kl_internal_http_conn_comp_note_progress(KlHttpConn *c, uint64_t now_ms);
 
 /* One bounded, non-blocking drain read. Returns DRAINING to stay, or CLOSED on body consumed,
  * peer EOF, budget exhaustion, deadline expiry or socket error. */
 /* Account nread bytes already sitting in read_buf and decide whether to keep draining: the single
  * framing-aware step both axes share (the completion driver calls this from its recv completion). */
-KlHttpConnState kl_http_conn_drain_ingest(KlHttpConn *c, size_t nread, uint64_t now_ms);
+KlHttpConnState kl_internal_http_conn_drain_ingest(KlHttpConn *c, size_t nread, uint64_t now_ms);
 
-KlHttpConnState kl_http_conn_drain_step(KlHttpConn *c, uint64_t now_ms);
+KlHttpConnState kl_internal_http_conn_drain_step(KlHttpConn *c, uint64_t now_ms);
 
 /* Response fully sent: log access, then keep-alive reset (-> READING) or close (-> CLOSED). */
-KlHttpConnState kl_http_conn_send_complete(KlHttpConn *c);
+KlHttpConnState kl_internal_http_conn_send_complete(KlHttpConn *c);
 /* Readiness: a connection left READING with the next request's plaintext already in its TLS engine
  * (no socket readiness will report it) is read on at once. Returns the state to register. */
 /* SENDING the streamed answer to a rejected request (reject_discard): readiness reads and discards one
- * bounded chunk of the request body (kl_http_conn_discard_step); completion accounts a receive's
- * `n` discarded bytes in read_buf (kl_http_conn_discard_ingest). Past the drain's byte budget or
+ * bounded chunk of the request body (kl_internal_http_conn_discard_step); completion accounts a receive's
+ * `n` discarded bytes in read_buf (kl_internal_http_conn_discard_ingest). Past the drain's byte budget or
  * deadline the reading stops (reject_input_done), never the answer: it is sent whole, and the
  * connection ends after it. CLOSED only when the connection itself failed. */
-KlHttpConnState kl_http_conn_discard_step(KlHttpConn *c, uint64_t now_ms);
+KlHttpConnState kl_internal_http_conn_discard_step(KlHttpConn *c, uint64_t now_ms);
 /* A lingering drain past its cap (answer_linger_stopped) got an event (`ready`): the client's FIN
  * or a failure. It reads on (DRAINING, READ again, no byte cap: nothing new can arrive) to the end
  * of stream or the read error, then closes. Any other connection is returned as it is. */
-KlHttpConnState kl_http_conn_drain_hangup(KlHttpConn *c, KlEventMask ready);
-KlHttpConnState kl_http_conn_discard_ingest(KlHttpConn *c, size_t n, uint64_t now_ms);
+KlHttpConnState kl_internal_http_conn_drain_hangup(KlHttpConn *c, KlEventMask ready);
+KlHttpConnState kl_internal_http_conn_discard_ingest(KlHttpConn *c, size_t n, uint64_t now_ms);
 
 
 #endif /* KEEL_SRC_HTTP_CONN_INTERNAL_H */

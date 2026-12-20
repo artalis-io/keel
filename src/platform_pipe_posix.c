@@ -45,12 +45,12 @@ static int pipe_fd(const KlPipeHandle *h) { return h ? (int)((uintptr_t)h - 1u) 
 
 /* ── Named pipes: not on POSIX ─────────────────────────────────────────────────────────────── */
 
-KlPipeOpenStatus kl_plat_pipe_open_client(const char *path, KlPipeHandle **out) {
+KlPipeOpenStatus kl_internal_plat_pipe_open_client(const char *path, KlPipeHandle **out) {
     (void)path; (void)out;
     return KL_PIPE_OPEN_UNSUPPORTED;
 }
 
-KlPipeOpenStatus kl_plat_pipe_create_instance(const char *path, int first, KlPipeHandle **out) {
+KlPipeOpenStatus kl_internal_plat_pipe_create_instance(const char *path, int first, KlPipeHandle **out) {
     (void)path; (void)first; (void)out;
     return KL_PIPE_OPEN_UNSUPPORTED;
 }
@@ -64,7 +64,7 @@ static int set_cloexec(int fd) {
 }
 #endif
 
-KlPipeOpenStatus kl_plat_pipe_create_pair(int parent_reads, KlPipeHandle **parent, KlPipeHandle **child) {
+KlPipeOpenStatus kl_internal_plat_pipe_create_pair(int parent_reads, KlPipeHandle **parent, KlPipeHandle **child) {
     if (!parent || !child) return KL_PIPE_OPEN_INVALID;
     int fds[2];
 #if defined(__APPLE__)
@@ -90,21 +90,21 @@ fail:
 }
 
 /* cppcheck-suppress constParameterPointer ; the seam's signature: close releases the handle it is given */
-void kl_plat_pipe_close(KlPipeHandle *h) {
+void kl_internal_plat_pipe_close(KlPipeHandle *h) {
     if (h) close(pipe_fd(h));
 }
 
 /* ── Readiness I/O ─────────────────────────────────────────────────────────────────────────── */
 
-int kl_plat_pipe_readiness(void) { return 1; }
+int kl_internal_plat_pipe_readiness(void) { return 1; }
 
-KlSocketHandle kl_plat_pipe_pollable(const KlPipeHandle *h) {
+KlSocketHandle kl_internal_plat_pipe_pollable(const KlPipeHandle *h) {
     return h ? (KlSocketHandle)pipe_fd(h) : KL_INVALID_SOCKET;
 }
 
 static int transient(int e) { return e == EAGAIN || e == EWOULDBLOCK; }
 
-kl_ssize_t kl_plat_pipe_read(const KlPipeHandle *h, char *buf, size_t len, int *would_block) {
+kl_ssize_t kl_internal_plat_pipe_read(const KlPipeHandle *h, char *buf, size_t len, int *would_block) {
     *would_block = 0;
     ssize_t n;
     do { n = read(pipe_fd(h), buf, len); } while (n < 0 && errno == EINTR);
@@ -140,7 +140,7 @@ static ssize_t write_quiet(int fd, const char *data, size_t len) {
 }
 #endif
 
-kl_ssize_t kl_plat_pipe_write(const KlPipeHandle *h, const char *data, size_t len, int *would_block) {
+kl_ssize_t kl_internal_plat_pipe_write(const KlPipeHandle *h, const char *data, size_t len, int *would_block) {
     *would_block = 0;
     ssize_t n = write_quiet(pipe_fd(h), data, len);
     if (n < 0 && transient(errno)) *would_block = 1;
@@ -150,12 +150,12 @@ kl_ssize_t kl_plat_pipe_write(const KlPipeHandle *h, const char *data, size_t le
 /* ── The child's end ───────────────────────────────────────────────────────────────────────── */
 
 /* cppcheck-suppress constParameterPointer ; the seam's signature: the end takes ownership of `child` */
-void kl_plat_pipe_end_adopt(KlAnonPipeEnd *e, KlPipeHandle *child) {
+void kl_internal_plat_pipe_end_adopt(KlAnonPipeEnd *e, KlPipeHandle *child) {
     e->_handle = NULL;
     e->_fd1    = pipe_fd(child) + 1;
 }
 
-void kl_plat_pipe_end_release(KlAnonPipeEnd *e) {
+void kl_internal_plat_pipe_end_release(KlAnonPipeEnd *e) {
     if (e->_fd1 > 0) close(e->_fd1 - 1);
     e->_handle = NULL;
     e->_fd1    = 0;

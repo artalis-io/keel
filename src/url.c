@@ -231,9 +231,9 @@ int kl_url_parse(const char *url, KlUrl *out)
         while (*url >= '0' && *url <= '9')
             url++;
         uint16_t p;
-        /* kl_parse_u16_decimal rejects empty span, non-digits, and > 65535;
+        /* kl_internal_parse_u16_decimal rejects empty span, non-digits, and > 65535;
          * an explicit port of 0 is also invalid (matches the old p < 1). */
-        if (kl_parse_u16_decimal(pstart, (size_t)(url - pstart), &p) != 0 ||
+        if (kl_internal_parse_u16_decimal(pstart, (size_t)(url - pstart), &p) != 0 ||
             p == 0)
             return -1;
         out->port = (int)p;
@@ -281,7 +281,7 @@ int kl_url_resolve(const char *base_url, const char *location,
     /* 2. Protocol-relative: starts with // */
     if (location[0] == '/' && location[1] == '/') {
         /* Extract scheme from base_url */
-        const char *colon = kl_strchr(base_url, ':');
+        const char *colon = kl_internal_strchr(base_url, ':');
         if (!colon)
             return -1;
         size_t scheme_len = (size_t)(colon - base_url);
@@ -302,7 +302,7 @@ int kl_url_resolve(const char *base_url, const char *location,
     /* 3. Absolute path: starts with / */
     if (location[0] == '/') {
         /* Extract scheme://host[:port] from base_url */
-        const char *auth = kl_strstr(base_url, "://");
+        const char *auth = kl_internal_strstr(base_url, "://");
         if (!auth)
             return -1;
         auth += 3; /* past "://" */
@@ -328,7 +328,7 @@ int kl_url_resolve(const char *base_url, const char *location,
 
 /* ── Authority (Host / absolute-form / :authority) ────────────────── */
 
-int kl_url_authority(const KlUrl *url, char *out, size_t cap)
+int kl_internal_url_authority(const KlUrl *url, char *out, size_t cap)
 {
     if (!url || !out || !cap) return -1;
     size_t n = 0;
@@ -336,13 +336,13 @@ int kl_url_authority(const KlUrl *url, char *out, size_t cap)
     for (size_t i = 0; i < url->host_len && !v6; i++)   /* (no memchr: the freestanding client */
         v6 = url->host[i] == ':';                        /* links without it) */
     int deflt = url->is_https ? 443 : 80;
-    if ((v6 && kl_buf_append_n(out, cap, &n, "[", 1) != 0) ||
-        kl_buf_append_n(out, cap, &n, url->host, url->host_len) != 0 ||
-        (v6 && kl_buf_append_n(out, cap, &n, "]", 1) != 0))
+    if ((v6 && kl_internal_buf_append_n(out, cap, &n, "[", 1) != 0) ||
+        kl_internal_buf_append_n(out, cap, &n, url->host, url->host_len) != 0 ||
+        (v6 && kl_internal_buf_append_n(out, cap, &n, "]", 1) != 0))
         return -1;
     if (!url->is_unix && url->port != deflt &&           /* a socket path has no TCP port */
-        (kl_buf_append_n(out, cap, &n, ":", 1) != 0 ||
-         kl_buf_append_u64(out, cap, &n, (uint64_t)url->port) != 0))
+        (kl_internal_buf_append_n(out, cap, &n, ":", 1) != 0 ||
+         kl_internal_buf_append_u64(out, cap, &n, (uint64_t)url->port) != 0))
         return -1;
     return (int)n;
 }

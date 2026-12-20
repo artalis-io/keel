@@ -25,7 +25,7 @@
 #include "atomic_flags.h"
 #include "mock_tls.h"         /* identity TLS (no crypto), readiness and completion */
 #include "http_conn_internal.h"   /* KlHttpConn.hup_state: proves detection happened (or not) */
-#include "http_internal.h"        /* the hang-up rule (kl_async_hup_*) and the sweep body */
+#include "http_internal.h"        /* the hang-up rule (kl_internal_async_hup_*) and the sweep body */
 #include <keel/thread_pool.h>
 #include "thread_pool_internal.h"   /* keel__thread_pool_shutting_down: order the gate after shutdown */
 #include "event_builtin.h"   /* the built-in backend, wrapped below without KL_EVENT_CAP_HANGUP */
@@ -124,7 +124,7 @@ static int builtin_is_completion(void) {
     KlAllocator a = kl_allocator_default();
     l.alloc = &a;
     if (kl_event_init(&l) != 0) return 1;
-    unsigned caps = kl_event_caps(&l);
+    unsigned caps = kl_internal_event_caps(&l);
     kl_event_close(&l);
     return (caps & KL_EVENT_CAP_COMPLETION) != 0;
 }
@@ -187,7 +187,7 @@ static void start_ex(KlHttpSuspendHangup policy, int tls, const KlEventProvider 
     kl_http_server_route(&srv, "GET", "/park", handle_park, NULL, NULL);
     kl_http_server_route(&srv, "GET", "/fast", handle_fast, NULL, NULL);
     probe_start();
-    kl_plat_thread_create(&srv_tid, srv_thread, NULL);
+    kl_internal_plat_thread_create(&srv_tid, srv_thread, NULL);
     for (int i = 0; i < 300 && kl_http_server_bound_port(&srv) == 0; i++) kl_test_sleep_ms(10);
 }
 
@@ -206,7 +206,7 @@ static int wait_hup_state(int i, int want, int ms) {
 
 static void stop(void) {
     kl_http_server_stop(&srv);
-    kl_plat_thread_join(&srv_tid);
+    kl_internal_plat_thread_join(&srv_tid);
     probe_stop();
     kl_http_server_free(&srv);
 }
@@ -460,7 +460,7 @@ UTEST(suspend_hangup, sweep_bounded_on_many_suspended_connections) {
     KlAllocator a = kl_allocator_default();
     probe_loop.alloc = &a;
     if (kl_event_init(&probe_loop) != 0) UTEST_SKIP("no event loop");
-    unsigned caps = kl_event_caps(&probe_loop);
+    unsigned caps = kl_internal_event_caps(&probe_loop);
     kl_event_close(&probe_loop);
     if (caps & KL_EVENT_CAP_COMPLETION)
         UTEST_SKIP("the forced-sweep wrapper is readiness-only; completion loops sweep via IOCP/pollcomp");
@@ -488,7 +488,7 @@ UTEST(suspend_hangup, sweep_bounded_on_many_suspended_connections) {
     ASSERT_EQ(kl_http_server_init(&srv, &cfg), 0);
     kl_http_server_route(&srv, "GET", "/quiet", handle_quiet, NULL, NULL);
     probe_start();
-    kl_plat_thread_create(&srv_tid, srv_thread, NULL);
+    kl_internal_plat_thread_create(&srv_tid, srv_thread, NULL);
     for (int i = 0; i < 300 && kl_http_server_bound_port(&srv) == 0; i++) kl_test_sleep_ms(10);
 
     static int fds[SWEEP_MAX];
@@ -650,7 +650,7 @@ UTEST(suspend_hangup, teardown_with_queued_pool_work_frees_each_context_once) {
     ASSERT_TRUE(td_pool != NULL);
     kl_http_server_route(&srv, "GET", "/td", handle_td, NULL, NULL);
     probe_start();
-    kl_plat_thread_create(&srv_tid, srv_thread, NULL);
+    kl_internal_plat_thread_create(&srv_tid, srv_thread, NULL);
     for (int i = 0; i < 300 && kl_http_server_bound_port(&srv) == 0; i++) kl_test_sleep_ms(10);
 
     static const char q[] = "GET /td HTTP/1.1\r\nHost: x\r\n\r\n";
@@ -667,12 +667,12 @@ UTEST(suspend_hangup, teardown_with_queued_pool_work_frees_each_context_once) {
     EXPECT_EQ(T_LOAD(td_frees), 0);                   /* the pool still owns it */
 
     kl_http_server_stop(&srv);
-    kl_plat_thread_join(&srv_tid);
+    kl_internal_plat_thread_join(&srv_tid);
     probe_stop();
     KlPlatThread opener;                              /* job 0 finishes only after shutdown: 1, 2 never run */
-    ASSERT_EQ(kl_plat_thread_create(&opener, td_gate_opener, td_pool), 0);
+    ASSERT_EQ(kl_internal_plat_thread_create(&opener, td_gate_opener, td_pool), 0);
     kl_thread_pool_free(td_pool);                     /* done_fn(0), cancel_fn(1), cancel_fn(2) */
-    kl_plat_thread_join(&opener);
+    kl_internal_plat_thread_join(&opener);
     EXPECT_EQ(td_freed[0], 1);                        /* resumed and released by done_fn */
     EXPECT_EQ(td_freed[2], 1);                        /* cancelled earlier, released by cancel_fn */
     EXPECT_EQ(td_freed[1], 0);                        /* still suspended: its op owns it */
@@ -823,10 +823,10 @@ static int run_hup_case(int mode, int obs, int rep, char *why, size_t whylen) {
     fs_prov.capabilities = 0;                       /* not OS descriptors: never default-peeked */
     s.ev.sockets = &fs_prov;
     s.config.suspended_hangup = (KlHttpSuspendHangup)mode;
-    if (kl_http_conn_pool_init(&s.pool, 1, &s.alloc_storage) != 0) return -1;
+    if (kl_internal_http_conn_pool_init(&s.pool, 1, &s.alloc_storage) != 0) return -1;
     s.pool.conns[0].stream.ctx = &s.ev;
     const KlSocketHandle fd = (KlSocketHandle)900001;
-    KlHttpConn *c = kl_http_conn_acquire(&s.pool, fd);
+    KlHttpConn *c = kl_internal_http_conn_acquire(&s.pool, fd);
     c->state = KL_HTTP_CONN_PROCESSING;
     t_cancels = t_resumes = 0;
     fw_open = 0; fw_writes = 0;
@@ -844,7 +844,7 @@ static int run_hup_case(int mode, int obs, int rep, char *why, size_t whylen) {
         c->res.drain_enabled = 1;
         kl_drain_init(&c->res.drain, fw_write, NULL, &s.alloc_storage);
         (void)kl_drain_write(&c->res.drain, "x", 1);
-        kl_async_sync_stream_interest(&s);
+        kl_internal_async_sync_stream_interest(&s);
         fw_open = 1;
     }
     /* The client's action, as each observer would see it. */
@@ -866,7 +866,7 @@ static int run_hup_case(int mode, int obs, int rep, char *why, size_t whylen) {
         (void)kl_event_ctx_run(&s.ev, 4, 0);
     }
     if (kl_async_conn(&s, tok))
-        kl_async_hup_sweep_run(&s);                  /* one sweep tick, as its timer would */
+        kl_internal_async_hup_sweep_run(&s);                  /* one sweep tick, as its timer would */
 
     /* Classify: exactly one outcome must hold. */
     const int pending = kl_async_conn(&s, tok) != NULL;
@@ -885,9 +885,9 @@ static int run_hup_case(int mode, int obs, int rep, char *why, size_t whylen) {
     if (rep == R_WRITE) kl_drain_free(&c->res.drain);
     c->res.body_mode = KL_HTTP_BODY_NONE;
     c->res.drain_enabled = 0;
-    kl_async_cancel_all(&s);
+    kl_internal_async_cancel_all(&s);
     kl_event_ctx_free(&s.ev);
-    kl_http_conn_pool_free(&s.pool);
+    kl_internal_http_conn_pool_free(&s.pool);
     return out;
 }
 
@@ -921,18 +921,18 @@ UTEST(suspend_hangup_rule, the_pure_rule_matches_the_stated_rule) {
         for (int o = 0; o < O_COUNT; o++)
             for (int r = 0; r < R_COUNT; r++) {
                 const int mode = modes[mi];
-                KlHupObservation ob = kl_async_hup_observation(mode, o == O_WATCH, o != O_NEITHER);
+                KlHupObservation ob = kl_internal_async_hup_observation(mode, o == O_WATCH, o != O_NEITHER);
                 int got = OUT_NONE;
                 if (r == R_WRITE) {
-                    got = kl_async_hup_on_report(mode, 1, KL_EVENT_WRITE) == KL_HUP_ACT_STREAM ? OUT_STREAM : -1;
+                    got = kl_internal_async_hup_on_report(mode, 1, KL_EVENT_WRITE) == KL_HUP_ACT_STREAM ? OUT_STREAM : -1;
                 } else if (ob == KL_HUP_OBS_WATCH) {
                     KlEventMask m = r == R_RESET ? (KlEventMask)(KL_EVENT_HANGUP | KL_EVENT_ERROR)
                                   : r == R_READ_LEGACY ? KL_EVENT_READ : KL_EVENT_HANGUP;
-                    KlHupAction a = kl_async_hup_on_report(mode, 0, m);
+                    KlHupAction a = kl_internal_async_hup_on_report(mode, 0, m);
                     got = a == KL_HUP_ACT_CANCEL ? OUT_CANCEL : a == KL_HUP_ACT_KEEP ? OUT_KEEP : OUT_NONE;
                 } else if (ob == KL_HUP_OBS_SWEEP) {
                     int probe = r == R_FIN ? 1 : r == R_RESET ? 2 : 0;
-                    KlHupAction a = kl_async_hup_on_probe(mode, probe);
+                    KlHupAction a = kl_internal_async_hup_on_probe(mode, probe);
                     got = a == KL_HUP_ACT_CANCEL ? OUT_CANCEL : a == KL_HUP_ACT_KEEP ? OUT_KEEP : OUT_NONE;
                 }
                 EXPECT_EQ(got, rule_expect(mode, o, r));
@@ -941,7 +941,7 @@ UTEST(suspend_hangup_rule, the_pure_rule_matches_the_stated_rule) {
     for (unsigned m = 0; m < 16; m++)
         for (int w = 0; w < 2; w++)
             for (int mi = 0; mi < 3; mi++) {
-                KlHupAction a = kl_async_hup_on_report(modes[mi], w, (KlEventMask)m);
+                KlHupAction a = kl_internal_async_hup_on_report(modes[mi], w, (KlEventMask)m);
                 EXPECT_TRUE(a == KL_HUP_ACT_NONE || a == KL_HUP_ACT_STREAM ||
                             a == KL_HUP_ACT_KEEP || a == KL_HUP_ACT_CANCEL);
             }

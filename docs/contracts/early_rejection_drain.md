@@ -100,7 +100,7 @@ GOAWAY for a protocol error). It also ends an HTTP/2 connection the idle sweep t
 GOAWAY that says so. HTTP/2 clients keep sending while they receive (PING, WINDOW_UPDATE,
 SETTINGS acknowledgements), so closing such a connection at once is usually a close over unread
 input: a reset that drops the tail of responses the server already counted as sent (and reported
-`completed` 1 to a streamed producer). So, instead of closing (`kl_http_conn_begin_linger`):
+`completed` 1 to a streamed producer). So, instead of closing (`kl_internal_http_conn_begin_linger`):
 
 - **Bounds**: a done session lingers with the answer's bounds below; an idle timeout's GOAWAY with
   the drain's short ones (see [Three kinds of end](#three-kinds-of-end)).
@@ -126,9 +126,9 @@ its last output still on the connection's output queue. That is at most the queu
 output not yet posted (`KL_COMP_STREAM_QUEUE_MAX`, 1 MiB) plus the send in flight (at most 256 KiB). A
 custom session's single frame larger than that bound is still taken whole, so for such a session the
 amount is not bounded. The linger's time bound (its window W) then starts when that output is out
-and the half-close done (`comp_tlsq_settle`, `kl_http_conn_drain_restart`). While the output is
+and the half-close done (`comp_tlsq_settle`, `kl_internal_http_conn_drain_restart`). While the output is
 still queued, a send that moved restarts it wherever the deadline is checked: in the sweep, and in
-the drain's own receive (`kl_http_conn_comp_note_progress`). So a client that reads steadily but
+the drain's own receive (`kl_internal_http_conn_comp_note_progress`). So a client that reads steadily but
 slowly gets the whole tail, then the FIN. The window used to start when the session finished, and its
 deadline cancelled the queued tail under such a client: a clean FIN after a truncated answer, and over
 TLS no close_notify.
@@ -174,7 +174,7 @@ does not send close_notify a second time. On a completion loop the engine writes
 ring, the output queue sends it behind everything before it, and the half-close waits for the queue.
 On a readiness loop a full send buffer can refuse it (WANT_WRITE): the half-close then waits, the
 drain watches for writability and sends it then (every readiness path that leaves a connection
-draining registers the drain's interest, `kl_http_server_drain_mask`: the dispatch, the sweep and
+draining registers the drain's interest, `kl_internal_http_server_drain_mask`: the dispatch, the sweep and
 its 408, an async resume, a file-I/O completion; the release retries an alert still refused; an
 engine that refuses it on 8 writable events in a row is given up on, and the half-close goes ahead,
 recorded as an abandoned TLS end, never as a clean one (the alert is attempted only after all
@@ -215,7 +215,7 @@ One internal entry point owns the whole transition, so no rejection site carries
 and none of them mentions TCP:
 
 ```
-kl_http_conn_reject_final(conn, response, len)
+kl_internal_http_conn_reject_final(conn, response, len)
 
     response
       -> physical write retirement      (completion axis: the write is retired, not merely queued)
@@ -230,7 +230,7 @@ keep-alive response (whose body is already consumed) never enters the drain.
 
 A rejection **before the request head is parsed** (a 431, a 408 that cuts off a partial head) has no
 framing at all: its zero Content-Length says nothing about what is still coming, and the rest of the
-head may be in flight. Such a rejection (`kl_http_conn_reject_head`) always enters the drain, which
+head may be in flight. Such a rejection (`kl_internal_http_conn_reject_head`) always enters the drain, which
 then has no completion signal: the peer's EOF, the byte cap and the deadline end it.
 
 ## Dispatching the state, for implementers

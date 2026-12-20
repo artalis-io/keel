@@ -54,11 +54,11 @@ static void recv_present(KlDgramRecv *r) {
     r->deliver(r->deliver_ctx, in->data, in->len, &in->peer, local, in->flags);
 }
 
-void kl_dgram_recv_set_activity_cb(KlDgramRecv *r, void (*cb)(void *ctx, int delta), void *ctx) {
+void kl_internal_dgram_recv_set_activity_cb(KlDgramRecv *r, void (*cb)(void *ctx, int delta), void *ctx) {
     if (!r) return;
     r->on_activity = cb; r->activity_ctx = ctx;
 }
-void kl_dgram_recv_set_view_pull(KlDgramRecv *r, KlDgramRecvViewFn view_pull, void *ctx) {
+void kl_internal_dgram_recv_set_view_pull(KlDgramRecv *r, KlDgramRecvViewFn view_pull, void *ctx) {
     if (!r) return;
     r->view_pull = view_pull;
     if (ctx) r->hook_ctx = ctx;   /* the batch cursor's context (else keep the readiness hook_ctx) */
@@ -101,7 +101,7 @@ static void recv_enter(KlDgramRecv *r) { if (r->on_activity) r->on_activity(r->a
 /* recv_leave is the LAST action of a public op; it may detach + free the object via the coordinator. */
 static void recv_leave(KlDgramRecv *r) { if (r->on_activity) r->on_activity(r->activity_ctx, -1); }
 
-int kl_dgram_recv_init(KlDgramRecv *r, KlDgramInbound *inbound, int completion,
+int kl_internal_dgram_recv_init(KlDgramRecv *r, KlDgramInbound *inbound, int completion,
                        KlDgramRecvDeliverFn deliver, void *deliver_ctx,
                        KlDgramRecvArmFn arm, KlDgramRecvDisarmFn disarm,
                        KlDgramRecvPullFn pull, void *hook_ctx) {
@@ -170,7 +170,7 @@ static int recv_deliver_and_continue(KlDgramRecv *r) {
  * error state, and NEVER deliver (a failure is not a datagram, and is never held). Readiness: drop
  * READ interest EXACTLY ONCE and clear recv_inflight, so nothing is left logically armed and cleanup
  * /free are not wedged. Completion: physical retirement is the caller's (recv_inflight is already
- * cleared before this in on_complete). Safe under a subsequent idempotent kl_dgram_recv_stop. */
+ * cleared before this in on_complete). Safe under a subsequent idempotent kl_internal_dgram_recv_stop. */
 static void recv_fail(KlDgramRecv *r) {
     r->error    = 1;
     r->stopped  = 1;
@@ -182,7 +182,7 @@ static void recv_fail(KlDgramRecv *r) {
     }
 }
 
-int kl_dgram_recv_start(KlDgramRecv *r) {
+int kl_internal_dgram_recv_start(KlDgramRecv *r) {
     if (!r || !r->inited)
         return -1;
     r->started = 1;   /* latched regardless of the arm result / callback; attach is now refused */
@@ -194,7 +194,7 @@ int kl_dgram_recv_start(KlDgramRecv *r) {
     return ret;
 }
 
-int kl_dgram_recv_on_complete(KlDgramRecv *r, size_t len, int ok) {
+int kl_internal_dgram_recv_on_complete(KlDgramRecv *r, size_t len, int ok) {
     if (!r || !r->inited)
         return -1;
     if (!r->recv_inflight)
@@ -219,7 +219,7 @@ int kl_dgram_recv_on_complete(KlDgramRecv *r, size_t len, int ok) {
     return ret;
 }
 
-int kl_dgram_recv_on_readable(KlDgramRecv *r) {
+int kl_internal_dgram_recv_on_readable(KlDgramRecv *r) {
     if (!r || !r->inited || r->completion)
         return -1;                           /* readiness only */
     if (r->stopped || r->paused || !r->recv_inflight)
@@ -254,7 +254,7 @@ int kl_dgram_recv_on_readable(KlDgramRecv *r) {
     return ret;
 }
 
-void kl_dgram_recv_pause(KlDgramRecv *r) {
+void kl_internal_dgram_recv_pause(KlDgramRecv *r) {
     if (!r || !r->inited || r->paused)
         return;                              /* idempotent */
     recv_enter(r);
@@ -269,7 +269,7 @@ void kl_dgram_recv_pause(KlDgramRecv *r) {
     recv_leave(r);
 }
 
-int kl_dgram_recv_resume(KlDgramRecv *r) {
+int kl_internal_dgram_recv_resume(KlDgramRecv *r) {
     if (!r || !r->inited || !r->paused)
         return 0;                            /* idempotent */
     recv_enter(r);
@@ -297,7 +297,7 @@ int kl_dgram_recv_resume(KlDgramRecv *r) {
     return ret;
 }
 
-void kl_dgram_recv_stop(KlDgramRecv *r) {
+void kl_internal_dgram_recv_stop(KlDgramRecv *r) {
     if (!r || !r->inited || r->stopped)
         return;                              /* idempotent */
     recv_enter(r);
@@ -313,7 +313,7 @@ void kl_dgram_recv_stop(KlDgramRecv *r) {
     recv_leave(r);
 }
 
-int kl_dgram_recv_free(KlDgramRecv *r) {
+int kl_internal_dgram_recv_free(KlDgramRecv *r) {
     if (!r)
         return 0;
     if (r->recv_inflight)

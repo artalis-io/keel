@@ -2,7 +2,7 @@
  * raw_connect_cancel_test.c: a cancelled outbound connect on the lwIP-raw completion provider is
  * never reported.
  *
- * The provider's cancel (KlCompletionOps.cancel, reached through kl_comp_cancel) must meet the
+ * The provider's cancel (KlCompletionOps.cancel, reached through kl_internal_comp_cancel) must meet the
  * cancel requirement in src/completion.h: once it returns, no later drain surfaces a
  * KL_COMP_CONNECT for a connect posted on that handle, even when the result is already owed.
  * On this provider the result is owed as soon as lwIP has run the connect's callback on a tick
@@ -35,8 +35,8 @@
 
 #include "keel_lwip_raw.h"
 #include "lwip_raw_glue.h"     /* kl_lwr_active_ctx, kl_lwr_lwip_tick, kl_lwr_tcp_*: the glue */
-#include "completion_io.h"     /* kl_comp_post_connect, kl_comp_cancel: the completion seam */
-#include "watcher_internal.h"  /* kl_watcher_add_detached: the connect's watcher */
+#include "completion_io.h"     /* kl_internal_comp_post_connect, kl_internal_comp_cancel: the completion seam */
+#include "watcher_internal.h"  /* kl_internal_watcher_add_detached: the connect's watcher */
 #include "completion.h"        /* KlCompletionOps: the forwarding provider */
 
 #include <stdlib.h>
@@ -63,7 +63,7 @@ static void *g_lwr;             /* the provider's glue ctx */
 
 /* Watcher nodes come from a LIFO free list, so a freed node is the next watcher's; every other
  * size is plain malloc. The node's size is learned from the first watcher the test creates (the
- * only allocation kl_watcher_add_detached makes), so the opaque layout is never needed. */
+ * only allocation kl_internal_watcher_add_detached makes), so the opaque layout is never needed. */
 static struct { void *lifo[64]; int n; void *last; size_t wsz; int learn; } g_fa;
 #define WSZ (g_fa.wsz)
 static void *fa_malloc(void *c, size_t sz) {
@@ -126,10 +126,10 @@ static KlSocketHandle post_connect(uint16_t port, void **tag_out) {
     void *h = kl_lwr_tcp_new();
     if (!h) return KL_INVALID_SOCKET;
     KlSocketHandle fd = (KlSocketHandle)h;
-    void *tag = kl_watcher_add_detached(&g_ev, fd, connect_cb, NULL);
+    void *tag = kl_internal_watcher_add_detached(&g_ev, fd, connect_cb, NULL);
     KlSockAddr to;
     if (!tag || kl_sockaddr_from_ipv4(&to, LO, port) != 0 ||
-        kl_comp_post_connect(&g_ev, fd, &to, tag) != 0) {
+        kl_internal_comp_post_connect(&g_ev, fd, &to, tag) != 0) {
         if (tag) kl_watcher_del(&g_ev, fd);
         kl_lwr_tcp_close(g_lwr, h);
         return KL_INVALID_SOCKET;
@@ -184,16 +184,16 @@ static void case_deleted_watcher(void) {
     g_cancels = 0;
     g_connects_drained = 0;
     g_fa.learn = (WSZ == 0);   /* the first watcher of the test teaches the node size */
-    void *tag = kl_watcher_add_detached(&g_ev, fd, dw_old_cb, NULL);
+    void *tag = kl_internal_watcher_add_detached(&g_ev, fd, dw_old_cb, NULL);
     g_fa.learn = 0;
     if (tag) g_fa.last = (void *)((uintptr_t)tag & ~(uintptr_t)1);
     void *node = (void *)((uintptr_t)tag & ~(uintptr_t)1);
     KlSockAddr to;
     int posted = tag && kl_sockaddr_from_ipv4(&to, LO, CC_LISTEN_PORT) == 0 &&
-                 kl_comp_post_connect(&g_ev, fd, &to, tag) == 0;
+                 kl_internal_comp_post_connect(&g_ev, fd, &to, tag) == 0;
     CHECK(posted, "%s: connect posted", name);
 
-    kl_watcher_del(&g_ev, fd);                 /* no kl_comp_cancel, no tick before it */
+    kl_watcher_del(&g_ev, fd);                 /* no kl_internal_comp_cancel, no tick before it */
     int cancels_by_del = g_cancels;
 
     void *h2 = kl_lwr_tcp_new();               /* another socket, never connected: quiet */
@@ -229,7 +229,7 @@ static void case_owed(const char *name, uint16_t port, int refused, int cancel) 
           refused ? "refused, slot dead" : "connected");
     CHECK(g_reports == 0, "%s: nothing reported before the drain", name);
     if (cancel)
-        kl_comp_cancel(&g_ev, fd);
+        kl_internal_comp_cancel(&g_ev, fd);
     drive(8);
     if (cancel) {
         CHECK(g_reports == 0, "%s: no KL_COMP_CONNECT after the cancel (got %d)", name, g_reports);

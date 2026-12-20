@@ -13,7 +13,7 @@
 #include <stddef.h>
 #include "event_caps.h"
 #include "event_builtin.h"
-#include "completion_io.h"   /* kl_completion_axis_available (KEEL_NO_COMPLETION guard) */
+#include "completion_io.h"   /* kl_internal_completion_axis_available (KEEL_NO_COMPLETION guard) */
 #include "completion.h"      /* completion providers require a drain entry point */
 
 int kl_event_init(KlEventLoop *loop) {
@@ -44,7 +44,7 @@ int kl_event_init_provider(KlEventLoop *loop, const KlEventProvider *provider) {
      * not implement unrelated HTTP accept/file operations. Check after init: caps may
      * depend on the initialized backend. Unwind through that provider exactly once. */
     if ((loop->ops->caps(loop) & KL_EVENT_CAP_COMPLETION) &&
-        (!kl_completion_axis_available() || !comp || !comp->drain)) {
+        (!kl_internal_completion_axis_available() || !comp || !comp->drain)) {
         loop->ops->close(loop);
         loop->ops = NULL;
         return -1;
@@ -76,11 +76,11 @@ void kl_event_close(KlEventLoop *loop) {
     else kl_event_close_builtin(loop);
 }
 
-unsigned kl_event_caps(const KlEventLoop *loop) {
+unsigned kl_internal_event_caps(const KlEventLoop *loop) {
     return loop->ops ? loop->ops->caps(loop) : kl_event_caps_builtin(loop);
 }
 
-const struct KlSocketProvider *kl_event_native_provider(const KlEventLoop *loop) {
+const struct KlSocketProvider *kl_internal_event_native_provider(const KlEventLoop *loop) {
     /* native_provider is an optional slot: a provider that leaves it NULL offers no
      * native socket provider, so report none (the caller keeps its configured
      * sockets). The builtin path is used only when no provider is installed. */

@@ -21,7 +21,7 @@
 #include <keel/timer.h>          /* kl_timer_fire: due timers on the completion tick */
 #include "completion.h"          /* the abstract completion axis (KlCompletionEvent) */
 #include "completion_life.h"       /* KlCompLife dispatch: type-safe token routing (datagram + pipe) */
-#include "completion_io.h"           /* kl_comp_run (the seam this TU defines) */
+#include "completion_io.h"           /* kl_internal_comp_run (the seam this TU defines) */
 #include "watcher_internal.h"        /* keel__event_dispatch_connect: KL_COMP_CONNECT */
 
 #define KL_COMP_MAX_EVENTS 64
@@ -29,7 +29,7 @@
 /* Generic completion tick, platform-independent. Drains the ctx's completion loop
  * and routes each finished op to its consumer. Shared by the server run loop and the
  * standalone kl_event_ctx_run. */
-int kl_comp_run(struct KlEventCtx *ctx, int max, int timeout_ms) {
+int kl_internal_comp_run(struct KlEventCtx *ctx, int max, int timeout_ms) {
     if (max > KL_COMP_MAX_EVENTS) max = KL_COMP_MAX_EVENTS;
     KlCompletionEvent ev[KL_COMP_MAX_EVENTS];
 
@@ -40,7 +40,7 @@ int kl_comp_run(struct KlEventCtx *ctx, int max, int timeout_ms) {
      * address reuse. begin → drain → dispatch → end on every exit. */
     if (kl_event_ctx_dispatch_begin(ctx) < 0)
         return -1;
-    int n = kl_comp_drain(ctx, ev, max, timeout_ms);
+    int n = kl_internal_comp_drain(ctx, ev, max, timeout_ms);
     if (n < 0) {
         kl_event_ctx_dispatch_end(ctx);
         return -1;
@@ -57,8 +57,8 @@ int kl_comp_run(struct KlEventCtx *ctx, int max, int timeout_ms) {
                 ctx->comp_conn_dispatch(ctx, &ev[i]);
             break;
         /* Datagram completions → the owner named by the token: type-safe routing via the
-         * token's own dispatch handler (KlDatagram's kl_datagram_comp_dispatch), NOT a ctx-global hook or an
-         * untyped downcast of kl_comp_life_target(). A dead token yields a NULL target the handler
+         * token's own dispatch handler (KlDatagram's kl_internal_datagram_comp_dispatch), NOT a ctx-global hook or an
+         * untyped downcast of kl_internal_comp_life_target(). A dead token yields a NULL target the handler
          * drops; a token with no handler (or ev->life NULL) still has its transferred ref released. */
         case KL_COMP_DGRAM_RECV:
         case KL_COMP_DGRAM_SEND:
@@ -67,11 +67,11 @@ int kl_comp_run(struct KlEventCtx *ctx, int max, int timeout_ms) {
         case KL_COMP_PIPE_WRITE:
         case KL_COMP_PIPE_ACCEPT: {
             KlCompLife *life = ev[i].life;
-            KlCompLifeDispatchFn d = life ? kl_comp_life_dispatch(life) : (KlCompLifeDispatchFn)0;
+            KlCompLifeDispatchFn d = life ? kl_internal_comp_life_dispatch(life) : (KlCompLifeDispatchFn)0;
             if (d)
-                d(kl_comp_life_target(life), &ev[i]);   /* handler releases life after dispatch (iff !retain_life) */
+                d(kl_internal_comp_life_target(life), &ev[i]);   /* handler releases life after dispatch (iff !retain_life) */
             else if (life && !ev[i].retain_life)
-                kl_comp_life_release(life);              /* no handler → drop the transferred ref. A
+                kl_internal_comp_life_release(life);              /* no handler → drop the transferred ref. A
                                                           * borrowed quarantine ref (retain_life=1) is NOT
                                                           * released here; same rule as the owner handlers. */
             break;
@@ -107,7 +107,7 @@ int kl_comp_run(struct KlEventCtx *ctx, int max, int timeout_ms) {
      * (shortcut) completion, redirect chains, etc. The caller clamps the drain timeout
      * to the next timer deadline, so the wait already wakes for due timers; this fires
      * them. (Server loops fire timers in their own run loop; this covers standalone
-     * consumers driven via kl_event_ctx_run → kl_comp_run.) */
+     * consumers driven via kl_event_ctx_run → kl_internal_comp_run.) */
     kl_timer_fire(ctx);
     return n;
 }

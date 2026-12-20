@@ -427,7 +427,7 @@ int kl_http_response_enable_drain(KlHttpResponse *res, KlAllocator *alloc,
  *   kl_http_sse_begin()'s and kl_http_compress_stream_begin()'s own) are as they were before it, so a
  *   fallback body set now is sent exactly as it would have been without the begin. Only its body
  *   mode differs: it stays a stream whose head never went out (not failed:
- *   kl_http_response_stream_error() was not called), so a second begin is refused, and with no
+ *   no stream error was recorded), so a second begin is refused, and with no
  *   fallback body the server sends nothing and closes the connection (HTTP/2: answers 500), as for
  *   any stream that never got its head out.
  * To answer with a fallback body when a stream cannot begin, attempt the begin first and, if it
@@ -701,8 +701,8 @@ int kl_http_response_stream_abort(KlHttpResponse *res);
  * itself and cancels a pending suspension (on_cancel), this call cancels nothing: a pending
  * suspension stays the producer's, and the producer completes it (or Keel cancels it later for its
  * own reasons, a hang-up for instance). It sends nothing, completes no op and does not change the
- * connection's state; the response stays the producer's. kl_http_response_stream_open() still
- * answers 1 (open is not writable). A compressed stream over it (http_compress.h) fails its next
+ * connection's state; the response stays the producer's. The stream still
+ * counts as open (open is not writable). A compressed stream over it (http_compress.h) fails its next
  * write; its codec is released by the producer as usual. The response is committed, so a body
  * setter, a header or a status set on it afterwards is refused.
  *

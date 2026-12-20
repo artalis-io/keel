@@ -15,8 +15,8 @@
 #include <keel/socket.h>
 #include "sockaddr_native.h"   /* KlSockAddr <-> Winsock sockaddr at the boundary */
 #include "udp_cmsg_win.h"
-#include "sockcompat.h"        /* kl_wsa_set_errno: the seam's Winsock errno translation */
-#include "platform_socket.h"   /* kl_plat_socket_runtime_init: the PAL socket-runtime invariant */      /* kl_udp_win_get_recvmsg / kl_udp_win_parse_local (shared w/ IOCP) */
+#include "sockcompat.h"        /* kl_internal_wsa_set_errno: the seam's Winsock errno translation */
+#include "platform_socket.h"   /* kl_internal_plat_socket_runtime_init: the PAL socket-runtime invariant */      /* kl_internal_udp_win_get_recvmsg / kl_internal_udp_win_parse_local (shared w/ IOCP) */
 
 #include <windows.h>
 #include <mswsock.h>           /* WSAID_WSASENDMSG, LPFN_WSASENDMSG */
@@ -36,7 +36,7 @@
 /* ── Extension fetch + errno + cmsg helpers (self-contained statics) ────── */
 
 /* Shared with the IOCP backend (udp_cmsg_win.c): one cached WSASendMsg fetch, no drift. */
-static LPFN_WSASENDMSG dgram_get_sendmsg(SOCKET s) { return kl_udp_win_get_sendmsg(s); }
+static LPFN_WSASENDMSG dgram_get_sendmsg(SOCKET s) { return kl_internal_udp_win_get_sendmsg(s); }
 
 /* WSAEWOULDBLOCK -> EWOULDBLOCK (the datagram core queues); anything else through the seam's Winsock
  * errno translation, so a send refused for one datagram (WSAENETUNREACH, WSAEACCES, WSAENOBUFS, ...)
@@ -44,17 +44,17 @@ static LPFN_WSASENDMSG dgram_get_sendmsg(SOCKET s) { return kl_udp_win_get_sendm
 static void dgram_set_errno_from_wsa(void) {
     int e = WSAGetLastError();
     if (e == WSAEWOULDBLOCK || e == WSAEINPROGRESS) errno = EWOULDBLOCK;
-    else                                            kl_wsa_set_errno();
+    else                                            kl_internal_wsa_set_errno();
 }
 
 /* Delegates to the shared Winsock builder (udp_cmsg_win.c): one implementation shared with the
  * IOCP backend (no drift). Returns 0 with *out set, or -1 if a requested cmsg could not be built. */
 static int dgram_build_control(unsigned char *buf, size_t bufsz,
                                const struct sockaddr *src, int tos, int family, ULONG *out) {
-    return kl_udp_win_build_control(buf, bufsz, src, tos, family, out);
+    return kl_internal_udp_win_build_control(buf, bufsz, src, tos, family, out);
 }
 
-/* Runt-cmsg-safe (see kl_udp_win_parse_local): stop the walk on a zero-len cmsg. */
+/* Runt-cmsg-safe (see kl_internal_udp_win_parse_local): stop the walk on a zero-len cmsg. */
 static int dgram_parse_tos(WSAMSG *msg) {
 #if defined(IP_TOS) || defined(IPV6_TCLASS)
     for (WSACMSGHDR *cm = WSA_CMSG_FIRSTHDR(msg); cm; cm = WSA_CMSG_NXTHDR(msg, cm)) {
@@ -84,7 +84,7 @@ static int dgram_parse_tos(WSAMSG *msg) {
 
 static kl_ssize_t wdg_send(void *ctx, KlSocketHandle fd, const void *data, size_t len,
                            const KlSockAddr *dest, const KlSockAddr *src, int tos) {
-    if (kl_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant */
+    if (kl_internal_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant */
     (void)ctx;
     SOCKET s = (SOCKET)fd;
     struct sockaddr_storage ds, ss;
@@ -101,7 +101,7 @@ static kl_ssize_t wdg_send(void *ctx, KlSocketHandle fd, const void *data, size_
         _Alignas(WSACMSGHDR) unsigned char control[DGRAM_TX_CMSG_SPACE];
         memset(control, 0, sizeof(control));
         /* Family for the TOS cmsg level: dest, else src, else getsockname; never defaulted to v4. */
-        int family = kl_udp_win_send_family(s, dest_len ? (struct sockaddr *)&ds : NULL,
+        int family = kl_internal_udp_win_send_family(s, dest_len ? (struct sockaddr *)&ds : NULL,
                                             src_len ? (struct sockaddr *)&ss : NULL);
         if (family < 0) { errno = EIO; return -1; }
         ULONG clen;
@@ -140,7 +140,7 @@ static kl_ssize_t wdg_recv_once(SOCKET s, void *buf, size_t buflen,
     memset(src, 0, sizeof(*src));
     struct sockaddr_storage from;
     memset(&from, 0, sizeof(from));   /* kernel fills it; zero-init keeps analyzers happy */
-    LPFN_WSARECVMSG fn = kl_udp_win_get_recvmsg(s);
+    LPFN_WSARECVMSG fn = kl_internal_udp_win_get_recvmsg(s);
 
     if (fn) {
         union { WSACMSGHDR align; unsigned char b[KL_UDP_WIN_RX_CMSG_SPACE]; } ctrl;
@@ -169,7 +169,7 @@ static kl_ssize_t wdg_recv_once(SOCKET s, void *buf, size_t buflen,
         if (msg.namelen > 0)
             (void)kl_sockaddr_from_native(src, (struct sockaddr *)&from, (socklen_t)msg.namelen);
         struct sockaddr_storage local;
-        socklen_t ll = kl_udp_win_parse_local(&msg, &local);
+        socklen_t ll = kl_internal_udp_win_parse_local(&msg, &local);
         if (ll && kl_sockaddr_from_native(&meta->local, (struct sockaddr *)&local, ll) == 0)
             meta->has_local = 1;
         meta->tos = dgram_parse_tos(&msg);
@@ -203,7 +203,7 @@ static kl_ssize_t wdg_recv_once(SOCKET s, void *buf, size_t buflen,
 
 static kl_ssize_t wdg_recv(void *ctx, KlSocketHandle fd, void *buf, size_t buflen,
                            KlSockAddr *src, KlDgramRxMeta *meta) {
-    if (kl_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant */
+    if (kl_internal_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant */
     (void)ctx;
     SOCKET s = (SOCKET)fd;
     for (int skipped = 0;; skipped++) {
@@ -222,7 +222,7 @@ static kl_ssize_t wdg_recv(void *ctx, KlSocketHandle fd, void *buf, size_t bufle
 
 static kl_ssize_t wdg_send_gso(void *ctx, KlSocketHandle fd, const void *data, size_t len,
                                uint16_t seg, const KlSockAddr *dest) {
-    if (kl_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant */
+    if (kl_internal_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant */
     (void)ctx; (void)fd; (void)data; (void)len; (void)seg; (void)dest;
     errno = EIO;   /* no UDP GSO on Winsock; the datagram core falls back to per-segment sends */
     return -1;
@@ -232,14 +232,14 @@ static kl_ssize_t wdg_send_gso(void *ctx, KlSocketHandle fd, const void *data, s
 
 static uint32_t wdg_configure(void *ctx, KlSocketHandle fd, int family,
                               const struct KlDatagramSocketConfig *cfg) {
-    if (kl_plat_socket_runtime_init() != 0) return 0;   /* PAL invariant: no capture option accepted */
+    if (kl_internal_plat_socket_runtime_init() != 0) return 0;   /* PAL invariant: no capture option accepted */
     (void)ctx;
     SOCKET s = (SOCKET)fd;
     uint32_t caps = 0;
 
     /* An ICMP unreachable answering one of our sends must not fail a later receive (it would stop
      * the datagram for good). Best-effort; the receive paths also skip the report if it gets through. */
-    kl_udp_win_disable_icmp_reports(s);
+    kl_internal_udp_win_disable_icmp_reports(s);
 
     if (cfg->reuse_addr) { int o = 1; (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (char *)&o, sizeof(o)); }
     /* No SO_REUSEPORT on Winsock (SO_REUSEADDR already permits multiple binds). */
@@ -305,7 +305,7 @@ static uint32_t wdg_configure(void *ctx, KlSocketHandle fd, int family,
 }
 
 static int wdg_set_tos(void *ctx, KlSocketHandle fd, int family, int tos) {
-    if (kl_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant */
+    if (kl_internal_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant */
     (void)ctx;
 #if defined(IP_TOS) || defined(IPV6_TCLASS)
     SOCKET s = (SOCKET)fd; int rc = -1;
@@ -327,7 +327,7 @@ static int wdg_set_tos(void *ctx, KlSocketHandle fd, int family, int tos) {
 
 static int wdg_mcast(void *ctx, KlSocketHandle fd, int family,
                      const char *group, unsigned iface_index, int join) {
-    if (kl_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant */
+    if (kl_internal_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant */
     (void)ctx;
     SOCKET s = (SOCKET)fd;
     if (family == AF_INET) {
@@ -368,7 +368,7 @@ static int wdg_mcast(void *ctx, KlSocketHandle fd, int family,
  * SO_PROTOCOL_INFO reports iAddressFamily whether or not the socket is bound; getsockname stays
  * as the fallback for a provider handle that does not answer the option. */
 static int wdg_family(SOCKET s) {
-    if (kl_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant */
+    if (kl_internal_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant */
     WSAPROTOCOL_INFOW pi;
     int pil = (int)sizeof(pi);
     if (getsockopt(s, SOL_SOCKET, SO_PROTOCOL_INFOW, (char *)&pi, &pil) == 0)
@@ -381,7 +381,7 @@ static int wdg_family(SOCKET s) {
 }
 
 static unsigned wdg_caps(void *ctx, KlSocketHandle fd) {
-    if (kl_plat_socket_runtime_init() != 0) return 0;   /* PAL invariant: no datagram capability */
+    if (kl_internal_plat_socket_runtime_init() != 0) return 0;   /* PAL invariant: no datagram capability */
     (void)ctx;
     SOCKET s = (SOCKET)fd;
     int fam = wdg_family(s);
@@ -428,7 +428,7 @@ static unsigned wdg_caps(void *ctx, KlSocketHandle fd) {
 
 /* ── The ops table (no mmsg batching on Winsock) ──────────────────────── */
 
-const KlDatagramOps kl_socket_winsock_dgram_ops = {
+const KlDatagramOps kl_internal_socket_winsock_dgram_ops = {
     .send             = wdg_send,
     .recv             = wdg_recv,
     .send_gso         = wdg_send_gso,

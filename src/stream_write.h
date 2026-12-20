@@ -11,7 +11,7 @@
 
 /* Cancel a pending late-install writable check (kl_stream_on_writable), if one is scheduled. Called
  * by the close lifecycle when a close begins; internal, not part of the public surface. */
-void kl_stream_writable_defer_cancel(KlStream *s);
+void kl_internal_stream_writable_defer_cancel(KlStream *s);
 
 /* Install the adapter's keep-alive pair (internal; adapters only). The late-install writable check
  * runs from a loop timer, outside any adapter frame, so nothing else keeps the adapter's storage alive
@@ -20,7 +20,7 @@ void kl_stream_writable_defer_cancel(KlStream *s);
  * callback and release(ctx) after the stream's last access, exactly as the adapter's own readiness
  * and completion paths bracket their progress points. Either may be NULL (no adapter lifetime: the
  * callback must not free the stream, as the public contract says). Returns 0, or -1 for NULL s. */
-int kl_stream_set_owner_hold(KlStream *s, void (*retain)(void *ctx), void (*release)(void *ctx),
+int kl_internal_stream_set_owner_hold(KlStream *s, void (*retain)(void *ctx), void (*release)(void *ctx),
                              void *ctx);
 
 #endif /* KEEL_SRC_STREAM_WRITE_H */

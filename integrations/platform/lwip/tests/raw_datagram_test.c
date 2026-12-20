@@ -34,9 +34,9 @@
 typedef struct KlCompLife KlCompLife;
 struct KlCompletionEvent;
 typedef void (*KlCompLifeDispatchFn)(void *target, const struct KlCompletionEvent *ev);
-KlCompLife *kl_comp_life_create(KlAllocator *alloc, void *target, void (*on_final)(void *), void *final_ctx,
+KlCompLife *kl_internal_comp_life_create(KlAllocator *alloc, void *target, void (*on_final)(void *), void *final_ctx,
                                   KlCompLifeDispatchFn dispatch);
-void         kl_comp_life_release(KlCompLife *l);
+void         kl_internal_comp_life_release(KlCompLife *l);
 
 static int fail(const char *msg) { printf("7B-8 FAIL: %s\n", msg); return 1; }
 
@@ -142,7 +142,7 @@ static int t3_glue_cancel_semantics(void) {
     const uint8_t lo[4] = { 127, 0, 0, 1 };
     void *rx = kl_lwr_udp_new();
     if (!rx || kl_lwr_udp_bind(rx, lo, 0) != 0) { kl_lwr_ctx_destroy(lwrctx); return fail("T3 bind"); }
-    KlCompLife *l = kl_comp_life_create(&alloc, NULL, noop_final, NULL, (KlCompLifeDispatchFn)0);
+    KlCompLife *l = kl_internal_comp_life_create(&alloc, NULL, noop_final, NULL, (KlCompLifeDispatchFn)0);
     if (!l) { kl_lwr_ctx_destroy(lwrctx); return fail("T3 token"); }
 
     int rc = 0;
@@ -162,18 +162,18 @@ static int t3_glue_cancel_semantics(void) {
         int term = 0;
         for (int i = 0; i < n; i++) {
             if (recs[i].kind == KL_LWR_DGRAM_RECV && recs[i].terminal) term++;
-            kl_comp_life_release((KlCompLife *)recs[i].life);   /* release each transferred ref */
+            kl_internal_comp_life_release((KlCompLife *)recs[i].life);   /* release each transferred ref */
         }
         if (term != 1) rc = fail("T3 not exactly one terminal");
         else if (kl_lwr_udp_recv_pending(lwrctx, l) != 0) rc = fail("T3 not RETIRED after drain");
         else {
             int n2 = kl_lwr_udp_drain(lwrctx, recs, 8);   /* no duplicate */
-            for (int i = 0; i < n2; i++) kl_comp_life_release((KlCompLife *)recs[i].life);
+            for (int i = 0; i < n2; i++) kl_internal_comp_life_release((KlCompLife *)recs[i].life);
             if (n2 != 0) rc = fail("T3 duplicate terminal");
         }
     }
     kl_lwr_udp_close(lwrctx, rx);          /* nothing left to release (arm cancelled, terminal drained) */
-    kl_comp_life_release(l);              /* drop the owner ref → token freed (LSan-clean) */
+    kl_internal_comp_life_release(l);              /* drop the owner ref → token freed (LSan-clean) */
     kl_lwr_ctx_destroy(lwrctx);
     return rc;
 }
@@ -194,9 +194,9 @@ static int t4_saturation_reuse(void) {
         void *p = kl_lwr_udp_new();
         if (!p) break;                          /* slot table full */
         if (n >= 16) { rc = fail("T4 slot count > 16"); break; }
-        KlCompLife *l = kl_comp_life_create(&alloc, NULL, noop_final, NULL, (KlCompLifeDispatchFn)0);
+        KlCompLife *l = kl_internal_comp_life_create(&alloc, NULL, noop_final, NULL, (KlCompLifeDispatchFn)0);
         if (!l || kl_lwr_udp_bind(p, lo, 0) != 0 || kl_lwr_udp_post_recv(lwrctx, p, l) != 0) {
-            kl_comp_life_release(l); kl_lwr_udp_close(lwrctx, p); rc = fail("T4 arm"); break;
+            kl_internal_comp_life_release(l); kl_lwr_udp_close(lwrctx, p); rc = fail("T4 arm"); break;
         }
         life[n++] = l;
         kl_lwr_udp_cancel_recv(lwrctx, l);      /* → pending terminal tied to this slot */
@@ -213,7 +213,7 @@ static int t4_saturation_reuse(void) {
             int d = kl_lwr_udp_drain(lwrctx, recs, 16);
             for (int i = 0; i < d; i++) {
                 if (recs[i].kind == KL_LWR_DGRAM_RECV && recs[i].terminal) drained++;
-                kl_comp_life_release((KlCompLife *)recs[i].life);
+                kl_internal_comp_life_release((KlCompLife *)recs[i].life);
             }
             if (d == 0) break;
         }
@@ -225,7 +225,7 @@ static int t4_saturation_reuse(void) {
         if (!p) rc = fail("T4 no reuse after drain");
         else kl_lwr_udp_close(lwrctx, p);
     }
-    for (int i = 0; i < n; i++) kl_comp_life_release(life[i]);   /* drop each owner ref → freed */
+    for (int i = 0; i < n; i++) kl_internal_comp_life_release(life[i]);   /* drop each owner ref → freed */
     kl_lwr_ctx_destroy(lwrctx);
     return rc;
 }

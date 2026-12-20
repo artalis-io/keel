@@ -18,7 +18,7 @@
 /* The send-backpressure tests use a socket provider that wraps the built-in POSIX provider and can
  * force datagram sends to WOULD_BLOCK on demand (real fds so the readiness loop still polls writability). */
 #include "socket.h"       /* KlSocketProvider / KlDatagramOps / kl_socket_provider_posix */
-#include "event_caps.h"   /* kl_event_caps: skip the readiness-only gate on completion backends */
+#include "event_caps.h"   /* kl_internal_event_caps: skip the readiness-only gate on completion backends */
 #include "platform.h"     /* kl_monotonic_ms: portable monotonic clock (no raw clock_gettime) */
 
 /* ── A canned A-record response for a.com → 1.2.3.4, id 0x1234 ────────── */
@@ -468,7 +468,7 @@ static KlResolver *make_resolver_cfg(KlEventCtx *ctx, KlDatagram *ns,
      * construction failure that only reproduces in some environments is actionable at a glance
      * (instead of a bare `r == NULL` from the 30+ resolver-backed cases). Two distinct failure
      * points: the mock nameserver's bound KlDatagram vs the resolver's own KlDatagram construction
-     * (kl_datagram_open -> _init -> _recv_start). */
+     * (kl_internal_datagram_open -> _init -> _recv_start). */
     for (int tries = 0;; tries++) {
         errno = 0;
         if (kl_datagram_socket_init(ns, &sc) != 0) {
@@ -513,7 +513,7 @@ static void pump(KlEventCtx *ctx, int *flag, int ticks) {
 /* Internal test hook (not in the public header): create a resolver with an explicit outbound-slot count,
  * so the send-backpressure tests can force KL_DATAGRAM_WOULD_BLOCK deterministically (send_slots=1). Production uses
  * kl_dns_resolver_create (default slots). */
-extern KlResolver *kl_dns_resolver_create_slots(KlEventCtx *ctx, const KlDnsResolverConfig *cfg,
+extern KlResolver *kl_internal_dns_resolver_create_slots(KlEventCtx *ctx, const KlDnsResolverConfig *cfg,
                                                 int send_slots);
 
 /* Same as make_resolver_cfg but with an explicit outbound-slot count (the internal send-backpressure test hook). */
@@ -535,9 +535,9 @@ static KlResolver *make_resolver_slots(KlEventCtx *ctx, KlDatagram *ns,
     dc->nameserver = "127.0.0.1";
     dc->port = kl_datagram_local_port(ns);
     errno = 0;
-    KlResolver *r = kl_dns_resolver_create_slots(ctx, dc, send_slots);
+    KlResolver *r = kl_internal_dns_resolver_create_slots(ctx, dc, send_slots);
     if (!r) {
-        fprintf(stderr, "make_resolver_slots: kl_dns_resolver_create_slots FAILED "
+        fprintf(stderr, "make_resolver_slots: kl_internal_dns_resolver_create_slots FAILED "
                         "(nameserver 127.0.0.1#%u, send_slots=%d, errno=%d: %s)\n",
                 dc->port, send_slots, errno, strerror(errno));
         kl_dg_close_free(ctx, ns);   /* reclaim the ADOPTED nameserver on resolver-create failure */
@@ -1626,7 +1626,7 @@ UTEST(dns, unencodable_middle_search_candidate_skipped) {
 }
 
 /* Internal test hook (not in the public header): replace a resolver's entropy source. */
-extern void kl_dns_resolver_set_random(KlResolver *self, int (*fn)(void *buf, size_t len));
+extern void kl_internal_dns_resolver_set_random(KlResolver *self, int (*fn)(void *buf, size_t len));
 
 /* An entropy source whose first g_rnd_fail_left draws fail (as an OS RNG with nothing to give). */
 static int g_rnd_fail_left;
@@ -1672,7 +1672,7 @@ UTEST(dns, entropy_failure_does_not_skip_to_next_candidate) {
                                .disable_0x20 = 1, .disable_cookies = 1 };
     KlResolver *r = kl_dns_resolver_create(&ctx, &dc);
     ASSERT_TRUE(r != NULL);
-    kl_dns_resolver_set_random(r, flaky_random);
+    kl_internal_dns_resolver_set_random(r, flaky_random);
     g_rnd_calls = 0;
     g_rnd_fail_left = 19;
 
@@ -1703,7 +1703,7 @@ UTEST(dns, set_random_ignores_a_resolver_that_is_not_dns) {
     memset(&stub, 0, sizeof stub);
     stub.base.resolve = stub_resolve;
     memset(stub.canary, 0xA5, sizeof stub.canary);
-    kl_dns_resolver_set_random(&stub.base, flaky_random);
+    kl_internal_dns_resolver_set_random(&stub.base, flaky_random);
     size_t changed = 0;
     for (size_t i = 0; i < sizeof stub.canary; i++)
         if (stub.canary[i] != 0xA5) changed++;
@@ -2407,7 +2407,7 @@ static const KlSocketProvider *gating_provider(void) {
     return &g_gate_sp;
 }
 static int is_completion(KlEventCtx *ctx) {
-    return (kl_event_caps(&ctx->loop) & KL_EVENT_CAP_COMPLETION) ? 1 : 0;
+    return (kl_internal_event_caps(&ctx->loop) & KL_EVENT_CAP_COMPLETION) ? 1 : 0;
 }
 
 /* Pump until `*flag` or a real-time budget elapses. A permanently send-blocked socket keeps WRITE

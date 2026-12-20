@@ -22,7 +22,7 @@
 #include "completion_pipe.h"     /* named-pipe ReadFile/WriteFile seam (this TU implements it) */
 
 #include "sockcompat.h"
-#include "platform_socket.h"   /* kl_plat_socket_runtime_init: the PAL socket-runtime invariant */          /* winsock2.h */
+#include "platform_socket.h"   /* kl_internal_plat_socket_runtime_init: the PAL socket-runtime invariant */          /* winsock2.h */
 #include <windows.h>             /* IOCP */
 #include <mswsock.h>             /* AcceptEx / GetAcceptExSockaddrs / TransmitFile */
 #include "udp_cmsg_win.h"        /* WSARecvMsg fetch + pktinfo parse: UDP local addr (shared) */
@@ -216,7 +216,7 @@ static HANDLE iocp_op_cancel_target(const KlIocpOp *op) {
 /* ── KlEventLoop lifecycle over an IOCP port ─────────────────────────── */
 
 int kl_event_init_builtin(KlEventLoop *loop) {
-    if (kl_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant */
+    if (kl_internal_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant */
     HANDLE port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
     if (port == NULL)
         return -1;
@@ -647,11 +647,11 @@ int kl_event_mod_builtin(KlEventLoop *loop, KlSocketHandle fd, KlEventMask mask,
     for (KlIocpWatch *w = st->watches; w; w = w->next)
         if (w->fd == (SOCKET)fd)
             return iocp_watch_update(st, w, mask, udata);
-    /* No watch yet: a DETACHED watcher being armed for the first time. kl_watcher_add_detached
+    /* No watch yet: a DETACHED watcher being armed for the first time. kl_internal_watcher_add_detached
      * registers the ctx node with no kl_event_add, because the completion connect fires its tagged
      * pointer directly; its contract is that a later kl_watcher_mod arms the real relay for the
      * send/recv phase. Returning 0 here left the async client with no relay at all after connect.
-     * event_pollcomp.c's kl_pollcomp_ev_mod does the same add-if-absent. */
+     * event_pollcomp.c's kl_internal_pollcomp_ev_mod does the same add-if-absent. */
     return kl_event_add_builtin(loop, fd, mask, udata);
 }
 
@@ -681,7 +681,7 @@ int kl_event_del_builtin(KlEventLoop *loop, KlSocketHandle fd) {
 }
 
 int kl_event_wait_builtin(KlEventLoop *loop, KlEvent *out, int max, int timeout_ms) {
-    /* Driven by the completion tick (completion_core.c) via kl_comp_drain, not
+    /* Driven by the completion tick (completion_core.c) via kl_internal_comp_drain, not
      * this readiness call. Defined because the KlEventLoop API requires it. */
     (void)loop; (void)out; (void)max;
     if (timeout_ms > 0)
@@ -718,7 +718,7 @@ void kl_event_close_builtin(KlEventLoop *loop) {
 }
 
 /* A completion loop over native OS handles (SOCKETs on the port). COMPLETION makes
- * the capability negotiation require an OVERLAPPED provider (kl_caps_compatible). */
+ * the capability negotiation require an OVERLAPPED provider (kl_internal_caps_compatible). */
 unsigned kl_event_caps_builtin(const KlEventLoop *loop) {
     (void)loop;
     return KL_EVENT_CAP_COMPLETION | KL_EVENT_CAP_NATIVE_FD;
@@ -728,7 +728,7 @@ unsigned kl_event_caps_builtin(const KlEventLoop *loop) {
  * when the caller configured none, so the IOCP backend is a source-compatible drop-in. */
 const struct KlSocketProvider *kl_event_native_provider_builtin(const KlEventLoop *loop) {
     (void)loop;
-    return kl_socket_provider_iocp();
+    return kl_internal_socket_provider_iocp();
 }
 
 /* The overlapped socket provider: Winsock control-plane defaults (NULL ops) + the
@@ -736,20 +736,20 @@ const struct KlSocketProvider *kl_event_native_provider_builtin(const KlEventLoo
 static const KlSocketOps IOCP_OPS = { .name = "iocp" };
 /* The Winsock datagram ops (socket_dgram_win.c): reused for UDP config/opts on the
  * completion loop; the readiness dgram send/recv are unused here (comp path drives). */
-extern const struct KlDatagramOps kl_socket_winsock_dgram_ops;
+extern const struct KlDatagramOps kl_internal_socket_winsock_dgram_ops;
 static const KlSocketProvider IOCP_PROVIDER = {
     &IOCP_OPS, NULL, KL_SOCK_CAP_NATIVE_FD | KL_SOCK_CAP_OVERLAPPED | KL_SOCK_CAP_DATAGRAM,
-    &kl_socket_winsock_dgram_ops,   /* present, so advertised (dgram iff KL_SOCK_CAP_DATAGRAM) */
+    &kl_internal_socket_winsock_dgram_ops,   /* present, so advertised (dgram iff KL_SOCK_CAP_DATAGRAM) */
 };
 /* PAL-gate: dominated-by kl_event_init_builtin
  * The overlapped op handlers below all complete against the completion port that
  * kl_event_init_builtin created, and the provider ops are reached either through it (via
- * kl_event_native_provider_builtin) or through kl_socket_provider_iocp, which carries its own gate.
- * Either way the PAL gate has run before any of this TU touches ws2_32. kl_socket_provider_iocp is
+ * kl_event_native_provider_builtin) or through kl_internal_socket_provider_iocp, which carries its own gate.
+ * Either way the PAL gate has run before any of this TU touches ws2_32. kl_internal_socket_provider_iocp is
  * gated despite only handing back a static vtable, because unlike the handlers it is callable with
  * no loop in existence. */
-const KlSocketProvider *kl_socket_provider_iocp(void) {
-    (void)kl_plat_socket_runtime_init();   /* cannot report: public signature, callers expect non-NULL */
+const KlSocketProvider *kl_internal_socket_provider_iocp(void) {
+    (void)kl_internal_plat_socket_runtime_init();   /* cannot report: public signature, callers expect non-NULL */
     return &IOCP_PROVIDER;
 }
 
@@ -802,7 +802,7 @@ static void iocp_op_free(KlIocpOp *op) {
      * branch cancel + free the op) releases it here. Its final release frees the receive storage. The
      * drain transfers the ref to the event and NULLs op->life first, so an emitted op does not
      * double-release. Non-datagram ops carry op->life == NULL. */
-    if (op->life) kl_comp_life_release(op->life);
+    if (op->life) kl_internal_comp_life_release(op->life);
     /* send_total is the sendbuf allocation size for WRITE/SENDFILE (the send total, or 1 when
      * total==0, the alloc is `total ? total : 1`). Fall back to 1 for a zero-length send so a
      * sized custom allocator frees the right bucket. Receives no longer own a buffer. */
@@ -1028,7 +1028,7 @@ static int iocp_dgram_recv_issue(KlIocpState *st, KlIocpOp *op) {
         op->src_len = (int)sizeof(op->src);
         int rc;
         if (op->via_recvmsg) {
-            LPFN_WSARECVMSG recvmsg = kl_udp_win_get_recvmsg(op->op_sock);
+            LPFN_WSARECVMSG recvmsg = kl_internal_udp_win_get_recvmsg(op->op_sock);
             if (!recvmsg) return WSAEINVAL;
             op->ubuf.len = (ULONG)op->buflen;
             op->ubuf.buf = (char *)op->buf;
@@ -1076,7 +1076,7 @@ static int iocp_comp_post_dgram_recv(struct KlEventCtx *ctx, const KlDgramRecvOp
     op->buflen     = rop->cap;
     op->dg_pktinfo = (rop->capture & KL_DGRAM_RX_PKTINFO) != 0;
     iocp_op_register(st, op, (SOCKET)rop->fd);
-    op->via_recvmsg = kl_udp_win_get_recvmsg((SOCKET)rop->fd) != NULL;
+    op->via_recvmsg = kl_internal_udp_win_get_recvmsg((SOCKET)rop->fd) != NULL;
 
     if (iocp_dgram_recv_issue(st, op) != 0) {
         iocp_op_free(op);                      /* life unset → no release */
@@ -1116,7 +1116,7 @@ static int iocp_comp_post_dgram_send(struct KlEventCtx *ctx, const KlDgramSendOp
      * (WSAMSG, WSABUF, name, control) live in the op and survive until the terminal completion (§1b).
      * Plain sends keep overlapped WSASendTo. */
     int want_ctrl = (sop->src && kl_sockaddr_family(sop->src) != KL_AF_UNSPEC) || sop->tos >= 0;
-    LPFN_WSASENDMSG fn = want_ctrl ? kl_udp_win_get_sendmsg((SOCKET)sop->fd) : NULL;
+    LPFN_WSASENDMSG fn = want_ctrl ? kl_internal_udp_win_get_sendmsg((SOCKET)sop->fd) : NULL;
     /* A REQUESTED control send with no WSASendMsg extension must FAIL; never fall back to WSASendTo and
      * silently drop the source-pin/TOS (the seam must be correct for custom providers / runtime
      * extension failure, not just the capability-gated built-in provider). */
@@ -1128,11 +1128,11 @@ static int iocp_comp_post_dgram_send(struct KlEventCtx *ctx, const KlDgramSendOp
         const struct sockaddr *src_sa = NULL;
         if (sop->src && kl_sockaddr_family(sop->src) != KL_AF_UNSPEC && kl_sockaddr_to_native(sop->src, &sss))
             src_sa = (const struct sockaddr *)&sss;
-        int fam = kl_udp_win_send_family((SOCKET)sop->fd,
+        int fam = kl_internal_udp_win_send_family((SOCKET)sop->fd,
                                          op->src_len ? (struct sockaddr *)&op->src : NULL, src_sa);
         if (fam < 0) { iocp_op_free(op); return -1; }   /* undeterminable family → fail the post */
         ULONG clen;
-        if (kl_udp_win_build_control((unsigned char *)op->uctrl, sizeof(op->uctrl),
+        if (kl_internal_udp_win_build_control((unsigned char *)op->uctrl, sizeof(op->uctrl),
                                      src_sa, sop->tos, fam, &clen) != 0) {
             iocp_op_free(op); return -1;   /* requested source-pin/TOS could not be built → fail the post */
         }
@@ -1262,19 +1262,19 @@ static int iocp_pipe_complete(KlIocpState *st, KlIocpOp *op, DWORD bytes, KlComp
     return 1;
 }
 
-int kl_comp_pipe_available(const struct KlEventCtx *ctx) {
+int kl_internal_comp_pipe_available(const struct KlEventCtx *ctx) {
     /* The compiled-in IOCP engine only: a runtime-installed provider (loop.ops) has no pipe ops. */
     return (ctx && !ctx->loop.ops && ctx->loop._backend) ? 1 : 0;
 }
 
-int kl_comp_pipe_attach(struct KlEventCtx *ctx, KlPipeHandle *h) {
-    if (!kl_comp_pipe_available(ctx) || !h) return -1;
+int kl_internal_comp_pipe_attach(struct KlEventCtx *ctx, KlPipeHandle *h) {
+    if (!kl_internal_comp_pipe_available(ctx) || !h) return -1;
     KlIocpState *st = ctx->loop._backend;
     return CreateIoCompletionPort((HANDLE)h, st->port, 0, 0) ? 0 : -1;
 }
 
-int kl_comp_pipe_post(struct KlEventCtx *ctx, const KlPipeIoOp *pop) {
-    if (!kl_comp_pipe_available(ctx) || !pop || !pop->h) return -1;
+int kl_internal_comp_pipe_post(struct KlEventCtx *ctx, const KlPipeIoOp *pop) {
+    if (!kl_internal_comp_pipe_available(ctx) || !pop || !pop->h) return -1;
     KlIocpState *st = ctx->loop._backend;
     int is_accept = (pop->kind == KL_PIPE_OP_ACCEPT);
     int is_read = (pop->kind == KL_PIPE_OP_READ);
@@ -1306,8 +1306,8 @@ int kl_comp_pipe_post(struct KlEventCtx *ctx, const KlPipeIoOp *pop) {
     return 0;
 }
 
-void kl_comp_pipe_cancel(struct KlEventCtx *ctx, const struct KlCompLife *life, KlPipeOpKind kind) {
-    if (!kl_comp_pipe_available(ctx) || !life) return;
+void kl_internal_comp_pipe_cancel(struct KlEventCtx *ctx, const struct KlCompLife *life, KlPipeOpKind kind) {
+    if (!kl_internal_comp_pipe_available(ctx) || !life) return;
     KlIocpState *st = ctx->loop._backend;
     KlIocpOpType want = (kind == KL_PIPE_OP_WRITE)  ? KL_IOCP_PIPE_WRITE
                       : (kind == KL_PIPE_OP_ACCEPT) ? KL_IOCP_PIPE_ACCEPT : KL_IOCP_PIPE_READ;
@@ -1427,7 +1427,7 @@ static int iocp_connect_untrack(KlIocpState *st, const KlIocpOp *op) {
 
 /* First-drain setup: load the extension fn pointers off the listen socket, learn
  * its address family, and store it. Idempotent: latches on st->started so the server
- * may call it every tick. Server-scoped (needs the listen socket); keeps kl_comp_drain
+ * may call it every tick. Server-scoped (needs the listen socket); keeps kl_internal_comp_drain
  * ctx-scoped/server-agnostic. Post-driven: returns the AcceptEx window
  * (KL_IOCP_ACCEPT_BACKLOG) and posts NOTHING; the completion KlListener posts that many
  * AcceptEx ops, one reserved pool credit each, and replenishes one per accept completion. */
@@ -1555,7 +1555,7 @@ static void iocp_dgram_parse_source(KlIocpOp *op, KlCompletionEvent *ev) {
 static void iocp_dgram_parse_local(KlIocpOp *op, KlCompletionEvent *ev) {
     if (op->via_recvmsg && op->dg_pktinfo) {
         struct sockaddr_storage local_ss;
-        socklen_t local_len = kl_udp_win_parse_local(&op->umsg, &local_ss);
+        socklen_t local_len = kl_internal_udp_win_parse_local(&op->umsg, &local_ss);
         if (local_len)
             (void)kl_sockaddr_from_native(&ev->local, (struct sockaddr *)&local_ss, local_len);
     }
@@ -1937,7 +1937,7 @@ static int iocp_only_probes_left(const KlIocpState *st) {
 static void iocp_quiesce_port_for_close(KlIocpState *st) {
     /* Cancel EVERY outstanding op (the global registry covers conn READ/WRITE/SENDFILE + UDP too,
      * not just watch/connect/accept) on its owning socket, so all their completions post. The
-     * conn/udp sockets are still open at this point (kl_http_conn_pool_free runs after), so CancelIoEx
+     * conn/udp sockets are still open at this point (kl_internal_http_conn_pool_free runs after), so CancelIoEx
      * reaches them; the listen socket is already closed (its AcceptEx are completing regardless). */
     /* First retire every watcher op that is waiting to be re-armed: it owns no kernel I/O, so
      * CancelIoEx cannot make it complete and the drain below would spin on it forever. */
@@ -2002,7 +2002,7 @@ static void iocp_quiesce_port_for_close(KlIocpState *st) {
 /* Teardown accept-side force-completion. Does NOT reap. The server closed the
  * listen socket BEFORE calling this, and closesocket cancels every pending overlapped AcceptEx on
  * it; so all posted accepts are already completing (their completions will post to the port). The
- * server then drives the reap through the NORMAL path (kl_comp_run → iocp_comp_drain), which
+ * server then drives the reap through the NORMAL path (kl_internal_comp_run → iocp_comp_drain), which
  * DEQUEUES every completion (accept OR read/write/udp/watcher) before freeing it (no OVERLAPPED is
  * freed while the kernel may still be writing → no use-after-free) and routes each ordinarily (no
  * completion lost); accept completions untrack + retire the listener. Nothing more to force here. */

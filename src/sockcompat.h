@@ -42,10 +42,10 @@
   #endif
 
   /* Translate WSAGetLastError() into the CRT errno space (defined in
-   * socket_winsock.c). Shared so the Winsock event backend and kl_plat_poll1
+   * socket_winsock.c). Shared so the Winsock event backend and kl_internal_plat_poll1
    * signal would-block/EINTR the same way the socket seam ops do; callers that
    * branch on errno after a -1 return depend on it. */
-  void kl_wsa_set_errno(void);
+  void kl_internal_wsa_set_errno(void);
 #elif defined(KEEL_PLATFORM_LWIP)
   /* lwIP target: the stack provides its own BSD socket types (struct sockaddr{,_
    * storage}, socklen_t, struct iovec) via lwip/sockets.h; do NOT pull the host

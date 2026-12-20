@@ -24,6 +24,11 @@ of symbols undefined (see `tests/freestanding_symbol_gate.sh`). U-1 supplies the
 | `KlAllocator` (explicit, no global) | `kl_uefi_allocator(bs)`, `allocator_uefi.c` |
 | `uint64_t kl_monotonic_ms(void)` | periodic-timer tick counter, `platform_uefi.c` |
 | `int kl_plat_random(void*, size_t)` (0 = ok, -1 = no entropy) | `EFI_RNG_PROTOCOL`, fail-closed, `platform_uefi.c` |
+| `int kl_plat_file_pread(int, void*, size_t, long long)`, `void kl_plat_file_close(int)` (file response body; server archives only) | not U-1's job: fail-closed link stubs in `tests/s4_link_stubs.c` (no filesystem) |
+| `void kl_plat_wakeup_close(KlPlatWakeup*)` (server stop wakeup; server archives only) | not U-1's job: a no-op link stub in `tests/s4_link_stubs.c` |
+| `kl_sockdef_*` (the default socket provider operations), `kl_event_*_builtin`, `kl_comp_ops_builtin` (the compiled-in event and completion backend hooks), `kl_resolve_sync` | not U-1's job: fail-closed link stubs in `tests/u1_link_stubs.c` (and `s4_link_stubs.c` / `dgram_link_stubs.c` for the server and datagram builds); the EFI providers carry the I/O at run time; `resolve_uefi.c` defines `kl_resolve_sync` |
+
+These symbols are Keel's supported porting interfaces (`tools/data/porting_interface.tsv`, `docs/contracts/compatibility.md`).
 
 The remaining seams (socket provider, event/completion provider, DNS, the
 vendored-llhttp `abort`/`fprintf`/`stderr` residual, the PE `__chkstk`) are **not**

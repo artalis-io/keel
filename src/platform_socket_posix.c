@@ -11,8 +11,8 @@
  */
 #include "platform_socket.h"
 
-int kl_plat_socket_runtime_init(void) { return 0; }
+int kl_internal_plat_socket_runtime_init(void) { return 0; }
 
 /* Always "attempted and succeeded": there is nothing to attempt, so reporting "not yet" would be a
  * lie that the shared assertions in the test suite would have to special-case. */
-int kl_plat_socket_runtime_status(void) { return 1; }
+int kl_internal_plat_socket_runtime_status(void) { return 1; }

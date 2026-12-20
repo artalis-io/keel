@@ -17,8 +17,8 @@
  * io_uring poll-multiplexer on both x86 and ARM (see
  * docs/archive/phases/phase8f5_iouring_default_migration_design.md).
  *
- * Model: each kl_comp_post_* prepares an SQE (recv/send/accept/…) with the op pointer as
- * user_data and queues it; kl_comp_drain submits the batch and waits, then for each CQE
+ * Model: each kl_internal_comp_post_* prepares an SQE (recv/send/accept/…) with the op pointer as
+ * user_data and queues it; kl_internal_comp_drain submits the batch and waits, then for each CQE
  * recovers the op, maps cqe->res to a platform-independent KlCompletionEvent, and (for a
  * short write) re-prepares the remainder rather than completing. The kernel performs the
  * I/O into the op's buffers; the driver sees only high-level, completed events. A
@@ -45,7 +45,7 @@
 #include "event_builtin.h"
 #include <keel/event_ctx.h>      /* KlEventCtx (->loop._backend): neutral accept/dgram ctx */
 #include <keel/stream_detail.h>  /* KlStream layout: fd / alloc / ctx (recv/send/sendfile) */
-#include "udp_cmsg.h"            /* KL_UDP_RX_CTRL_SIZE, kl_udp_parse_local: pktinfo local addr (POSIX) */
+#include "udp_cmsg.h"            /* KL_UDP_RX_CTRL_SIZE, kl_internal_udp_parse_local: pktinfo local addr (POSIX) */
 #include "dgram_send_classify.h" /* kl_dgram_send_err_is_per_datagram: a failed send's own errno */
 #include "sockaddr_native.h"     /* KlSockAddr -> host sockaddr for the overlapped UDP send */
 #include "event_caps.h"
@@ -386,7 +386,7 @@ int kl_event_init_builtin(KlEventLoop *loop) {
 /* Connection fds are driven by posted ops, not readiness; for those (untagged udata)
  * add/mod/del are inert, as on IOCP/pollcomp. A TAGGED udata is a KlWatcher (thread-pool
  * wakeup, timer, generic FD watcher); register it and arm a single-shot POLL_ADD so
- * kl_comp_drain relays its readiness as a KL_COMP_WATCHER. Keys on the shared LSB
+ * kl_internal_comp_drain relays its readiness as a KL_COMP_WATCHER. Keys on the shared LSB
  * watcher tag, not on anything io_uring-specific. */
 /* Arm a single-shot POLL_ADD for the watch. Exactly one poll is outstanding per watch:
  * skip if one already is (a mask change while armed keeps the old poll, acceptable, our
@@ -526,7 +526,7 @@ int kl_event_del_builtin(KlEventLoop *loop, KlSocketHandle fd) {
 }
 
 int kl_event_wait_builtin(KlEventLoop *loop, KlEvent *out, int max, int timeout_ms) {
-    /* The server drives a completion loop via kl_comp_drain (completion seam), not this
+    /* The server drives a completion loop via kl_internal_comp_drain (completion seam), not this
      * readiness call. Defined because the KlEventLoop API requires it. */
     (void)loop; (void)out; (void)max;
     if (timeout_ms > 0) {
@@ -542,7 +542,7 @@ static void iou_op_free(KlIouOp *op) {
      * releases it here. Its final release frees the receive storage. iou_complete transfers the ref to
      * the event and NULLs op->life first, so an emitted op does not double-release. Non-datagram ops
      * carry op->life == NULL. */
-    if (op->life) kl_comp_life_release(op->life);
+    if (op->life) kl_internal_comp_life_release(op->life);
     /* A registered send buffer (reg_idx >= 0) is borrowed: its index is returned to the
      * pool at the completion/error site, not here; only a malloc'd sendbuf is freed. */
     if (op->sendbuf && op->reg_idx < 0) kl_free(op->alloc, op->sendbuf, op->sendcap);
@@ -951,7 +951,7 @@ void kl_event_close_builtin(KlEventLoop *loop) {
 }
 
 /* A completion loop over native fds: COMPLETION makes the capability negotiation require an
- * OVERLAPPED provider (kl_socket_provider_iouring), which kl_event_native_provider auto-
+ * OVERLAPPED provider (kl_internal_socket_provider_iouring), which kl_internal_event_native_provider auto-
  * wires so a default-provider server/client is a drop-in. */
 unsigned kl_event_caps_builtin(const KlEventLoop *loop) {
     (void)loop;
@@ -962,14 +962,14 @@ unsigned kl_event_caps_builtin(const KlEventLoop *loop) {
  * configured no provider auto-wires it and a completion backend is a drop-in. */
 const struct KlSocketProvider *kl_event_native_provider_builtin(const KlEventLoop *loop) {
     (void)loop;
-    return kl_socket_provider_iouring();
+    return kl_internal_socket_provider_iouring();
 }
 
 /* The overlapped socket provider: reuse the POSIX control-plane ops (close, the direct
  * send comp_tls_flush uses, tcp_nodelay, …) and add the OVERLAPPED capability the
  * negotiation keys on, so completion_core.c's kl_sock_* calls behave normally while the
  * loop advertises completion. io_uring uses real fds + the POSIX control plane. */
-const KlSocketProvider *kl_socket_provider_iouring(void) {
+const KlSocketProvider *kl_internal_socket_provider_iouring(void) {
     static KlSocketProvider prov;
     const KlSocketProvider *posix = kl_socket_provider_posix();
     prov.ops = posix->ops;
@@ -1275,11 +1275,11 @@ static int iou_comp_post_dgram_send(struct KlEventCtx *ctx, const KlDgramSendOp 
         if (sop->src && kl_sockaddr_family(sop->src) != KL_AF_UNSPEC &&
             kl_sockaddr_to_native(sop->src, &sss))
             src_sa = (const struct sockaddr *)&sss;
-        int fam = kl_udp_send_family((int)op->fd,
+        int fam = kl_internal_udp_send_family((int)op->fd,
                                      op->peer_len ? (struct sockaddr *)&op->peer : NULL, src_sa);
         if (fam < 0) { iou_op_free(op); return -1; }   /* undeterminable family → fail the post */
         size_t clen;
-        if (kl_udp_build_control(op->udp_ctrl, sizeof(op->udp_ctrl), src_sa, sop->tos, fam, &clen) != 0) {
+        if (kl_internal_udp_build_control(op->udp_ctrl, sizeof(op->udp_ctrl), src_sa, sop->tos, fam, &clen) != 0) {
             iou_op_free(op); return -1;   /* requested source-pin/TOS could not be built → fail the post */
         }
         if (clen) { op->msgh.msg_control = op->udp_ctrl; op->msgh.msg_controllen = clen; }
@@ -1562,7 +1562,7 @@ static int iou_complete(KlIouState *st, KlIouOp *op, int res, KlCompletionEvent 
                                           op->msgh.msg_namelen);
         if (res >= 0 && op->dg_pktinfo) {        /* local (dest) addr via pktinfo cmsg */
             struct sockaddr_storage local_ss;
-            socklen_t local_len = kl_udp_parse_local(&op->msgh, &local_ss);
+            socklen_t local_len = kl_internal_udp_parse_local(&op->msgh, &local_ss);
             if (local_len)
                 (void)kl_sockaddr_from_native(&ev->local,
                                               (struct sockaddr *)&local_ss, local_len);
@@ -1570,9 +1570,9 @@ static int iou_complete(KlIouState *st, KlIouOp *op, int res, KlCompletionEvent 
         ev->tos = -1;                            /* default "none"; parse only if requested */
         if (res >= 0) {
             if (op->dg_gro)                      /* GRO coalesced segment size */
-                ev->gro_seg = kl_udp_parse_gro(&op->msgh);
+                ev->gro_seg = kl_internal_udp_parse_gro(&op->msgh);
             if (op->dg_tos)                      /* received TOS/Traffic-Class byte */
-                ev->tos = kl_udp_parse_tos(&op->msgh);
+                ev->tos = kl_internal_udp_parse_tos(&op->msgh);
             if (op->msgh.msg_flags & MSG_TRUNC)   /* datagram truncated to recv_buf */
                 ev->truncated = 1;
         }
@@ -1730,7 +1730,7 @@ reap:;
 
         KlIouOp *op = data;
         /* An aborted outbound connect: the client dropped this attempt (loser / failure
-         * / deadline / cancel) via kl_comp_cancel, which marked it aborted + prep_cancel; its
+         * / deadline / cancel) via kl_internal_comp_cancel, which marked it aborted + prep_cancel; its
          * (detached) watcher is already gone. This is the -ECANCELED CQE; free the op WITHOUT
          * dispatching against the freed watcher. (The kernel is done with op->peer now.) */
         if (op->type == IOU_CONNECT && op->aborted) {
@@ -1768,7 +1768,7 @@ reap:;
 }
 
 /* Teardown accept-side force-completion. Does NOT reap; the server drives the
- * drain (kl_comp_run) so every dequeued CQE gets its normal routing (no completion lost). This only
+ * drain (kl_internal_comp_run) so every dequeued CQE gets its normal routing (no completion lost). This only
  * GUARANTEES that every posted accept will complete: it UNCONDITIONALLY submits a cancel for each
  * IOU_ACCEPT (not relying on iou_comp_cancel having obtained an SQE: a full SQ could have skipped
  * one; a duplicate cancel is harmless, its CQE is an ignored NULL-data sentinel), ensuring an SQE

@@ -25,7 +25,7 @@ static DWORD WINAPI handler_thread(LPVOID arg) {
 }
 
 static DWORD WINAPI restore_thread(LPVOID arg) {
-    kl_http_server_plat_signals_restore((KlHttpServer *)arg);
+    kl_internal_http_server_plat_signals_restore((KlHttpServer *)arg);
     InterlockedExchange(&g_restored, 1);
     return 0;
 }
@@ -44,7 +44,7 @@ UTEST(ctrl_handler, the_restore_waits_for_a_handler_that_saw_the_server) {
     ASSERT_TRUE(g_loaded && g_release);
     g_restored = 0;
     kl_http_server_test_ctrl_loaded = hold_after_load;
-    kl_http_server_plat_signals_install(&srv);
+    kl_internal_http_server_plat_signals_install(&srv);
 
     DWORD type = CTRL_C_EVENT;
     HANDLE h = CreateThread(NULL, 0, handler_thread, &type, 0, NULL);
@@ -84,12 +84,12 @@ UTEST(ctrl_handler, a_restore_leaves_a_later_server_its_events) {
                                .install_signal_handlers = 1 };
     ASSERT_EQ(0, kl_http_server_init(&a, &cfg));
     ASSERT_EQ(0, kl_http_server_init(&b, &cfg));
-    kl_http_server_plat_signals_install(&a);
-    kl_http_server_plat_signals_install(&b);       /* the last to install receives the events */
-    kl_http_server_plat_signals_restore(&a);       /* a's run returns first */
+    kl_internal_http_server_plat_signals_install(&a);
+    kl_internal_http_server_plat_signals_install(&b);       /* the last to install receives the events */
+    kl_internal_http_server_plat_signals_restore(&a);       /* a's run returns first */
     BOOL to_b = kl_http_server_test_ctrl_handler(CTRL_C_EVENT);
     int b_stopped = b.stop_requested != 0, a_stopped = a.stop_requested != 0;
-    kl_http_server_plat_signals_restore(&b);
+    kl_internal_http_server_plat_signals_restore(&b);
     BOOL after = kl_http_server_test_ctrl_handler(CTRL_C_EVENT);
     kl_http_server_free(&a);
     kl_http_server_free(&b);

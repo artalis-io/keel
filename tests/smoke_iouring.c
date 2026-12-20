@@ -18,7 +18,7 @@
 #include <keel/datagram.h>
 #include <keel/datagram_detail.h>
 #include "datagram_test_util.h"   /* kl_dg_close_free: public lifecycle */
-#include "../src/socket.h"   /* internal kl_socket_provider_iouring() */
+#include "../src/socket.h"   /* internal kl_internal_socket_provider_iouring() */
 
 #include <pthread.h>
 #include <string.h>
@@ -193,7 +193,7 @@ static KlHttp2ServerSession *echo_factory(KlAllocator *alloc, KlHttp2ServerCallb
 
 /* Idle-timeout roundtrip (hardening): open a connection, send nothing, confirm the server
  * times it out and closes it (read_timeout_ms=400): completion-path slowloris defense
- * via kl_comp_cancel (prep_cancel of the in-flight recv). */
+ * via kl_internal_comp_cancel (prep_cancel of the in-flight recv). */
 static int idle_timeout_closes(void) {
     int cs = socket(AF_INET, SOCK_STREAM, 0);
     if (cs < 0) return 0;
@@ -479,7 +479,7 @@ static int h2_prior_knowledge_roundtrip(void) {
 int main(void) {
     static KlHttp2ServerConfig h2cfg = { .factory = echo_factory };
     KlHttpServerConfig cfg = { .port = SMOKE_PORT, .bind_addr = "127.0.0.1",
-                     .sockets = kl_socket_provider_iouring(), .h2 = &h2cfg,
+                     .sockets = kl_internal_socket_provider_iouring(), .h2 = &h2cfg,
                      .read_timeout_ms = 400 };
     if (kl_http_server_init(&g_srv, &cfg) < 0) {
         fprintf(stderr, "smoke-iouring: server init failed (err=%d)\n", g_srv.last_error);

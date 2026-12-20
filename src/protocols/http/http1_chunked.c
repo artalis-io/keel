@@ -33,7 +33,7 @@ static int chunk_field_byte(unsigned char ch) {
  *   In TRAILER/TRAILER_CR states: 1 = at start of line (no content yet)
  *   In DATA_CR state: 1 = already saw CR, expecting LF
  */
-int kl_http1_chunked_decode_used(KlHttp1ChunkedDecoder *dec, const char *data, size_t len,
+int kl_internal_http1_chunked_decode_used(KlHttp1ChunkedDecoder *dec, const char *data, size_t len,
                                  KlHttpBodyReader *reader, size_t *used,
                                  KlHttp1ChunkedStopFn stop, void *stop_ctx, size_t max_body) {
     if (used) *used = len;
@@ -245,5 +245,5 @@ int kl_http1_chunked_decode_used(KlHttp1ChunkedDecoder *dec, const char *data, s
 
 int kl_http1_chunked_decode(KlHttp1ChunkedDecoder *dec, const char *data, size_t len,
                       KlHttpBodyReader *reader) {
-    return kl_http1_chunked_decode_used(dec, data, len, reader, NULL, NULL, NULL, 0);
+    return kl_internal_http1_chunked_decode_used(dec, data, len, reader, NULL, NULL, NULL, 0);
 }

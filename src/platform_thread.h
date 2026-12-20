@@ -25,8 +25,8 @@
  * SRW locks and condition variables rather than Win32 mutex/event kernel objects: they are
  * process-local and much cheaper, and their semantics line up with pthread mutex/cond, including the
  * part that matters most here. Both allow SPURIOUS WAKEUPS, so every caller must re-check its
- * predicate in a loop around kl_plat_cond_wait. thread_pool.c already does
- * (`while (work_count == 0 && !shutdown) kl_plat_cond_wait(...)`), which is what makes this a drop-in
+ * predicate in a loop around kl_internal_plat_cond_wait. thread_pool.c already does
+ * (`while (work_count == 0 && !shutdown) kl_internal_plat_cond_wait(...)`), which is what makes this a drop-in
  * substitution rather than a semantic change.
  *
  * Mutexes are NOT recursive on either side, matching the pthread default the pool already relied on.
@@ -54,7 +54,7 @@ typedef void (*KlPlatThreadFn)(void *arg);
 
 /* Start a thread running fn(arg) with the platform's default attributes. Returns 0, or -1 with *out
  * untouched. */
-int  kl_plat_thread_create(KlPlatThread *out, KlPlatThreadFn fn, void *arg);
+int  kl_internal_plat_thread_create(KlPlatThread *out, KlPlatThreadFn fn, void *arg);
 
 /* Start a thread running fn(arg) with a stack of at least *stack_size bytes (> 0). KlThreadPool's
  * workers need it: a platform-default stack is as small as 128 KiB on some C libraries. The request is
@@ -64,26 +64,26 @@ int  kl_plat_thread_create(KlPlatThread *out, KlPlatThreadFn fn, void *arg);
  *
  * If the size cannot be applied (rounding would overflow, the attribute is refused, or creation with
  * it fails), the thread is started with the default attributes instead, exactly as
- * kl_plat_thread_create would. On success *stack_size holds the size applied, or 0 when the thread
+ * kl_internal_plat_thread_create would. On success *stack_size holds the size applied, or 0 when the thread
  * fell back to the default. Returns 0, or -1 (no thread started) when the arguments are invalid or
  * the default-attribute creation fails too. */
-int  kl_plat_thread_create_stack(KlPlatThread *out, KlPlatThreadFn fn, void *arg, size_t *stack_size);
+int  kl_internal_plat_thread_create_stack(KlPlatThread *out, KlPlatThreadFn fn, void *arg, size_t *stack_size);
 /* Wait for the thread to finish and release its handle. Must be called exactly once per successful
  * create; the pool joins every worker it started before freeing anything they touch. */
-void kl_plat_thread_join(KlPlatThread *t);
+void kl_internal_plat_thread_join(KlPlatThread *t);
 
 /* Returns 0, or -1 when the primitive could not be created. The Win32 initialisers cannot fail, so
  * that path always returns 0; the POSIX one reports pthread_*_init. */
-int  kl_plat_mutex_init(KlPlatMutex *m);
-void kl_plat_mutex_lock(KlPlatMutex *m);
-void kl_plat_mutex_unlock(KlPlatMutex *m);
-void kl_plat_mutex_destroy(KlPlatMutex *m);
+int  kl_internal_plat_mutex_init(KlPlatMutex *m);
+void kl_internal_plat_mutex_lock(KlPlatMutex *m);
+void kl_internal_plat_mutex_unlock(KlPlatMutex *m);
+void kl_internal_plat_mutex_destroy(KlPlatMutex *m);
 
-int  kl_plat_cond_init(KlPlatCond *c);
+int  kl_internal_plat_cond_init(KlPlatCond *c);
 /* Atomically releases the mutex, waits, and reacquires it. May wake spuriously: callers loop. */
-void kl_plat_cond_wait(KlPlatCond *c, KlPlatMutex *m);
-void kl_plat_cond_signal(KlPlatCond *c);
-void kl_plat_cond_broadcast(KlPlatCond *c);
-void kl_plat_cond_destroy(KlPlatCond *c);
+void kl_internal_plat_cond_wait(KlPlatCond *c, KlPlatMutex *m);
+void kl_internal_plat_cond_signal(KlPlatCond *c);
+void kl_internal_plat_cond_broadcast(KlPlatCond *c);
+void kl_internal_plat_cond_destroy(KlPlatCond *c);
 
 #endif /* KEEL_SRC_PLATFORM_THREAD_H */

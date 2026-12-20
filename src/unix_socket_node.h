@@ -63,7 +63,7 @@ typedef struct {
 /* Initialize the caller's reserved KL_UNIX_NODE_STORAGE bytes. Optional: a zero-filled buffer
  * (e.g. from memset/calloc) is already a valid "not open" state, so callers that zero their storage
  * need not call this. Provided for explicit initialization. */
-void kl_unix_socket_node_init(void *state);
+void kl_internal_unix_socket_node_init(void *state);
 
 /* Bind an AF_UNIX listener at policy->path through @sockets, applying the hardened trust-boundary
  * lifecycle: a component-walked, O_NOFOLLOW-opened parent directory descriptor is held in @state for
@@ -74,7 +74,7 @@ void kl_unix_socket_node_init(void *state);
  * status, mutates nothing that was not ours, and leaves @state closed; when non-NULL, *out_errno
  * receives errno for the ERR_SOCKET / ERR_BIND syscall cases (0 otherwise). @alloc backs only
  * transient name-resolution buffers. */
-KlUnixNodeStatus kl_unix_socket_node_bind(const KlUnixNodePolicy *policy,
+KlUnixNodeStatus kl_internal_unix_socket_node_bind(const KlUnixNodePolicy *policy,
                                           const struct KlSocketProvider *sockets,
                                           KlAllocator *alloc, void *state,
                                           KlSocketHandle *out_fd, int *out_errno);
@@ -84,6 +84,6 @@ KlUnixNodeStatus kl_unix_socket_node_bind(const KlUnixNodePolicy *policy,
  * leave the ambiguous entry (fail closed). Always closes the held directory descriptor exactly once.
  * Idempotent; safe to call once after a successful OR failed bind. Returns the teardown decision for
  * optional caller logging (OK = removed or nothing to do; a fail-closed status otherwise). */
-KlUnixNodeStatus kl_unix_socket_node_teardown(void *state, int unlink_stale);
+KlUnixNodeStatus kl_internal_unix_socket_node_teardown(void *state, int unlink_stale);
 
 #endif /* KEEL_SRC_UNIX_SOCKET_NODE_H */

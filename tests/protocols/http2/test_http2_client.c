@@ -4,7 +4,7 @@
 #include <keel/allocator.h>
 #include "net_compat.h"
 #include "platform_thread.h"   /* Keel PAL threads: portable to MSVC */
-#include "platform_socket.h"   /* kl_plat_socket_runtime_init: this TU calls socket() */
+#include "platform_socket.h"   /* kl_internal_plat_socket_runtime_init: this TU calls socket() */
 #include "mock_tls.h"
 #include <stdio.h>
 #include <string.h>
@@ -356,7 +356,7 @@ static void live_on_resp(KlHttp2ClientConn *c, int32_t id, const KlHttp2ClientRe
 
 typedef struct { KlSocketHandle fd; int port; } Listener;
 static int live_listen(Listener *l) {
-    if (kl_plat_socket_runtime_init() != 0) return -1;
+    if (kl_internal_plat_socket_runtime_init() != 0) return -1;
     l->fd = (KlSocketHandle)socket(AF_INET, SOCK_STREAM, 0);
     if (!kl_handle_valid(l->fd)) return -1;
     struct sockaddr_in a;
@@ -814,7 +814,7 @@ UTEST(h2c_live, immediate_connect_does_not_spin) {
         UTEST_SKIP("AF_UNIX listen unavailable");
     }
     KlPlatThread t;
-    kl_plat_thread_create(&t, unix_srv_thread, NULL);
+    kl_internal_plat_thread_create(&t, unix_srv_thread, NULL);
     kl_test_sleep_ms(100);
 
     KlAllocator a = kl_allocator_default();
@@ -839,7 +839,7 @@ UTEST(h2c_live, immediate_connect_does_not_spin) {
     kl_http2_client_free(c);
     if (ok) kl_event_ctx_free(&ev);
     kl_http_server_stop(&g_unix_srv);
-    kl_plat_thread_join(&t);
+    kl_internal_plat_thread_join(&t);
     kl_http_server_free(&g_unix_srv);
     if (!c) { UTEST_SKIP("AF_UNIX connect unavailable on this host"); }
     ASSERT_EQ(events, 0);                        /* idle: nothing to read, nothing to write */

@@ -30,7 +30,7 @@
 #include <keel/decompress.h>
 #include "net_compat.h"
 #include "platform_thread.h"   /* Keel PAL threads: portable to MSVC */
-#include "platform_socket.h"   /* kl_plat_socket_runtime_init */
+#include "platform_socket.h"   /* kl_internal_plat_socket_runtime_init */
 #include <string.h>
 #include <stdio.h>
 
@@ -47,7 +47,7 @@ typedef struct {
 static int peer_listen(Peer *p, const char *reply) {
     memset(p, 0, sizeof(*p));
     p->reply = reply;
-    if (kl_plat_socket_runtime_init() != 0) return -1;
+    if (kl_internal_plat_socket_runtime_init() != 0) return -1;
     KlSocketHandle fd = (KlSocketHandle)socket(AF_INET, SOCK_STREAM, 0);
     if (!kl_handle_valid(fd)) return -1;
     struct sockaddr_in a;
@@ -91,10 +91,10 @@ static void peer_thread(void *arg) {
     kl_test_closesock(c);   /* the end of stream the client sees */
 }
 
-static void peer_start(Peer *p) { kl_plat_thread_create(&p->tid, peer_thread, p); }
+static void peer_start(Peer *p) { kl_internal_plat_thread_create(&p->tid, peer_thread, p); }
 
 static void peer_finish(Peer *p) {
-    kl_plat_thread_join(&p->tid);
+    kl_internal_plat_thread_join(&p->tid);
     kl_test_closesock(p->listen_fd);
 }
 
@@ -422,11 +422,11 @@ static int multi_peer_start(MultiPeer *p, const char *reply, int hold) {
     p->port = tmp.port;
     p->reply = reply;
     p->hold = hold;
-    return kl_plat_thread_create(&p->tid, multi_peer_thread, p);
+    return kl_internal_plat_thread_create(&p->tid, multi_peer_thread, p);
 }
 
 static void multi_peer_finish(MultiPeer *p) {
-    kl_plat_thread_join(&p->tid);
+    kl_internal_plat_thread_join(&p->tid);
     kl_test_closesock(p->listen_fd);
 }
 
@@ -530,7 +530,7 @@ UTEST(pooled, a_proxied_request_goes_through_the_proxy) {
     kl_http_client_response_free(&r);
     kl_http_client_pool_free(&pool);
     kl_test_closesock(p.listen_fd);   /* no second connection is coming: release the peer's accept */
-    kl_plat_thread_join(&p.tid);
+    kl_internal_plat_thread_join(&p.tid);
     ASSERT_EQ(rc, 0);                 /* was: a direct connect to the closed port, refused */
     ASSERT_EQ(status, 200);
     ASSERT_EQ(p.accepts, 1);

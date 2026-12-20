@@ -46,7 +46,7 @@
  *     iov DATA is referenced in PLACE, relying on the verified lifetime contract: the completion
  *     driver keeps the response's serialized segments (res->hdr_buf, res->body, static status/
  *     keepalive/CRLF literals) valid until the terminal KL_COMP_WRITE (it cannot reset c->res
- *     between kl_comp_post_send and comp_on_write). The ONE exception is the driver's transient
+ *     between kl_internal_comp_post_send and comp_on_write). The ONE exception is the driver's transient
  *     Content-Length scratch (a stack `cl_buf`): any iov segment at or below KL_LWR_TX_SNAP is
  *     eagerly snapshotted into a small preallocated per-slot head buffer at send_begin; larger
  *     segments (the body / big header block) are referenced in place. Bounded, zero-alloc, and
@@ -170,7 +170,7 @@ u32_t sys_now(void) {
 /* Max iov segments a single buffered send may carry (the response iovec is small: status line
  * + header block + Content-Length + keep-alive + CRLF + body = <= 6; file head is <= 5). A send
  * with more segments than this is rejected at send_begin (a documented, never-hit-in-practice
- * limit). Kept in sync with the driver's kl_http_response_build_iovec cap (7). */
+ * limit). Kept in sync with the driver's kl_internal_http_response_build_iovec cap (7). */
 #define KL_LWR_MAX_TX_IOV 8
 
 /* A per-slot preallocated head-snapshot buffer holds a COPY of the small iov segments whose data
@@ -300,8 +300,8 @@ typedef struct {
  * completion_life.o at link. Each posted udp op (recv arm / pending send) holds ONE ref; the drain
  * transfers it to the completion event, and close/teardown release any op ref not yet drained. */
 typedef struct KlCompLife KlCompLife;
-void kl_comp_life_retain(KlCompLife *l);
-void kl_comp_life_release(KlCompLife *l);
+void kl_internal_comp_life_retain(KlCompLife *l);
+void kl_internal_comp_life_release(KlCompLife *l);
 
 /* ── per-udp-socket slot ───────────────────────────────────────────────────
  * One slot per datagram bound over the raw backend. `pcb == NULL` = free slot. `life` is the stable
@@ -705,7 +705,7 @@ void kl_lwr_ctx_destroy(void *lwrctx) {
         KlLwrUdpSlot *s = &ctx->udp[i];
         if (s->pcb) {
             for (int k = (s->rx_armed ? 1 : 0) + s->pend_send; k > 0; k--)
-                kl_comp_life_release(s->life);
+                kl_internal_comp_life_release(s->life);
             udp_recv(s->pcb, NULL, NULL);
             udp_remove(s->pcb);
             s->pcb = NULL;
@@ -714,7 +714,7 @@ void kl_lwr_ctx_destroy(void *lwrctx) {
     /* Release any pending recv terminal never drained (loop torn down before the drain); each
      * holds one transferred arm ref. Symmetric with the arm/send release above. */
     for (int t = 0; t < KL_LWR_UDP_SLOTS; t++)
-        if (ctx->udp_term[t]) { kl_comp_life_release(ctx->udp_term[t]); ctx->udp_term[t] = NULL; }
+        if (ctx->udp_term[t]) { kl_internal_comp_life_release(ctx->udp_term[t]); ctx->udp_term[t] = NULL; }
 
     size_t bytes = (size_t)ctx->conn_cap * sizeof(KlLwrConn);
     KlAllocator *alloc = ctx->alloc;
@@ -1250,7 +1250,7 @@ int kl_lwr_udp_post_recv(void *lwrctx, void *pcb, void *life) {
     if (!s) return -1;
     s->life = (KlCompLife *)life;
     if (!s->rx_armed) {                 /* arm takes ONE token ref; the drain transfers it out */
-        kl_comp_life_retain(s->life);
+        kl_internal_comp_life_retain(s->life);
         s->rx_armed = 1;
     }
     udp_recv((struct udp_pcb *)pcb, lwr_udp_recv_cb, NULL);
@@ -1292,7 +1292,7 @@ int kl_lwr_udp_send(void *lwrctx, void *pcb, void *life, const void *data, size_
         int idx = (s->send_head + s->pend_send) % KL_LWR_UDP_SEND_RING;
         s->send_len[idx] = len;
         s->pend_send++;
-        kl_comp_life_retain(s->life);   /* new pending completion → ONE token ref (drain transfers it) */
+        kl_internal_comp_life_retain(s->life);   /* new pending completion → ONE token ref (drain transfers it) */
     } else {
         /* Coalesced into an existing pending record: no NEW record, so no new ref (the folded record
          * still carries exactly one ref). Keeps refs == outstanding records == future transfers. */
@@ -1312,7 +1312,7 @@ void kl_lwr_udp_close(void *lwrctx, void *pcb) {
      * pending send. Balances the retains in post_recv/send; the token's final release (once the owner
      * ref is also gone) frees the receive storage. life == NULL (slot never posted) → no-op. */
     for (int k = (s->rx_armed ? 1 : 0) + s->pend_send; k > 0; k--)
-        kl_comp_life_release(s->life);
+        kl_internal_comp_life_release(s->life);
     udp_recv(p, NULL, NULL);        /* detach the recv callback */
     udp_remove(p);                  /* free the pcb */
     /* Discard any held datagram unconditionally. A held datagram CAN outlive a drain (an armed slot may

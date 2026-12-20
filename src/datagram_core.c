@@ -17,7 +17,7 @@
 static void core_rx_final(void *ctx) {
     KlDgramCoreRx *rx = ctx;
     KlAllocator *a = rx->alloc;
-    kl_dgram_inbound_free(&rx->inbound);
+    kl_internal_dgram_inbound_free(&rx->inbound);
     kl_free(a, rx, sizeof(*rx));
 }
 
@@ -44,8 +44,8 @@ static void core_on_close(void *ctx, KlDatagramCloseResult result) {
     core->rx   = NULL;   /* token-owned now (freed by on_final on final release, or leaked on quarantine) */
     core->life = NULL;
     if (life) {
-        kl_comp_life_mark_dead(life);   /* completions after this see a dead token → dropped */
-        kl_comp_life_release(life);      /* owner ref; runs core_rx_final iff no posted op holds one */
+        kl_internal_comp_life_mark_dead(life);   /* completions after this see a dead token → dropped */
+        kl_internal_comp_life_release(life);      /* owner ref; runs core_rx_final iff no posted op holds one */
     }
     if (core->abandoning) {
         /* Owner-destruction: SILENT; do NOT invoke user_on_close (it could free the owner). Run
@@ -60,7 +60,7 @@ static void core_on_close(void *ctx, KlDatagramCloseResult result) {
 
 /* ── init / free ──────────────────────────────────────────────────────────────────────────── */
 
-int kl_dgram_core_init(KlDgramCore *core, const KlDgramCoreConfig *cfg) {
+int kl_internal_dgram_core_init(KlDgramCore *core, const KlDgramCoreConfig *cfg) {
     if (!core)
         return -1;
     memset(core, 0, sizeof(*core));
@@ -78,60 +78,60 @@ int kl_dgram_core_init(KlDgramCore *core, const KlDgramCoreConfig *cfg) {
         return -1;
     memset(rx, 0, sizeof(*rx));
     rx->alloc = a;
-    if (kl_dgram_inbound_init(&rx->inbound, a, cfg->recv_cap) != 0) {
+    if (kl_internal_dgram_inbound_init(&rx->inbound, a, cfg->recv_cap) != 0) {
         kl_free(a, rx, sizeof(*rx));
         return -1;
     }
-    if (kl_dgram_recv_init(&rx->recv, &rx->inbound, cfg->completion, cfg->deliver, cfg->deliver_ctx,
+    if (kl_internal_dgram_recv_init(&rx->recv, &rx->inbound, cfg->completion, cfg->deliver, cfg->deliver_ctx,
                            cfg->arm, cfg->disarm, cfg->pull, cfg->recv_hook_ctx) != 0) {
-        kl_dgram_inbound_free(&rx->inbound);
+        kl_internal_dgram_inbound_free(&rx->inbound);
         kl_free(a, rx, sizeof(*rx));
         return -1;
     }
     /* Owner ref (refs=1). `cfg->dispatch` is the completion-routing identity: a live completion facade
-     * installs kl_datagram_comp_dispatch so the driver routes this token via life->dispatch;
-     * NULL (neutral-adapter tests) means completions are driven directly (kl_dgram_core_*_on_complete). */
-    KlCompLife *life = kl_comp_life_create(a, core, core_rx_final, rx,
+     * installs kl_internal_datagram_comp_dispatch so the driver routes this token via life->dispatch;
+     * NULL (neutral-adapter tests) means completions are driven directly (kl_internal_dgram_core_*_on_complete). */
+    KlCompLife *life = kl_internal_comp_life_create(a, core, core_rx_final, rx,
                                              cfg->dispatch);
     if (!life) {
-        kl_dgram_inbound_free(&rx->inbound);
+        kl_internal_dgram_inbound_free(&rx->inbound);
         kl_free(a, rx, sizeof(*rx));
         return -1;
     }
 
     /* Object-owned outbound pool + send machine. */
-    if (kl_dgram_slots_init(&core->out, a, cfg->send_slots, cfg->send_slot_cap) != 0) {
-        kl_comp_life_mark_dead(life); kl_comp_life_release(life);   /* runs core_rx_final */
+    if (kl_internal_dgram_slots_init(&core->out, a, cfg->send_slots, cfg->send_slot_cap) != 0) {
+        kl_internal_comp_life_mark_dead(life); kl_internal_comp_life_release(life);   /* runs core_rx_final */
         return -1;
     }
-    if (kl_dgram_send_init(&core->send, &core->out, a, cfg->completion, cfg->caps,
+    if (kl_internal_dgram_send_init(&core->send, &core->out, a, cfg->completion, cfg->caps,
                            cfg->send_byte_budget, cfg->submit, cfg->submit_ctx) != 0) {
-        kl_dgram_slots_free(&core->out);
-        kl_comp_life_mark_dead(life); kl_comp_life_release(life);
+        kl_internal_dgram_slots_free(&core->out);
+        kl_internal_comp_life_mark_dead(life); kl_internal_comp_life_release(life);
         return -1;
     }
     /* Initial connected state (0 for a fresh facade datagram, kl_datagram_connect sets it later;
      * non-zero only when adopting an already-connected fd). Governs peerless-send admission uniformly. */
-    kl_dgram_send_set_connected(&core->send, cfg->connected);
-    if (kl_dgram_close_init(&core->close, &core->send, &rx->recv, core_on_close, core) != 0) {
-        kl_dgram_send_free(&core->send);
-        kl_dgram_slots_free(&core->out);
-        kl_comp_life_mark_dead(life); kl_comp_life_release(life);
+    kl_internal_dgram_send_set_connected(&core->send, cfg->connected);
+    if (kl_internal_dgram_close_init(&core->close, &core->send, &rx->recv, core_on_close, core) != 0) {
+        kl_internal_dgram_send_free(&core->send);
+        kl_internal_dgram_slots_free(&core->out);
+        kl_internal_comp_life_mark_dead(life); kl_internal_comp_life_release(life);
         return -1;
     }
-    (void)kl_dgram_close_set_cancel(&core->close, cfg->cancel_recv, cfg->cancel_send, cfg->cancel_ctx);
-    (void)kl_dgram_close_set_retire(&core->close, cfg->retire, cfg->retire_ctx);
-    (void)kl_dgram_close_set_backend_close(&core->close, core_backend_close, core);
+    (void)kl_internal_dgram_close_set_cancel(&core->close, cfg->cancel_recv, cfg->cancel_send, cfg->cancel_ctx);
+    (void)kl_internal_dgram_close_set_retire(&core->close, cfg->retire, cfg->retire_ctx);
+    (void)kl_internal_dgram_close_set_backend_close(&core->close, core_backend_close, core);
 
     /* Final PRE-ADOPTION hook: the LAST fallible step, run only after EVERY allocation above
      * succeeded. On abort, unwind ALL prepared state and return -1 WITHOUT adopting the fd, so a
      * completion facade's fd↔loop registration (kl_event_add) that failed leaves the fd un-associated
      * and re-usable. No allocation follows a successful commit. */
     if (cfg->on_prepared && cfg->on_prepared(cfg->prepared_ctx) != 0) {
-        kl_dgram_close_free(&core->close);
-        kl_dgram_send_free(&core->send);
-        kl_dgram_slots_free(&core->out);
-        kl_comp_life_mark_dead(life); kl_comp_life_release(life);   /* runs core_rx_final → frees rx */
+        kl_internal_dgram_close_free(&core->close);
+        kl_internal_dgram_send_free(&core->send);
+        kl_internal_dgram_slots_free(&core->out);
+        kl_internal_comp_life_mark_dead(life); kl_internal_comp_life_release(life);   /* runs core_rx_final → frees rx */
         return -1;   /* fd NOT adopted; registration (if any) did not commit */
     }
 
@@ -153,25 +153,25 @@ int kl_dgram_core_init(KlDgramCore *core, const KlDgramCoreConfig *cfg) {
     return 0;
 }
 
-void kl_dgram_core_dispatch_begin(KlDgramCore *core) {
-    if (core && core->inited) kl_dgram_close_hold(&core->close);
+void kl_internal_dgram_core_dispatch_begin(KlDgramCore *core) {
+    if (core && core->inited) kl_internal_dgram_close_hold(&core->close);
 }
-void kl_dgram_core_dispatch_end(KlDgramCore *core) {
-    if (core && core->inited) kl_dgram_close_release(&core->close);   /* may run the terminal + free `core` */
+void kl_internal_dgram_core_dispatch_end(KlDgramCore *core) {
+    if (core && core->inited) kl_internal_dgram_close_release(&core->close);   /* may run the terminal + free `core` */
 }
 
-void kl_dgram_core_free_object_owned(KlDgramCore *core) {
+void kl_internal_dgram_core_free_object_owned(KlDgramCore *core) {
     if (!core) return;
     /* send_abandon skips the inflight_n guard (safe: dead token + copy-at-submit); close_free
      * requires CLOSED (the silent abandon set it); slots_free reclaims the whole outbound pool block
      * (incl. any still-occupied in-flight slot; its payload copy lives in the backend op). None of these
      * touch the life-owned rx holder or the heap core block. */
-    kl_dgram_close_free(&core->close);
-    kl_dgram_send_abandon(&core->send);
-    kl_dgram_slots_free(&core->out);
+    kl_internal_dgram_close_free(&core->close);
+    kl_internal_dgram_send_abandon(&core->send);
+    kl_internal_dgram_slots_free(&core->out);
 }
 
-int kl_dgram_core_abandon(KlDgramCore *core,
+int kl_internal_dgram_core_abandon(KlDgramCore *core,
                           void (*reclaim)(void *), void *reclaim_ctx,
                           void (*owner)(void *),   void *owner_ctx) {
     if (!core || !core->inited)
@@ -192,103 +192,103 @@ int kl_dgram_core_abandon(KlDgramCore *core,
     core->abandon_reclaim_ctx  = reclaim_ctx;
     core->abandon_owner        = owner;
     core->abandon_owner_ctx    = owner_ctx;
-    kl_dgram_close_abandon(&core->close);   /* silent forced terminal, deferred by the busy handshake */
+    kl_internal_dgram_close_abandon(&core->close);   /* silent forced terminal, deferred by the busy handshake */
     return 0;
 }
 
-int kl_dgram_core_free(KlDgramCore *core) {
+int kl_internal_dgram_core_free(KlDgramCore *core) {
     if (!core)
         return 0;
     if (!core->inited)
         return 0;
-    if (kl_dgram_close_state(&core->close) != KL_DGRAM_CLOSE_CLOSED)
+    if (kl_internal_dgram_close_state(&core->close) != KL_DGRAM_CLOSE_CLOSED)
         return -1;   /* refuse before a terminal classification (DETACHED/QUARANTINED) */
     /* rx/life already dropped in core_on_close (token-owned now). Free the OBJECT-owned parts. */
-    kl_dgram_close_free(&core->close);
-    kl_dgram_send_free(&core->send);
-    kl_dgram_slots_free(&core->out);
+    kl_internal_dgram_close_free(&core->close);
+    kl_internal_dgram_send_free(&core->send);
+    kl_internal_dgram_slots_free(&core->out);
     memset(core, 0, sizeof(*core));   /* reusable */
     return 0;
 }
 
 /* ── op forwards ──────────────────────────────────────────────────────────────────────────── */
 
-KlDatagramSendStatus kl_dgram_core_send(KlDgramCore *core, const KlDatagramMessage *m) {
+KlDatagramSendStatus kl_internal_dgram_core_send(KlDgramCore *core, const KlDatagramMessage *m) {
     if (!core || !core->inited) return KL_DATAGRAM_ERROR;
-    return kl_dgram_send(&core->send, m);
+    return kl_internal_dgram_send(&core->send, m);
 }
-int kl_dgram_core_send_on_complete(KlDgramCore *core, int ok) {
-    return (core && core->inited) ? kl_dgram_send_on_complete(&core->send, ok) : -1;
+int kl_internal_dgram_core_send_on_complete(KlDgramCore *core, int ok) {
+    return (core && core->inited) ? kl_internal_dgram_send_on_complete(&core->send, ok) : -1;
 }
-int kl_dgram_core_send_flush(KlDgramCore *core) {
-    return (core && core->inited) ? kl_dgram_send_flush(&core->send) : -1;
+int kl_internal_dgram_core_send_flush(KlDgramCore *core) {
+    return (core && core->inited) ? kl_internal_dgram_send_flush(&core->send) : -1;
 }
 
-int kl_dgram_core_recv_start(KlDgramCore *core) {
-    return (core && core->inited && core->rx) ? kl_dgram_recv_start(&core->rx->recv) : -1;
+int kl_internal_dgram_core_recv_start(KlDgramCore *core) {
+    return (core && core->inited && core->rx) ? kl_internal_dgram_recv_start(&core->rx->recv) : -1;
 }
-int kl_dgram_core_recv_on_complete(KlDgramCore *core, size_t len, int ok) {
-    return (core && core->inited && core->rx) ? kl_dgram_recv_on_complete(&core->rx->recv, len, ok) : -1;
+int kl_internal_dgram_core_recv_on_complete(KlDgramCore *core, size_t len, int ok) {
+    return (core && core->inited && core->rx) ? kl_internal_dgram_recv_on_complete(&core->rx->recv, len, ok) : -1;
 }
-int kl_dgram_core_recv_on_readable(KlDgramCore *core) {
-    return (core && core->inited && core->rx) ? kl_dgram_recv_on_readable(&core->rx->recv) : -1;
+int kl_internal_dgram_core_recv_on_readable(KlDgramCore *core) {
+    return (core && core->inited && core->rx) ? kl_internal_dgram_recv_on_readable(&core->rx->recv) : -1;
 }
-void kl_dgram_core_pause(KlDgramCore *core) {
-    if (core && core->inited && core->rx) kl_dgram_recv_pause(&core->rx->recv);
+void kl_internal_dgram_core_pause(KlDgramCore *core) {
+    if (core && core->inited && core->rx) kl_internal_dgram_recv_pause(&core->rx->recv);
 }
-int kl_dgram_core_resume(KlDgramCore *core) {
-    return (core && core->inited && core->rx) ? kl_dgram_recv_resume(&core->rx->recv) : -1;
+int kl_internal_dgram_core_resume(KlDgramCore *core) {
+    return (core && core->inited && core->rx) ? kl_internal_dgram_recv_resume(&core->rx->recv) : -1;
 }
-void kl_dgram_core_recv_stop(KlDgramCore *core) {
-    if (core && core->inited && core->rx) kl_dgram_recv_stop(&core->rx->recv);
+void kl_internal_dgram_core_recv_stop(KlDgramCore *core) {
+    if (core && core->inited && core->rx) kl_internal_dgram_recv_stop(&core->rx->recv);
 }
-void kl_dgram_core_set_view_pull(KlDgramCore *core, KlDgramRecvViewFn view_pull, void *ctx) {
-    if (core && core->inited && core->rx) kl_dgram_recv_set_view_pull(&core->rx->recv, view_pull, ctx);
+void kl_internal_dgram_core_set_view_pull(KlDgramCore *core, KlDgramRecvViewFn view_pull, void *ctx) {
+    if (core && core->inited && core->rx) kl_internal_dgram_recv_set_view_pull(&core->rx->recv, view_pull, ctx);
 }
-int kl_dgram_core_recv_started(const KlDgramCore *core) {
+int kl_internal_dgram_core_recv_started(const KlDgramCore *core) {
     return (core && core->inited && core->rx) ? kl_dgram_recv_started(&core->rx->recv) : 0;
 }
-int kl_dgram_core_recv_held(const KlDgramCore *core) {
+int kl_internal_dgram_core_recv_held(const KlDgramCore *core) {
     return (core && core->inited && core->rx) ? kl_dgram_recv_held(&core->rx->recv) : 0;
 }
 
-int kl_dgram_core_close_begin(KlDgramCore *core)  { return (core && core->inited) ? kl_dgram_close_begin(&core->close)  : -1; }
-int kl_dgram_core_close_cancel(KlDgramCore *core) { return (core && core->inited) ? kl_dgram_close_cancel(&core->close) : -1; }
-int kl_dgram_core_close_retry(KlDgramCore *core)  { return (core && core->inited) ? kl_dgram_close_retry(&core->close)  : -1; }
+int kl_internal_dgram_core_close_begin(KlDgramCore *core)  { return (core && core->inited) ? kl_internal_dgram_close_begin(&core->close)  : -1; }
+int kl_internal_dgram_core_close_cancel(KlDgramCore *core) { return (core && core->inited) ? kl_internal_dgram_close_cancel(&core->close) : -1; }
+int kl_internal_dgram_core_close_retry(KlDgramCore *core)  { return (core && core->inited) ? kl_internal_dgram_close_retry(&core->close)  : -1; }
 
-KlDgramCloseState kl_dgram_core_close_state(const KlDgramCore *core) {
-    return (core && core->inited) ? kl_dgram_close_state(&core->close) : KL_DGRAM_CLOSE_CLOSED;
+KlDgramCloseState kl_internal_dgram_core_close_state(const KlDgramCore *core) {
+    return (core && core->inited) ? kl_internal_dgram_close_state(&core->close) : KL_DGRAM_CLOSE_CLOSED;
 }
-KlDatagramCloseResult kl_dgram_core_close_result(const KlDgramCore *core) {
-    return (core && core->inited) ? kl_dgram_close_result(&core->close) : KL_DGRAM_CLOSE_NONE;
+KlDatagramCloseResult kl_internal_dgram_core_close_result(const KlDgramCore *core) {
+    return (core && core->inited) ? kl_internal_dgram_close_result(&core->close) : KL_DGRAM_CLOSE_NONE;
 }
 
-void kl_dgram_core_on_writable(KlDgramCore *core, KlDgramWritableFn cb, void *ctx) {
-    if (core && core->inited) kl_dgram_send_set_writable_cb(&core->send, cb, ctx);
+void kl_internal_dgram_core_on_writable(KlDgramCore *core, KlDgramWritableFn cb, void *ctx) {
+    if (core && core->inited) kl_internal_dgram_send_set_writable_cb(&core->send, cb, ctx);
 }
-void kl_dgram_core_on_drain(KlDgramCore *core, KlDgramDrainFn cb, void *ctx) {
-    if (core && core->inited) kl_dgram_send_set_drain_cb(&core->send, cb, ctx);
+void kl_internal_dgram_core_on_drain(KlDgramCore *core, KlDgramDrainFn cb, void *ctx) {
+    if (core && core->inited) kl_internal_dgram_send_set_drain_cb(&core->send, cb, ctx);
 }
-void kl_dgram_core_on_drop(KlDgramCore *core, KlDgramDropFn cb, void *ctx) {
-    if (core && core->inited) kl_dgram_send_set_drop_cb(&core->send, cb, ctx);
+void kl_internal_dgram_core_on_drop(KlDgramCore *core, KlDgramDropFn cb, void *ctx) {
+    if (core && core->inited) kl_internal_dgram_send_set_drop_cb(&core->send, cb, ctx);
 }
-void kl_dgram_core_set_gso_cbs(KlDgramCore *core, KlDgramSubmitGsoFn submit_gso, void *submit_ctx,
+void kl_internal_dgram_core_set_gso_cbs(KlDgramCore *core, KlDgramSubmitGsoFn submit_gso, void *submit_ctx,
                                KlDgramGsoDoneFn on_gso_done, void *done_ctx) {
     if (core && core->inited)
-        kl_dgram_send_set_gso_cbs(&core->send, submit_gso, submit_ctx, on_gso_done, done_ctx);
+        kl_internal_dgram_send_set_gso_cbs(&core->send, submit_gso, submit_ctx, on_gso_done, done_ctx);
 }
-void kl_dgram_core_set_connected(KlDgramCore *core, int on) {
-    if (core && core->inited) kl_dgram_send_set_connected(&core->send, on);
+void kl_internal_dgram_core_set_connected(KlDgramCore *core, int on) {
+    if (core && core->inited) kl_internal_dgram_send_set_connected(&core->send, on);
 }
-int kl_dgram_core_connected(const KlDgramCore *core) {
+int kl_internal_dgram_core_connected(const KlDgramCore *core) {
     return (core && core->inited) ? kl_dgram_send_connected(&core->send) : 0;
 }
 
-KlDgramSlot *kl_dgram_core_inbound_slot(KlDgramCore *core) {
+KlDgramSlot *kl_internal_dgram_core_inbound_slot(KlDgramCore *core) {
     return (core && core->inited && core->rx) ? kl_dgram_inbound_slot(&core->rx->inbound) : (KlDgramSlot *)0;
 }
 
-KlCompLife *kl_dgram_core_life(KlDgramCore *core) {
+KlCompLife *kl_internal_dgram_core_life(KlDgramCore *core) {
     return (core && core->inited) ? core->life : (KlCompLife *)0;
 }
 

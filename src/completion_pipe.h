@@ -18,7 +18,7 @@
  * Deliberately NOT slots on KlCompletionOps: pipes exist only on the native IOCP engine, and adding
  * vtable slots would change every backend and every runtime-installed provider for a feature none of
  * them can offer. Instead the IOCP TU (event_iocp.c) defines these functions and every other build
- * links completion_pipe_absent.c, where kl_comp_pipe_available() is 0; that is the whole
+ * links completion_pipe_absent.c, where kl_internal_comp_pipe_available() is 0; that is the whole
  * unsupported-engine story, decided before any OS call.
  *
  * Names no platform type: HANDLE / OVERLAPPED / DWORD stay in event_iocp.c.
@@ -33,7 +33,7 @@
 struct KlEventCtx;
 
 /* READ / WRITE move bytes on a connected pipe. ACCEPT is an overlapped ConnectNamedPipe on a SERVER
- * instance (platform_pipe.h kl_plat_pipe_create_instance): it completes when a client connects. A
+ * instance (platform_pipe.h kl_internal_plat_pipe_create_instance): it completes when a client connects. A
  * client that connected before the ConnectNamedPipe was issued (ERROR_PIPE_CONNECTED, which queues
  * no packet) still completes asynchronously, as a success, like every other accepted post. */
 typedef enum { KL_PIPE_OP_READ = 0, KL_PIPE_OP_WRITE, KL_PIPE_OP_ACCEPT } KlPipeOpKind;
@@ -53,17 +53,17 @@ typedef struct {
 /* 1 iff `ctx` runs the compiled-in IOCP engine (no runtime-installed event provider), the only
  * engine with pipe ops. 0 everywhere else, which the transport maps to KL_PIPE_UNSUPPORTED before
  * it opens anything. */
-int  kl_comp_pipe_available(const struct KlEventCtx *ctx);
+int  kl_internal_comp_pipe_available(const struct KlEventCtx *ctx);
 
 /* Associate an opened pipe handle with the ctx's completion port. 0, or -1. */
-int  kl_comp_pipe_attach(struct KlEventCtx *ctx, KlPipeHandle *h);
+int  kl_internal_comp_pipe_attach(struct KlEventCtx *ctx, KlPipeHandle *h);
 
 /* Post one READ or WRITE. 0 = accepted (exactly one completion will follow), -1 = nothing taken. */
-int  kl_comp_pipe_post(struct KlEventCtx *ctx, const KlPipeIoOp *op);
+int  kl_internal_comp_pipe_post(struct KlEventCtx *ctx, const KlPipeIoOp *op);
 
 /* Request cancellation of `life`'s outstanding op of `kind`. Advisory and idempotent: the op still
  * completes exactly once (aborted, or with its real result if it won the race), and that completion
  * releases the ref. Never releases a ref itself. */
-void kl_comp_pipe_cancel(struct KlEventCtx *ctx, const struct KlCompLife *life, KlPipeOpKind kind);
+void kl_internal_comp_pipe_cancel(struct KlEventCtx *ctx, const struct KlCompLife *life, KlPipeOpKind kind);
 
 #endif /* KEEL_SRC_COMPLETION_PIPE_H */

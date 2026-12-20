@@ -7,7 +7,7 @@
  */
 #include "dns_sys.h"
 
-#include "platform.h"   /* kl_plat_open_read: the close-on-exec open */
+#include "platform.h"   /* kl_internal_plat_open_read: the close-on-exec open */
 #include <unistd.h>     /* close */
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,11 +22,11 @@ static int dns_sys_copy(char *out, size_t cap, const char *a) {
     return 0;
 }
 
-int kl_dns_sys_nameservers(KlAllocator *alloc, const char *resolv_conf_path,
+int kl_internal_dns_sys_nameservers(KlAllocator *alloc, const char *resolv_conf_path,
                            char out[][KL_DNS_SYS_NS_STRMAX], int max) {
     (void)alloc;   /* POSIX reads a file: no transient OS-query buffer */
     const char *path = resolv_conf_path ? resolv_conf_path : "/etc/resolv.conf";
-    FILE *f = kl_dns_sys_fopen_read(path);
+    FILE *f = kl_internal_dns_sys_fopen_read(path);
     if (!f)
         return 0;
     char line[256];
@@ -53,14 +53,14 @@ int kl_dns_sys_nameservers(KlAllocator *alloc, const char *resolv_conf_path,
     return n;
 }
 
-void kl_dns_sys_resolv_options(KlAllocator *alloc, const char *resolv_conf_path,
+void kl_internal_dns_sys_resolv_options(KlAllocator *alloc, const char *resolv_conf_path,
                                char search[][KL_DNS_SYS_NAME_MAX], int max_s,
                                int *nsearch, int *ndots) {
     (void)alloc;
     *nsearch = 0;
     *ndots = 1;
     const char *path = resolv_conf_path ? resolv_conf_path : "/etc/resolv.conf";
-    FILE *f = kl_dns_sys_fopen_read(path);
+    FILE *f = kl_internal_dns_sys_fopen_read(path);
     if (!f)
         return;
     char line[512];
@@ -93,12 +93,12 @@ void kl_dns_sys_resolv_options(KlAllocator *alloc, const char *resolv_conf_path,
     fclose(f);
 }
 
-void kl_dns_sys_default_hosts_path(char *out, size_t cap) {
+void kl_internal_dns_sys_default_hosts_path(char *out, size_t cap) {
     if (cap) snprintf(out, cap, "%s", "/etc/hosts");
 }
 
-FILE *kl_dns_sys_fopen_read(const char *path) {
-    int fd = kl_plat_open_read(path);
+FILE *kl_internal_dns_sys_fopen_read(const char *path) {
+    int fd = kl_internal_plat_open_read(path);
     if (fd < 0)
         return NULL;
     FILE *f = fdopen(fd, "r");

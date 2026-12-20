@@ -14,10 +14,10 @@
 #include "net_compat.h"
 #include "atomic_flags.h"    /* the mock's recv_count, polled across threads by one test */
 #include "platform_thread.h"   /* Keel PAL threads: portable to MSVC */
-#include "http_internal.h"     /* kl_http_server_sweep_conn_timeouts, kl_http_server_settle_h2 */
+#include "http_internal.h"     /* kl_internal_http_server_sweep_conn_timeouts, kl_internal_http_server_settle_h2 */
 #include "../../../src/protocols/http/http_response_internal.h"   /* KL_HTTP_STREAM_IOV_MAX */
 #include <keel/http_compress.h>
-#include "event_caps.h"        /* kl_event_caps: is the server's loop a completion loop? */
+#include "event_caps.h"        /* kl_internal_event_caps: is the server's loop a completion loop? */
 #include "kl_atomic.h"         /* a destroy count read from the test thread */
 #include <keel/clock.h>
 
@@ -1599,7 +1599,7 @@ UTEST(h2, preface_detection_full) {
     memcpy(conn.stream.read_buf, preface, 24);
     conn.stream.read_len = 24;
 
-    /* We can't call kl_http_conn_on_readable directly (needs fd),
+    /* We can't call kl_internal_http_conn_on_readable directly (needs fd),
      * so test the preface detection logic via direct buffer check */
     ASSERT_EQ(conn.stream.read_len, (size_t)24);
     ASSERT_EQ(memcmp(conn.stream.read_buf, preface, 24), 0);
@@ -1842,8 +1842,8 @@ static KlHttpConn *h2_sweep_setup_hdr(int pfd[2], int *completion_loop, int read
                                .read_timeout_ms = read_ms, .body_timeout_ms = body_ms,
                                .header_timeout_ms = header_ms, .max_connections = 2 };
     if (kl_http_server_init(&h2_sweep_srv, &cfg) < 0) return NULL;
-    *completion_loop = (kl_event_caps(&h2_sweep_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
-    KlHttpConn *c = kl_http_conn_acquire(&h2_sweep_srv.pool, (KlSocketHandle)pfd[1]);
+    *completion_loop = (kl_internal_event_caps(&h2_sweep_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    KlHttpConn *c = kl_internal_http_conn_acquire(&h2_sweep_srv.pool, (KlSocketHandle)pfd[1]);
     if (!c) return NULL;
     if (kl_http2_server_upgrade(c, &test_router, &test_h2_cfg, NULL, 0) != KL_HTTP_CONN_HTTP2)
         return NULL;
@@ -1884,7 +1884,7 @@ UTEST(h2, idle_sweep_sends_goaway_then_lingers) {
                                   &c->stream));
     uint64_t now = kl_monotonic_ms();
     c->last_active_ms = now - 1000;                        /* idle past read_timeout_ms */
-    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, now, comp);
+    kl_internal_http_server_sweep_conn_timeouts(&h2_sweep_srv, now, comp);
     int shutdowns = mock.shutdown_count, destroyed = mock.destroy_count, st = (int)c->state;
     int64_t idle_linger_ms = (int64_t)c->drain_deadline_ms - (int64_t)now;
     char got[64];
@@ -1894,9 +1894,9 @@ UTEST(h2, idle_sweep_sends_goaway_then_lingers) {
     if (!comp && st == (int)KL_HTTP_CONN_DRAINING) {
         n = linger_read_to_eof(pfd[0], got, sizeof got, &eof);
         (void)kl_test_sockwrite(pfd[0], "\0\0\x08\x06\0\0\0\0\0PINGPING", 17);   /* crosses it */
-        kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, kl_monotonic_ms(), comp);
+        kl_internal_http_server_sweep_conn_timeouts(&h2_sweep_srv, kl_monotonic_ms(), comp);
         shutdown(pfd[0], T_SHUT_WR);                       /* the client's FIN */
-        kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, kl_monotonic_ms(), comp);
+        kl_internal_http_server_sweep_conn_timeouts(&h2_sweep_srv, kl_monotonic_ms(), comp);
         destroyed_after_fin = mock.destroy_count;
     }
 
@@ -1942,7 +1942,7 @@ UTEST(h2, sweep_ends_a_finished_session_through_the_linger) {
 
     uint64_t now = kl_monotonic_ms();
     c->last_active_ms = now;                               /* not idle long: only "done" ends it */
-    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, now, comp);
+    kl_internal_http_server_sweep_conn_timeouts(&h2_sweep_srv, now, comp);
     int st = (int)c->state, destroyed = mock.destroy_count;
     int64_t done_linger_ms = (int64_t)c->drain_deadline_ms - (int64_t)now;
     char b[8];
@@ -1951,10 +1951,10 @@ UTEST(h2, sweep_ends_a_finished_session_through_the_linger) {
     if (!comp && st == (int)KL_HTTP_CONN_DRAINING) {   /* else the peer is closed: no writes to it */
         fin = kl_test_sockread(pfd[0], b, sizeof b);                       /* the half-close */
         (void)kl_test_sockwrite(pfd[0], "\0\0\x08\x06\0\0\0\0\0PINGPING", 17);   /* crosses it */
-        kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, kl_monotonic_ms(), comp);
+        kl_internal_http_server_sweep_conn_timeouts(&h2_sweep_srv, kl_monotonic_ms(), comp);
         after_fin = (long)c->state;
         shutdown(pfd[0], T_SHUT_WR);                       /* the client's FIN */
-        kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, kl_monotonic_ms(), comp);
+        kl_internal_http_server_sweep_conn_timeouts(&h2_sweep_srv, kl_monotonic_ms(), comp);
         destroyed_after_fin = mock.destroy_count;
     }
 
@@ -2039,13 +2039,13 @@ UTEST(h2, a_finished_session_lingers_until_the_clients_fin) {
     (void)kl_test_sockwrite(pfd[0], "\0\0\x08\x06\0\0\0\0\0PINGPING", 17);   /* a PING crosses */
     (void)kl_test_sockwrite(pfd[0], "\0\0\x04\x08\0\0\0\0\0\0\0\0\x01", 13); /* a WINDOW_UPDATE */
     kl_test_sleep_ms(20);
-    int st2 = (int)kl_http_conn_drain_step(&conn, kl_monotonic_ms());
+    int st2 = (int)kl_internal_http_conn_drain_step(&conn, kl_monotonic_ms());
     uint64_t discarded = conn.drain_discarded;
-    int st_idle = (int)kl_http_conn_drain_step(&conn, kl_monotonic_ms());   /* nothing to read */
+    int st_idle = (int)kl_internal_http_conn_drain_step(&conn, kl_monotonic_ms());   /* nothing to read */
     int destroyed = mock.destroy_count;
     shutdown(pfd[0], T_SHUT_WR);                           /* the client's FIN */
     kl_test_sleep_ms(20);
-    int st3 = (int)kl_http_conn_drain_step(&conn, kl_monotonic_ms());
+    int st3 = (int)kl_internal_http_conn_drain_step(&conn, kl_monotonic_ms());
 
     kl_http2_server_cleanup(&conn);
     kl_test_closesock(pfd[0]);
@@ -2076,9 +2076,9 @@ UTEST(h2, a_session_finished_by_a_read_lingers) {
     linger_conn_init(&conn, pfd[1], rbuf, sizeof rbuf);
     kl_http2_server_upgrade(&conn, &test_router, &test_h2_cfg, NULL, 0);
     conn.state = KL_HTTP_CONN_HTTP2;
-    int open_st = (int)kl_http2_server_feed(&conn, "x", 1);
+    int open_st = (int)kl_internal_http2_server_feed(&conn, "x", 1);
     linger_session_done(&mock);
-    int done_st = (int)kl_http2_server_feed(&conn, "x", 1);
+    int done_st = (int)kl_internal_http2_server_feed(&conn, "x", 1);
     int eof = 0;
     char got[16];
     (void)linger_read_to_eof(pfd[0], got, sizeof got, &eof);
@@ -2122,14 +2122,14 @@ UTEST(h2, a_lingering_connection_is_bounded_by_its_cap_and_deadline) {
     memset(junk, 'p', sizeof junk);
     (void)kl_test_sockwrite(pfd[0], junk, sizeof junk);    /* more than the cap */
     kl_test_sleep_ms(20);
-    int st_cap = (int)kl_http_conn_drain_step(&conn, kl_monotonic_ms());
+    int st_cap = (int)kl_internal_http_conn_drain_step(&conn, kl_monotonic_ms());
     int stopped = conn.answer_linger_stopped;
     uint64_t discarded = conn.drain_discarded;
-    int st_more = (int)kl_http_conn_drain_step(&conn, kl_monotonic_ms());   /* reads no more */
+    int st_more = (int)kl_internal_http_conn_drain_step(&conn, kl_monotonic_ms());   /* reads no more */
     uint64_t discarded_more = conn.drain_discarded;
     uint64_t deadline = conn.drain_deadline_ms;
-    int st_before = (int)kl_http_conn_drain_step(&conn, deadline - 1);
-    int st_deadline = (int)kl_http_conn_drain_step(&conn, deadline);
+    int st_before = (int)kl_internal_http_conn_drain_step(&conn, deadline - 1);
+    int st_deadline = (int)kl_internal_http_conn_drain_step(&conn, deadline);
 
     kl_http2_server_cleanup(&conn);
     kl_test_closesock(pfd[0]);
@@ -2288,14 +2288,14 @@ UTEST(h1_tls_drain, a_complete_drain_waits_for_its_refused_close_notify) {
     rtls_init(&tls, 1);
     KlHttpConn conn;
     drain_conn_over_sent(&conn, pfd[1], rbuf, sizeof rbuf, &tls.base);
-    int st = (int)kl_http_conn_begin_drain(&conn);
+    int st = (int)kl_internal_http_conn_begin_drain(&conn);
     int pending = conn.tls_shutdown_pending;
-    int st_idle = (int)kl_http_conn_drain_step(&conn, kl_monotonic_ms());   /* would block */
-    (void)kl_http_conn_drain_on_writable(&conn);           /* the alert, then the half-close */
+    int st_idle = (int)kl_internal_http_conn_drain_step(&conn, kl_monotonic_ms());   /* would block */
+    (void)kl_internal_http_conn_drain_on_writable(&conn);           /* the alert, then the half-close */
     char got[64];
     int eof = 0;
     size_t n = linger_read_to_eof(pfd[0], got, sizeof got, &eof);
-    int st_after = (int)kl_http_conn_drain_step(&conn, kl_monotonic_ms());
+    int st_after = (int)kl_internal_http_conn_drain_step(&conn, kl_monotonic_ms());
     kl_test_closesock(pfd[0]);
     kl_test_closesock(pfd[1]);
     test_teardown();
@@ -2322,11 +2322,11 @@ UTEST(h1_tls_drain, a_close_notify_refused_for_good_is_given_up_after_bounded_tr
     rtls_init(&tls, 1000000);
     KlHttpConn conn;
     drain_conn_over_sent(&conn, pfd[1], rbuf, sizeof rbuf, &tls.base);
-    (void)kl_http_conn_begin_drain(&conn);
-    for (int i = 0; i < 100; i++) (void)kl_http_conn_drain_on_writable(&conn);
+    (void)kl_internal_http_conn_begin_drain(&conn);
+    for (int i = 0; i < 100; i++) (void)kl_internal_http_conn_drain_on_writable(&conn);
     int calls = tls.calls, pending = conn.tls_shutdown_pending;
     int abandoned = conn.tls_shutdown_abandoned;
-    KlEventMask m = kl_http_conn_drain_interest(&conn, 0);
+    KlEventMask m = kl_internal_http_conn_drain_interest(&conn, 0);
     char got[64];
     int eof = 0;
     size_t n = linger_read_to_eof(pfd[0], got, sizeof got, &eof);
@@ -2362,7 +2362,7 @@ UTEST(h1_tls_drain, the_drain_interest_is_total_over_its_inputs) {
                 conn.answer_linger = 1;
                 conn.answer_linger_stopped = stopped;
                 conn.tls_shutdown_pending = pending;
-                KlEventMask m = kl_http_conn_drain_interest(&conn, can_hangup);
+                KlEventMask m = kl_internal_http_conn_drain_interest(&conn, can_hangup);
                 KlEventMask want = 0;
                 if (!stopped) want |= KL_EVENT_READ;
                 if (stopped && can_hangup) want |= KL_EVENT_HANGUP;
@@ -2388,18 +2388,18 @@ UTEST(h1_tls_drain, a_send_that_moved_restarts_a_drain_whose_output_is_queued) {
     c.drain_deadline_ms = 100;                             /* passed */
     c.comp_tlsq_then_shutwr = 1;                           /* the output is still queued */
     c.stream.send_progress = 4096;
-    int moved = kl_http_conn_comp_note_progress(&c, 1000);
+    int moved = kl_internal_http_conn_comp_note_progress(&c, 1000);
     uint64_t dl = c.drain_deadline_ms, active = c.last_active_ms, seen = c.comp_progress_seen;
-    int again = kl_http_conn_comp_note_progress(&c, 1500);  /* nothing moved since */
+    int again = kl_internal_http_conn_comp_note_progress(&c, 1500);  /* nothing moved since */
     uint64_t dl_again = c.drain_deadline_ms;
     c.comp_tlsq_then_shutwr = 0;                           /* the output is out: its own restart */
     c.stream.send_progress += 10;
-    (void)kl_http_conn_comp_note_progress(&c, 1700);
+    (void)kl_internal_http_conn_comp_note_progress(&c, 1700);
     uint64_t dl_out = c.drain_deadline_ms;
     c.state = KL_HTTP_CONN_SENDING;                        /* not draining: no deadline to move */
     c.comp_tlsq_then_shutwr = 1;
     c.stream.send_progress += 10;
-    (void)kl_http_conn_comp_note_progress(&c, 1800);
+    (void)kl_internal_http_conn_comp_note_progress(&c, 1800);
     ASSERT_EQ(moved, 1);
     ASSERT_EQ(dl, (uint64_t)1600);                         /* was left passed: the receive closed */
     ASSERT_EQ(active, (uint64_t)1000);
@@ -2436,7 +2436,7 @@ UTEST(h1_tls_drain, giving_up_on_the_alert_keeps_the_output_before_it) {
     mock.flush_send_len = 48;                              /* the last frames */
     linger_session_done(&mock);
     int st = kl_http2_server_on_writable(&conn);
-    for (int i = 0; i < 50; i++) (void)kl_http_conn_drain_on_writable(&conn);
+    for (int i = 0; i < 50; i++) (void)kl_internal_http_conn_drain_on_writable(&conn);
     char got[128];
     int eof = 0;
     size_t n = linger_read_to_eof(pfd[0], got, sizeof got, &eof);
@@ -2465,7 +2465,7 @@ UTEST(h1_tls_drain, a_completion_drain_records_a_refused_alert_as_abandoned) {
     KlHttpConn conn;
     drain_conn_over_sent(&conn, pfd[1], rbuf, sizeof rbuf, &tls.base);
     conn.comp_driven = 1;
-    int st = (int)kl_http_conn_begin_drain(&conn);
+    int st = (int)kl_internal_http_conn_begin_drain(&conn);
     int pending = conn.tls_shutdown_pending, then_shutwr = conn.comp_tlsq_then_shutwr;
     int abandoned = conn.tls_shutdown_abandoned, calls = tls.calls;
     kl_test_closesock(pfd[0]);
@@ -2495,11 +2495,11 @@ UTEST(h2, a_session_done_outside_its_events_is_due) {
     int comp = 0;
     KlHttpConn *c = h2_sweep_setup(pfd, &comp);
     ASSERT_TRUE(c != NULL);
-    int open_due = kl_http_server_settle_h2_due(&h2_sweep_srv);
+    int open_due = kl_internal_http_server_settle_h2_due(&h2_sweep_srv);
     linger_session_done(&mock);
-    int done_due = kl_http_server_settle_h2_due(&h2_sweep_srv);
+    int done_due = kl_internal_http_server_settle_h2_due(&h2_sweep_srv);
     c->comp_closing = 1;
-    int closing_due = kl_http_server_settle_h2_due(&h2_sweep_srv);
+    int closing_due = kl_internal_http_server_settle_h2_due(&h2_sweep_srv);
     c->comp_closing = 0;
 
     kl_http_server_free(&h2_sweep_srv);
@@ -2532,7 +2532,7 @@ UTEST(h2, the_sweep_leaves_a_closing_connection_alone) {
     c->comp_driven = comp;
     c->comp_closing = 1;                                   /* released with an op still posted */
     c->comp_ops = 1;
-    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, kl_monotonic_ms(), comp);
+    kl_internal_http_server_sweep_conn_timeouts(&h2_sweep_srv, kl_monotonic_ms(), comp);
     int st = (int)c->state, destroyed_by_sweep = mock.destroy_count;
     int shutdowns = mock.shutdown_count;
     c->comp_ops = 0;                                       /* that op retired */
@@ -2568,7 +2568,7 @@ UTEST(h2, completion_sweep_counts_send_progress) {
     uint64_t now = kl_monotonic_ms();
     c->last_active_ms = now - 1000;                        /* the last read was long ago */
     c->stream.send_progress += 256 * 1024;                 /* ...but the download is moving */
-    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, now, comp);
+    kl_internal_http_server_sweep_conn_timeouts(&h2_sweep_srv, now, comp);
     int destroyed = mock.destroy_count;
     uint64_t active = c->last_active_ms;
 
@@ -2654,13 +2654,13 @@ UTEST(h2, request_deadline_answers_a_silent_request_408) {
     ASSERT_TRUE(st != NULL);
     uint64_t t = st->req_start_ms;
 
-    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 250, comp);
+    kl_internal_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 250, comp);
     int early_submits = mock.submit_count, early_live = h2_stream_live(c, 1);
     int early_destroyed = mock.destroy_count;
-    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 301, comp);
+    kl_internal_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 301, comp);
     int status = mock.last_status, sid = (int)mock.last_stream_id;
     int live = h2_stream_live(c, 1), destroyed = mock.destroy_count;
-    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 301 + 101, comp);
+    kl_internal_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 301 + 101, comp);
     int ended = h2_timeout_ended(c, &mock, comp), goaway = mock.shutdown_count;
 
     H2_DEADLINE_TEARDOWN();
@@ -2688,7 +2688,7 @@ UTEST(h2, request_deadline_is_not_extended_by_pings) {
     const uint64_t at[5] = { 80, 160, 240, 320, 440 };
     for (int i = 0; i < 5; i++) {
         c->last_active_ms = t + at[i];               /* a PING was just read */
-        kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + at[i], comp);
+        kl_internal_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + at[i], comp);
         status_at[i] = mock.last_status;
         destroyed_at[i] = mock.destroy_count;
     }
@@ -2716,7 +2716,7 @@ UTEST(h2, request_deadline_cuts_a_dripping_body) {
         ASSERT_EQ(mock.callbacks.on_data(mock.cb_user_data, 1, "x", 1), 0);
         mock.activity++;                             /* a DATA frame arrived */
         c->last_active_ms = t + ms;
-        kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + ms, comp);
+        kl_internal_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + ms, comp);
         if (ms == 200) status_at_200 = mock.last_status;
     }
     int status = mock.last_status, live = h2_stream_live(c, 1);
@@ -2751,7 +2751,7 @@ UTEST(h2, request_deadline_leaves_a_healthy_stream_alone) {
     uint64_t t = a->req_start_ms;
     b->req_start_ms = t + 200;                       /* opened 200 ms after the first */
 
-    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 301, comp);
+    kl_internal_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 301, comp);
     int status_a = mock.last_status, sid_a = (int)mock.last_stream_id, submits = mock.submit_count;
     int a_live = h2_stream_live(c, 1), b_live = h2_stream_live(c, 3);
     int rc = mock.callbacks.on_stream_end(mock.cb_user_data, 3);     /* 101 ms into its 300 */
@@ -2788,7 +2788,7 @@ UTEST(h2, request_deadlines_expire_each_stream_on_its_own) {
     uint32_t last[5];
     uint64_t oldest_after_first = 0;
     for (int i = 0; i < 5; i++) {
-        kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + at[i], comp);
+        kl_internal_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + at[i], comp);
         submits[i] = mock.submit_count;
         last[i] = mock.last_stream_id;
         live1[i] = h2_stream_live(c, 1);
@@ -2839,7 +2839,7 @@ UTEST(h2, request_deadline_spares_a_stream_the_application_holds) {
     uint64_t t = c->h2->streams[0].req_start_ms;
     ASSERT_EQ(mock.callbacks.on_stream_end(mock.cb_user_data, 1), 0);
     int begun = g_held_rc;
-    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 5000, comp);
+    kl_internal_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 5000, comp);
     int live = h2_stream_live(c, 1), submits = mock.submit_count, resets = mock.reset_count;
     int destroyed = mock.destroy_count;
 
@@ -3047,7 +3047,7 @@ UTEST(h2, request_deadline_commits_the_408_before_on_error) {
     uint64_t t = st->req_start_ms;
     ASSERT_EQ(mock.callbacks.on_data(mock.cb_user_data, 1, "x", 1), 0);   /* the reader is made */
 
-    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 301, comp);
+    kl_internal_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 301, comp);
     int submits = mock.submit_count, status = mock.last_status, sid = (int)mock.last_stream_id;
     int ctypes = dl_header_count(&mock, "Content-Type"), leaks = dl_header_count(&mock, "x-leak");
     int resets = mock.reset_count, live = h2_stream_live(c, 1);
@@ -3090,7 +3090,7 @@ UTEST(h2, request_deadline_on_error_cannot_answer_the_stream) {
     uint64_t t = st->req_start_ms;
     ASSERT_EQ(mock.callbacks.on_data(mock.cb_user_data, 1, "x", 1), 0);
 
-    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 301, comp);
+    kl_internal_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 301, comp);
     int submits = mock.submit_count, status = mock.last_status;
     int stream_submits = mock.stream_submit_count, resets = mock.reset_count;
     DlReader r = g_dl;
@@ -3125,7 +3125,7 @@ UTEST(h2, request_deadline_reset_stream_is_sealed_before_on_error) {
     int full = st->res.hdr_len == st->res.hdr_cap;
 
     g_dl_fail_realloc = 1;
-    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 301, comp);
+    kl_internal_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 301, comp);
     g_dl_fail_realloc = 0;
     int submits = mock.submit_count, stream_submits = mock.stream_submit_count;
     int resets = mock.reset_count, code = (int)mock.last_reset_code, rid = (int)mock.last_reset_id;
@@ -3159,7 +3159,7 @@ UTEST(h2, request_deadline_on_error_leaves_the_other_streams_alone) {
     uint64_t t = a->req_start_ms;
     b->req_start_ms = t + 200;
 
-    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 301, comp);
+    kl_internal_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 301, comp);
     int status_a = mock.last_status, sid_a = (int)mock.last_stream_id;
     int a_live = h2_stream_live(c, 1), b_live = h2_stream_live(c, 3);
     int rc = mock.callbacks.on_stream_end(mock.cb_user_data, 3);
@@ -3195,13 +3195,13 @@ UTEST(h2, idle_counts_stream_activity_not_control_frames) {
 
     mock.activity++;                                 /* a response's DATA went out */
     c->last_active_ms = t + 150;
-    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 150, comp);
+    kl_internal_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 150, comp);
     int moving = mock.destroy_count;
     c->last_active_ms = t + 240;                     /* then PINGs only */
-    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 240, comp);
+    kl_internal_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 240, comp);
     int quiet_90 = mock.destroy_count;
     c->last_active_ms = t + 260;
-    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 260, comp);
+    kl_internal_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 260, comp);
     int quiet_110 = h2_timeout_ended(c, &mock, comp), goaway = mock.shutdown_count;
 
     H2_DEADLINE_TEARDOWN();
@@ -3225,9 +3225,9 @@ UTEST(h2, idle_without_stream_activity_keeps_the_byte_rule) {
     uint64_t t = kl_monotonic_ms();
 
     c->last_active_ms = t + 500;
-    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 500, comp);
+    kl_internal_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 500, comp);
     int fresh = mock.destroy_count;
-    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 601, comp);
+    kl_internal_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 601, comp);
     int stale = h2_timeout_ended(c, &mock, comp);
 
     H2_DEADLINE_TEARDOWN();
@@ -3249,11 +3249,11 @@ UTEST(h2, idle_is_not_held_output_while_it_moves) {
     const uint64_t at[3] = { 90, 180, 270 };
     for (int i = 0; i < 3; i++) {
         (void)mock.callbacks.send(mock.cb_user_data, "d", 1);   /* the transport took a byte */
-        kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + at[i], comp);
+        kl_internal_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + at[i], comp);
         ended_at[i] = c->state != KL_HTTP_CONN_HTTP2 || mock.destroy_count != 0;
     }
     mock.want_write_return = 0;                      /* all of it handed over: quiet since */
-    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 372, comp);
+    kl_internal_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 372, comp);
     int ended = h2_timeout_ended(c, &mock, comp), goaway = mock.shutdown_count;
 
     H2_DEADLINE_TEARDOWN();
@@ -3274,9 +3274,9 @@ UTEST(h2, held_output_that_does_not_move_is_ended) {
         uint64_t t = c->h2->quiet_since_ms;
         mock.want_write_return = 1;
         if (queued) { c->comp_tlsq_appended = 1u << 20; c->comp_tlsq_sent = 0; }
-        kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 100, comp);
+        kl_internal_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 100, comp);
         int at_100 = c->state != KL_HTTP_CONN_HTTP2 || mock.destroy_count != 0;
-        kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 101, comp);
+        kl_internal_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 101, comp);
         c->comp_tlsq_appended = c->comp_tlsq_sent = 0;   /* the mock connection owns no real queue */
         int ended = h2_timeout_ended(c, &mock, comp), goaway = mock.shutdown_count;
 
@@ -3299,12 +3299,12 @@ UTEST(h2, idle_is_not_a_completion_queue_still_sending) {
     const uint64_t at[4] = { 80, 160, 240, 320 };
     for (int i = 0; i < 4; i++) {
         c->stream.send_progress += 4096;             /* a send moved since the last sweep */
-        kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + at[i], comp);
+        kl_internal_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + at[i], comp);
         ended_at[i] = c->state != KL_HTTP_CONN_HTTP2 || mock.destroy_count != 0;
     }
-    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 420, comp);    /* stalled 100 ms */
+    kl_internal_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 420, comp);    /* stalled 100 ms */
     int stalled_100 = c->state != KL_HTTP_CONN_HTTP2 || mock.destroy_count != 0;
-    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 421, comp);    /* stalled 101 ms */
+    kl_internal_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 421, comp);    /* stalled 101 ms */
     c->comp_tlsq_appended = c->comp_tlsq_sent = 0;   /* the mock connection owns no real queue */
     int ended = h2_timeout_ended(c, &mock, comp);
 
@@ -3345,7 +3345,7 @@ static void h2_hblock_run(int *utest_result, int header_ms, const uint64_t *hblo
     for (int i = 0; i < n; i++) {
         mock.hblock = hblock[i];
         mock.activity++;                             /* the held stream keeps sending */
-        kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + at[i], comp);
+        kl_internal_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + at[i], comp);
         ended_at[i] = h2_timeout_ended(c, &mock, comp);   /* not the 150 ms of read_timeout_ms */
     }
     *goaways = mock.shutdown_count;
@@ -3404,7 +3404,7 @@ UTEST(h2, a_408_ending_a_done_session_is_delivered_before_the_fin) {
     mock.out_total = 40;                             /* the 408's frames, sent by the next flush */
     mock.done_after_out = 1;                         /* a GOAWAY was out: done once they are */
 
-    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 301, comp);
+    kl_internal_http_server_sweep_conn_timeouts(&h2_sweep_srv, t + 301, comp);
     int status = mock.last_status, st_after = (int)c->state, destroyed = mock.destroy_count;
     int64_t linger_ms = (int64_t)c->drain_deadline_ms - (int64_t)kl_monotonic_ms();
     char got[64];
@@ -4253,7 +4253,7 @@ UTEST(h2, prior_knowledge_preface_reaches_the_session_whole) {
     KlHttpServerConfig cfg = { .port = 0, .h2 = &test_h2_cfg };
     ASSERT_EQ(kl_http_server_init(&g_pk_srv, &cfg), 0);
     KlPlatThread t;
-    kl_plat_thread_create(&t, pk_server_thread, NULL);
+    kl_internal_plat_thread_create(&t, pk_server_thread, NULL);
     for (int i = 0; i < 200 && kl_http_server_bound_port(&g_pk_srv) == 0; i++) kl_test_sleep_ms(10);
 
     int fd = (int)socket(AF_INET, SOCK_STREAM, 0);
@@ -4272,7 +4272,7 @@ UTEST(h2, prior_knowledge_preface_reaches_the_session_whole) {
     for (int i = 0; ok && i < 200 && T_LOAD(g_pk_mock.recv_count) == 0; i++) kl_test_sleep_ms(10);
     if (fd >= 0) kl_test_closesock(fd);
     kl_http_server_stop(&g_pk_srv);
-    kl_plat_thread_join(&t);
+    kl_internal_plat_thread_join(&t);
     size_t got = g_pk_mock.first_recv_len;         /* the session's state, read after the join */
     int whole = got >= 24 && memcmp(g_pk_mock.first_recv, preface, 24) == 0;
     kl_http_server_free(&g_pk_srv);
@@ -4357,7 +4357,7 @@ UTEST(h2, a_done_session_lingers_on_the_servers_loop) {
                                .read_timeout_ms = 1500, .max_connections = 4 };
     ASSERT_EQ(kl_http_server_init(&g_lg_srv, &cfg), 0);
     KlPlatThread t;
-    kl_plat_thread_create(&t, lg_server_thread, NULL);
+    kl_internal_plat_thread_create(&t, lg_server_thread, NULL);
     for (int i = 0; i < 200 && g_lg_srv.bound_port == 0; i++) kl_test_sleep_ms(10);
 
     /* A: finished by a read, ended by the client's FIN. */
@@ -4411,7 +4411,7 @@ UTEST(h2, a_done_session_lingers_on_the_servers_loop) {
     }
 
     kl_http_server_stop(&g_lg_srv);
-    kl_plat_thread_join(&t);
+    kl_internal_plat_thread_join(&t);
     kl_http_server_free(&g_lg_srv);
     test_teardown();
     ASSERT_EQ(got_a, (size_t)(256u * 1024u));              /* every byte */
@@ -4483,9 +4483,9 @@ UTEST(h2, a_slow_reader_gets_the_queued_tail_of_a_done_session) {
     KlHttpServerConfig cfg = { .port = 0, .bind_addr = "127.0.0.1", .h2 = &test_h2_cfg,
                                .read_timeout_ms = 3000, .max_connections = 2 };
     ASSERT_EQ(kl_http_server_init(&g_sr_srv, &cfg), 0);
-    int comp = (kl_event_caps(&g_sr_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    int comp = (kl_internal_event_caps(&g_sr_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
     KlPlatThread t;
-    kl_plat_thread_create(&t, sr_server_thread, NULL);
+    kl_internal_plat_thread_create(&t, sr_server_thread, NULL);
     for (int i = 0; i < 200 && g_sr_srv.bound_port == 0; i++) kl_test_sleep_ms(10);
 
     /* A: a steady reader at 150 KiB/s: the tail takes about 6.7 s, more than twice the window. */
@@ -4529,7 +4529,7 @@ UTEST(h2, a_slow_reader_gets_the_queued_tail_of_a_done_session) {
     }
 
     kl_http_server_stop(&g_sr_srv);
-    kl_plat_thread_join(&t);
+    kl_internal_plat_thread_join(&t);
     kl_http_server_free(&g_sr_srv);
     test_teardown();
     printf("  slow reader (comp %d): %zu/%zu bytes, eof %d, %ld ms, longest read gap %ld ms; "
@@ -4720,9 +4720,9 @@ UTEST(h2, a_done_tls_session_lingers_on_the_servers_loop) {
     KlHttpServerConfig cfg = { .port = 0, .bind_addr = "127.0.0.1", .h2 = &test_h2_cfg, .tls = &tls,
                                .read_timeout_ms = 1500, .max_connections = 2 };
     ASSERT_EQ(kl_http_server_init(&g_lt_srv, &cfg), 0);
-    int comp = (kl_event_caps(&g_lt_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    int comp = (kl_internal_event_caps(&g_lt_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
     KlPlatThread t;
-    kl_plat_thread_create(&t, lt_server_thread, NULL);
+    kl_internal_plat_thread_create(&t, lt_server_thread, NULL);
     for (int i = 0; i < 200 && g_lt_srv.bound_port == 0; i++) kl_test_sleep_ms(10);
 
     /* A: the output, close_notify, the FIN. */
@@ -4748,7 +4748,7 @@ UTEST(h2, a_done_tls_session_lingers_on_the_servers_loop) {
     }
 
     kl_http_server_stop(&g_lt_srv);
-    kl_plat_thread_join(&t);
+    kl_internal_plat_thread_join(&t);
     kl_http_server_free(&g_lt_srv);
     test_teardown();
     ASSERT_EQ(got_a, (size_t)(256u * 1024u));
@@ -4789,14 +4789,14 @@ UTEST(h2, a_sending_never_reader_is_released_at_the_linger_deadline) {
     KlHttpServerConfig cfg = { .port = 0, .bind_addr = "127.0.0.1", .h2 = &test_h2_cfg,
                                .read_timeout_ms = 3000, .max_connections = 2 };
     ASSERT_EQ(kl_http_server_init(&g_sn_srv, &cfg), 0);
-    int comp = (kl_event_caps(&g_sn_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    int comp = (kl_internal_event_caps(&g_sn_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
     if (!comp) {        /* a readiness session is not done before the kernel takes its output */
         kl_http_server_free(&g_sn_srv);
         test_teardown();
         UTEST_SKIP("a readiness loop: no output is queued behind a done session");
     }
     KlPlatThread t;
-    kl_plat_thread_create(&t, sn_server_thread, NULL);
+    kl_internal_plat_thread_create(&t, sn_server_thread, NULL);
     for (int i = 0; i < 200 && g_sn_srv.bound_port == 0; i++) kl_test_sleep_ms(10);
 
     int fd = sr_connect(g_sn_srv.bound_port, 4096);
@@ -4814,7 +4814,7 @@ UTEST(h2, a_sending_never_reader_is_released_at_the_linger_deadline) {
     }
     if (fd >= 0) kl_test_closesock(fd);
     kl_http_server_stop(&g_sn_srv);
-    kl_plat_thread_join(&t);
+    kl_internal_plat_thread_join(&t);
     kl_http_server_free(&g_sn_srv);
     test_teardown();
     uint64_t done = g_lg_mock.out_done_ms[0];                 /* read after the join */
@@ -4860,9 +4860,9 @@ UTEST(h2, a_close_notify_refused_until_the_deadline_ends_in_one_bounded_release)
     KlHttpServerConfig cfg = { .port = 0, .bind_addr = "127.0.0.1", .h2 = &test_h2_cfg, .tls = &tls,
                                .read_timeout_ms = 600, .max_connections = 2 };
     ASSERT_EQ(kl_http_server_init(&g_pa_srv, &cfg), 0);
-    int comp = (kl_event_caps(&g_pa_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    int comp = (kl_internal_event_caps(&g_pa_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
     KlPlatThread t;
-    kl_plat_thread_create(&t, pa_server_thread, NULL);
+    kl_internal_plat_thread_create(&t, pa_server_thread, NULL);
     for (int i = 0; i < 200 && g_pa_srv.bound_port == 0; i++) kl_test_sleep_ms(10);
 
     int fd = sr_connect(g_pa_srv.bound_port, 4096);
@@ -4895,7 +4895,7 @@ UTEST(h2, a_close_notify_refused_until_the_deadline_ends_in_one_bounded_release)
     }
     if (fd >= 0) kl_test_closesock(fd);
     kl_http_server_stop(&g_pa_srv);
-    kl_plat_thread_join(&t);
+    kl_internal_plat_thread_join(&t);
     kl_http_server_free(&g_pa_srv);
     test_teardown();
     /* The bound, on the server's own clock (both stamped on the server thread, so a client thread
@@ -4980,12 +4980,12 @@ UTEST(h1_tls_drain, a_rejected_request_gets_its_answer_then_close_notify_then_th
                                .max_body_size = 1024, .read_timeout_ms = 1500,
                                .max_connections = 2 };
     ASSERT_EQ(kl_http_server_init(&g_h1t_srv, &cfg), 0);
-    int comp = (kl_event_caps(&g_h1t_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    int comp = (kl_internal_event_caps(&g_h1t_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
     kl_http_server_route(&g_h1t_srv, "POST", "/up", h1t_handler, NULL, NULL);
     g_livetls_shutdowns = 0;
     kl_atomic_store_int(&g_livetls_refuse_cn, 0);
     KlPlatThread t;
-    kl_plat_thread_create(&t, h1t_server_thread, NULL);
+    kl_internal_plat_thread_create(&t, h1t_server_thread, NULL);
     for (int i = 0; i < 200 && g_h1t_srv.bound_port == 0; i++) kl_test_sleep_ms(10);
 
     int first = h1t_reject_once(g_h1t_srv.bound_port);
@@ -4994,7 +4994,7 @@ UTEST(h1_tls_drain, a_rejected_request_gets_its_answer_then_close_notify_then_th
     int refused = h1t_reject_once(g_h1t_srv.bound_port);
 
     kl_http_server_stop(&g_h1t_srv);
-    kl_plat_thread_join(&t);
+    kl_internal_plat_thread_join(&t);
     kl_http_server_free(&g_h1t_srv);
     test_teardown();
     ASSERT_TRUE(first);                                    /* was: the 413, then a FIN alone */
@@ -5034,11 +5034,11 @@ UTEST(h1_tls_drain, an_async_answer_with_a_refused_close_notify_ends_when_writab
                                .read_timeout_ms = 5000, .reject_drain_timeout_ms = 3000,
                                .header_timeout_ms = 300, .max_connections = 2 };
     ASSERT_EQ(kl_http_server_init(&g_h1t_srv, &cfg), 0);
-    int comp = (kl_event_caps(&g_h1t_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    int comp = (kl_internal_event_caps(&g_h1t_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
     kl_http_server_route(&g_h1t_srv, "POST", "/as", ar_handler, NULL, NULL);
     kl_atomic_store_int(&g_livetls_refuse_cn, !comp);     /* readiness: refused once */
     KlPlatThread t;
-    kl_plat_thread_create(&t, h1t_server_thread, NULL);
+    kl_internal_plat_thread_create(&t, h1t_server_thread, NULL);
     for (int i = 0; i < 200 && g_h1t_srv.bound_port == 0; i++) kl_test_sleep_ms(10);
 
     int fd = (int)socket(AF_INET, SOCK_STREAM, 0);
@@ -5132,7 +5132,7 @@ UTEST(h1_tls_drain, an_async_answer_with_a_refused_close_notify_ends_when_writab
         calls_all = kl_atomic_load_int(&g_livetls_shutdowns) - before;
     }
     kl_http_server_stop(&g_h1t_srv);
-    kl_plat_thread_join(&t);
+    kl_internal_plat_thread_join(&t);
     kl_http_server_free(&g_h1t_srv);
     test_teardown();
     ASSERT_TRUE(ok);                                       /* the answer, close_notify, the FIN */
@@ -6117,7 +6117,7 @@ enum { SF_NULL_BASE, SF_IOVCNT_OVER, SF_IOVCNT_NEG, SF_NULL_IOV, SF_CODEC, SF_CO
        SF_STREAM_FAIL, SF_LEGACY_CAP, SF_LEGACY_CODEC_WRITE, SF_LEGACY_CODEC_END, SF_CS_NULL,
        SF_UNB_TRY_WRITE, SF_UNB_TRY_END,
        SF_LEGACY_CS_NULL,   /* the legacy compressed write with NULL data and a length */
-       /* the legacy writers' invalid input (kl_http_response_stream_write / _writev) */
+       /* the legacy writers' invalid input (kl_internal_http_response_stream_write / _writev) */
        SF_LEGACY_NULL_DATA, SF_LEGACY_V_NULL_BASE, SF_LEGACY_NULL_IOV, SF_LEGACY_IOVCNT_NEG,
        SF_LEGACY_IOVCNT_OVER, SF_N };
 
@@ -6159,20 +6159,20 @@ static int sf_trigger(int site, KlHttpResponse *res) {
                          return kl_http_compress_stream_write(&g_fcs[0], NULL, 3) == -1
                                 ? (int)KL_HTTP_STREAM_ERROR : -99;
     case SF_LEGACY_NULL_DATA:
-                         return kl_http_response_stream_write(res, NULL, 5) == -1
+                         return kl_internal_http_response_stream_write(res, NULL, 5) == -1
                                 ? (int)KL_HTTP_STREAM_ERROR : -99;
     case SF_LEGACY_V_NULL_BASE:                      /* after a valid entry */
                          iov[1] = (KlIoVec){ .base = NULL, .len = 5 };
-                         return kl_http_response_stream_writev(res, iov, 2) == -1
+                         return kl_internal_http_response_stream_writev(res, iov, 2) == -1
                                 ? (int)KL_HTTP_STREAM_ERROR : -99;
     case SF_LEGACY_NULL_IOV:
-                         return kl_http_response_stream_writev(res, NULL, 1) == -1
+                         return kl_internal_http_response_stream_writev(res, NULL, 1) == -1
                                 ? (int)KL_HTTP_STREAM_ERROR : -99;
     case SF_LEGACY_IOVCNT_NEG:
-                         return kl_http_response_stream_writev(res, iov, -1) == -1
+                         return kl_internal_http_response_stream_writev(res, iov, -1) == -1
                                 ? (int)KL_HTTP_STREAM_ERROR : -99;
     case SF_LEGACY_IOVCNT_OVER:
-                         return kl_http_response_stream_writev(res, iov, KL_HTTP_STREAM_IOV_MAX + 1)
+                         return kl_internal_http_response_stream_writev(res, iov, KL_HTTP_STREAM_IOV_MAX + 1)
                                 == -1 ? (int)KL_HTTP_STREAM_ERROR : -99;
     case SF_UNB_TRY_WRITE:                           /* legacy output first, then a bounded call */
     case SF_UNB_TRY_END:                             /* on the codec without flush_bound */
@@ -6187,7 +6187,7 @@ static int sf_trigger(int site, KlHttpResponse *res) {
     default: {                                       /* the legacy writer past the sink's cap */
         static char big[256];
         res->stream_capacity = 64;
-        return kl_http_response_stream_write(res, big, sizeof big) < 0 ? (int)KL_HTTP_STREAM_ERROR
+        return kl_internal_http_response_stream_write(res, big, sizeof big) < 0 ? (int)KL_HTTP_STREAM_ERROR
                                                                         : -99;
     }
     }
@@ -6371,8 +6371,8 @@ UTEST(h2_stream_error, active_legacy_writev_too_many_iovecs) {
 UTEST(h2_stream_error, legacy_empty_writes_are_valid) {
     StreamRig r;
     sf_stream_open(utest_result, &r, SF_LEGACY_NULL_DATA);
-    ASSERT_EQ(0, kl_http_response_stream_write(g_sres[0], NULL, 0));
-    ASSERT_EQ(0, kl_http_response_stream_writev(g_sres[0], NULL, 0));
+    ASSERT_EQ(0, kl_internal_http_response_stream_write(g_sres[0], NULL, 0));
+    ASSERT_EQ(0, kl_internal_http_response_stream_writev(g_sres[0], NULL, 0));
     ASSERT_EQ(0, g_sres[0]->stream_error);
     ASSERT_EQ((size_t)2, kl_http_response_stream_pending(g_sres[0]));
     ASSERT_EQ(0, kl_http_response_end_stream(g_sres[0]));
@@ -6565,7 +6565,7 @@ UTEST(h2_stream_error, a_head_stream_legacy_invalid_write_fails_without_a_reset)
         ASSERT_EQ(0, r.mock.callbacks.on_stream_end(r.mock.cb_user_data, 1));
         ASSERT_EQ(1, g_nsres);
         if (site == SF_N) {
-            ASSERT_EQ(0, kl_http_response_stream_write(g_sres[0], "abc", 3));
+            ASSERT_EQ(0, kl_internal_http_response_stream_write(g_sres[0], "abc", 3));
             ASSERT_EQ(0, g_sres[0]->stream_error);
         } else {
             ASSERT_EQ((int)KL_HTTP_STREAM_ERROR, sf_trigger(site, g_sres[0]));
@@ -6724,19 +6724,19 @@ UTEST(h2, output_written_outside_the_connection_events_is_sent_by_the_settle_pas
     ASSERT_TRUE(c != NULL);
     ASSERT_EQ(0, sweep_open_stream(&mock, 1));
     ASSERT_EQ(1, g_nsres);
-    kl_http_server_settle_h2(&h2_sweep_srv);               /* the begin's flush */
+    kl_internal_http_server_settle_h2(&h2_sweep_srv);               /* the begin's flush */
 
     int timers = h2_sweep_srv.ev.timer_count;
     TimerRefusal t = timers_refuse(&h2_sweep_srv.ev);
     int wr = kl_http_response_stream_try_write(g_sres[0], "more", 4);
     int due = c->h2->flush_due;
     int flushes = mock.flush_count;
-    kl_http_server_settle_h2(&h2_sweep_srv);
-    int again = kl_http_server_settle_h2_due(&h2_sweep_srv);
+    kl_internal_http_server_settle_h2(&h2_sweep_srv);
+    int again = kl_internal_http_server_settle_h2_due(&h2_sweep_srv);
     timers_allow(&h2_sweep_srv.ev, t);
     int settled = mock.flush_count, due_after = c->h2 ? c->h2->flush_due : -1;
     int timers_after = h2_sweep_srv.ev.timer_count;
-    kl_http_server_settle_h2(&h2_sweep_srv);
+    kl_internal_http_server_settle_h2(&h2_sweep_srv);
     int idle = mock.flush_count == settled;
     int closes = g_sclose_calls[0], destroyed = mock.destroy_count;
 
@@ -6777,26 +6777,26 @@ UTEST(h2, a_failed_flush_outside_the_connection_events_closes_it) {
     ASSERT_EQ(0, sweep_open_stream(&mock, 1));
     ASSERT_EQ(0, sweep_open_stream(&mock, 3));
     ASSERT_EQ(2, g_nsres);
-    kl_http_server_settle_h2(&h2_sweep_srv);
+    kl_internal_http_server_settle_h2(&h2_sweep_srv);
 
     mock.flush_return = -1;
     mock.on_flush = record_closes_in_flush;
     g_closes_in_flush = -1;
     int wr = kl_http_response_stream_try_write(g_sres[0], "more", 4);
-    kl_http_server_settle_h2(&h2_sweep_srv);               /* the flush fails here */
+    kl_internal_http_server_settle_h2(&h2_sweep_srv);               /* the flush fails here */
     mock.on_flush = NULL;
     int failed_flushes = mock.flush_count;
     int closes_at_settle = g_sclose_calls[0] + g_sclose_calls[1];
     int streams_left = c->h2 ? c->h2->num_streams : -1;
     int destroyed_at_settle = mock.destroy_count;
-    int refused = kl_http2_server_comp_sent(c) == KL_HTTP_CONN_CLOSED &&
+    int refused = kl_internal_http2_server_comp_sent(c) == KL_HTTP_CONN_CLOSED &&
                   kl_http2_server_on_writable(c) == KL_HTTP_CONN_CLOSED;
-    kl_http_server_settle_h2(&h2_sweep_srv);
+    kl_internal_http_server_settle_h2(&h2_sweep_srv);
     int no_retry = mock.flush_count == failed_flushes;     /* the failed session is not flushed */
 
     uint64_t now = kl_monotonic_ms();
     c->last_active_ms = now;                               /* not idle: only the failure closes it */
-    kl_http_server_sweep_conn_timeouts(&h2_sweep_srv, now, comp);
+    kl_internal_http_server_sweep_conn_timeouts(&h2_sweep_srv, now, comp);
     int destroyed = mock.destroy_count;
     int closes0 = g_sclose_calls[0], closes1 = g_sclose_calls[1];
     int done0 = g_sclose_completed[0], done1 = g_sclose_completed[1];
@@ -6838,20 +6838,20 @@ UTEST(h2, output_written_during_the_settle_pass_makes_the_wait_zero) {
     KlHttpConn *c = h2_sweep_setup(pfd, &comp);
     ASSERT_TRUE(c != NULL);
     ASSERT_EQ(0, sweep_open_stream(&mock, 1));
-    kl_http_server_settle_h2(&h2_sweep_srv);
-    int quiet = kl_http_server_settle_h2_due(&h2_sweep_srv);
+    kl_internal_http_server_settle_h2(&h2_sweep_srv);
+    int quiet = kl_internal_http_server_settle_h2_due(&h2_sweep_srv);
 
     g_writes_in_flush = 0;
     mock.on_flush = write_in_flush;
     int wr = kl_http_response_stream_try_write(g_sres[0], "more", 4);
     int flushes = mock.flush_count;
-    kl_http_server_settle_h2(&h2_sweep_srv);               /* flushes once; the producer writes */
+    kl_internal_http_server_settle_h2(&h2_sweep_srv);               /* flushes once; the producer writes */
     mock.on_flush = NULL;
     int once = mock.flush_count - flushes;
-    int due = kl_http_server_settle_h2_due(&h2_sweep_srv);
-    kl_http_server_settle_h2(&h2_sweep_srv);               /* the next iteration sends it */
+    int due = kl_internal_http_server_settle_h2_due(&h2_sweep_srv);
+    kl_internal_http_server_settle_h2(&h2_sweep_srv);               /* the next iteration sends it */
     int next = mock.flush_count - flushes;
-    int due_after = kl_http_server_settle_h2_due(&h2_sweep_srv);
+    int due_after = kl_internal_http_server_settle_h2_due(&h2_sweep_srv);
 
     kl_http_server_free(&h2_sweep_srv);
     kl_test_closesock(pfd[0]);
@@ -6883,7 +6883,7 @@ UTEST(h2, a_failed_body_resume_is_retried_by_the_settle_pass) {
     KlHttpConn *c = h2_sweep_setup(pfd, &comp);
     ASSERT_TRUE(c != NULL);
     ASSERT_EQ(0, sweep_open_stream(&mock, 1));
-    kl_http_server_settle_h2(&h2_sweep_srv);
+    kl_internal_http_server_settle_h2(&h2_sweep_srv);
     char buf[64];
     int eof = 0;
     kl_ssize_t got = mock.callbacks.read_body(mock.cb_user_data, 1, buf, sizeof buf, &eof);
@@ -6892,12 +6892,12 @@ UTEST(h2, a_failed_body_resume_is_retried_by_the_settle_pass) {
     mock.resume_fail = 2;                                  /* the write's resume and one retry */
     int resumes = mock.resume_count;
     int wr = kl_http_response_stream_try_write(g_sres[0], "x", 1);
-    kl_http_server_settle_h2(&h2_sweep_srv);               /* retried: fails again */
+    kl_internal_http_server_settle_h2(&h2_sweep_srv);               /* retried: fails again */
     int after_one = mock.resume_count - resumes;
-    int spin = kl_http_server_settle_h2_due(&h2_sweep_srv);
-    kl_http_server_settle_h2(&h2_sweep_srv);               /* retried: succeeds */
+    int spin = kl_internal_http_server_settle_h2_due(&h2_sweep_srv);
+    kl_internal_http_server_settle_h2(&h2_sweep_srv);               /* retried: succeeds */
     int after_two = mock.resume_count - resumes;
-    kl_http_server_settle_h2(&h2_sweep_srv);
+    kl_internal_http_server_settle_h2(&h2_sweep_srv);
     int after_three = mock.resume_count - resumes;
     kl_ssize_t more = mock.callbacks.read_body(mock.cb_user_data, 1, buf, sizeof buf, &eof);
 
@@ -6932,15 +6932,15 @@ UTEST(h2, a_write_after_a_failed_flush_is_refused) {
     KlHttpConn *c = h2_sweep_setup(pfd, &comp);
     ASSERT_TRUE(c != NULL);
     ASSERT_EQ(0, sweep_open_stream(&mock, 1));
-    kl_http_server_settle_h2(&h2_sweep_srv);
+    kl_internal_http_server_settle_h2(&h2_sweep_srv);
     mock.flush_return = -1;
     int closed = kl_http2_server_on_writable(c) == KL_HTTP_CONN_CLOSED;
     int streams = c->h2 ? c->h2->num_streams : -1;
     int refused = kl_http_response_stream_try_write(g_sres[0], "x", 1) == KL_HTTP_STREAM_ERROR;
-    int due = kl_http_server_settle_h2_due(&h2_sweep_srv);
-    kl_http_server_settle_h2(&h2_sweep_srv);
+    int due = kl_internal_http_server_settle_h2_due(&h2_sweep_srv);
+    kl_internal_http_server_settle_h2(&h2_sweep_srv);
     int told = g_sclose_calls[0];
-    int settled = kl_http_server_settle_h2_due(&h2_sweep_srv);   /* awaiting only the sweep's close */
+    int settled = kl_internal_http_server_settle_h2_due(&h2_sweep_srv);   /* awaiting only the sweep's close */
 
     kl_http_server_free(&h2_sweep_srv);
     kl_test_closesock(pfd[0]);
@@ -6976,17 +6976,17 @@ UTEST(h2, held_output_does_not_make_the_wait_zero) {
     int eof = 0;
     (void)mock.callbacks.read_body(mock.cb_user_data, 1, buf, sizeof buf, &eof);
     kl_ssize_t dry = mock.callbacks.read_body(mock.cb_user_data, 1, buf, sizeof buf, &eof);
-    kl_http_server_settle_h2(&h2_sweep_srv);
+    kl_internal_http_server_settle_h2(&h2_sweep_srv);
     int flushes = mock.flush_count;
     int held = 0;
     for (int i = 0; i < 5; i++) {                          /* five idle iterations */
-        kl_http_server_settle_h2(&h2_sweep_srv);
-        held += kl_http_server_settle_h2_due(&h2_sweep_srv);
+        kl_internal_http_server_settle_h2(&h2_sweep_srv);
+        held += kl_internal_http_server_settle_h2_due(&h2_sweep_srv);
     }
     int idle_flushes = mock.flush_count - flushes;
     c->h2->out_refused = 1;                                /* a completion queue at its bound */
-    kl_http_server_settle_h2(&h2_sweep_srv);
-    held += kl_http_server_settle_h2_due(&h2_sweep_srv);
+    kl_internal_http_server_settle_h2(&h2_sweep_srv);
+    held += kl_internal_http_server_settle_h2_due(&h2_sweep_srv);
 
     kl_http_server_free(&h2_sweep_srv);
     kl_test_closesock(pfd[0]);
@@ -7034,7 +7034,7 @@ UTEST(h2, output_held_by_the_drain_flush_is_sent_without_client_traffic) {
         UTEST_SKIP("readiness only");
     }
     ASSERT_EQ(0, sweep_open_stream(&mock, 1));
-    kl_http_server_settle_h2(&h2_sweep_srv);
+    kl_internal_http_server_settle_h2(&h2_sweep_srv);
     /* The connection's own last event left READ only: nothing was held then. */
     ASSERT_EQ(0, kl_event_add(&h2_sweep_srv.ev.loop, (KlSocketHandle)pfd[1], KL_EVENT_READ,
                               &c->stream));
@@ -7045,8 +7045,8 @@ UTEST(h2, output_held_by_the_drain_flush_is_sent_without_client_traffic) {
     int wr = kl_http_response_stream_try_write(g_sres[0], "more", 4);
     kl_http2_server_drain_shutdown(c);                     /* the drain's progress step */
     int shutdowns = mock.shutdown_count;
-    kl_http_server_settle_h2(&h2_sweep_srv);               /* the next iteration's pass */
-    int due = kl_http_server_settle_h2_due(&h2_sweep_srv);
+    kl_internal_http_server_settle_h2(&h2_sweep_srv);               /* the next iteration's pass */
+    int due = kl_internal_http_server_settle_h2_due(&h2_sweep_srv);
     int armed = sweep_write_armed(c);
 
     mock.want_write_return = 0;                            /* the client read: the socket drains */
@@ -7090,14 +7090,14 @@ UTEST(h2, a_failed_session_reads_no_more_input) {
     KlHttpConn *c = h2_sweep_setup(pfd, &comp);
     ASSERT_TRUE(c != NULL);
     ASSERT_EQ(0, sweep_open_stream(&mock, 1));
-    kl_http_server_settle_h2(&h2_sweep_srv);
+    kl_internal_http_server_settle_h2(&h2_sweep_srv);
     mock.want_write_return = 1;
     mock.flush_return = -1;                                /* the session cannot send */
     (void)kl_http_response_stream_try_write(g_sres[0], "x", 1);
-    kl_http_server_settle_h2(&h2_sweep_srv);               /* the failure, outside the events */
+    kl_internal_http_server_settle_h2(&h2_sweep_srv);               /* the failure, outside the events */
     int failed = c->h2->failed;
     int recvs = mock.recv_count;
-    KlHttpConnState st = kl_http2_server_feed(c, "frame", 5);
+    KlHttpConnState st = kl_internal_http2_server_feed(c, "frame", 5);
     int recvs_after = mock.recv_count;
 
     kl_http_server_free(&h2_sweep_srv);
@@ -7126,13 +7126,13 @@ UTEST(h2, a_failed_flush_in_the_connection_event_ends_its_streams) {
     KlHttpConn *c = h2_sweep_setup(pfd, &comp);
     ASSERT_TRUE(c != NULL);
     ASSERT_EQ(0, sweep_open_stream(&mock, 1));
-    kl_http_server_settle_h2(&h2_sweep_srv);
+    kl_internal_http_server_settle_h2(&h2_sweep_srv);
     g_sclose_calls[1] = 0;                                 /* one stream: the other slot is unused */
     g_closes_in_flush = -1;
     mock.on_flush = record_closes_in_flush;
     mock.want_write_return = 1;
     mock.flush_return = -1;
-    KlHttpConnState st = kl_http2_server_feed(c, "frame", 5);
+    KlHttpConnState st = kl_internal_http2_server_feed(c, "frame", 5);
     int closes = g_sclose_calls[0], completed = g_sclose_completed[0];
     int left = c->h2 ? c->h2->num_streams : -1;
 
@@ -7162,9 +7162,9 @@ UTEST(h2, a_fatal_session_error_ends_its_streams) {
     KlHttpConn *c = h2_sweep_setup(pfd, &comp);
     ASSERT_TRUE(c != NULL);
     ASSERT_EQ(0, sweep_open_stream(&mock, 1));
-    kl_http_server_settle_h2(&h2_sweep_srv);
+    kl_internal_http_server_settle_h2(&h2_sweep_srv);
     mock.recv_return = -1;
-    KlHttpConnState st = kl_http2_server_feed(c, "bad", 3);
+    KlHttpConnState st = kl_internal_http2_server_feed(c, "bad", 3);
     int closes = g_sclose_calls[0], completed = g_sclose_completed[0];
     int left = c->h2 ? c->h2->num_streams : -1;
 
@@ -7193,14 +7193,14 @@ UTEST(h2, a_failed_flush_in_a_send_completion_ends_its_streams) {
     KlHttpConn *c = h2_sweep_setup(pfd, &comp);
     ASSERT_TRUE(c != NULL);
     ASSERT_EQ(0, sweep_open_stream(&mock, 1));
-    kl_http_server_settle_h2(&h2_sweep_srv);
+    kl_internal_http_server_settle_h2(&h2_sweep_srv);
     g_sclose_calls[1] = 0;
     g_closes_in_flush = -1;
     mock.on_flush = record_closes_in_flush;
     c->h2->out_refused = 1;                                /* the queue had refused output */
     mock.want_write_return = 1;
     mock.flush_return = -1;
-    KlHttpConnState st = kl_http2_server_comp_sent(c);
+    KlHttpConnState st = kl_internal_http2_server_comp_sent(c);
     int closes = g_sclose_calls[0], completed = g_sclose_completed[0];
     int left = c->h2 ? c->h2->num_streams : -1;
 
@@ -7214,7 +7214,7 @@ UTEST(h2, a_failed_flush_in_a_send_completion_ends_its_streams) {
     ASSERT_EQ(0, left);
 }
 
-/* kl_http_conn_request_write arms READ|WRITE, the mask of the WebSocket and HTTP/2 states only: any
+/* kl_internal_http_conn_request_write arms READ|WRITE, the mask of the WebSocket and HTTP/2 states only: any
  * other state's registration is left as it is. */
 UTEST(h2, request_write_leaves_other_states_alone) {
     test_setup();
@@ -7236,10 +7236,10 @@ UTEST(h2, request_write_leaves_other_states_alone) {
                               &c->stream));
     (void)sweep_write_armed(c);
     c->state = KL_HTTP_CONN_READING;
-    kl_http_conn_request_write(c);
+    kl_internal_http_conn_request_write(c);
     int other = sweep_write_armed(c);
     c->state = KL_HTTP_CONN_HTTP2;
-    kl_http_conn_request_write(c);
+    kl_internal_http_conn_request_write(c);
     int h2 = sweep_write_armed(c);
 
     kl_event_del(&h2_sweep_srv.ev.loop, (KlSocketHandle)pfd[1]);
@@ -7367,7 +7367,7 @@ UTEST(h2, an_upgrade_on_a_failed_session_parses_no_leftover_and_ends_its_streams
 }
 
 /* A fatal session error on the upgrade's leftover bytes closes in that event too, and ends the
- * streams there, as kl_http2_server_feed does. */
+ * streams there, as kl_internal_http2_server_feed does. */
 UTEST(h2, an_upgrade_leftover_session_error_ends_its_streams) {
     test_setup();
     g_nsres = 0;
@@ -7467,7 +7467,7 @@ UTEST(h2, server_free_notifies_producers_while_the_loop_is_alive) {
     int comp = 0;
     KlHttpConn *c = h2_sweep_setup(pfd, &comp);
     ASSERT_TRUE(c != NULL);
-    g_td_h1 = kl_http_conn_acquire(&h2_sweep_srv.pool, (KlSocketHandle)hfd[1]);
+    g_td_h1 = kl_internal_http_conn_acquire(&h2_sweep_srv.pool, (KlSocketHandle)hfd[1]);
     ASSERT_TRUE(g_td_h1 != NULL);
     g_td_h1->state = KL_HTTP_CONN_PROCESSING;              /* an HTTP/1.1 request in progress */
     ASSERT_EQ(0, sweep_open_stream(&mock, 1));

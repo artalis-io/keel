@@ -117,7 +117,7 @@ int kl_timer_cancel(KlEventCtx *ctx, int64_t timer_id) {
     return timer_cancel(ctx, timer_id, 0, NULL, NULL);
 }
 
-int kl_timer_cancel_match(KlEventCtx *ctx, int64_t timer_id, KlTimerFn cb, const void *user_data) {
+int kl_internal_timer_cancel_match(KlEventCtx *ctx, int64_t timer_id, KlTimerFn cb, const void *user_data) {
     return timer_cancel(ctx, timer_id, 1, cb, user_data);
 }
 

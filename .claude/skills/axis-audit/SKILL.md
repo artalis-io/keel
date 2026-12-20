@@ -58,25 +58,25 @@ negotiation, `KL_EVENT_CAP_READINESS | _NATIVE_FD | _COMPLETION`) + `src/complet
   `event_winselect.c` (Windows default, Winsock `select()`), `event_poll.c` (universal fallback).
 - **Completion:** `event_iouring.c` (Linux, `BACKEND=iouring`; completion-native SQE/CQE),
   `event_iocp.c` (Windows, `BACKEND=iocp`), `event_pollcomp.c` (portable `poll()` facade,
-  `BACKEND=pollcomp`; the CI/ASan test double). Each backend implements `kl_event_caps` +
-  `kl_event_native_provider` (auto-wires its overlapped provider) + the `completion.h` post/drain
+  `BACKEND=pollcomp`; the CI/ASan test double). Each backend implements `kl_internal_event_caps` +
+  `kl_internal_event_native_provider` (auto-wires its overlapped provider) + the `completion.h` post/drain
   contract.
 
 **Socket axis**: `src/socket.h` (the `KlSocketProvider` vtable: `KlSocketOps *ops; void *ctx;`
 + capability flags incl. `KL_SOCK_CAP_OVERLAPPED`) with providers `socket_posix.c` and
-`socket_winsock.c`; the overlapped providers (`kl_socket_provider_iouring/iocp/pollcomp`) live in
+`socket_winsock.c`; the overlapped providers (`kl_internal_socket_provider_iouring/iocp/pollcomp`) live in
 their event TUs. Native handle is `KlSocketHandle` (`include/keel/handle.h`, pointer-width
 `intptr_t`, `KL_INVALID_SOCKET` sentinel, `kl_handle_valid()`). Selected on `KlEventCtx.sockets`
 + public `KlHttpServerConfig.sockets`/`KlHttpClientConfig.sockets`.
 
 **Protocol layer** (all under `src/protocols/http/` unless noted): `http_connection.c` (+
-`http_conn_internal.h` model-blind core: `kl_http_conn_dispatch_request`/`kl_http_conn_ingest_body`/
-`kl_http_conn_send_complete`), `http2_server.c`, `websocket.c`, the `http_client_*` TUs,
+`http_conn_internal.h` model-blind core: `kl_internal_http_conn_dispatch_request`/`kl_internal_http_conn_ingest_body`/
+`kl_internal_http_conn_send_complete`), `http2_server.c`, `websocket.c`, the `http_client_*` TUs,
 `http2_client.c`, `websocket_client.c`, `http_sse.c`, the `KlTls` vtable (`tls.h`), body readers,
 `http_response.c`. These sit above both axes and go through `conn_read`/`conn_write`
 (`http_internal.h`) + the socket seam.
 
-The event/socket negotiation is `kl_event_ctx_sockets_compatible()` (`src/event_ctx.c`): a completion loop
+The event/socket negotiation is `kl_internal_event_ctx_sockets_compatible()` (`src/event_ctx.c`): a completion loop
 requires an overlapped provider; a readiness loop requires a native-fd provider. See
 `docs/archive/designs/pal_transformation_design.md` (master roadmap), the `docs/archive/phases/phase8*` design docs,
 `docs/archive/phases/phase8f5_iouring_default_migration_design.md`.

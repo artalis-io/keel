@@ -121,7 +121,7 @@ newer suspension has overwritten names the newer suspension, so the copy must be
    effort**: a once-a-second peek cannot see a FIN or reset behind unread bytes. Only a deadline
    guarantees that such a connection is eventually released. See
    `docs/architecture/suspended_hangup_detection.md`; the whole rule is three pure functions in
-   `async.c` (`kl_async_hup_observation`, `kl_async_hup_on_report`, `kl_async_hup_on_probe`).
+   `async.c` (`kl_internal_async_hup_observation`, `kl_internal_async_hup_on_report`, `kl_internal_async_hup_on_probe`).
 
 ## Op storage (separate from identity)
 

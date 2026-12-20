@@ -150,7 +150,7 @@ static void bl_thread(void *a) { (void)a; kl_http_server_run(&bl_server); }
 static void bl_stop(void) {
     if (!bl_live) return;
     kl_http_server_stop(&bl_server);
-    kl_plat_thread_join(&bl_tid);
+    kl_internal_plat_thread_join(&bl_tid);
     bl_live = 0;
     kl_http_server_free(&bl_server);
 }
@@ -171,7 +171,7 @@ static int bl_start(size_t max_body_size) {
     kl_http_server_route_streaming_async(&bl_server, "POST", "/async-plain", bl_async_plain_handler,
                                          NULL, bl_factory);
     kl_http_server_use(&bl_server, "POST", "/count", bl_count_mw, NULL);
-    if (kl_plat_thread_create(&bl_tid, bl_thread, NULL) != 0) return -1;
+    if (kl_internal_plat_thread_create(&bl_tid, bl_thread, NULL) != 0) return -1;
     bl_live = 1;
     for (int i = 0; i < 400 && kl_http_server_bound_port(&bl_server) == 0; i++) kl_test_sleep_ms(5);
     bl_port = kl_http_server_bound_port(&bl_server);

@@ -8,10 +8,10 @@
 #include <keel/event_ctx.h>
 #include <keel/allocator.h>
 #include "net_compat.h"
-#include "../src/watcher_internal.h"   /* kl_watcher_add_detached (the ABA regression below) */
+#include "../src/watcher_internal.h"   /* kl_internal_watcher_add_detached (the ABA regression below) */
 #include <keel/thread_pool.h>
 #include "../src/event_builtin.h"   /* the built-in backend, wrapped below to count kl_event_mod */
-#include "../src/event_caps.h"      /* kl_event_caps: readiness or completion */
+#include "../src/event_caps.h"      /* kl_internal_event_caps: readiness or completion */
 #include <stdlib.h>
 #include <string.h>
 
@@ -433,7 +433,7 @@ static void aba_detached_cb(KlSocketHandle fd, KlEventMask r, void *u) { (void)r
 static void aba_cb(KlSocketHandle fd, KlEventMask r, void *u) {
     (void)r; (void)u;
     kl_watcher_del(g_aba_ev, fd);
-    g_aba_new = kl_watcher_add_detached(g_aba_ev, fd, aba_detached_cb, NULL);
+    g_aba_new = kl_internal_watcher_add_detached(g_aba_ev, fd, aba_detached_cb, NULL);
 }
 
 UTEST(async, reused_watcher_address_is_not_rearmed_as_the_old_registration) {
@@ -447,7 +447,7 @@ UTEST(async, reused_watcher_address_is_not_rearmed_as_the_old_registration) {
     ASSERT_EQ(kl_test_socketpair(a), 0);
     set_nonblocking(a[0]); set_nonblocking(a[1]);
     ASSERT_EQ(kl_watcher_add(&ev, a[0], KL_EVENT_WRITE, aba_cb, NULL), 0);
-    g_aba_orig = kl_watcher_add_detached(&ev, a[0], aba_cb, NULL);   /* the existing node's tag */
+    g_aba_orig = kl_internal_watcher_add_detached(&ev, a[0], aba_cb, NULL);   /* the existing node's tag */
     KlEvent e = { g_aba_orig, KL_EVENT_WRITE };
     (void)kl_event_dispatch(&ev, &e);                                 /* depth 0, unbatched */
     ASSERT_TRUE(g_aba_new == g_aba_orig);                             /* the address really was reused */
@@ -483,7 +483,7 @@ static void up_detached_cb(KlSocketHandle fd, KlEventMask r, void *u) { (void)fd
 static void up_cb(KlSocketHandle fd, KlEventMask r, void *u) {
     (void)r; (void)u;
     g_up_calls++;
-    (void)kl_watcher_add_detached(g_up_ev, fd, up_detached_cb, NULL);   /* in-place upsert */
+    (void)kl_internal_watcher_add_detached(g_up_ev, fd, up_detached_cb, NULL);   /* in-place upsert */
 }
 
 UTEST(async, watcher_upserted_into_a_detached_one_is_not_rearmed) {
@@ -491,7 +491,7 @@ UTEST(async, watcher_upserted_into_a_detached_one_is_not_rearmed) {
     KlEventLoop probe = { 0 };
     probe.alloc = &alloc;
     if (kl_event_init(&probe) != 0) UTEST_SKIP("no event loop");
-    const unsigned caps = kl_event_caps(&probe);
+    const unsigned caps = kl_internal_event_caps(&probe);
     kl_event_close(&probe);
     if (caps & KL_EVENT_CAP_COMPLETION) UTEST_SKIP("the counting wrapper is readiness-only");
 
@@ -503,7 +503,7 @@ UTEST(async, watcher_upserted_into_a_detached_one_is_not_rearmed) {
     ASSERT_EQ(kl_test_socketpair(a), 0);
     set_nonblocking(a[0]); set_nonblocking(a[1]);
     ASSERT_EQ(kl_watcher_add(&ev, a[0], KL_EVENT_WRITE, up_cb, NULL), 0);
-    void *tag = kl_watcher_add_detached(&ev, a[0], up_cb, NULL);   /* the node's tag; still WRITE */
+    void *tag = kl_internal_watcher_add_detached(&ev, a[0], up_cb, NULL);   /* the node's tag; still WRITE */
     ASSERT_TRUE(tag != NULL);
     g_mod_calls = 0;
     KlEvent e = { tag, KL_EVENT_WRITE };

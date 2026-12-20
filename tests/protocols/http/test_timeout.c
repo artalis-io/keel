@@ -3,7 +3,7 @@
 #include "net_compat.h"
 #include <string.h>
 #include "platform_thread.h"   /* Keel PAL threads: portable to MSVC */
-#include "../../../src/protocols/http/http_conn_internal.h"   /* white box: kl_http_conn_idle */
+#include "../../../src/protocols/http/http_conn_internal.h"   /* white box: kl_internal_http_conn_idle */
 #include <errno.h>
 
 /* Short timeout for fast tests */
@@ -85,7 +85,7 @@ UTEST(timeout, idle_connection) {
     kl_http_server_route(&timeout_server, "GET", "/ok", handle_ok, NULL, NULL);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread, NULL);
+    kl_internal_plat_thread_create(&tid, server_thread, NULL);
     wait_for_bind(&timeout_server);
     int port = kl_http_server_bound_port(&timeout_server);
 
@@ -103,7 +103,7 @@ UTEST(timeout, idle_connection) {
 
     kl_test_closesock(fd);
     kl_http_server_stop(&timeout_server);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&timeout_server);
 }
 
@@ -116,7 +116,7 @@ UTEST(timeout, partial_headers) {
     kl_http_server_route(&timeout_server, "GET", "/ok", handle_ok, NULL, NULL);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread, NULL);
+    kl_internal_plat_thread_create(&tid, server_thread, NULL);
     wait_for_bind(&timeout_server);
     int port = kl_http_server_bound_port(&timeout_server);
 
@@ -135,7 +135,7 @@ UTEST(timeout, partial_headers) {
 
     kl_test_closesock(fd);
     kl_http_server_stop(&timeout_server);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&timeout_server);
 }
 
@@ -149,7 +149,7 @@ UTEST(timeout, partial_body) {
                     NULL, kl_http_body_reader_buffer);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread, NULL);
+    kl_internal_plat_thread_create(&tid, server_thread, NULL);
     wait_for_bind(&timeout_server);
     int port = kl_http_server_bound_port(&timeout_server);
 
@@ -173,7 +173,7 @@ UTEST(timeout, partial_body) {
 
     kl_test_closesock(fd);
     kl_http_server_stop(&timeout_server);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&timeout_server);
 }
 
@@ -186,7 +186,7 @@ UTEST(timeout, active_not_affected) {
     kl_http_server_route(&timeout_server, "GET", "/ok", handle_ok, NULL, NULL);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread, NULL);
+    kl_internal_plat_thread_create(&tid, server_thread, NULL);
     wait_for_bind(&timeout_server);
     int port = kl_http_server_bound_port(&timeout_server);
 
@@ -214,7 +214,7 @@ UTEST(timeout, active_not_affected) {
 
     kl_test_closesock(fd);
     kl_http_server_stop(&timeout_server);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&timeout_server);
 }
 
@@ -233,7 +233,7 @@ UTEST(timeout, body_timeout) {
                     NULL, kl_http_body_reader_buffer);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread, NULL);
+    kl_internal_plat_thread_create(&tid, server_thread, NULL);
     wait_for_bind(&timeout_server);
     int port = kl_http_server_bound_port(&timeout_server);
 
@@ -258,7 +258,7 @@ UTEST(timeout, body_timeout) {
 
     kl_test_closesock(fd);
     kl_http_server_stop(&timeout_server);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&timeout_server);
 }
 
@@ -272,7 +272,7 @@ UTEST(timeout, fast_large_body) {
                     NULL, kl_http_body_reader_buffer);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread, NULL);
+    kl_internal_plat_thread_create(&tid, server_thread, NULL);
     wait_for_bind(&timeout_server);
     int port = kl_http_server_bound_port(&timeout_server);
 
@@ -308,7 +308,7 @@ UTEST(timeout, fast_large_body) {
 
     kl_test_closesock(fd);
     kl_http_server_stop(&timeout_server);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&timeout_server);
 }
 
@@ -321,7 +321,7 @@ UTEST(timeout, keepalive_idle_timeout) {
     kl_http_server_route(&timeout_server, "GET", "/ok", handle_ok, NULL, NULL);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread, NULL);
+    kl_internal_plat_thread_create(&tid, server_thread, NULL);
     wait_for_bind(&timeout_server);
     int port = kl_http_server_bound_port(&timeout_server);
 
@@ -352,7 +352,7 @@ UTEST(timeout, keepalive_idle_timeout) {
 
     kl_test_closesock(fd);
     kl_http_server_stop(&timeout_server);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&timeout_server);
 }
 
@@ -365,7 +365,7 @@ UTEST(timeout, concurrent_timeouts) {
     kl_http_server_route(&timeout_server, "GET", "/ok", handle_ok, NULL, NULL);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread, NULL);
+    kl_internal_plat_thread_create(&tid, server_thread, NULL);
     wait_for_bind(&timeout_server);
     int port = kl_http_server_bound_port(&timeout_server);
 
@@ -385,7 +385,7 @@ UTEST(timeout, concurrent_timeouts) {
     kl_test_closesock(fd1);
     kl_test_closesock(fd2);
     kl_http_server_stop(&timeout_server);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&timeout_server);
 }
 
@@ -396,7 +396,7 @@ UTEST(timeout, idle_closes_quietly_partial_head_gets_408) {
     ASSERT_EQ(kl_http_server_init(&timeout_server, &cfg), 0);
     kl_http_server_route(&timeout_server, "GET", "/ok", handle_ok, NULL, NULL);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread, NULL);
+    kl_internal_plat_thread_create(&tid, server_thread, NULL);
     wait_for_bind(&timeout_server);
     int port = kl_http_server_bound_port(&timeout_server);
 
@@ -416,7 +416,7 @@ UTEST(timeout, idle_closes_quietly_partial_head_gets_408) {
     kl_test_closesock(idle);
     kl_test_closesock(part);
     kl_http_server_stop(&timeout_server);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&timeout_server);
 }
 
@@ -427,7 +427,7 @@ UTEST(timeout, keepalive_partial_next_head_gets_408) {
     ASSERT_EQ(kl_http_server_init(&timeout_server, &cfg), 0);
     kl_http_server_route(&timeout_server, "GET", "/ok", handle_ok, NULL, NULL);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread, NULL);
+    kl_internal_plat_thread_create(&tid, server_thread, NULL);
     wait_for_bind(&timeout_server);
     int port = kl_http_server_bound_port(&timeout_server);
 
@@ -448,7 +448,7 @@ UTEST(timeout, keepalive_partial_next_head_gets_408) {
 
     kl_test_closesock(fd);
     kl_http_server_stop(&timeout_server);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&timeout_server);
 }
 
@@ -459,7 +459,7 @@ UTEST(timeout, keepalive_lone_empty_line_is_still_idle) {
     ASSERT_EQ(kl_http_server_init(&timeout_server, &cfg), 0);
     kl_http_server_route(&timeout_server, "GET", "/ok", handle_ok, NULL, NULL);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread, NULL);
+    kl_internal_plat_thread_create(&tid, server_thread, NULL);
     wait_for_bind(&timeout_server);
     int port = kl_http_server_bound_port(&timeout_server);
 
@@ -479,7 +479,7 @@ UTEST(timeout, keepalive_lone_empty_line_is_still_idle) {
 
     kl_test_closesock(fd);
     kl_http_server_stop(&timeout_server);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&timeout_server);
 }
 
@@ -495,7 +495,7 @@ UTEST(timeout, fresh_lone_empty_line_is_idle) {
         ASSERT_EQ(kl_http_server_init(&timeout_server, &cfg), 0);
         kl_http_server_route(&timeout_server, "GET", "/ok", handle_ok, NULL, NULL);
         KlPlatThread tid;
-        kl_plat_thread_create(&tid, server_thread, NULL);
+        kl_internal_plat_thread_create(&tid, server_thread, NULL);
         wait_for_bind(&timeout_server);
         int fd = connect_to(kl_http_server_bound_port(&timeout_server));
         ASSERT_TRUE(fd >= 0);
@@ -510,12 +510,12 @@ UTEST(timeout, fresh_lone_empty_line_is_idle) {
         }
         kl_test_closesock(fd);
         kl_http_server_stop(&timeout_server);
-        kl_plat_thread_join(&tid);
+        kl_internal_plat_thread_join(&tid);
         kl_http_server_free(&timeout_server);
     }
 }
 
-/* White box: kl_http_conn_idle's conditions one by one, including the two no end-to-end test can
+/* White box: kl_internal_http_conn_idle's conditions one by one, including the two no end-to-end test can
  * hold open past a timeout: input marked for the carry pass, and plaintext pending in the TLS engine
  * (on a live server the carry pass reads both within an iteration). */
 static size_t g_idle_pending;
@@ -531,29 +531,29 @@ UTEST(timeout, idle_predicate_white_box) {
     c.stream.read_buf = buf;
     c.stream.read_cap = sizeof buf;
     c.state = KL_HTTP_CONN_READING;
-    EXPECT_EQ(1, kl_http_conn_idle(&c));                 /* nothing received */
+    EXPECT_EQ(1, kl_internal_http_conn_idle(&c));                 /* nothing received */
     c.carry_due = 1;
-    EXPECT_EQ(0, kl_http_conn_idle(&c));                 /* input held for the carry pass */
+    EXPECT_EQ(0, kl_internal_http_conn_idle(&c));                 /* input held for the carry pass */
     c.carry_due = 0;
     c.tls = &tls;
     g_idle_pending = 5;
-    EXPECT_EQ(0, kl_http_conn_idle(&c));                 /* plaintext pending in the engine */
+    EXPECT_EQ(0, kl_internal_http_conn_idle(&c));                 /* plaintext pending in the engine */
     g_idle_pending = 0;
-    EXPECT_EQ(1, kl_http_conn_idle(&c));                 /* an engine holding nothing decrypted */
+    EXPECT_EQ(1, kl_internal_http_conn_idle(&c));                 /* an engine holding nothing decrypted */
     c.tls = NULL;
     memcpy(buf, "\r\n", 2); c.stream.read_len = 2;
-    EXPECT_EQ(1, kl_http_conn_idle(&c));                 /* the one ignored empty line, fresh */
+    EXPECT_EQ(1, kl_internal_http_conn_idle(&c));                 /* the one ignored empty line, fresh */
     c.served_request = 1;
-    EXPECT_EQ(1, kl_http_conn_idle(&c));                 /* and kept alive */
+    EXPECT_EQ(1, kl_internal_http_conn_idle(&c));                 /* and kept alive */
     memcpy(buf, "\n", 1); c.stream.read_len = 1;
-    EXPECT_EQ(1, kl_http_conn_idle(&c));
+    EXPECT_EQ(1, kl_internal_http_conn_idle(&c));
     memcpy(buf, "\r\nG", 3); c.stream.read_len = 3;
-    EXPECT_EQ(0, kl_http_conn_idle(&c));                 /* a request byte */
+    EXPECT_EQ(0, kl_internal_http_conn_idle(&c));                 /* a request byte */
     memcpy(buf, "G", 1); c.stream.read_len = 1;
-    EXPECT_EQ(0, kl_http_conn_idle(&c));
+    EXPECT_EQ(0, kl_internal_http_conn_idle(&c));
     c.stream.read_len = 0;
     c.state = KL_HTTP_CONN_READING_BODY;
-    EXPECT_EQ(0, kl_http_conn_idle(&c));                 /* not waiting for a head */
+    EXPECT_EQ(0, kl_internal_http_conn_idle(&c));                 /* not waiting for a head */
 }
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -571,14 +571,14 @@ static void start_server(KlHttpServerConfig *cfg, KlPlatThread *tid, int *port) 
     if (kl_http_server_init(&timeout_server, cfg) != 0) return;
     kl_http_server_route(&timeout_server, "GET", "/ok", handle_ok, NULL, NULL);
     kl_http_server_route(&timeout_server, "POST", "/echo", handle_ok, NULL, kl_http_body_reader_buffer);
-    kl_plat_thread_create(tid, server_thread, NULL);
+    kl_internal_plat_thread_create(tid, server_thread, NULL);
     wait_for_bind(&timeout_server);
     *port = kl_http_server_bound_port(&timeout_server);
 }
 
 static void stop_server(KlPlatThread *tid) {
     kl_http_server_stop(&timeout_server);
-    kl_plat_thread_join(tid);
+    kl_internal_plat_thread_join(tid);
     kl_http_server_free(&timeout_server);
 }
 

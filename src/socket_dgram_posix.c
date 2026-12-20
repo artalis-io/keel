@@ -20,7 +20,7 @@
 #include <keel/datagram.h>     /* KlDatagramSocketConfig (configure) + KlDatagramOps */
 #include <keel/socket.h>
 #include "sockaddr_native.h"   /* KlSockAddr <-> host sockaddr at the boundary */
-#include "udp_cmsg.h"          /* kl_udp_build_control / kl_udp_send_family: shared send cmsg builder */
+#include "udp_cmsg.h"          /* kl_internal_udp_build_control / kl_internal_udp_send_family: shared send cmsg builder */
 /* Self-contained: the pktinfo/GRO cmsg parsers are dup'd static below rather than
  * shared through a separate seam TU, so a foreign stack can link-override the whole
  * datagram data-plane by supplying its own KlSocketProvider.dgram. */
@@ -60,7 +60,7 @@
  * *out set, or -1 if a REQUESTED cmsg could not be built (caller fails the send). */
 static int dgram_build_control(unsigned char *buf, size_t bufsz,
                                const struct sockaddr *src, int tos, int family, size_t *out) {
-    return kl_udp_build_control(buf, bufsz, src, tos, family, out);
+    return kl_internal_udp_build_control(buf, bufsz, src, tos, family, out);
 }
 
 /* Read the received TOS / Traffic-Class byte from control messages, or -1. */
@@ -159,7 +159,7 @@ static kl_ssize_t pdg_send(void *ctx, KlSocketHandle fd, const void *data, size_
         _Alignas(struct cmsghdr) unsigned char control[DGRAM_TX_CMSG_SPACE];
         memset(control, 0, sizeof(control));
         /* Family for the TOS cmsg level: dest, else src, else getsockname; never defaulted to v4. */
-        int family = kl_udp_send_family(s, dsa, src_len ? (struct sockaddr *)&ss : NULL);
+        int family = kl_internal_udp_send_family(s, dsa, src_len ? (struct sockaddr *)&ss : NULL);
         /* Keel's own refusals below use codes outside the per-datagram set (dgram_send_classify.h):
          * they are not a kernel verdict about one datagram, and repeating them would only drop every
          * later send silently. A family that cannot be determined means getsockname failed (a dead
@@ -565,7 +565,7 @@ static int pdg_send_batch(void *ctx, KlSocketHandle fd, void *tx_batch,
             struct sockaddr_storage src_ss;
             socklen_t src_len = have_src ? kl_sockaddr_to_native(&descs[i].src, &src_ss) : 0;
             unsigned char *ctrl = b->ctrl + (size_t)i * b->ctrl_sz;
-            int fam = kl_udp_send_family((int)fd, dest_len ? (struct sockaddr *)&b->dst[i] : NULL,
+            int fam = kl_internal_udp_send_family((int)fd, dest_len ? (struct sockaddr *)&b->dst[i] : NULL,
                                          src_len ? (struct sockaddr *)&src_ss : NULL);
             size_t clen = 0;
             /* A descriptor whose requested source-pin/TOS cannot be built (undeterminable family or the
@@ -645,7 +645,7 @@ static unsigned pdg_caps(void *ctx, KlSocketHandle fd) {
     return caps;
 }
 
-const KlDatagramOps kl_socket_posix_dgram_ops = {
+const KlDatagramOps kl_internal_socket_posix_dgram_ops = {
     .send             = pdg_send,
     .recv             = pdg_recv,
     .send_gso         = pdg_send_gso,

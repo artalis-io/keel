@@ -118,7 +118,7 @@ UTEST(tls, mock_handshake_ok) {
     c.tls = &m.base;
     c.state = KL_HTTP_CONN_TLS_HANDSHAKE;
 
-    KlHttpConnState st = kl_http_conn_on_handshake(&c);
+    KlHttpConnState st = kl_internal_http_conn_on_handshake(&c);
     ASSERT_EQ((int)st, (int)KL_HTTP_CONN_READING);
     ASSERT_EQ(c.tls_want, 0);
 }
@@ -134,7 +134,7 @@ UTEST(tls, mock_handshake_want_read) {
     c.tls = &m.base;
     c.state = KL_HTTP_CONN_TLS_HANDSHAKE;
 
-    KlHttpConnState st = kl_http_conn_on_handshake(&c);
+    KlHttpConnState st = kl_internal_http_conn_on_handshake(&c);
     ASSERT_EQ((int)st, (int)KL_HTTP_CONN_TLS_HANDSHAKE);
     ASSERT_EQ(c.tls_want, (int)KL_EVENT_READ);
 }
@@ -150,7 +150,7 @@ UTEST(tls, mock_handshake_want_write) {
     c.tls = &m.base;
     c.state = KL_HTTP_CONN_TLS_HANDSHAKE;
 
-    KlHttpConnState st = kl_http_conn_on_handshake(&c);
+    KlHttpConnState st = kl_internal_http_conn_on_handshake(&c);
     ASSERT_EQ((int)st, (int)KL_HTTP_CONN_TLS_HANDSHAKE);
     ASSERT_EQ(c.tls_want, (int)KL_EVENT_WRITE);
 }
@@ -166,19 +166,19 @@ UTEST(tls, mock_handshake_error) {
     c.tls = &m.base;
     c.state = KL_HTTP_CONN_TLS_HANDSHAKE;
 
-    KlHttpConnState st = kl_http_conn_on_handshake(&c);
+    KlHttpConnState st = kl_internal_http_conn_on_handshake(&c);
     ASSERT_EQ((int)st, (int)KL_HTTP_CONN_CLOSED);
 }
 
 UTEST(tls, handshake_null_tls_closes) {
-    /* kl_http_conn_on_handshake with tls=NULL should return CLOSED */
+    /* kl_internal_http_conn_on_handshake with tls=NULL should return CLOSED */
     KlHttpConn c;
     memset(&c, 0, sizeof(c));
     c.stream.fd = -1;
     c.tls = NULL;
     c.state = KL_HTTP_CONN_TLS_HANDSHAKE;
 
-    KlHttpConnState st = kl_http_conn_on_handshake(&c);
+    KlHttpConnState st = kl_internal_http_conn_on_handshake(&c);
     ASSERT_EQ((int)st, (int)KL_HTTP_CONN_CLOSED);
 }
 
@@ -397,25 +397,25 @@ UTEST(tls, response_reset_preserves_tls) {
 
 #if !defined(_WIN32)   /* open("/dev/null"): POSIX-specific device path */
 UTEST(tls, shutdown_retries_want_write) {
-    /* kl_http_conn_release should retry shutdown on WANT_WRITE */
+    /* kl_internal_http_conn_release should retry shutdown on WANT_WRITE */
     MockTls m;
     mock_tls_init(&m);
     m.shutdown_want_writes = 2;  /* return WANT_WRITE twice, then OK */
 
     KlAllocator a = kl_allocator_default();
     KlHttpConnPool pool;
-    ASSERT_EQ(kl_http_conn_pool_init(&pool, 1, &a), 0);
+    ASSERT_EQ(kl_internal_http_conn_pool_init(&pool, 1, &a), 0);
     pool.conns[0].parser = kl_http1_parser_llhttp(&a);
     pool.conns[0].tls = &m.base;
 
     /* Acquire with a real fd so the shutdown path is taken (fd >= 0) */
     int devnull = open("/dev/null", O_RDONLY);
     ASSERT_TRUE(devnull >= 0);
-    KlHttpConn *c = kl_http_conn_acquire(&pool, devnull);
+    KlHttpConn *c = kl_internal_http_conn_acquire(&pool, devnull);
     ASSERT_TRUE(c != NULL);
 
     /* Release triggers shutdown */
-    kl_http_conn_release(&pool, c);
+    kl_internal_http_conn_release(&pool, c);
 
     /* Shutdown should have been called 3 times: 2 WANT_WRITE + 1 OK */
     ASSERT_EQ(m.shutdown_count, 3);
@@ -423,7 +423,7 @@ UTEST(tls, shutdown_retries_want_write) {
 
     /* Clean up: prevent double-destroy since mock is stack-allocated */
     pool.conns[0].tls = NULL;
-    kl_http_conn_pool_free(&pool);
+    kl_internal_http_conn_pool_free(&pool);
 }
 
 UTEST(tls, shutdown_gives_up_after_max_retries) {
@@ -434,23 +434,23 @@ UTEST(tls, shutdown_gives_up_after_max_retries) {
 
     KlAllocator a = kl_allocator_default();
     KlHttpConnPool pool;
-    ASSERT_EQ(kl_http_conn_pool_init(&pool, 1, &a), 0);
+    ASSERT_EQ(kl_internal_http_conn_pool_init(&pool, 1, &a), 0);
     pool.conns[0].parser = kl_http1_parser_llhttp(&a);
     pool.conns[0].tls = &m.base;
 
     int devnull = open("/dev/null", O_RDONLY);
     ASSERT_TRUE(devnull >= 0);
-    KlHttpConn *c = kl_http_conn_acquire(&pool, devnull);
+    KlHttpConn *c = kl_internal_http_conn_acquire(&pool, devnull);
     ASSERT_TRUE(c != NULL);
 
-    kl_http_conn_release(&pool, c);
+    kl_internal_http_conn_release(&pool, c);
 
     /* 1 initial + 4 retries = 5 total calls */
     ASSERT_EQ(m.shutdown_count, 5);
     ASSERT_TRUE(m.reset_called);
 
     pool.conns[0].tls = NULL;
-    kl_http_conn_pool_free(&pool);
+    kl_internal_http_conn_pool_free(&pool);
 }
 
 /* ── Pool free calls shutdown + destroy ──────────────────────────── */
@@ -461,7 +461,7 @@ UTEST(tls, pool_free_calls_shutdown_and_destroy) {
 
     KlAllocator a = kl_allocator_default();
     KlHttpConnPool pool;
-    ASSERT_EQ(kl_http_conn_pool_init(&pool, 1, &a), 0);
+    ASSERT_EQ(kl_internal_http_conn_pool_init(&pool, 1, &a), 0);
     pool.conns[0].parser = kl_http1_parser_llhttp(&a);
     pool.conns[0].tls = &m.base;
 
@@ -473,7 +473,7 @@ UTEST(tls, pool_free_calls_shutdown_and_destroy) {
     pool.conns[0].stream.fd = devnull;
     pool.conns[0].state = KL_HTTP_CONN_READING;
 
-    kl_http_conn_pool_free(&pool);
+    kl_internal_http_conn_pool_free(&pool);
 
     /* Verify shutdown was called before destroy */
     ASSERT_TRUE(m.shutdown_called);

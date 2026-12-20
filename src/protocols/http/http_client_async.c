@@ -28,10 +28,10 @@
 #include "../../allocator_validate.h"   /* kl_allocator_ops_valid: valid-allocator gate */
 #include "resolve_sync.h" /* kl_resolve_sync: blocking name resolution -> KlSockAddr */
 #include "event_caps.h" /* event↔socket capability negotiation */
-#include "completion_io.h"  /* kl_comp_post_connect: completion connect */
-#include "watcher_internal.h" /* kl_watcher_add_detached: completion connect */
+#include "completion_io.h"  /* kl_internal_comp_post_connect: completion connect */
+#include "watcher_internal.h" /* kl_internal_watcher_add_detached: completion connect */
 #include "http_client_internal.h"
-#include "../dns/dns_resolver_internal.h" /* kl_dns_resolver_create_sp: the resolver on the client's provider */
+#include "../dns/dns_resolver_internal.h" /* kl_internal_dns_resolver_create_sp: the resolver on the client's provider */
 #include "http_client_proxy.h" /* shared CONNECT serialization + status (no sync/async drift) */
 #include "kl_cstr.h"    /* locale-free append builders + bounded find (no snprintf) */
 
@@ -64,7 +64,7 @@ static int build_connect_request(KlHttpClient *c, const char *host,
     char buf[KL_PROXY_RESPONSE_MAX];
     size_t n = 0;
     /* Shared serialization (http_client_proxy.c): one definition for sync + async. */
-    if (kl_proxy_build_connect(buf, sizeof(buf), &n, host, port, auth) != 0)
+    if (kl_internal_proxy_build_connect(buf, sizeof(buf), &n, host, port, auth) != 0)
         return -1;
 
     c->connect_buf = kl_malloc(c->alloc, (size_t)n);
@@ -79,11 +79,11 @@ static int build_connect_request(KlHttpClient *c, const char *host,
 /* ── Post-DNS: create socket, connect, register watcher ──────────── */
 
 /* True when the client's loop is a completion loop (IOCP / io_uring / pollcomp): connect is
- * driven over the completion axis (kl_comp_post_connect) instead of a readiness WRITE watcher.
+ * driven over the completion axis (kl_internal_comp_post_connect) instead of a readiness WRITE watcher.
  * Readiness loops (epoll/kqueue/poll) return 0 → the existing watcher path is used unchanged. */
 static int client_loop_is_completion(const KlHttpClient *c)
 {
-    return (kl_event_caps(&c->ev_ctx->loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    return (kl_internal_event_caps(&c->ev_ctx->loop) & KL_EVENT_CAP_COMPLETION) != 0;
 }
 
 /* Arm one nonblocking connect on a completion loop: register a DETACHED watcher (so the
@@ -94,10 +94,10 @@ static int client_loop_is_completion(const KlHttpClient *c)
  * -1 on a hard local failure. */
 static int client_comp_connect(KlHttpClient *c, KlSocketHandle fd, const KlSockAddr *addr)
 {
-    void *tag = kl_watcher_add_detached(c->ev_ctx, fd, async_on_event, c);
+    void *tag = kl_internal_watcher_add_detached(c->ev_ctx, fd, async_on_event, c);
     if (!tag)
         return -1;
-    if (kl_comp_post_connect(c->ev_ctx, fd, addr, tag) != 0) {
+    if (kl_internal_comp_post_connect(c->ev_ctx, fd, addr, tag) != 0) {
         kl_watcher_del(c->ev_ctx, fd);
         return -1;
     }
@@ -132,11 +132,11 @@ static void client_release_transport(KlHttpClient *c, int reuse)
         c->pool_conn.fd = c->fd;
         c->pool_conn.tls = c->tls;
         if (reuse)
-            kl_http_client_pool_release_sp(c->pool, c->sockets, &c->pool_conn,
+            kl_internal_http_client_pool_release_sp(c->pool, c->sockets, &c->pool_conn,
                                            c->host_buf, c->pool_port,
                                            c->pool_is_tls ? c->tls_cfg : NULL, NULL, 0);
         else
-            kl_http_client_pool_discard_sp(c->sockets, &c->pool_conn);
+            kl_internal_http_client_pool_discard_sp(c->sockets, &c->pool_conn);
     } else {
         if (c->tls) {
             if (kl_handle_valid(c->fd))
@@ -550,7 +550,7 @@ static KlResolver *client_pick_resolver(const KlHttpClientConfig *cfg,
     (void)ev_ctx; (void)sp;
     return NULL;
 #else
-    KlResolver *r = kl_dns_resolver_create_sp(ev_ctx, sp, NULL);   /* the client's provider, not the ctx's */
+    KlResolver *r = kl_internal_dns_resolver_create_sp(ev_ctx, sp, NULL);   /* the client's provider, not the ctx's */
     if (r)
         *owned = 1;
     return r;
@@ -731,7 +731,7 @@ static void async_handle_proxy_handshake(KlHttpClient *c)
         c->proxy_recv[c->proxy_recv_len] = '\0';
 
         /* Shared status check (http_client_proxy.c): 0 = need more, 1 = tunnel up, -1 = error. */
-        int st = kl_proxy_connect_status(c->proxy_recv, c->proxy_recv_len);
+        int st = kl_internal_proxy_connect_status(c->proxy_recv, c->proxy_recv_len);
         if (st == 0)
             continue;
         if (st < 0) {
@@ -803,7 +803,7 @@ static void async_handle_tls_handshake(KlHttpClient *c)
 static void async_handle_sending(KlHttpClient *c)
 {
     while (c->request_sent < c->request_len) {
-        kl_ssize_t w = kl_http_client_io_write(c->sockets, c->fd, c->tls,
+        kl_ssize_t w = kl_internal_http_client_io_write(c->sockets, c->fd, c->tls,
                               c->request_buf + c->request_sent,
                               c->request_len - c->request_sent);
         if (w == 0 && c->tls) {   /* TLS WANT_WRITE: the send buffer is full; wait for writable */
@@ -866,9 +866,9 @@ static void async_handle_sending_stream(KlHttpClient *c)
             c->chunk_sent = 0;
             /* Format chunk header: lowercase-hex size + CRLF (was "%zx\r\n") */
             size_t hoff = 0;
-            if (kl_buf_append_hex(c->chunk_hdr, sizeof(c->chunk_hdr), &hoff,
+            if (kl_internal_buf_append_hex(c->chunk_hdr, sizeof(c->chunk_hdr), &hoff,
                                   (uint64_t)nr) != 0 ||
-                kl_buf_append_n(c->chunk_hdr, sizeof(c->chunk_hdr), &hoff,
+                kl_internal_buf_append_n(c->chunk_hdr, sizeof(c->chunk_hdr), &hoff,
                                 "\r\n", 2) != 0) {
                 async_complete_error(c);
                 return;
@@ -882,7 +882,7 @@ static void async_handle_sending_stream(KlHttpClient *c)
         case 1:
             /* Send chunk header */
             while (c->chunk_hdr_sent < c->chunk_hdr_len) {
-                kl_ssize_t w = kl_http_client_io_write(c->sockets, c->fd, c->tls,
+                kl_ssize_t w = kl_internal_http_client_io_write(c->sockets, c->fd, c->tls,
                                       c->chunk_hdr + c->chunk_hdr_sent,
                                       c->chunk_hdr_len - c->chunk_hdr_sent);
                 if (w == 0 && c->tls) { kl_watcher_rearm(c->ev_ctx, c->fd); return; }   /* WANT_WRITE */
@@ -903,7 +903,7 @@ static void async_handle_sending_stream(KlHttpClient *c)
         case 2:
             /* Send chunk data */
             while (c->chunk_sent < c->chunk_len) {
-                kl_ssize_t w = kl_http_client_io_write(c->sockets, c->fd, c->tls,
+                kl_ssize_t w = kl_internal_http_client_io_write(c->sockets, c->fd, c->tls,
                                       c->chunk_buf + c->chunk_sent,
                                       c->chunk_len - c->chunk_sent);
                 if (w == 0 && c->tls) { kl_watcher_rearm(c->ev_ctx, c->fd); return; }   /* WANT_WRITE */
@@ -929,7 +929,7 @@ static void async_handle_sending_stream(KlHttpClient *c)
         case 3:
             /* Send trailing \r\n */
             while (c->chunk_hdr_sent < c->chunk_hdr_len) {
-                kl_ssize_t w = kl_http_client_io_write(c->sockets, c->fd, c->tls,
+                kl_ssize_t w = kl_internal_http_client_io_write(c->sockets, c->fd, c->tls,
                                       c->chunk_hdr + c->chunk_hdr_sent,
                                       c->chunk_hdr_len - c->chunk_hdr_sent);
                 if (w == 0 && c->tls) { kl_watcher_rearm(c->ev_ctx, c->fd); return; }   /* WANT_WRITE */
@@ -951,7 +951,7 @@ static void async_handle_sending_stream(KlHttpClient *c)
         case 4:
             /* Send final chunk (0\r\n\r\n) */
             while (c->chunk_hdr_sent < c->chunk_hdr_len) {
-                kl_ssize_t w = kl_http_client_io_write(c->sockets, c->fd, c->tls,
+                kl_ssize_t w = kl_internal_http_client_io_write(c->sockets, c->fd, c->tls,
                                       c->chunk_hdr + c->chunk_hdr_sent,
                                       c->chunk_hdr_len - c->chunk_hdr_sent);
                 if (w == 0 && c->tls) { kl_watcher_rearm(c->ev_ctx, c->fd); return; }   /* WANT_WRITE */
@@ -1043,7 +1043,7 @@ static void async_handle_receiving(KlHttpClient *c)
             data = c->rbuf + c->rbuf_off;
             n = c->rbuf_len - c->rbuf_off;
         } else {
-            kl_ssize_t nread = kl_http_client_io_read(c->sockets, c->fd, c->tls, buf,
+            kl_ssize_t nread = kl_internal_http_client_io_read(c->sockets, c->fd, c->tls, buf,
                                                       KL_HTTP_CLIENT_RECV_BUF_SIZE);
             if (nread < 0) {
                 /* A TLS -1 is an error or a close (WANT_READ is 0, below): never consult a stale errno. */
@@ -1153,7 +1153,7 @@ static void cli_on_resume(void *user_data)
 
     if (c->decomp_wrap) {
         c->in_delivery = 1;
-        int r = kl_http_client_decomp_resume(c->decomp_wrap);
+        int r = kl_internal_http_client_decomp_resume(c->decomp_wrap);
         c->in_delivery = 0;
         if (c->state == KL_HTTP_CLIENT_DONE)
             return;   /* cancelled from a callback */
@@ -1312,7 +1312,7 @@ static void async_complete_success(KlHttpClient *c)
     /* A pooled connection goes back to its pool unless it is not reusable: bytes followed the
      * response, or it ended at end of stream (the server closed, so the connection is dead whatever
      * its headers said), or the server asked to close it. */
-    client_release_transport(c, c->conn_reusable && !kl_http_client_server_wants_close(&c->resp));
+    client_release_transport(c, c->conn_reusable && !kl_internal_http_client_server_wants_close(&c->resp));
 
     if (c->request_buf) {
         kl_free(c->alloc, c->request_buf, c->request_len);
@@ -1327,7 +1327,7 @@ static void async_complete_success(KlHttpClient *c)
      * "success" carrying a body still encoded, or larger than max_response_size. */
     KlError derr = KL_ERR_NONE;
     if (!c->decomp_wrap) {
-        int drc = kl_http_client_decompress_response_body(&c->resp, c->decompress_cfg, c->max_resp);
+        int drc = kl_internal_http_client_decompress_response_body(&c->resp, c->decompress_cfg, c->max_resp);
         if (drc == -2) derr = KL_ERR_TOO_LARGE;
         else if (drc < 0) derr = KL_ERR_COMPRESS;
     } else if (c->decomp_wrap->failed) {
@@ -1423,13 +1423,13 @@ static int client_resolver_valid(const KlResolver *r) {
 static int client_select_provider(const KlEventCtx *ev_ctx, const KlHttpClientConfig *cfg,
                                   const KlSocketProvider **out)
 {
-    unsigned caps = kl_event_caps(&ev_ctx->loop);
+    unsigned caps = kl_internal_event_caps(&ev_ctx->loop);
     const KlSocketProvider *sp = (cfg && cfg->sockets) ? cfg->sockets : ev_ctx->sockets;
-    if (!kl_caps_compatible(caps, sp)) {
-        const struct KlSocketProvider *np = kl_event_native_provider(&ev_ctx->loop);
+    if (!kl_internal_caps_compatible(caps, sp)) {
+        const struct KlSocketProvider *np = kl_internal_event_native_provider(&ev_ctx->loop);
         if (np && kl_socket_provider_ops_valid(np)) sp = np;
     }
-    if (!kl_caps_compatible(caps, sp))
+    if (!kl_internal_caps_compatible(caps, sp))
         return -1;
     *out = sp;
     return 0;
@@ -1484,7 +1484,7 @@ KlHttpClient *kl_http_client_start_s(KlEventCtx *ev_ctx, KlAllocator *alloc,
     /* Proxy routing */
     const KlHttpProxyConfig *proxy = cfg ? cfg->proxy : NULL;
     int is_proxied = (proxy && proxy->host);
-    if (is_proxied && proxy->auth && kl_http_client_has_crlf(proxy->auth, strlen(proxy->auth)))
+    if (is_proxied && proxy->auth && kl_internal_http_client_has_crlf(proxy->auth, strlen(proxy->auth)))
         return NULL;   /* credentials with a line break would inject header lines */
     int is_tunnel = is_proxied && parsed.is_https;
 
@@ -1504,13 +1504,13 @@ KlHttpClient *kl_http_client_start_s(KlEventCtx *ev_ctx, KlAllocator *alloc,
         /* "http://<authority><path>": the authority brackets an IPv6 literal and carries a
          * non-default port, built with bounded, locale-free append helpers. */
         char authority[KL_HTTP_CLIENT_HOSTNAME_MAX + 16];
-        int alen = kl_http_client_authority(&parsed, authority, sizeof authority);
+        int alen = kl_internal_http_client_authority(&parsed, authority, sizeof authority);
         size_t n = 0;
         if (alen < 0 ||
-            kl_buf_append(abs_url_buf, sizeof(abs_url_buf), &n, "http://") != 0 ||
-            kl_buf_append_n(abs_url_buf, sizeof(abs_url_buf), &n, authority, (size_t)alen) != 0)
+            kl_internal_buf_append(abs_url_buf, sizeof(abs_url_buf), &n, "http://") != 0 ||
+            kl_internal_buf_append_n(abs_url_buf, sizeof(abs_url_buf), &n, authority, (size_t)alen) != 0)
             return NULL;
-        if (kl_buf_append_n(abs_url_buf, sizeof(abs_url_buf), &n, path,
+        if (kl_internal_buf_append_n(abs_url_buf, sizeof(abs_url_buf), &n, path,
                             (size_t)path_len) != 0)
             return NULL;
         absolute_url = abs_url_buf;
@@ -1525,17 +1525,17 @@ KlHttpClient *kl_http_client_start_s(KlEventCtx *ev_ctx, KlAllocator *alloc,
     int nh = num_headers;
     const KlHttpClientHeader *hdrs = headers;
     if (absolute_url && proxy->auth) {
-        hdrs = kl_http_client_with_proxy_auth(alloc, headers, num_headers, proxy->auth,
+        hdrs = kl_internal_http_client_with_proxy_auth(alloc, headers, num_headers, proxy->auth,
                                               &hdrs_owned, &nh);
         if (!hdrs)
             return NULL;
     }
     if (stream && stream->body_read) {
-        req_buf = kl_http_client_build_request_headers_only(alloc, method, &parsed,
+        req_buf = kl_internal_http_client_build_request_headers_only(alloc, method, &parsed,
                                                hdrs, nh, &req_len, 0,
                                                absolute_url);
     } else {
-        req_buf = kl_http_client_build_request(alloc, method, &parsed,
+        req_buf = kl_internal_http_client_build_request(alloc, method, &parsed,
                                  hdrs, nh, body, body_len,
                                  &req_len, 0, absolute_url);
     }
@@ -1644,9 +1644,9 @@ KlHttpClient *kl_http_client_start_s(KlEventCtx *ev_ctx, KlAllocator *alloc,
             c->decomp_wrap = w;
 
             c->parser = kl_http1_response_parser_llhttp_s(max_resp, alloc,
-                                                      kl_http_client_decomp_on_body,
-                                                      kl_http_client_decomp_on_headers,
-                                                      kl_http_client_decomp_on_complete,
+                                                      kl_internal_http_client_decomp_on_body,
+                                                      kl_internal_http_client_decomp_on_headers,
+                                                      kl_internal_http_client_decomp_on_complete,
                                                       w);
         } else {
             c->parser = kl_http1_response_parser_llhttp_s(max_resp, alloc,
@@ -1858,7 +1858,7 @@ void kl_http_client_free(KlHttpClient *client)
     kl_http_client_response_free(&client->resp);
 
     if (client->decomp_wrap) {
-        kl_http_client_decomp_release(client->decomp_wrap);   /* session + paused output */
+        kl_internal_http_client_decomp_release(client->decomp_wrap);   /* session + paused output */
         kl_free(client->alloc, client->decomp_wrap, sizeof(DecompStreamWrap));
         client->decomp_wrap = NULL;
     }
@@ -1933,7 +1933,7 @@ KlHttpClient *kl_http_client_start_pooled(KlHttpClientPool *pool,
 
     /* Build request buffer with keep-alive (pooled = no proxy in v1) */
     size_t req_len = 0;
-    char *req_buf = kl_http_client_build_request(alloc, method, &parsed,
+    char *req_buf = kl_internal_http_client_build_request(alloc, method, &parsed,
                                    headers, num_headers, body, body_len,
                                    &req_len, 1, NULL);
     if (!req_buf)
@@ -2007,7 +2007,7 @@ KlHttpClient *kl_http_client_start_pooled(KlHttpClientPool *pool,
     KlHttpClientPoolConn pconn;
     memset(&pconn, 0, sizeof(pconn));
     pconn.fd = -1;
-    int acq = kl_http_client_pool_acquire_sp(pool, c->sockets, host_buf, parsed.port, tls_cfg,
+    int acq = kl_internal_http_client_pool_acquire_sp(pool, c->sockets, host_buf, parsed.port, tls_cfg,
                                              NULL, 0, &pconn);
 
     if (acq == 0) {
@@ -2020,7 +2020,7 @@ KlHttpClient *kl_http_client_start_pooled(KlHttpClientPool *pool,
         if (kl_watcher_add(ev_ctx, c->fd, KL_EVENT_WRITE, async_on_event, c) != 0) {
             c->fd = KL_INVALID_SOCKET;
             c->tls = NULL;
-            kl_http_client_pool_discard_sp(c->sockets, &pconn);
+            kl_internal_http_client_pool_discard_sp(c->sockets, &pconn);
             if (c->decomp_wrap)
                 kl_free(alloc, c->decomp_wrap, sizeof(DecompStreamWrap));
             if (c->rbuf)

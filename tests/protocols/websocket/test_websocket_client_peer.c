@@ -22,7 +22,7 @@
 #include <keel/websocket_client.h>
 #include "net_compat.h"
 #include "platform_thread.h"
-#include "platform_socket.h"   /* kl_plat_socket_runtime_init */
+#include "platform_socket.h"   /* kl_internal_plat_socket_runtime_init */
 #include "sha1.h"
 #include "base64.h"
 #include "mock_tls.h"   /* identity TLS: a record held in the engine, served in pieces */
@@ -84,7 +84,7 @@ typedef struct {
 
 static int peer_listen(Peer *p) {
     memset(p, 0, sizeof(*p));
-    if (kl_plat_socket_runtime_init() != 0) return -1;
+    if (kl_internal_plat_socket_runtime_init() != 0) return -1;
     KlSocketHandle fd = (KlSocketHandle)socket(AF_INET, SOCK_STREAM, 0);
     if (!kl_handle_valid(fd)) return -1;
     struct sockaddr_in a;
@@ -163,7 +163,7 @@ static void peer_thread(void *arg) {
 }
 
 static void peer_finish(Peer *p) {
-    kl_plat_thread_join(&p->tid);
+    kl_internal_plat_thread_join(&p->tid);
     kl_test_closesock(p->listen_fd);
 }
 
@@ -220,7 +220,7 @@ static void run_case_cfg(Peer *p, Cli *c, const KlWsClientConfig *cfg) {
     snprintf(url, sizeof url, "ws://127.0.0.1:%d/", p->port);
     KlWsClientCallbacks cbs = { .on_open = c_open, .on_message = c_msg,
                                 .on_close = c_close, .on_error = c_err };
-    kl_plat_thread_create(&p->tid, peer_thread, p);
+    kl_internal_plat_thread_create(&p->tid, peer_thread, p);
     c->ws = kl_ws_client_connect(&ev, &g_qa, cfg, url, &cbs, c);
     for (int i = 0; i < 300 && c->ws && !c->closed && !c->errors; i++)
         (void)kl_event_ctx_run(&ev, 16, 10);
@@ -464,7 +464,7 @@ UTEST(wsc_peer, large_101_in_one_tls_record_completes_the_handshake) {
     KlWsClientConfig cfg;
     memset(&cfg, 0, sizeof cfg);
     cfg.tls = &tls;
-    kl_plat_thread_create(&p.tid, peer_thread, &p);
+    kl_internal_plat_thread_create(&p.tid, peer_thread, &p);
     c.ws = kl_ws_client_connect(&ev, &g_qa, &cfg, url, &cbs, &c);
     /* Well before the peer gives up (it holds the connection for seconds): a client stuck on the
      * held bytes only gets going again when the peer closes, which is not completing a handshake. */
@@ -497,7 +497,7 @@ static void open_over_mock_tls(Peer *p, Cli *c, KlEventCtx *ev) {
     KlWsClientConfig cfg;
     memset(&cfg, 0, sizeof cfg);
     cfg.tls = &tls;
-    kl_plat_thread_create(&p->tid, peer_thread, p);
+    kl_internal_plat_thread_create(&p->tid, peer_thread, p);
     c->ws = kl_ws_client_connect(ev, &g_qa, &cfg, url, &cbs, c);
     uint64_t t0 = kl_monotonic_ms();
     while (kl_monotonic_ms() - t0 < 2000 && c->ws && !c->opened && !c->closed && !c->errors)

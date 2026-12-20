@@ -41,8 +41,8 @@ static KlDgramSubmitResult test_submit(void *ctx, const void *data, size_t len,
     g_submit_has_local = local != NULL; if (local) g_submit_local = *local;
     g_submit_tos       = tos;
     if (g_submit_result == KL_DGRAM_SUBMIT_INFLIGHT) {   /* posted async op → holds one token ref */
-        g_send_life = kl_dgram_core_life(g_core);
-        kl_comp_life_retain(g_send_life);
+        g_send_life = kl_internal_dgram_core_life(g_core);
+        kl_internal_comp_life_retain(g_send_life);
     }
     return g_submit_result;
 }
@@ -52,8 +52,8 @@ static KlDgramSubmitResult test_submit(void *ctx, const void *data, size_t len,
  * next queued send, which retains a fresh ref on the same token.) */
 static void send_done(KlDgramCore *core, int ok) {
     KlCompLife *l = g_send_life;
-    kl_dgram_core_send_on_complete(core, ok);
-    kl_comp_life_release(l);
+    kl_internal_dgram_core_send_on_complete(core, ok);
+    kl_internal_comp_life_release(l);
 }
 
 /* per-op retirement classifier (§4.3) */
@@ -74,7 +74,7 @@ static const char *g_rx_payload; static size_t g_rx_len; static int g_rx_no_peer
 
 /* Fill the inbound slot as a provider would, AFTER the machine reset it: peer MANDATORY. */
 static void inbound_fill(KlDgramCore *core, const char *payload, size_t len) {
-    KlDgramSlot *in = kl_dgram_core_inbound_slot(core);
+    KlDgramSlot *in = kl_internal_dgram_core_inbound_slot(core);
     kl_sockaddr_from_ipv4(&in->peer, (const unsigned char *)"\x7f\0\0\1", 12345);
     if (g_rx_no_peer) memset(&in->peer, 0, sizeof(in->peer));   /* provider bug → fail-safe */
     if (len && payload) { size_t n = len < in->cap ? len : in->cap; memcpy(in->data, payload, n); }
@@ -84,8 +84,8 @@ static void inbound_fill(KlDgramCore *core, const char *payload, size_t len) {
 static int test_arm(void *ctx) {
     (void)ctx; g_arm_calls++;
     if (g_completion) {
-        g_recv_life = kl_dgram_core_life(g_core);
-        kl_comp_life_retain(g_recv_life);   /* posted op ref: released at terminal completion */
+        g_recv_life = kl_internal_dgram_core_life(g_core);
+        kl_internal_comp_life_retain(g_recv_life);   /* posted op ref: released at terminal completion */
     } else {
         g_interest = 1;                       /* readiness: READ interest armed */
     }
@@ -105,8 +105,8 @@ static int  test_pull(void *ctx, size_t *out) {
 static int g_cancel_recv_calls;
 static void test_cancel_recv(void *ctx) {
     (void)ctx; g_cancel_recv_calls++;
-    kl_dgram_core_recv_on_complete(g_core, 0, 0);   /* drop machine inflight (stopped-drop) */
-    if (!g_recv_quarantine) kl_comp_life_release(g_recv_life);
+    kl_internal_dgram_core_recv_on_complete(g_core, 0, 0);   /* drop machine inflight (stopped-drop) */
+    if (!g_recv_quarantine) kl_internal_comp_life_release(g_recv_life);
 }
 
 /* delivery recorder (+ optional pause/stop from within the callback, invariant-9 confinement). */
@@ -122,8 +122,8 @@ static void test_deliver(void *ctx, const void *d, size_t n, const KlSockAddr *p
     if (n <= sizeof(g_last)) { memcpy(g_last, d, n); g_last_len = n; }
     g_has_peer = (p != NULL); g_has_local = (l != NULL); g_last_flags = f;
     if (g_deliv == g_action_at) {
-        if (g_action == ACT_PAUSE)     kl_dgram_core_pause(g_core);
-        else if (g_action == ACT_STOP) kl_dgram_core_recv_stop(g_core);
+        if (g_action == ACT_PAUSE)     kl_internal_dgram_core_pause(g_core);
+        else if (g_action == ACT_STOP) kl_internal_dgram_core_recv_stop(g_core);
     }
 }
 
@@ -132,8 +132,8 @@ static void test_deliver(void *ctx, const void *d, size_t n, const KlSockAddr *p
 static void recv_arrive(KlDgramCore *core, const char *payload, size_t len) {
     KlCompLife *completing = g_recv_life;
     inbound_fill(core, payload, len);
-    kl_dgram_core_recv_on_complete(core, len, 1);   /* deliver (or hold, if paused) + maybe re-arm */
-    kl_comp_life_release(completing);              /* the completed op's ref */
+    kl_internal_dgram_core_recv_on_complete(core, len, 1);   /* deliver (or hold, if paused) + maybe re-arm */
+    kl_internal_comp_life_release(completing);              /* the completed op's ref */
 }
 
 /* close_transport: the physical fd close: must run EXACTLY ONCE with the adopted fd. */
@@ -191,20 +191,20 @@ UTEST(dgram_core, init_and_free) {
     KlAllocator a = kl_allocator_default();
     KlDgramCore core;
     KlDgramCoreConfig cfg = base_cfg(&a, /*completion*/1, 4, 32);
-    ASSERT_EQ(kl_dgram_core_init(&core, &cfg), 0);
-    ASSERT_EQ((int)kl_dgram_core_close_state(&core), (int)KL_DGRAM_CLOSE_OPEN);
-    ASSERT_EQ((int)kl_dgram_core_close_result(&core), (int)KL_DGRAM_CLOSE_NONE);
-    ASSERT_TRUE(kl_dgram_core_inbound_slot(&core) != NULL);
-    ASSERT_TRUE(kl_dgram_core_life(&core) != NULL);
+    ASSERT_EQ(kl_internal_dgram_core_init(&core, &cfg), 0);
+    ASSERT_EQ((int)kl_internal_dgram_core_close_state(&core), (int)KL_DGRAM_CLOSE_OPEN);
+    ASSERT_EQ((int)kl_internal_dgram_core_close_result(&core), (int)KL_DGRAM_CLOSE_NONE);
+    ASSERT_TRUE(kl_internal_dgram_core_inbound_slot(&core) != NULL);
+    ASSERT_TRUE(kl_internal_dgram_core_life(&core) != NULL);
 
-    ASSERT_EQ(kl_dgram_core_free(&core), -1);        /* refused before CLOSED */
-    ASSERT_EQ(kl_dgram_core_close_begin(&core), 0);  /* nothing in flight → detach immediately */
-    ASSERT_EQ((int)kl_dgram_core_close_state(&core), (int)KL_DGRAM_CLOSE_CLOSED);
+    ASSERT_EQ(kl_internal_dgram_core_free(&core), -1);        /* refused before CLOSED */
+    ASSERT_EQ(kl_internal_dgram_core_close_begin(&core), 0);  /* nothing in flight → detach immediately */
+    ASSERT_EQ((int)kl_internal_dgram_core_close_state(&core), (int)KL_DGRAM_CLOSE_CLOSED);
     ASSERT_EQ(g_on_close_calls, 1);
     ASSERT_EQ((int)g_on_close_result, (int)KL_DGRAM_DETACHED);
     ASSERT_EQ(g_fd_close_calls, 1);                  /* fd closed exactly once, even with no ops */
     ASSERT_TRUE(g_fd_closed == TEST_FD);
-    ASSERT_EQ(kl_dgram_core_free(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_free(&core), 0);
 }
 
 UTEST(dgram_core, init_rejects_bad_args) {
@@ -213,13 +213,13 @@ UTEST(dgram_core, init_rejects_bad_args) {
     KlDgramCoreConfig cfg = base_cfg(&a, 1, 4, 32);
     KlDgramCoreConfig bad;
 
-    bad = cfg; bad.alloc = NULL;         ASSERT_EQ(kl_dgram_core_init(&core, &bad), -1);
-    bad = cfg; bad.send_slots = 0;       ASSERT_EQ(kl_dgram_core_init(&core, &bad), -1);
-    bad = cfg; bad.recv_cap = 0;         ASSERT_EQ(kl_dgram_core_init(&core, &bad), -1);
-    bad = cfg; bad.submit = NULL;        ASSERT_EQ(kl_dgram_core_init(&core, &bad), -1);
-    bad = cfg; bad.arm = NULL;           ASSERT_EQ(kl_dgram_core_init(&core, &bad), -1);
-    bad = cfg; bad.deliver = NULL;       ASSERT_EQ(kl_dgram_core_init(&core, &bad), -1);
-    bad = cfg; bad.close_transport = NULL; ASSERT_EQ(kl_dgram_core_init(&core, &bad), -1);  /* fd owner needs a closer */
+    bad = cfg; bad.alloc = NULL;         ASSERT_EQ(kl_internal_dgram_core_init(&core, &bad), -1);
+    bad = cfg; bad.send_slots = 0;       ASSERT_EQ(kl_internal_dgram_core_init(&core, &bad), -1);
+    bad = cfg; bad.recv_cap = 0;         ASSERT_EQ(kl_internal_dgram_core_init(&core, &bad), -1);
+    bad = cfg; bad.submit = NULL;        ASSERT_EQ(kl_internal_dgram_core_init(&core, &bad), -1);
+    bad = cfg; bad.arm = NULL;           ASSERT_EQ(kl_internal_dgram_core_init(&core, &bad), -1);
+    bad = cfg; bad.deliver = NULL;       ASSERT_EQ(kl_internal_dgram_core_init(&core, &bad), -1);
+    bad = cfg; bad.close_transport = NULL; ASSERT_EQ(kl_internal_dgram_core_init(&core, &bad), -1);  /* fd owner needs a closer */
     ASSERT_EQ((int)core.inited, 0);      /* left zeroed/reusable on every rejection */
 }
 
@@ -238,15 +238,15 @@ UTEST(dgram_core, init_alloc_failure_unwinds) {
      * path must unwind to a zeroed, reusable object with nothing leaked (ASan/LSan). */
     for (int budget = 0; budget < 6; budget++) {
         g_alloc_budget = budget;
-        int rc = kl_dgram_core_init(&core, &cfg);
-        if (rc == 0) { ASSERT_EQ(kl_dgram_core_close_begin(&core), 0); ASSERT_EQ(kl_dgram_core_free(&core), 0); break; }
+        int rc = kl_internal_dgram_core_init(&core, &cfg);
+        if (rc == 0) { ASSERT_EQ(kl_internal_dgram_core_close_begin(&core), 0); ASSERT_EQ(kl_internal_dgram_core_free(&core), 0); break; }
         ASSERT_EQ(rc, -1);
         ASSERT_EQ((int)core.inited, 0);
     }
     g_alloc_budget = 100;
-    ASSERT_EQ(kl_dgram_core_init(&core, &cfg), 0);
-    ASSERT_EQ(kl_dgram_core_close_begin(&core), 0);
-    ASSERT_EQ(kl_dgram_core_free(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_init(&core, &cfg), 0);
+    ASSERT_EQ(kl_internal_dgram_core_close_begin(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_free(&core), 0);
 }
 
 /* ── fixed-slot send: FIFO, count backpressure, single-flight, edges ──────────────────────── */
@@ -260,16 +260,16 @@ UTEST(dgram_core, send_count_backpressure_and_fifo) {
     KlAllocator a = kl_allocator_default();
     KlDgramCore core;
     KlDgramCoreConfig cfg = base_cfg(&a, /*completion*/1, /*slots*/2, /*cap*/16);
-    ASSERT_EQ(kl_dgram_core_init(&core, &cfg), 0);
+    ASSERT_EQ(kl_internal_dgram_core_init(&core, &cfg), 0);
     g_core = &core;
     g_writable_calls = 0;
-    kl_dgram_core_on_writable(&core, on_writable, NULL);
+    kl_internal_dgram_core_on_writable(&core, on_writable, NULL);
 
     /* First accepted → submitted INFLIGHT (single-flight). Second queued. Third → count-based
      * WOULD_BLOCK at 2 slots (NOT a byte budget). */
-    ASSERT_EQ((int)kl_dgram_core_send(&core, &(KlDatagramMessage){ .data = "A", .len = 1, .tos = -1 }), (int)KL_DATAGRAM_ACCEPTED);
-    ASSERT_EQ((int)kl_dgram_core_send(&core, &(KlDatagramMessage){ .data = "B", .len = 1, .tos = -1 }), (int)KL_DATAGRAM_ACCEPTED);
-    ASSERT_EQ((int)kl_dgram_core_send(&core, &(KlDatagramMessage){ .data = "C", .len = 1, .tos = -1 }), (int)KL_DATAGRAM_WOULD_BLOCK);
+    ASSERT_EQ((int)kl_internal_dgram_core_send(&core, &(KlDatagramMessage){ .data = "A", .len = 1, .tos = -1 }), (int)KL_DATAGRAM_ACCEPTED);
+    ASSERT_EQ((int)kl_internal_dgram_core_send(&core, &(KlDatagramMessage){ .data = "B", .len = 1, .tos = -1 }), (int)KL_DATAGRAM_ACCEPTED);
+    ASSERT_EQ((int)kl_internal_dgram_core_send(&core, &(KlDatagramMessage){ .data = "C", .len = 1, .tos = -1 }), (int)KL_DATAGRAM_WOULD_BLOCK);
     ASSERT_EQ(g_submit_calls, 1);                    /* single-flight: only A submitted */
     ASSERT_EQ(g_submitted[0], 'A');
 
@@ -279,8 +279,8 @@ UTEST(dgram_core, send_count_backpressure_and_fifo) {
     ASSERT_EQ(g_writable_calls, 1);                  /* full(2)→non-full edge fired once */
 
     send_done(&core, 1);                             /* B retires, queue empty */
-    ASSERT_EQ(kl_dgram_core_close_begin(&core), 0);
-    ASSERT_EQ(kl_dgram_core_free(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_close_begin(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_free(&core), 0);
 }
 
 UTEST(dgram_core, send_drain_edge) {
@@ -288,40 +288,40 @@ UTEST(dgram_core, send_drain_edge) {
     KlAllocator a = kl_allocator_default();
     KlDgramCore core;
     KlDgramCoreConfig cfg = base_cfg(&a, 1, 4, 16);
-    ASSERT_EQ(kl_dgram_core_init(&core, &cfg), 0);
+    ASSERT_EQ(kl_internal_dgram_core_init(&core, &cfg), 0);
     g_core = &core;
     g_drain_calls = 0;
-    kl_dgram_core_on_drain(&core, on_drain, NULL);
+    kl_internal_dgram_core_on_drain(&core, on_drain, NULL);
 
-    ASSERT_EQ((int)kl_dgram_core_send(&core, &(KlDatagramMessage){ .data = "x", .len = 1, .tos = -1 }), (int)KL_DATAGRAM_ACCEPTED);
+    ASSERT_EQ((int)kl_internal_dgram_core_send(&core, &(KlDatagramMessage){ .data = "x", .len = 1, .tos = -1 }), (int)KL_DATAGRAM_ACCEPTED);
     ASSERT_EQ(g_drain_calls, 0);
     send_done(&core, 1);                             /* non-empty → empty */
     ASSERT_EQ(g_drain_calls, 1);
-    ASSERT_EQ(kl_dgram_core_close_begin(&core), 0);
-    ASSERT_EQ(kl_dgram_core_free(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_close_begin(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_free(&core), 0);
 }
 
 /* ── copy-before-accept provider contract ─────────────────────────────────────────────────── */
 
-/* Facade rule: kl_dgram_core_send copies caller → slot, so submit never sees a later mutation. */
+/* Facade rule: kl_internal_dgram_core_send copies caller → slot, so submit never sees a later mutation. */
 UTEST(dgram_core, copy_before_accept_facade) {
     reset_globals();
     KlAllocator a = kl_allocator_default();
     KlDgramCore core;
     KlDgramCoreConfig cfg = base_cfg(&a, 1, 4, 16);
-    ASSERT_EQ(kl_dgram_core_init(&core, &cfg), 0);
+    ASSERT_EQ(kl_internal_dgram_core_init(&core, &cfg), 0);
     g_core = &core;
 
     char buf[4] = { 'W', 'X', 'Y', 'Z' };
     KlDatagramMessage m = { .data = buf, .len = 4, .tos = -1 };
-    ASSERT_EQ((int)kl_dgram_core_send(&core, &m), (int)KL_DATAGRAM_ACCEPTED);
+    ASSERT_EQ((int)kl_internal_dgram_core_send(&core, &m), (int)KL_DATAGRAM_ACCEPTED);
     memset(buf, 0, sizeof(buf));                     /* mutate caller buffer after ACCEPTED */
     ASSERT_EQ(g_submitted_len, (size_t)4);
     ASSERT_EQ(memcmp(g_submitted, "WXYZ", 4), 0);    /* submit saw the ORIGINAL */
 
     send_done(&core, 1);
-    ASSERT_EQ(kl_dgram_core_close_begin(&core), 0);
-    ASSERT_EQ(kl_dgram_core_free(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_close_begin(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_free(&core), 0);
 }
 
 /* Provider contract, storage ASYMMETRY. A QUARANTINED send exercises BOTH halves of the split:
@@ -336,7 +336,7 @@ UTEST(dgram_core, quarantined_send_releases_pool_but_pins_rx) {
     g_live = 0;
     KlDgramCore core;
     KlDgramCoreConfig cfg = base_cfg(&a, /*completion*/1, 4, 16);
-    ASSERT_EQ(kl_dgram_core_init(&core, &cfg), 0);
+    ASSERT_EQ(kl_internal_dgram_core_init(&core, &cfg), 0);
     g_core = &core;
     ASSERT_TRUE(g_live > 0);
 
@@ -345,7 +345,7 @@ UTEST(dgram_core, quarantined_send_releases_pool_but_pins_rx) {
     kl_sockaddr_from_ipv4(&local, (const unsigned char *)"\x0A\x00\x00\x07", 5353);   /* 10.0.0.7:5353 */
     char payload[5] = { 'H', 'E', 'L', 'L', 'O' };
     KlDatagramMessage m = { .data = payload, .len = 5, .peer = &peer, .local = &local, .tos = 0x28 };
-    ASSERT_EQ((int)kl_dgram_core_send(&core, &m), (int)KL_DATAGRAM_ACCEPTED);   /* INFLIGHT → submit retains */
+    ASSERT_EQ((int)kl_internal_dgram_core_send(&core, &m), (int)KL_DATAGRAM_ACCEPTED);   /* INFLIGHT → submit retains */
     const void *slot_ptr = g_retained_ptr;
     ASSERT_TRUE(slot_ptr != NULL);
     ASSERT_EQ(memcmp(g_submitted, "HELLO", 5), 0);   /* payload copied at submit */
@@ -356,22 +356,22 @@ UTEST(dgram_core, quarantined_send_releases_pool_but_pins_rx) {
     /* Backend cannot confirm the cancel → QUARANTINED; the op reaches its MACHINE terminal so the close
      * can proceed, but its token ref is ABANDONED (raw on_complete, NOT send_done → no release). */
     g_retire_send = KL_DGRAM_RETIRE_QUARANTINED;
-    ASSERT_EQ(kl_dgram_core_close_begin(&core), 0);
-    ASSERT_EQ(kl_dgram_core_send_on_complete(&core, 1), 0);
+    ASSERT_EQ(kl_internal_dgram_core_close_begin(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_send_on_complete(&core, 1), 0);
     ASSERT_EQ(g_on_close_calls, 1);
     ASSERT_EQ((int)g_on_close_result, (int)KL_DGRAM_QUARANTINED);
     ASSERT_EQ(g_fd_close_calls, 1);
 
     /* free RELEASES the object-owned outbound pool (slot_ptr's backing) immediately: ASan on the freed
      * pool is the check, and the backend's own payload+metadata copies stay intact... */
-    ASSERT_EQ(kl_dgram_core_free(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_free(&core), 0);
     ASSERT_EQ(memcmp(g_submitted, "HELLO", 5), 0);
     ASSERT_EQ(memcmp(&saved_peer,  &g_submit_peer,  sizeof(KlSockAddr)), 0);
     ASSERT_EQ(memcmp(&saved_local, &g_submit_local, sizeof(KlSockAddr)), 0);
     ASSERT_EQ(g_submit_tos, 0x28);
     /* ...but the life-owned rx storage stays PINNED by the abandoned send token ref. */
     ASSERT_TRUE(g_live > 0);
-    kl_comp_life_release(g_send_life);              /* reclaim the abandoned ref → on_final runs */
+    kl_internal_comp_life_release(g_send_life);              /* reclaim the abandoned ref → on_final runs */
     ASSERT_EQ(g_live, 0);
     (void)slot_ptr;
 }
@@ -385,18 +385,18 @@ UTEST(dgram_core, graceful_close_idle_posted_recv) {
     KlAllocator a = kl_allocator_default();
     KlDgramCore core;
     KlDgramCoreConfig cfg = base_cfg(&a, /*completion*/1, 4, 16);
-    ASSERT_EQ(kl_dgram_core_init(&core, &cfg), 0);
+    ASSERT_EQ(kl_internal_dgram_core_init(&core, &cfg), 0);
     g_core = &core;
 
-    ASSERT_EQ(kl_dgram_core_recv_start(&core), 0);   /* posts a completion recv (inflight) */
+    ASSERT_EQ(kl_internal_dgram_core_recv_start(&core), 0);   /* posts a completion recv (inflight) */
     ASSERT_EQ(g_arm_calls, 1);
 
-    ASSERT_EQ(kl_dgram_core_close_begin(&core), 0);  /* graceful, no datagram arriving */
+    ASSERT_EQ(kl_internal_dgram_core_close_begin(&core), 0);  /* graceful, no datagram arriving */
     ASSERT_EQ(g_cancel_recv_calls, 1);               /* backend-retirement cancelled the idle recv */
-    ASSERT_EQ((int)kl_dgram_core_close_state(&core), (int)KL_DGRAM_CLOSE_CLOSED);   /* did not wedge */
+    ASSERT_EQ((int)kl_internal_dgram_core_close_state(&core), (int)KL_DGRAM_CLOSE_CLOSED);   /* did not wedge */
     ASSERT_EQ((int)g_on_close_result, (int)KL_DGRAM_DETACHED);
     ASSERT_EQ(g_fd_close_calls, 1);
-    ASSERT_EQ(kl_dgram_core_free(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_free(&core), 0);
 }
 
 /* A QUARANTINED recv keeps its life ref (the backend could not confirm retirement) → the inbound
@@ -408,24 +408,24 @@ UTEST(dgram_core, quarantined_recv_pins_inbound_storage) {
     g_live = 0;
     KlDgramCore core;
     KlDgramCoreConfig cfg = base_cfg(&a, /*completion*/1, 4, 16);
-    ASSERT_EQ(kl_dgram_core_init(&core, &cfg), 0);
+    ASSERT_EQ(kl_internal_dgram_core_init(&core, &cfg), 0);
     g_core = &core;
     int live_after_init = g_live;
     ASSERT_TRUE(live_after_init > 0);
 
-    ASSERT_EQ(kl_dgram_core_recv_start(&core), 0);   /* posts recv; arm retains a life ref */
+    ASSERT_EQ(kl_internal_dgram_core_recv_start(&core), 0);   /* posts recv; arm retains a life ref */
     g_recv_quarantine = 1;                            /* cancel drops the op but abandons its life ref */
     g_retire_recv = KL_DGRAM_RETIRE_QUARANTINED;
 
-    ASSERT_EQ(kl_dgram_core_close_begin(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_close_begin(&core), 0);
     ASSERT_EQ((int)g_on_close_result, (int)KL_DGRAM_QUARANTINED);
     ASSERT_EQ(g_fd_close_calls, 1);
-    ASSERT_EQ(kl_dgram_core_free(&core), 0);          /* object-owned parts freed... */
+    ASSERT_EQ(kl_internal_dgram_core_free(&core), 0);          /* object-owned parts freed... */
     ASSERT_TRUE(g_live > 0);                           /* ...but the life-owned inbound is STILL pinned */
 
     /* Reclaim the intentionally-abandoned op ref (test-only): on_final now runs, freeing inbound + rx +
      * the token. No production ref is touched and detachment already fired exactly once. */
-    kl_comp_life_release(g_recv_life);
+    kl_internal_comp_life_release(g_recv_life);
     ASSERT_EQ(g_live, 0);                              /* fully reclaimed: LSan-clean */
 }
 
@@ -434,15 +434,15 @@ UTEST(dgram_core, close_detached_when_all_retired) {
     KlAllocator a = kl_allocator_default();
     KlDgramCore core;
     KlDgramCoreConfig cfg = base_cfg(&a, 1, 4, 16);
-    ASSERT_EQ(kl_dgram_core_init(&core, &cfg), 0);
+    ASSERT_EQ(kl_internal_dgram_core_init(&core, &cfg), 0);
     g_core = &core;
-    ASSERT_EQ((int)kl_dgram_core_send(&core, &(KlDatagramMessage){ .data = "x", .len = 1, .tos = -1 }), (int)KL_DATAGRAM_ACCEPTED);
+    ASSERT_EQ((int)kl_internal_dgram_core_send(&core, &(KlDatagramMessage){ .data = "x", .len = 1, .tos = -1 }), (int)KL_DATAGRAM_ACCEPTED);
     g_retire_send = KL_DGRAM_RETIRE_RETIRED;
-    ASSERT_EQ(kl_dgram_core_close_begin(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_close_begin(&core), 0);
     send_done(&core, 1);
     ASSERT_EQ((int)g_on_close_result, (int)KL_DGRAM_DETACHED);
     ASSERT_EQ(g_fd_close_calls, 1);
-    ASSERT_EQ(kl_dgram_core_free(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_free(&core), 0);
 }
 
 /* ── strict pause / receive control (CORE CONFORMANCE) ────────────────────────────────────────
@@ -457,10 +457,10 @@ UTEST(dgram_core, recv_completion_deliver_and_rearm) {
     KlAllocator a = kl_allocator_default();
     KlDgramCore core;
     KlDgramCoreConfig cfg = base_cfg(&a, /*completion*/1, 4, 16);
-    ASSERT_EQ(kl_dgram_core_init(&core, &cfg), 0);
+    ASSERT_EQ(kl_internal_dgram_core_init(&core, &cfg), 0);
     g_core = &core;
 
-    ASSERT_EQ(kl_dgram_core_recv_start(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_recv_start(&core), 0);
     ASSERT_EQ(g_arm_calls, 1);
     recv_arrive(&core, "hi", 2);
     ASSERT_EQ(g_deliv, 1);                 /* delivered exactly once */
@@ -468,9 +468,9 @@ UTEST(dgram_core, recv_completion_deliver_and_rearm) {
     ASSERT_EQ(g_last_len, (size_t)2);
     ASSERT_EQ(g_arm_calls, 2);             /* re-armed for the next datagram */
 
-    ASSERT_EQ(kl_dgram_core_close_begin(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_close_begin(&core), 0);
     ASSERT_EQ((int)g_on_close_result, (int)KL_DGRAM_DETACHED);
-    ASSERT_EQ(kl_dgram_core_free(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_free(&core), 0);
 }
 
 /* STRICT pause, completion: a recv posted before pause completes while paused → the datagram is HELD
@@ -480,25 +480,25 @@ UTEST(dgram_core, recv_completion_pause_holds_one) {
     KlAllocator a = kl_allocator_default();
     KlDgramCore core;
     KlDgramCoreConfig cfg = base_cfg(&a, /*completion*/1, 4, 16);
-    ASSERT_EQ(kl_dgram_core_init(&core, &cfg), 0);
+    ASSERT_EQ(kl_internal_dgram_core_init(&core, &cfg), 0);
     g_core = &core;
 
-    ASSERT_EQ(kl_dgram_core_recv_start(&core), 0);
-    kl_dgram_core_pause(&core);
+    ASSERT_EQ(kl_internal_dgram_core_recv_start(&core), 0);
+    kl_internal_dgram_core_pause(&core);
     recv_arrive(&core, "held", 4);         /* completes while paused → held, not delivered */
     ASSERT_EQ(g_deliv, 0);
-    ASSERT_EQ(kl_dgram_core_recv_held(&core), 1);
+    ASSERT_EQ(kl_internal_dgram_core_recv_held(&core), 1);
     ASSERT_EQ(g_arm_calls, 1);             /* no re-arm while paused */
 
-    ASSERT_EQ(kl_dgram_core_resume(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_resume(&core), 0);
     ASSERT_EQ(g_deliv, 1);                 /* the held datagram delivered exactly once */
     ASSERT_EQ(g_last_len, (size_t)4);
-    ASSERT_EQ(kl_dgram_core_recv_held(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_recv_held(&core), 0);
     ASSERT_EQ(g_arm_calls, 2);             /* re-armed after resume */
 
-    ASSERT_EQ(kl_dgram_core_close_begin(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_close_begin(&core), 0);
     ASSERT_EQ((int)g_on_close_result, (int)KL_DGRAM_DETACHED);
-    ASSERT_EQ(kl_dgram_core_free(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_free(&core), 0);
 }
 
 /* STRICT pause, readiness: pause DROPS interest at the backend seam (disarm); resume re-arms it. */
@@ -507,28 +507,28 @@ UTEST(dgram_core, recv_readiness_pause_drops_interest) {
     KlAllocator a = kl_allocator_default();
     KlDgramCore core;
     KlDgramCoreConfig cfg = base_cfg(&a, /*completion*/0, 4, 16);
-    ASSERT_EQ(kl_dgram_core_init(&core, &cfg), 0);
+    ASSERT_EQ(kl_internal_dgram_core_init(&core, &cfg), 0);
     g_core = &core;
 
-    ASSERT_EQ(kl_dgram_core_recv_start(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_recv_start(&core), 0);
     ASSERT_EQ(g_arm_calls, 1);
     ASSERT_EQ(g_interest, 1);              /* READ interest armed */
 
     g_rx_payload = "rd"; g_rx_len = 2; g_avail = 1;
-    ASSERT_EQ(kl_dgram_core_recv_on_readable(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_recv_on_readable(&core), 0);
     ASSERT_EQ(g_deliv, 1);                 /* pulled + delivered one, then would-block */
     ASSERT_TRUE(g_pull_calls >= 1);
     ASSERT_EQ(g_interest, 1);              /* interest persists across a drain */
 
-    kl_dgram_core_pause(&core);
+    kl_internal_dgram_core_pause(&core);
     ASSERT_EQ(g_disarm_calls, 1);          /* pause dropped interest */
     ASSERT_EQ(g_interest, 0);
-    ASSERT_EQ(kl_dgram_core_resume(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_resume(&core), 0);
     ASSERT_EQ(g_interest, 1);              /* resume re-armed interest */
 
-    ASSERT_EQ(kl_dgram_core_close_begin(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_close_begin(&core), 0);
     ASSERT_EQ((int)g_on_close_result, (int)KL_DGRAM_DETACHED);
-    ASSERT_EQ(kl_dgram_core_free(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_free(&core), 0);
 }
 
 /* Reentrant STRICT pause DURING a readiness drain: pausing from the first callback stops the active
@@ -539,13 +539,13 @@ UTEST(dgram_core, recv_readiness_pause_during_drain) {
     KlAllocator a = kl_allocator_default();
     KlDgramCore core;
     KlDgramCoreConfig cfg = base_cfg(&a, /*completion*/0, 4, 16);
-    ASSERT_EQ(kl_dgram_core_init(&core, &cfg), 0);
+    ASSERT_EQ(kl_internal_dgram_core_init(&core, &cfg), 0);
     g_core = &core;
 
     g_rx_payload = "ab"; g_rx_len = 2; g_avail = 2;   /* TWO datagrams queued at the provider */
     g_action = ACT_PAUSE; g_action_at = 1;             /* pause from the FIRST delivery */
-    ASSERT_EQ(kl_dgram_core_recv_start(&core), 0);
-    ASSERT_EQ(kl_dgram_core_recv_on_readable(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_recv_start(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_recv_on_readable(&core), 0);
     ASSERT_EQ(g_deliv, 1);                 /* only the first delivered */
     ASSERT_EQ(g_pull_calls, 1);            /* drain STOPPED before pulling the second */
     ASSERT_EQ(g_avail, 1);                 /* second still queued at the provider */
@@ -553,18 +553,18 @@ UTEST(dgram_core, recv_readiness_pause_during_drain) {
     ASSERT_EQ(g_interest, 0);
 
     /* a further readable event delivers nothing while paused */
-    ASSERT_EQ(kl_dgram_core_recv_on_readable(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_recv_on_readable(&core), 0);
     ASSERT_EQ(g_deliv, 1);
     ASSERT_EQ(g_pull_calls, 1);
 
-    ASSERT_EQ(kl_dgram_core_resume(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_resume(&core), 0);
     ASSERT_EQ(g_interest, 1);              /* re-armed */
-    ASSERT_EQ(kl_dgram_core_recv_on_readable(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_recv_on_readable(&core), 0);
     ASSERT_EQ(g_deliv, 2);                 /* the second now drains */
 
-    ASSERT_EQ(kl_dgram_core_close_begin(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_close_begin(&core), 0);
     ASSERT_EQ((int)g_on_close_result, (int)KL_DGRAM_DETACHED);
-    ASSERT_EQ(kl_dgram_core_free(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_free(&core), 0);
 }
 
 /* Invariant 9 confinement: a delivery callback may pause: after which the machine does NOT re-arm. */
@@ -573,18 +573,18 @@ UTEST(dgram_core, recv_pause_from_callback) {
     KlAllocator a = kl_allocator_default();
     KlDgramCore core;
     KlDgramCoreConfig cfg = base_cfg(&a, /*completion*/1, 4, 16);
-    ASSERT_EQ(kl_dgram_core_init(&core, &cfg), 0);
+    ASSERT_EQ(kl_internal_dgram_core_init(&core, &cfg), 0);
     g_core = &core;
     g_action = ACT_PAUSE; g_action_at = 1;
 
-    ASSERT_EQ(kl_dgram_core_recv_start(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_recv_start(&core), 0);
     recv_arrive(&core, "x", 1);
     ASSERT_EQ(g_deliv, 1);
     ASSERT_EQ(g_arm_calls, 1);             /* callback paused → NO re-arm */
 
-    ASSERT_EQ(kl_dgram_core_close_begin(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_close_begin(&core), 0);
     ASSERT_EQ((int)g_on_close_result, (int)KL_DGRAM_DETACHED);
-    ASSERT_EQ(kl_dgram_core_free(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_free(&core), 0);
 }
 
 /* Invariant 9 confinement: a delivery callback may STOP: no re-arm, nothing delivered afterward. */
@@ -593,19 +593,19 @@ UTEST(dgram_core, recv_stop_from_callback) {
     KlAllocator a = kl_allocator_default();
     KlDgramCore core;
     KlDgramCoreConfig cfg = base_cfg(&a, /*completion*/1, 4, 16);
-    ASSERT_EQ(kl_dgram_core_init(&core, &cfg), 0);
+    ASSERT_EQ(kl_internal_dgram_core_init(&core, &cfg), 0);
     g_core = &core;
     g_action = ACT_STOP; g_action_at = 1;
 
-    ASSERT_EQ(kl_dgram_core_recv_start(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_recv_start(&core), 0);
     recv_arrive(&core, "x", 1);
     ASSERT_EQ(g_deliv, 1);
     ASSERT_EQ(g_arm_calls, 1);             /* callback stopped → NO re-arm */
-    ASSERT_EQ(kl_dgram_core_recv_held(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_recv_held(&core), 0);
 
-    ASSERT_EQ(kl_dgram_core_close_begin(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_close_begin(&core), 0);
     ASSERT_EQ((int)g_on_close_result, (int)KL_DGRAM_DETACHED);
-    ASSERT_EQ(kl_dgram_core_free(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_free(&core), 0);
 }
 
 /* recv_stop discards a held (paused) datagram. */
@@ -614,21 +614,21 @@ UTEST(dgram_core, recv_stop_discards_held) {
     KlAllocator a = kl_allocator_default();
     KlDgramCore core;
     KlDgramCoreConfig cfg = base_cfg(&a, /*completion*/1, 4, 16);
-    ASSERT_EQ(kl_dgram_core_init(&core, &cfg), 0);
+    ASSERT_EQ(kl_internal_dgram_core_init(&core, &cfg), 0);
     g_core = &core;
 
-    ASSERT_EQ(kl_dgram_core_recv_start(&core), 0);
-    kl_dgram_core_pause(&core);
+    ASSERT_EQ(kl_internal_dgram_core_recv_start(&core), 0);
+    kl_internal_dgram_core_pause(&core);
     recv_arrive(&core, "held", 4);
-    ASSERT_EQ(kl_dgram_core_recv_held(&core), 1);
+    ASSERT_EQ(kl_internal_dgram_core_recv_held(&core), 1);
 
-    kl_dgram_core_recv_stop(&core);
-    ASSERT_EQ(kl_dgram_core_recv_held(&core), 0);   /* held datagram discarded */
+    kl_internal_dgram_core_recv_stop(&core);
+    ASSERT_EQ(kl_internal_dgram_core_recv_held(&core), 0);   /* held datagram discarded */
     ASSERT_EQ(g_deliv, 0);
 
-    ASSERT_EQ(kl_dgram_core_close_begin(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_close_begin(&core), 0);
     ASSERT_EQ((int)g_on_close_result, (int)KL_DGRAM_DETACHED);
-    ASSERT_EQ(kl_dgram_core_free(&core), 0);
+    ASSERT_EQ(kl_internal_dgram_core_free(&core), 0);
 }
 
 UTEST_MAIN();

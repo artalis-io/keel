@@ -6,7 +6,7 @@
  * SQ exhaustion is not reproducible on demand through the real ring, so this test links a copy of
  * event_iouring.c built with -DKEEL_IOURING_TEST_HOOKS (a compile-time-guarded seam absent from
  * production) that forces the next iou_sqe() to return NULL. It drives a REAL io_uring loop + a
- * real loopback stream through the neutral completion seam (kl_comp_post_send_raw), so the actual
+ * real loopback stream through the neutral completion seam (kl_internal_comp_post_send_raw), so the actual
  * iou_comp_post_send path runs. io_uring-only: enrolled solely in IOURING_TEST_SUITES.
  *
  * Asserts, for the forced-!sqe initial post: (1) the post returns failure; (2) no WRITE completion
@@ -31,7 +31,7 @@
 #include "../src/socket.h"
 #include "../src/completion.h"
 #include "../src/event_caps.h"
-#include "../src/completion_io.h"   /* kl_comp_cancel: the idle-sweep cancel */
+#include "../src/completion_io.h"   /* kl_internal_comp_cancel: the idle-sweep cancel */
 #include "../src/event_ctx_internal.h"   /* KlWatcher: the watcher's mask after a refused change */
 #include "net_compat.h"
 #include <string.h>
@@ -86,7 +86,7 @@ UTEST(iouring_sqe_fail, reg_buffer_initial_post_fails_and_recovers) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ctx;
     ASSERT_EQ(kl_event_ctx_init(&ctx, &a), 0);
-    if (!(kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
+    if (!(kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
     ctx.comp_conn_dispatch = count_dispatch;
     g_writes = 0;
 
@@ -105,7 +105,7 @@ UTEST(iouring_sqe_fail, reg_buffer_initial_post_fails_and_recovers) {
 
     /* (1) Forced SQ exhaustion at the initial post -> the post FAILS. */
     kl_iou_test_fail_next_sqe(&ctx, 1);
-    ASSERT_EQ(kl_comp_post_send_raw(&st, &iov, 1, 4), -1);
+    ASSERT_EQ(kl_internal_comp_post_send_raw(&st, &iov, 1, 4), -1);
 
     /* (2) No WRITE completion is awaited/delivered for the failed op. */
     for (int i = 0; i < 8; i++) ASSERT_TRUE(kl_event_ctx_run(&ctx, 16, 15) >= 0);
@@ -113,7 +113,7 @@ UTEST(iouring_sqe_fail, reg_buffer_initial_post_fails_and_recovers) {
 
     /* (3) The loop still works: a subsequent send succeeds and the peer receives it, proving the
      * op was unlinked and the registered buffer released for reuse. */
-    ASSERT_EQ(kl_comp_post_send_raw(&st, &iov, 1, 4), 0);
+    ASSERT_EQ(kl_internal_comp_post_send_raw(&st, &iov, 1, 4), 0);
     for (int i = 0; i < 40 && g_writes == 0; i++) ASSERT_TRUE(kl_event_ctx_run(&ctx, 16, 25) >= 0);
     ASSERT_EQ(g_writes, 1);
     char pbuf[64]; long got = 0;
@@ -137,7 +137,7 @@ UTEST(iouring_sqe_fail, malloc_buffer_initial_post_fails_cleanly) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ctx;
     ASSERT_EQ(kl_event_ctx_init(&ctx, &a), 0);
-    if (!(kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
+    if (!(kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
     ctx.comp_conn_dispatch = count_dispatch;
     g_writes = 0;
 
@@ -157,7 +157,7 @@ UTEST(iouring_sqe_fail, malloc_buffer_initial_post_fails_cleanly) {
     KlIoVec iov = { .base = big, .len = sizeof(big) };
 
     kl_iou_test_fail_next_sqe(&ctx, 1);
-    ASSERT_EQ(kl_comp_post_send_raw(&st, &iov, 1, sizeof(big)), -1);   /* post fails, sendbuf freed once */
+    ASSERT_EQ(kl_internal_comp_post_send_raw(&st, &iov, 1, sizeof(big)), -1);   /* post fails, sendbuf freed once */
     for (int i = 0; i < 8; i++) ASSERT_TRUE(kl_event_ctx_run(&ctx, 16, 15) >= 0);
     ASSERT_EQ(g_writes, 0);                                            /* no completion awaited */
 
@@ -167,13 +167,13 @@ UTEST(iouring_sqe_fail, malloc_buffer_initial_post_fails_cleanly) {
 }
 
 /* A cancel that finds no SQE is retried at the next drain, not lost (audit L4). The idle sweep's
- * kl_comp_cancel marks the op aborted and posts an ASYNC_CANCEL; when no SQE was free the cancel was
+ * kl_internal_comp_cancel marks the op aborted and posts an ASYNC_CANCEL; when no SQE was free the cancel was
  * simply skipped, so a recv on a quiet socket never completed and its connection never retired. */
 UTEST(iouring_sqe_fail, cancel_without_an_sqe_is_retried) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ctx;
     ASSERT_EQ(kl_event_ctx_init(&ctx, &a), 0);
-    if (!(kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
+    if (!(kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
     ctx.comp_conn_dispatch = count_dispatch;
     g_reads = g_read_fails = 0;
 
@@ -187,12 +187,12 @@ UTEST(iouring_sqe_fail, cancel_without_an_sqe_is_retried) {
     ASSERT_EQ(kl_event_add(&ctx.loop, st.fd, KL_EVENT_READ, &st), 0);
 
     static char rbuf[256];
-    ASSERT_EQ(kl_comp_post_recv_raw(&st, rbuf, sizeof(rbuf)), 0);   /* the peer never writes */
+    ASSERT_EQ(kl_internal_comp_post_recv_raw(&st, rbuf, sizeof(rbuf)), 0);   /* the peer never writes */
     for (int i = 0; i < 4; i++) ASSERT_TRUE(kl_event_ctx_run(&ctx, 16, 5) >= 0);   /* submitted */
     ASSERT_EQ(g_reads, 0);
 
     kl_iou_test_fail_next_sqe(&ctx, 1);                  /* the cancel finds no SQE */
-    kl_comp_cancel(&ctx, st.fd);
+    kl_internal_comp_cancel(&ctx, st.fd);
     for (int i = 0; i < 40 && g_reads == 0; i++) ASSERT_TRUE(kl_event_ctx_run(&ctx, 16, 25) >= 0);
     ASSERT_EQ(g_reads, 1);                               /* was: 0, the recv never completed */
     ASSERT_EQ(g_read_fails, 1);                          /* delivered as the cancelled error */
@@ -210,7 +210,7 @@ UTEST(iouring_sqe_fail, short_send_tail_without_an_sqe_fails_the_write) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ctx;
     ASSERT_EQ(kl_event_ctx_init(&ctx, &a), 0);
-    if (!(kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
+    if (!(kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
     ctx.comp_conn_dispatch = count_dispatch;
     g_writes = g_write_fails = 0;
 
@@ -229,7 +229,7 @@ UTEST(iouring_sqe_fail, short_send_tail_without_an_sqe_fails_the_write) {
     static char big[4 * 1024 * 1024];
     memset(big, 'y', sizeof(big));
     KlIoVec iov = { .base = big, .len = sizeof(big) };
-    ASSERT_EQ(kl_comp_post_send_raw(&st, &iov, 1, sizeof(big)), 0);   /* consumes its own SQE */
+    ASSERT_EQ(kl_internal_comp_post_send_raw(&st, &iov, 1, sizeof(big)), 0);   /* consumes its own SQE */
     kl_iou_test_fail_next_sqe(&ctx, 1);                   /* the tail's re-prep finds none */
     for (int i = 0; i < 60 && g_writes == 0; i++) ASSERT_TRUE(kl_event_ctx_run(&ctx, 16, 25) >= 0);
     ASSERT_EQ(g_writes, 1);                               /* was: 0, stranded */
@@ -254,7 +254,7 @@ UTEST(iouring_sqe_fail, watcher_remove_without_an_sqe_is_retried) {
     KlAllocator a = { lc_malloc, lc_realloc, lc_free, NULL };
     KlEventCtx ctx;
     ASSERT_EQ(kl_event_ctx_init(&ctx, &a), 0);
-    if (!(kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
+    if (!(kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
 
     KlSocketHandle end, peer;
     ASSERT_EQ(make_pair(&end, &peer), 0);
@@ -317,7 +317,7 @@ UTEST(iouring_sqe_fail, mod_in_the_callback_without_an_sqe_is_deferred) {
     KlAllocator a = { lc_malloc, lc_realloc, lc_free, NULL };   /* outlives ctx */
     KlEventCtx ctx;
     ASSERT_EQ(kl_event_ctx_init(&ctx, &a), 0);
-    if (!(kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
+    if (!(kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
     KlSocketHandle end, peer;
     ASSERT_EQ(make_pair(&end, &peer), 0);
     ASSERT_EQ(kl_sockdef_set_nonblocking(end), 0);
@@ -345,7 +345,7 @@ UTEST(iouring_sqe_fail, dispatch_rearm_without_an_sqe_is_deferred) {
     KlAllocator a = { lc_malloc, lc_realloc, lc_free, NULL };   /* outlives ctx */
     KlEventCtx ctx;
     ASSERT_EQ(kl_event_ctx_init(&ctx, &a), 0);
-    if (!(kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
+    if (!(kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
     KlSocketHandle end, peer;
     ASSERT_EQ(make_pair(&end, &peer), 0);
     ASSERT_EQ(kl_sockdef_set_nonblocking(end), 0);
@@ -371,7 +371,7 @@ UTEST(iouring_sqe_fail, idle_arm_without_an_sqe_fails_after_teardown_begins) {
     KlAllocator a = { lc_malloc, lc_realloc, lc_free, NULL };   /* outlives ctx */
     KlEventCtx ctx;
     ASSERT_EQ(kl_event_ctx_init(&ctx, &a), 0);
-    if (!(kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
+    if (!(kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
     KlSocketHandle end, peer;
     ASSERT_EQ(make_pair(&end, &peer), 0);
     ASSERT_EQ(kl_sockdef_set_nonblocking(end), 0);
@@ -396,7 +396,7 @@ UTEST(iouring_sqe_fail, armed_mod_without_an_sqe_keeps_the_old_mask) {
     KlAllocator a = { lc_malloc, lc_realloc, lc_free, NULL };   /* outlives ctx */
     KlEventCtx ctx;
     ASSERT_EQ(kl_event_ctx_init(&ctx, &a), 0);
-    if (!(kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
+    if (!(kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
     KlSocketHandle end, peer;
     ASSERT_EQ(make_pair(&end, &peer), 0);
     ASSERT_EQ(kl_sockdef_set_nonblocking(end), 0);
@@ -426,7 +426,7 @@ UTEST(iouring_sqe_fail, deferred_arm_is_posted_before_the_wait) {
     KlAllocator a = { lc_malloc, lc_realloc, lc_free, NULL };   /* outlives ctx */
     KlEventCtx ctx;
     ASSERT_EQ(kl_event_ctx_init(&ctx, &a), 0);
-    if (!(kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
+    if (!(kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
     KlSocketHandle end, peer;
     ASSERT_EQ(make_pair(&end, &peer), 0);
     ASSERT_EQ(kl_sockdef_set_nonblocking(end), 0);
@@ -455,7 +455,7 @@ UTEST(iouring_sqe_fail, deferred_arm_pending_at_teardown_is_dropped) {
     KlAllocator a = { lc_malloc, lc_realloc, lc_free, NULL };   /* outlives ctx */
     KlEventCtx ctx;
     ASSERT_EQ(kl_event_ctx_init(&ctx, &a), 0);
-    if (!(kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
+    if (!(kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
     KlSocketHandle end, peer;
     ASSERT_EQ(make_pair(&end, &peer), 0);
     ASSERT_EQ(kl_sockdef_set_nonblocking(end), 0);
@@ -481,7 +481,7 @@ UTEST(iouring_sqe_fail, deferred_arm_is_posted_once) {
     KlAllocator a = { lc_malloc, lc_realloc, lc_free, NULL };   /* outlives ctx */
     KlEventCtx ctx;
     ASSERT_EQ(kl_event_ctx_init(&ctx, &a), 0);
-    if (!(kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
+    if (!(kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
     KlSocketHandle end, peer;
     ASSERT_EQ(make_pair(&end, &peer), 0);
     ASSERT_EQ(kl_sockdef_set_nonblocking(end), 0);
@@ -515,7 +515,7 @@ typedef struct {
 static int rig_open(IouRig *r) {
     r->a = kl_allocator_default();
     if (kl_event_ctx_init(&r->ctx, &r->a) != 0) return -1;
-    if (!(kl_event_caps(&r->ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&r->ctx); return 1; }
+    if (!(kl_internal_event_caps(&r->ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&r->ctx); return 1; }
     r->ctx.comp_conn_dispatch = count_dispatch;
     g_writes = g_write_fails = g_reads = g_read_fails = 0;
     if (make_pair(&r->end, &r->peer) != 0) return -1;
@@ -555,7 +555,7 @@ UTEST(iouring_sqe_fail, send_length_is_capped_per_sqe) {
     ASSERT_EQ(rc, 0);
 
     /* The backend advertises the cap, so a caller that splits its output posts no more than it. */
-    size_t smax = kl_comp_send_max_raw(&r.st);
+    size_t smax = kl_internal_comp_send_max_raw(&r.st);
     EXPECT_TRUE(smax > 0);                                    /* was 0: no limit */
     EXPECT_TRUE(smax <= (size_t)0x7ffff000u);
 
@@ -563,7 +563,7 @@ UTEST(iouring_sqe_fail, send_length_is_capped_per_sqe) {
     for (size_t i = 0; i < sizeof(big); i++) big[i] = (char)(i * 7u + 3u);
     KlIoVec iov = { .base = big, .len = sizeof(big) };
     kl_iou_test_send_cap(&r.ctx, 1000);
-    ASSERT_EQ(kl_comp_post_send_raw(&r.st, &iov, 1, sizeof(big)), 0);
+    ASSERT_EQ(kl_internal_comp_post_send_raw(&r.st, &iov, 1, sizeof(big)), 0);
     long got = rig_pump(&r, got_buf, (long)sizeof(big));
     size_t prepared_max = kl_iou_test_send_prepared_max(&r.ctx);
     rig_close(&r);
@@ -587,7 +587,7 @@ UTEST(iouring_sqe_fail, zero_result_on_a_nonempty_send_fails_the_write) {
     memset(big, 'q', sizeof(big));
     KlIoVec iov = { .base = big, .len = sizeof(big) };
     kl_iou_test_send_res0_next(&r.ctx, 1);
-    ASSERT_EQ(kl_comp_post_send_raw(&r.st, &iov, 1, sizeof(big)), 0);
+    ASSERT_EQ(kl_internal_comp_post_send_raw(&r.st, &iov, 1, sizeof(big)), 0);
     (void)rig_pump(&r, sink, (long)sizeof(sink));
     rig_close(&r);
 
@@ -607,7 +607,7 @@ static void submit_busy_case(int *ok_out, int errcode) {
 
     char wbuf[] = "ping", pbuf[16];
     KlIoVec iov = { .base = wbuf, .len = 4 };
-    if (kl_comp_post_send_raw(&r.st, &iov, 1, 4) != 0) { rig_close(&r); return; }
+    if (kl_internal_comp_post_send_raw(&r.st, &iov, 1, 4) != 0) { rig_close(&r); return; }
     kl_iou_test_submit_rc_next(&r.ctx, -errcode);
     int run = kl_event_ctx_run(&r.ctx, 16, 25);              /* was -1: fatal to the loop */
     long got = rig_pump(&r, pbuf, 4);
@@ -636,7 +636,7 @@ UTEST(iouring_sqe_fail, submit_eagain_with_nothing_to_reap_waits_for_the_timeout
     KlAllocator a = kl_allocator_default();
     KlEventCtx ctx;
     ASSERT_EQ(kl_event_ctx_init(&ctx, &a), 0);
-    if (!(kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
+    if (!(kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
 
     kl_iou_test_submit_skip_next(&ctx, -EAGAIN);
     uint64_t t0 = kl_monotonic_ms();
@@ -656,7 +656,7 @@ UTEST(iouring_sqe_fail, submit_eagain_with_no_timeout_does_not_block_forever) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ctx;
     ASSERT_EQ(kl_event_ctx_init(&ctx, &a), 0);
-    if (!(kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
+    if (!(kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
 
     kl_iou_test_submit_skip_next(&ctx, -EAGAIN);
     alarm(5);                                                /* was: blocked forever */
@@ -681,7 +681,7 @@ UTEST(iouring_sqe_fail, datagram_send_without_an_sqe_drops_only_that_datagram) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ctx;
     ASSERT_EQ(kl_event_ctx_init(&ctx, &a), 0);
-    if (!(kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
+    if (!(kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }
 
     KlDatagram rx, tx; memset(&rx, 0, sizeof(rx)); memset(&tx, 0, sizeof(tx));
     KlDatagramSocketConfig sc; memset(&sc, 0, sizeof(sc));

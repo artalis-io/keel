@@ -6,14 +6,14 @@
  * loopback TCP pair; close/read/write map to closesocket/recv/send. See
  * tests/net_compat.h.
  *
- * Winsock is started lazily, never at load: kl_plat_socket_runtime_init() (the
+ * Winsock is started lazily, never at load: kl_internal_plat_socket_runtime_init() (the
  * PAL invariant, src/platform_socket.h). Each helper below states it before its
  * first ws2_32 call, and so must a test that calls ws2_32 itself before any Keel
  * socket code has run.
  */
 #include "net_compat.h"
 #include "../src/socket.h"   /* kl_socket_provider_* */
-#include "../src/platform_socket.h"   /* kl_plat_socket_runtime_init: tests reach ws2_32 directly too */
+#include "../src/platform_socket.h"   /* kl_internal_plat_socket_runtime_init: tests reach ws2_32 directly too */
 
 #include <string.h>   /* memset */
 
@@ -23,28 +23,28 @@
  * implicitly any more, and a test binary whose first socket call comes from the harness rather
  * than from Keel would otherwise see WSANOTINITIALISED. */
 int kl_test_closesock(KlSocketHandle fd) {
-    if (kl_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant */
+    if (kl_internal_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant */
     return closesocket((SOCKET)fd);
 }
 
 int kl_test_set_nonblock(KlSocketHandle fd) {
-    if (kl_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant */
+    if (kl_internal_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant */
     u_long m = 1;
     return ioctlsocket((SOCKET)fd, FIONBIO, &m) == 0 ? 0 : -1;
 }
 
 long kl_test_sockwrite(KlSocketHandle fd, const void *buf, size_t len) {
-    if (kl_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant */
+    if (kl_internal_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant */
     return send((SOCKET)fd, (const char *)buf, (int)len, 0);
 }
 
 long kl_test_sockread(KlSocketHandle fd, void *buf, size_t len) {
-    if (kl_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant */
+    if (kl_internal_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant */
     return recv((SOCKET)fd, (char *)buf, (int)len, 0);
 }
 
 int kl_test_poll1(KlSocketHandle fd, int for_write, int timeout_ms) {
-    if (kl_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant */
+    if (kl_internal_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant */
     WSAPOLLFD p;
     p.fd = (SOCKET)fd;
     p.events = (SHORT)(for_write ? POLLWRNORM : POLLRDNORM);
@@ -53,13 +53,13 @@ int kl_test_poll1(KlSocketHandle fd, int for_write, int timeout_ms) {
 }
 
 int kl_test_set_rcvtimeo(KlSocketHandle fd, int ms) {
-    if (kl_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant */
+    if (kl_internal_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant */
     DWORD tv = (DWORD)ms;
     return setsockopt((SOCKET)fd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
 }
 
 int kl_test_socketpair(int sv[2]) {
-    if (kl_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant */
+    if (kl_internal_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant */
     SOCKET listener = socket(AF_INET, SOCK_STREAM, 0);
     if (listener == INVALID_SOCKET) return -1;
     struct sockaddr_in addr;

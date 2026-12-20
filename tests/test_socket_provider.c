@@ -6,7 +6,7 @@
  */
 #include "utest.h"
 #include "../src/socket.h"
-#include "../src/event_caps.h"   /* kl_event_caps: guard readiness-only provider-seam tests */
+#include "../src/event_caps.h"   /* kl_internal_event_caps: guard readiness-only provider-seam tests */
 
 #include <keel/event_ctx.h>
 #include <keel/allocator.h>
@@ -419,7 +419,7 @@ UTEST(dgramprov, send_success_then_eagain_enqueues) {
      * loop the datagram routes sends through the completion driver on the real
      * fd (the provider->send op is never consulted), so the mock-seam assertion
      * does not apply: skip there. */
-    if (kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) {
+    if (kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) {
         kl_event_ctx_free(&ctx);
         UTEST_SKIP("readiness-only mock provider-seam send contract");
     }
@@ -655,7 +655,7 @@ UTEST(sockprov, provider_selection_end_to_end) {
     ASSERT_EQ(0, kl_http_server_init(&s, &scfg));
     kl_http_server_route(&s, "GET", "/", deco_ok_handler, NULL, NULL);
     KlPlatThread th;
-    ASSERT_EQ(0, kl_plat_thread_create(&th, deco_server_thread, &s));
+    ASSERT_EQ(0, kl_internal_plat_thread_create(&th, deco_server_thread, &s));
 
     KlSocketProvider cprov = { &deco_ops, &cd, KL_SOCK_CAP_NATIVE_FD, NULL };
     KlAllocator a = kl_allocator_default();
@@ -672,7 +672,7 @@ UTEST(sockprov, provider_selection_end_to_end) {
         }
     }
     kl_http_server_stop(&s);
-    kl_plat_thread_join(&th);
+    kl_internal_plat_thread_join(&th);
     kl_http_server_free(&s);
 
     ASSERT_TRUE(ok);

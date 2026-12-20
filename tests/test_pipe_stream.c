@@ -23,7 +23,7 @@
 #include <keel/event_ctx.h>
 #include <keel/stream.h>
 #include <keel/pipe.h>
-#include "../src/event_caps.h"   /* kl_event_caps: is this loop the completion (IOCP) engine? */
+#include "../src/event_caps.h"   /* kl_internal_event_caps: is this loop the completion (IOCP) engine? */
 #include <string.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -105,7 +105,7 @@ static KlPipeConfig rec_cfg(Rec *r, size_t rcap, size_t wcap) {
 /* ── Engine gate: runs on every platform and engine ────────────────────────────────────────── */
 
 static int loop_is_completion(KlEventCtx *ev) {
-    return (kl_event_caps(&ev->loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    return (kl_internal_event_caps(&ev->loop) & KL_EVENT_CAP_COMPLETION) != 0;
 }
 
 UTEST(pipe, argument_validation_and_status_names) {
@@ -305,9 +305,9 @@ static void srv_main(void *arg) {
     DisconnectNamedPipe(s->h);
 }
 static void srv_start(Srv *s) {
-    if (kl_plat_thread_create(&s->t, srv_main, s) != 0) { fprintf(stderr, "harness: thread\n"); abort(); }
+    if (kl_internal_plat_thread_create(&s->t, srv_main, s) != 0) { fprintf(stderr, "harness: thread\n"); abort(); }
 }
-static void srv_join(Srv *s) { kl_plat_thread_join(&s->t); CloseHandle(s->h); }
+static void srv_join(Srv *s) { kl_internal_plat_thread_join(&s->t); CloseHandle(s->h); }
 
 /* ── Fixture ────────────────────────────────────────────────────────────────────────────────── */
 
@@ -1351,7 +1351,7 @@ UTEST_F(pipe_iocp, server_instance_dacl_is_user_and_system_only) {
     NEED_IOCP();
     char name[128]; pipe_name(name, sizeof name, "listen-dacl");
     KlPipeHandle *h = NULL;
-    ASSERT_EQ(kl_plat_pipe_create_instance(name, 1, &h), KL_PIPE_OPEN_OK);
+    ASSERT_EQ(kl_internal_plat_pipe_create_instance(name, 1, &h), KL_PIPE_OPEN_OK);
     PACL dacl = NULL; PSECURITY_DESCRIPTOR sd = NULL;
     ASSERT_EQ(GetSecurityInfo((HANDLE)h, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL,
                               &dacl, NULL, &sd), (DWORD)ERROR_SUCCESS);
@@ -1376,7 +1376,7 @@ UTEST_F(pipe_iocp, server_instance_dacl_is_user_and_system_only) {
     ASSERT_EQ(saw_user, 1);
     ASSERT_EQ(saw_system, 1);                          /* ...and nothing else: 2 ACEs, no Everyone */
     LocalFree(sd);
-    kl_plat_pipe_close(h);
+    kl_internal_plat_pipe_close(h);
 }
 
 /* White-box, at the completion seam: a client that connects BEFORE the ConnectNamedPipe is issued
@@ -1386,7 +1386,7 @@ typedef struct { int accepts, ok, finals; } RaceObs;
 static void race_dispatch(void *target, const KlCompletionEvent *ev) {
     RaceObs *o = target;
     if (ev->kind == KL_COMP_PIPE_ACCEPT) { o->accepts++; o->ok = ev->ok; }
-    if (!ev->retain_life) kl_comp_life_release(ev->life);
+    if (!ev->retain_life) kl_internal_comp_life_release(ev->life);
 }
 static void race_final(void *ctx) { RaceObs *o = ctx; o->finals++; }
 static int cond_race(void *a) { return ((RaceObs *)a)->accepts > 0; }
@@ -1395,27 +1395,27 @@ UTEST_F(pipe_iocp, pipe_connected_race_completes_once_as_success) {
     NEED_IOCP();
     char name[128]; pipe_name(name, sizeof name, "listen-race");
     KlPipeHandle *h = NULL;
-    ASSERT_EQ(kl_plat_pipe_create_instance(name, 1, &h), KL_PIPE_OPEN_OK);
+    ASSERT_EQ(kl_internal_plat_pipe_create_instance(name, 1, &h), KL_PIPE_OPEN_OK);
     wchar_t w[256]; MultiByteToWideChar(CP_UTF8, 0, name, -1, w, 256);
     HANDLE client = CreateFileW(w, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
     ASSERT_TRUE(client != INVALID_HANDLE_VALUE);       /* connected BEFORE any ConnectNamedPipe */
-    ASSERT_EQ(kl_comp_pipe_attach(&utest_fixture->ev, h), 0);
+    ASSERT_EQ(kl_internal_comp_pipe_attach(&utest_fixture->ev, h), 0);
     RaceObs o; memset(&o, 0, sizeof o);
-    KlCompLife *life = kl_comp_life_create(&g_alloc, &o, race_final, &o, race_dispatch);
+    KlCompLife *life = kl_internal_comp_life_create(&g_alloc, &o, race_final, &o, race_dispatch);
     ASSERT_TRUE(life != NULL);
     KlPipeIoOp op; memset(&op, 0, sizeof op);
     op.h = h; op.kind = KL_PIPE_OP_ACCEPT; op.life = life;
-    kl_comp_life_retain(life);
-    ASSERT_EQ(kl_comp_pipe_post(&utest_fixture->ev, &op), 0);
+    kl_internal_comp_life_retain(life);
+    ASSERT_EQ(kl_internal_comp_pipe_post(&utest_fixture->ev, &op), 0);
     ASSERT_EQ(o.accepts, 0);                           /* never inline, even though it is already done */
     ASSERT_TRUE(pump_until(&utest_fixture->ev, cond_race, &o, 5000));
     pump_for(&utest_fixture->ev, 20);
     ASSERT_EQ(o.accepts, 1);                           /* exactly one completion */
     ASSERT_EQ(o.ok, 1);                                /* and it is a success */
-    kl_comp_life_release(life);                        /* owner ref: final */
+    kl_internal_comp_life_release(life);                        /* owner ref: final */
     ASSERT_EQ(o.finals, 1);
     CloseHandle(client);
-    kl_plat_pipe_close(h);
+    kl_internal_plat_pipe_close(h);
 }
 
 /* Listener close racing connects and accepts, repeated: every round detaches exactly once and gives

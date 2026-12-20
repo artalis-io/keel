@@ -8,7 +8,7 @@
  *
  * The socket seam and the event axis stay decoupled (docs/archive/audits/pal_review.md):
  * this header pulls only <keel/event.h>, never <keel/socket.h>. The negotiation
- * (kl_event_ctx_sockets_compatible) lives at the neutral KlEventCtx wire-up
+ * (kl_internal_event_ctx_sockets_compatible) lives at the neutral KlEventCtx wire-up
  * (async.c), the one place that already holds both sides; it is forward-declared
  * here by opaque struct so callers need not include event_ctx to invoke it.
  */
@@ -25,17 +25,17 @@
  * event_poll.c, event_winselect.c, event_iouring.c). Returns a compile-time-constant
  * set; `loop` is accepted for a future per-loop-mode backend (io_uring readiness
  * vs completion) but is unused by today's readiness backends. */
-unsigned kl_event_caps(const KlEventLoop *loop);
+unsigned kl_internal_event_caps(const KlEventLoop *loop);
 
 /* The socket provider this loop needs but the default POSIX provider can't satisfy, or NULL
  * if the loop runs on the default (readiness) provider. A completion backend
- * returns its overlapped provider (kl_socket_provider_iocp/pollcomp/iouring); every
+ * returns its overlapped provider (kl_internal_socket_provider_iocp/pollcomp/iouring); every
  * readiness backend returns NULL. Lets the server/client auto-wire the matching provider on a
  * completion loop when the caller configured none (or an incompatible one), so a completion
  * backend is a source-compatible drop-in; the event axis stays masked above the build flag.
- * Implemented once per event backend TU (like kl_event_caps); the return type is the opaque
+ * Implemented once per event backend TU (like kl_internal_event_caps); the return type is the opaque
  * provider (event_caps.h still pulls no socket-seam header). */
-const struct KlSocketProvider *kl_event_native_provider(const KlEventLoop *loop);
+const struct KlSocketProvider *kl_internal_event_native_provider(const KlEventLoop *loop);
 
 /* Pure negotiation over the two axes: takes the event-loop caps explicitly (so it
  * is unit-testable without a real backend). Returns 1 if the loop can drive the
@@ -46,19 +46,19 @@ const struct KlSocketProvider *kl_event_native_provider(const KlEventLoop *loop)
  *     native-fd readiness poller.
  * Defined in async.c; KlSocketProvider is opaque here (no socket-seam include). */
 struct KlSocketProvider;
-int kl_caps_compatible(unsigned ev_caps, const struct KlSocketProvider *sockets);
+int kl_internal_caps_compatible(unsigned ev_caps, const struct KlSocketProvider *sockets);
 
 /* Can the ctx's event loop watch/drive the ctx's socket provider? Convenience wrapper
- * over kl_caps_compatible with the ctx's actual backend caps. Defined in async.c;
+ * over kl_internal_caps_compatible with the ctx's actual backend caps. Defined in async.c;
  * KlEventCtx is opaque here on purpose. */
 struct KlEventCtx;
-int kl_event_ctx_sockets_compatible(const struct KlEventCtx *ctx);
+int kl_internal_event_ctx_sockets_compatible(const struct KlEventCtx *ctx);
 
 /* True iff a runtime-injected event backend supplies every REQUIRED op. A provider
  * installed on the loop has init/add/mod/del/wait/close/caps called unconditionally
  * by the kl_event_* dispatch (event_dispatch.c) with no builtin fallback, so all
  * seven are required. Optional: `native_provider` (NULL means the provider offers no
- * native socket provider; kl_event_native_provider returns NULL, and the caller keeps
+ * native socket provider; kl_internal_event_native_provider returns NULL, and the caller keeps
  * its configured sockets) and `completion` (NULL for a readiness backend). Validated
  * once, before any op is called (a malformed table would otherwise fault at the first
  * dispatch). Header-only so the install boundary (event_dispatch.c) and the ctx

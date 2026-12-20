@@ -27,7 +27,7 @@
 #include "net_compat.h"
 #include "mock_tls.h"
 #include "http_conn_internal.h"   /* white-box: the server-side socket, to shrink its send buffer */
-#include "http_response_internal.h"   /* kl_http_response_stream_writev, KL_HTTP_STREAM_IOV_MAX */
+#include "http_response_internal.h"   /* kl_internal_http_response_stream_writev, KL_HTTP_STREAM_IOV_MAX */
 #include "platform_thread.h"
 #include "event_caps.h"
 #include "kl_atomic.h"
@@ -403,13 +403,13 @@ static int server_start(size_t capacity, int tls) {
     kl_http_server_route(&g_srv, "HEAD", "/lw", handle_lw, NULL, NULL);
     kl_http_server_route_streaming_async(&g_srv, "POST", "/reject", handle_reject, NULL,
                                          cap_reader);
-    kl_plat_thread_create(&g_tid, server_thread_fn, &g_srv);
+    kl_internal_plat_thread_create(&g_tid, server_thread_fn, &g_srv);
     for (int i = 0; i < 200 && kl_http_server_bound_port(&g_srv) == 0; i++) kl_test_sleep_ms(10);
     return kl_http_server_bound_port(&g_srv);
 }
 static void server_stop(void) {
     kl_http_server_stop(&g_srv);
-    kl_plat_thread_join(&g_tid);
+    kl_internal_plat_thread_join(&g_tid);
     kl_http_server_free(&g_srv);
 }
 
@@ -447,7 +447,7 @@ static void exchange(int port, const char *rq, size_t rqlen, const char *body, i
 }
 
 static int completion_loop(void) {
-    return (kl_event_caps(&g_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    return (kl_internal_event_caps(&g_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
 }
 
 /* ── Cases ───────────────────────────────────────────────────────────────────────────────────── */
@@ -1134,7 +1134,7 @@ UTEST(compressed_stream_fail, head_ended_cleanly_is_kept_alive) {
 }
 
 /* ── The legacy writers' invalid input, live ──────────────────────────────────────────────────────
- * The writer from begin_stream (kl_http_response_stream_write) and kl_http_response_stream_writev
+ * The writer from begin_stream (kl_internal_http_response_stream_write) and kl_internal_http_response_stream_writev
  * refuse an invalid write on an open stream as the bounded writer does: -1 and the stream failed,
  * so the end is refused, the connection closes with no terminating chunk and is never reused. A
  * HEAD stream too: the arguments are checked first. The valid empty write is the control (the
@@ -1154,14 +1154,14 @@ static void handle_lw(KlHttpRequest *req, KlHttpResponse *res, void *ctx) {
     switch (g_lw.site) {
     case LWL_NULL_DATA:     g_lw.rc = w(wc, NULL, 5); break;
     case LWL_V_NULL_BASE:   iov[1] = (KlIoVec){ .base = NULL, .len = 5 };
-                            g_lw.rc = kl_http_response_stream_writev(res, iov, 2); break;
-    case LWL_V_NULL_IOV:    g_lw.rc = kl_http_response_stream_writev(res, NULL, 1); break;
-    case LWL_V_IOVCNT_NEG:  g_lw.rc = kl_http_response_stream_writev(res, iov, -1); break;
-    case LWL_V_IOVCNT_OVER: g_lw.rc = kl_http_response_stream_writev(res, iov,
+                            g_lw.rc = kl_internal_http_response_stream_writev(res, iov, 2); break;
+    case LWL_V_NULL_IOV:    g_lw.rc = kl_internal_http_response_stream_writev(res, NULL, 1); break;
+    case LWL_V_IOVCNT_NEG:  g_lw.rc = kl_internal_http_response_stream_writev(res, iov, -1); break;
+    case LWL_V_IOVCNT_OVER: g_lw.rc = kl_internal_http_response_stream_writev(res, iov,
                                                                      KL_HTTP_STREAM_IOV_MAX + 1);
                             break;
     default:                g_lw.rc = w(wc, NULL, 0);
-                            if (kl_http_response_stream_writev(res, NULL, 0) != 0) g_lw.failed = 1;
+                            if (kl_internal_http_response_stream_writev(res, NULL, 0) != 0) g_lw.failed = 1;
                             break;
     }
     g_lw.stream_error = res->stream_error;

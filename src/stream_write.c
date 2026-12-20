@@ -7,11 +7,11 @@
  * hooks encrypt); no TLS state here.
  */
 #include "stream_write.h"
-#include "drain_reserve.h"     /* kl_drain_prealloc / reserve_write / low-water */
+#include "drain_reserve.h"     /* kl_internal_drain_prealloc / reserve_write / low-water */
 #include "allocator_validate.h"
 #include <keel/drain.h>
 #include <keel/timer.h>        /* kl_timer_add: the late-install deferred edge */
-#include "timer_internal.h"    /* kl_timer_cancel_match: cancel only our own entry */
+#include "timer_internal.h"    /* kl_internal_timer_cancel_match: cancel only our own entry */
 
 /* Map an internal drain reservation result to the public-ish stream write status. */
 static KlStreamWriteStatus map_drain(KlDrainWriteStatus s) {
@@ -26,7 +26,7 @@ static KlStreamWriteStatus map_drain(KlDrainWriteStatus s) {
 int kl_stream_write_init(KlStream *s, KlAllocator *alloc, size_t capacity) {
     if (!s || s->wq_inited || !kl_allocator_ops_valid(alloc)) return -1;
     kl_drain_init(&s->wq, NULL, NULL, alloc);   /* writer installed later by the adapter */
-    if (kl_drain_prealloc(&s->wq, capacity) < 0) return -1;
+    if (kl_internal_drain_prealloc(&s->wq, capacity) < 0) return -1;
     s->wq_inited        = 1;
     s->wq_err           = 0;
     s->submit_fn        = NULL;
@@ -84,7 +84,7 @@ static int stream_no_progress_coming(const KlStream *s) {
     return s->wq_err || kl_stream_write_pending(s) == 0;
 }
 
-int kl_stream_set_owner_hold(KlStream *s, void (*retain)(void *ctx), void (*release)(void *ctx),
+int kl_internal_stream_set_owner_hold(KlStream *s, void (*retain)(void *ctx), void (*release)(void *ctx),
                              void *ctx) {
     if (!s) return -1;
     s->owner_retain  = retain;
@@ -102,7 +102,7 @@ static int stream_writable_edge(KlStream *s) {
     if (!s->wr_blocked || !s->on_writable || s->wq_closing) return 0;
     if (!stream_block_ended(s)) return 0;
     s->wr_blocked = 0;
-    kl_stream_writable_defer_cancel(s);
+    kl_internal_stream_writable_defer_cancel(s);
     return 1;
 }
 
@@ -117,12 +117,12 @@ static void stream_fire_writable(KlStream *s) {
 
 static void stream_writable_deferred(void *vp);
 
-void kl_stream_writable_defer_cancel(KlStream *s) {
+void kl_internal_stream_writable_defer_cancel(KlStream *s) {
     if (!s->wr_defer_armed) return;
     s->wr_defer_armed = 0;
     /* Match id, callback and stream: a stale id (the ctx freed and re-initialised, ids restarting)
      * can then never cancel another owner's timer. */
-    (void)kl_timer_cancel_match(s->ctx, s->wr_defer_id, stream_writable_deferred, s);
+    (void)kl_internal_timer_cancel_match(s->ctx, s->wr_defer_id, stream_writable_deferred, s);
     s->wr_defer_id = -1;
 }
 
@@ -161,7 +161,7 @@ int kl_stream_on_writable(KlStream *s, KlStreamWritableFn fn, void *ctx) {
         id = kl_timer_add(s->ctx, 0, stream_writable_deferred, s);
         if (id < 0) return -1;
     }
-    kl_stream_writable_defer_cancel(s);   /* a replaced or removed callback never sees the old check */
+    kl_internal_stream_writable_defer_cancel(s);   /* a replaced or removed callback never sees the old check */
     s->on_writable  = fn;
     s->writable_ctx = ctx;
     if (!fn) s->wr_blocked = 0;
@@ -240,22 +240,22 @@ KlStreamWriteStatus kl_stream_write(KlStream *s, const char *data, size_t len) {
     if (s->submit_fn) {
         /* Completion mode: buffer the whole write atomically (no synchronous direct send;
          * output rides the async submit), then pump one send if none is in flight. */
-        KlDrainWriteStatus ds = kl_drain_reserve_buffer(&s->wq, data, len);
+        KlDrainWriteStatus ds = kl_internal_drain_reserve_buffer(&s->wq, data, len);
         if (ds == KL_DRAIN_WOULD_BLOCK) s->wr_blocked = 1;
         if (ds != KL_DRAIN_ACCEPTED) return map_drain(ds);
         s->wr_blocked = 0;                         /* no longer blocked; before any inline completion */
-        kl_stream_writable_defer_cancel(s);
+        kl_internal_stream_writable_defer_cancel(s);
         if (stream_pump_completion(s) < 0) return KL_STREAM_ERROR;  /* submit failed; bytes owned */
         return KL_STREAM_ACCEPTED;
     }
 
     /* Readiness mode: reserve + direct-send the prefix + buffer the remainder (atomic). */
-    KlDrainWriteStatus ds = kl_drain_reserve_write(&s->wq, data, len);
+    KlDrainWriteStatus ds = kl_internal_drain_reserve_write(&s->wq, data, len);
     /* A writer failure is terminal for the write side, exactly as a failed completion send is:
      * record it so later writes report it and a graceful close does not wait on the queue. */
     if (ds == KL_DRAIN_WERROR) s->wq_err = 1;
     if (ds == KL_DRAIN_WOULD_BLOCK) s->wr_blocked = 1;
-    if (ds == KL_DRAIN_ACCEPTED) { s->wr_blocked = 0; kl_stream_writable_defer_cancel(s); }
+    if (ds == KL_DRAIN_ACCEPTED) { s->wr_blocked = 0; kl_internal_stream_writable_defer_cancel(s); }
     return map_drain(ds);
 }
 
@@ -330,7 +330,7 @@ size_t kl_stream_write_pending(const KlStream *s) {
 int kl_stream_write_free(KlStream *s) {
     if (!s) return 0;
     if (s->send_inflight) return -1;   /* op outstanding; freeing would UAF provider storage */
-    kl_stream_writable_defer_cancel(s);   /* the deferred check must never run on a freed queue */
+    kl_internal_stream_writable_defer_cancel(s);   /* the deferred check must never run on a freed queue */
     kl_drain_free(&s->wq);
     s->wq_inited     = 0;
     s->inflight_len  = 0;

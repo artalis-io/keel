@@ -81,18 +81,18 @@ typedef struct {
 /* Allocate the outbound pool in one block. Requires slot_count > 0, out_cap > 0. Returns 0 on
  * success; -1 on a bad argument, size-arithmetic overflow, or allocation failure; on any failure
  * the object is left zeroed (block == NULL) and safe to re-init. */
-int  kl_dgram_slots_init(KlDgramSlots *s, KlAllocator *a, size_t slot_count, size_t out_cap);
+int  kl_internal_dgram_slots_init(KlDgramSlots *s, KlAllocator *a, size_t slot_count, size_t out_cap);
 
 /* Free the pool block and zero the object (safe to re-init; idempotent; NULL-safe). */
-void kl_dgram_slots_free(KlDgramSlots *s);
+void kl_internal_dgram_slots_free(KlDgramSlots *s);
 
 /* Reserve one outbound slot (its transient metadata reset: len 0, tos -1, flags 0, addrs zeroed).
  * Returns NULL when all `slot_count` outbound slots are in use. Never allocates. */
-KlDgramSlot *kl_dgram_slots_acquire(KlDgramSlots *s);
+KlDgramSlot *kl_internal_dgram_slots_acquire(KlDgramSlots *s);
 
 /* Return a previously-acquired outbound slot to the pool. No-op if `slot` is NULL, not one of this
  * pool's outbound slots, or not currently in use (double-release is safe). */
-void kl_dgram_slots_release(KlDgramSlots *s, KlDgramSlot *slot);
+void kl_internal_dgram_slots_release(KlDgramSlots *s, KlDgramSlot *slot);
 
 /* Number of outbound slots currently free (slot_count when idle, 0 when exhausted). */
 static inline size_t kl_dgram_slots_free_count(const KlDgramSlots *s) { return s->free_n; }
@@ -109,10 +109,10 @@ typedef struct {
 
 /* Allocate the inbound slot's payload. Requires cap > 0. Returns 0 on success; -1 on a bad
  * argument or allocation failure; object left zeroed (block == NULL), safe to re-init. */
-int  kl_dgram_inbound_init(KlDgramInbound *in, KlAllocator *a, size_t cap);
+int  kl_internal_dgram_inbound_init(KlDgramInbound *in, KlAllocator *a, size_t cap);
 
 /* Free the inbound payload and zero the object (safe to re-init; idempotent; NULL-safe). */
-void kl_dgram_inbound_free(KlDgramInbound *in);
+void kl_internal_dgram_inbound_free(KlDgramInbound *in);
 
 /* The inbound slot (always available). */
 static inline KlDgramSlot *kl_dgram_inbound_slot(KlDgramInbound *in) { return &in->slot; }

@@ -14,7 +14,7 @@
  *    first op is posted;
  *  - holds a NULLABLE live `target` (the owner); an owner that tears down before its storage may mark
  *    it dead, clearing the target FIRST; every completion path recovers the target through
- *    kl_comp_life_target() and touches the owner ONLY while it is non-NULL;
+ *    kl_internal_comp_life_target() and touches the owner ONLY while it is non-NULL;
  *  - owns storage a posted op still references (a receive buffer, or the whole owner object) via
  *    `on_final`, so that storage outlives every posted op that pins it;
  *  - is reference-counted: one OWNER ref (held by the transport) plus one ref per posted backend op. A
@@ -45,7 +45,7 @@ typedef struct KlCompLife KlCompLife;
 
 struct KlCompletionEvent;   /* completion.h: the dispatch handler's event (fwd; avoids a header cycle) */
 
-/* The owner's completion handler. `target` is the live owner (kl_comp_life_target(), NULL once dead);
+/* The owner's completion handler. `target` is the live owner (kl_internal_comp_life_target(), NULL once dead);
  * the handler routes the event and RELEASES the event's transferred token ref after dispatch. */
 typedef void (*KlCompLifeDispatchFn)(void *target, const struct KlCompletionEvent *ev);
 
@@ -54,26 +54,26 @@ typedef void (*KlCompLifeDispatchFn)(void *target, const struct KlCompletionEven
  * is the completion routing identity (the driver calls `dispatch(target, ev)` for this token's
  * completions). `alloc` MUST outlive every posted op (the event-ctx / backend allocator, never
  * storage that disappears with the transport). Returns NULL on allocation failure. */
-KlCompLife *kl_comp_life_create(KlAllocator *alloc, void *target,
+KlCompLife *kl_internal_comp_life_create(KlAllocator *alloc, void *target,
                                 void (*on_final)(void *final_ctx), void *final_ctx,
                                 KlCompLifeDispatchFn dispatch);
 
 /* The token's completion-routing handler. */
-KlCompLifeDispatchFn kl_comp_life_dispatch(const KlCompLife *l);
+KlCompLifeDispatchFn kl_internal_comp_life_dispatch(const KlCompLife *l);
 
 /* Take a reference (a backend op, at post time). No-op on NULL. */
-void kl_comp_life_retain(KlCompLife *l);
+void kl_internal_comp_life_retain(KlCompLife *l);
 
 /* Release a reference. On the FINAL release, run on_final (owner storage) then free the token.
  * No-op on NULL. Must be called exactly once per retain (+ once for the owner ref). */
-void kl_comp_life_release(KlCompLife *l);
+void kl_internal_comp_life_release(KlCompLife *l);
 
 /* The owner (the transport) is going away (teardown): clear the live target so later completions see a
  * dead token. Does NOT drop the owner reference (the caller releases that separately). Idempotent. */
-void kl_comp_life_mark_dead(KlCompLife *l);
+void kl_internal_comp_life_mark_dead(KlCompLife *l);
 
 /* The live target (the owner), or NULL once dead. A completion path MUST check this before touching
  * the owner / its native handle. */
-void *kl_comp_life_target(const KlCompLife *l);
+void *kl_internal_comp_life_target(const KlCompLife *l);
 
 #endif /* KEEL_SRC_COMPLETION_LIFE_H */

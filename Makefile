@@ -251,11 +251,11 @@ TEST_COMPAT_SRC ?= tests/net_compat_posix.c
 # and runs over the udp + socket.h seams.
 DNS_SYS_SRC ?= src/protocols/dns/dns_sys_posix.c
 # Completion axis core (RC-1; split in freestanding B2a). The generic tick
-# (completion_core.c: kl_comp_run, routes non-generic completion kinds through the two
+# (completion_core.c: kl_internal_comp_run, routes non-generic completion kinds through the two
 # opaque KlEventCtx hooks so it references neither the server nor UDP handlers) + the
-# server/TLS leg (completion_http_server.c: the KlHttpConn state machine + kl_http_comp_* orchestration
-# + the HTTP kl_comp_* wrappers) + the h2/ws legs (completion_http2.c / completion_ws.c) + the
-# runtime-dispatch surface (completion_dispatch.c: the neutral kl_comp_*_raw primitives, routed to the
+# server/TLS leg (completion_http_server.c: the KlHttpConn state machine + kl_internal_http_comp_* orchestration
+# + the HTTP kl_internal_comp_* wrappers) + the h2/ws legs (completion_http2.c / completion_ws.c) + the
+# runtime-dispatch surface (completion_dispatch.c: the neutral kl_internal_comp_*_raw primitives, routed to the
 # compiled-in backend or a runtime provider) are linked on EVERY build. On a readiness build they are
 # never called (gated by KL_EVENT_CAP_COMPLETION); on a completion build the dispatch reaches the
 # backend's kl_comp_ops_builtin. KEEL_NO_COMPLETION swaps in aborting stubs: the neutral surface in
@@ -598,7 +598,7 @@ examples: $(EXAMPLES)
 
 # Tests: relax pedantic warnings triggered by utest.h vendor macros
 # test_iocp_engine.c requires the IOCP backend (asserts COMPLETION caps +
-# kl_socket_provider_iocp); exclude by default, add back only for that backend.
+# kl_internal_socket_provider_iocp); exclude by default, add back only for that backend.
 # Discovery is recursive over the protocol test dirs (one family level deep, no `**`
 # needed; make-3.81-safe). Tests follow the ownership of the impl they exercise
 # (docs/archive/freezes/protocols_restructure_freeze.md §9).
@@ -607,7 +607,7 @@ ifeq ($(BACKEND),iocp)
   TEST_SRC += tests/test_iocp_engine.c
 endif
 # test_datagram_public.c drives a scripted COMPLETION mock (a KL_EVENT_CAP_COMPLETION loop +
-# kl_comp_post_dgram_*) with no readiness path; the KEEL_NO_COMPLETION build stubs those entry points
+# kl_internal_comp_post_dgram_*) with no readiness path; the KEEL_NO_COMPLETION build stubs those entry points
 # to abort() (completion_absent.c), so these completion-axis tests cannot run there; exclude them
 # (mirrors the readiness-adapting test_datagram_live, which DOES run under KEEL_NO_COMPLETION).
 ifdef KEEL_NO_COMPLETION
@@ -761,7 +761,7 @@ WIN_TEST_BIN = $(foreach s,$(WIN_TEST_SUITES),$(call test_bin_for,$(s)))
 # IOURING_TEST_SUITES (vetted against a completion backend), minus the exclusions below; every
 # member was confirmed to pass twice in a row over IOCP before being enrolled.
 #
-# stream_single_shot is a BARE-stream test (raw kl_comp_post_recv/_send + drain, no HTTP connection
+# stream_single_shot is a BARE-stream test (raw kl_internal_comp_post_recv/_send + drain, no HTTP connection
 # driver), so it validates the IOCP single-shot completion contract natively; it skips on a
 # readiness build. test_event_caps is a *readiness*-backend suite (it asserts READINESS caps), so it
 # runs in the Windows select()/POSIX jobs, NOT here.
@@ -990,12 +990,12 @@ $(SMOKE_POLLCOMP_ASYNC_BIN): tests/smoke_pollcomp_async.c $(KEEL_LIB)
 	$(CC) $(CFLAGS) -o $@ $< $(LD_SEP) $(LD_KEEL) $(LD_THREAD) $(LDFLAGS)
 
 # LC-0 PROOF: async KlHttpClient connect+GET over the pollcomp completion loop: the completion
-# CONNECT contract (KL_COMP_CONNECT / kl_comp_post_connect) driving the client's connect over
+# CONNECT contract (KL_COMP_CONNECT / kl_internal_comp_post_connect) driving the client's connect over
 # the completion axis instead of the readiness WRITE-watcher shim. Build with BACKEND=pollcomp
 # first so both the server and the client's KlEventCtx run on the poll() completion loop.
 SMOKE_POLLCOMP_CLIENT_BIN = tests/smoke_pollcomp_client$(EXE)
 # The async KlHttpClient connect+GET over a pollcomp COMPLETION loop: the LC-0 proof. The smoke
-# wires kl_socket_provider_pollcomp() + the compiled-in ctx, so it is built BACKEND=pollcomp
+# wires kl_internal_socket_provider_pollcomp() + the compiled-in ctx, so it is built BACKEND=pollcomp
 # (the completion backend compiled in), mirroring smoke-pollcomp-asan.
 smoke-pollcomp-client:
 	$(MAKE) clean
@@ -1035,7 +1035,7 @@ smoke-pollcomp-asan:
 # provider form: no kl_event_*_builtin / kl_comp_ops_builtin → no clash with the default
 # backend's _builtin or the readiness kl_comp_ops_builtin stub already in libkeel.a), then
 # link smoke_completion_inject.c against libkeel.a + that one object. The smoke sets
-# KlHttpServerConfig.event_provider = kl_event_provider_pollcomp() so the server runs on the injected
+# KlHttpServerConfig.event_provider = kl_internal_event_provider_pollcomp() so the server runs on the injected
 # completion loop. Proves the completion axis is genuinely runtime-injectable (RC-2).
 SMOKE_INJECT_BIN = tests/smoke_completion_inject$(EXE)
 SMOKE_INJECT_OBJ = src/event_pollcomp.inject.o
@@ -1095,7 +1095,7 @@ $(SMOKE_IOURING_ASYNC_BIN): tests/smoke_iouring_async.c $(KEEL_LIB)
 	$(CC) $(CFLAGS) -o $@ $< $(LD_SEP) $(LD_KEEL) $(LD_THREAD) $(LDFLAGS)
 
 # LC-0: async KlHttpClient connect+GET over the io_uring completion loop: connect driven via
-# IORING_OP_CONNECT (kl_comp_post_connect → KL_COMP_CONNECT → he_on_writable). Build with
+# IORING_OP_CONNECT (kl_internal_comp_post_connect → KL_COMP_CONNECT → he_on_writable). Build with
 # BACKEND=iouring first.
 SMOKE_IOURING_CLIENT_BIN = tests/smoke_iouring_client$(EXE)
 smoke-iouring-client: $(SMOKE_IOURING_CLIENT_BIN)
@@ -1114,18 +1114,18 @@ $(SMOKE_IOURING_CLIENT_BIN): tests/smoke_iouring_client.c $(KEEL_LIB)
 # server/client now auto-adopts the completion loop's overlapped provider instead of being
 # rejected at kl_http_server_init) → +2 (integration, server_integration) once the completion
 # run loop got prompt teardown (kl_http_server_stop self-pipe wakeup) and graceful-drain progress
-# (kl_http_server_drain_progress ran in the completion branch too; it previously never exited
+# (kl_internal_http_server_drain_progress ran in the completion branch too; it previously never exited
 # drain mode, hanging server_integration's drain tests) → +1 (request) once the completion
 # path null-terminated parsed request fields: that was done at the shared conn_dispatch_request
 # core (not the readiness call site), so both event models get it and can't drift) → +1
 # (the datagram completion UDP recv captured the datagram's local (dest) address via an IP_PKTINFO
-# cmsg, a shared kl_udp_parse_local() reused by the readiness recv and the completion backends
+# cmsg, a shared kl_internal_udp_parse_local() reused by the readiness recv and the completion backends
 # (io_uring/pollcomp), so source-pinned reply-from works over completion; the completion recv cmsg
-# parity, GRO segment size via kl_udp_parse_gro + MSG_TRUNC truncation counting, is exercised through
+# parity, GRO segment size via kl_internal_udp_parse_gro + MSG_TRUNC truncation counting, is exercised through
 # the datagram suites). D2 note: the former udp / udp_server / udp_multicast suites were migrated to
 # datagram_socket + datagram_multicast (broadcast is now a deterministic getsockopt check, not a
 # readiness-only synchronous-EACCES send probe).
-# → +4 (client, client_stream, redirect, dns_resolver) once kl_comp_run fired due timers
+# → +4 (client, client_stream, redirect, dns_resolver) once kl_internal_comp_run fired due timers
 # (kl_timer_fire) like the readiness kl_event_ctx_run does; without it every timer-driven async
 # op stalled over completion (client Happy-Eyeballs delay + request deadline, DNS timeout /
 # retransmit / deferred completion, redirect chains).
@@ -1137,12 +1137,12 @@ $(SMOKE_IOURING_CLIENT_BIN): tests/smoke_iouring_client.c $(KEEL_LIB)
 #
 # Still excluded, NOT blocked by backend bugs (see docs/phase8f5 §3 + the axis-audit third pass):
 # raw kl_event_wait drivers (event, event_ctx; a completion loop has no readiness kl_event_wait,
-# only kl_comp_run) and readiness-cap / provider-negotiation assertions (event_caps,
+# only kl_internal_comp_run) and readiness-cap / provider-negotiation assertions (event_caps,
 # socket_provider) are inherently readiness-axis. udp_multicast: broadcast_flag_gates_send asserts
 # a *synchronous* EACCES that only holds for readiness (completion sends are queued async).
 # Backend-specific: iocp_engine.
 # → +1 (peer_addr) once the completion driver grew a PROXY-header phase (comp_drive_proxy +
-# kl_http_conn_ingest_proxy): a trusted-source PROXY header is now parsed over the completion loop (the
+# kl_internal_http_conn_ingest_proxy): a trusted-source PROXY header is now parsed over the completion loop (the
 # recv is plaintext during KL_HTTP_CONN_PROXY_HEADER even for a TLS conn), so its proxy_v1/v2_trusted
 # tests pass. (This replaced the #134 fail-loud init rejection.)
 # → +5 (alpn, event_provider, sockaddr, stream_transport, version): backend-agnostic unit/seam
@@ -1154,7 +1154,7 @@ $(SMOKE_IOURING_CLIENT_BIN): tests/smoke_iouring_client.c $(KEEL_LIB)
 #
 # → +1 (async) once two fixes landed (2026-08-03): (a) a TEST-FIXTURE gap: the suspend/resume
 # tests acquired a bare conn and left conn->ctx NULL, so the completion resume path NULL-derefed in
-# kl_comp_post_send (iou_state = c->ctx->loop._backend); now the fixtures set conn->ctx = &s.ev
+# kl_internal_comp_post_send (iou_state = c->ctx->loop._backend); now the fixtures set conn->ctx = &s.ev
 # mirroring http_server.c:419, and the watcher/loop tests drive kl_event_ctx_run (the portable wait+
 # dispatch tick) instead of a raw readiness kl_event_wait; and (b) a real io_uring BACKEND bug:
 # kl_event_mod re-arming an already-armed watch to a new mask no-op'd (iou_arm_watch's
@@ -1314,7 +1314,7 @@ $(RELAY_TLS_BIN): tests/protocols/http/test_http_stream_relay.c $(KEEL_LIB) $(TE
 
 # End-to-end real-mbedTLS over a completion event loop + real socket (broadens the in-memory
 # smoke-tls-completion above): smoke_tls.c with the server pinned to the completion provider.
-# Build against a completion backend so kl_socket_provider_pollcomp() links:
+# Build against a completion backend so kl_internal_socket_provider_pollcomp() links:
 #   make BACKEND=pollcomp KEEL_TLS=mbedtls MBEDTLS_DIR=$(brew --prefix mbedtls) smoke-tls-completion-e2e
 # Local/BYO gate (mbedTLS out of CI).
 SMOKE_TLS_E2E_BIN = integrations/tls/mbedtls/tests/smoke_tls_completion_e2e$(EXE)
@@ -1745,6 +1745,30 @@ check-pipe-seam:
 check-no-dgram-life:
 	@sh tools/check_no_dgram_life.sh
 
+# Exported-symbol namespace gate: every exported kl_ symbol of the built archive is declared in the
+# code of a supported public header, named kl_internal_ (private implementation), or a row of the
+# porting-interface inventory (tools/data/porting_interface.tsv, each row with documented evidence and
+# the pinned compatibility text); a stale or undocumented row fails too. The inventory is the only
+# exception list. Self-canaried (-selftest). The -freestanding form builds every freestanding archive
+# (serially: the recipes share object names) and gates each with llvm-nm, which the cross-target
+# (PE) archives need; it fails when llvm-nm is not available.
+check-symbol-namespace: $(KEEL_LIB)
+	@NM="$(NM)" sh tools/check_symbol_namespace.sh $(KEEL_LIB)
+
+check-symbol-namespace-selftest:
+	@CC="$(CC)" sh tools/check_symbol_namespace.sh --selftest
+
+FREESTANDING_ARCHIVE_TARGETS = freestanding-lib freestanding-lib-server freestanding-lib-dgram freestanding-lib-dns \
+    freestanding-lib-selfcontained freestanding-lib-server-selfcontained freestanding-lib-dns-selfcontained \
+    freestanding-lib-dgram-selfcontained
+check-symbol-namespace-freestanding:
+	@case "$(FREESTANDING_NM)" in *llvm-nm*) ;; *) echo "check-symbol-namespace-freestanding: llvm-nm not found (FREESTANDING_NM=$(FREESTANDING_NM)); it is required for the cross-target archives"; exit 1 ;; esac
+	@for t in $(FREESTANDING_ARCHIVE_TARGETS); do $(MAKE) --no-print-directory $$t >/dev/null || { echo "check-symbol-namespace-freestanding: $$t failed"; exit 1; }; done
+	@n=0; for a in libkeel_freestanding*.a; do [ -f "$$a" ] || continue; n=$$((n+1)); printf '%s: ' "$$a"; \
+	  NM="$(FREESTANDING_NM)" sh tools/check_symbol_namespace.sh "$$a" || exit 1; done; \
+	[ $$n -gt 0 ] || { echo "check-symbol-namespace-freestanding: no freestanding archive was built"; exit 1; }; \
+	echo "check-symbol-namespace-freestanding: OK ($$n archives)"
+
 # Close-on-exec gate: every descriptor Keel creates is close-on-exec, so an embedder that spawns
 # children never hands them Keel's own event-loop, wakeup or splice descriptors. Covers creation
 # sites tests/test_cloexec.c cannot reach at run time (lazy / rare paths). Self-canaried.
@@ -1933,23 +1957,24 @@ check-test-layout:
 
 # Stale-name gate (D3-3): the KlUdp/KlUdpServer object API was deleted; fail if it reappears in the
 # code tree (src/ include/ tests/ integrations/). TWO INDEPENDENT scans, so an allowed cmsg helper on a
-# line can NEVER conceal a forbidden name (a whole-line `grep -v` filter would let `KlUdp x; kl_udp_parse_tos()`
+# line can NEVER conceal a forbidden name (a whole-line `grep -v` filter would let `KlUdp x; kl_udp_win_is_icmp_report()`
 # through):
 #   1. Object TYPES (KlUdp / KlUdpServer / KlUdpConfig / KlUdpTransport / KlUdpDatagram / KlUdpHandlerFn /
 #      KlUdpRxMeta); rejected EVERYWHERE, no allowlist, no file exclusion (they are fully deleted, incl.
 #      inside the cmsg TUs).
 #   2. Function TOKENS (kl_udp_<name>): each occurrence extracted INDIVIDUALLY (grep -o → one token per
-#      output line, keeping its file:line), then only the EXACT retained shared-cmsg helper FAMILIES are
-#      allowed: kl_udp_parse_*, kl_udp_build_control, kl_udp_send_family, the Winsock kl_udp_win_*. A token
+#      output line, keeping its file:line), then only the retained Winsock inline helper family
+#      kl_udp_win_* is allowed (the shared cmsg helpers are private, kl_internal_udp_*, which this token
+#      regex never extracts). A token
 #      like kl_udp_init on a mixed line is surfaced on its own output line and cannot be masked.
 # Historical design docs under docs/ are NOT scanned; their recorded history stands. Binary files are
 # skipped (-I). Permanent mixed-line canary proves an allowed helper conceals neither KlUdp nor kl_udp_init.
 KLUDP_TYPES_RE = \bKlUdp(Server|Config|Transport|Datagram|HandlerFn|RxMeta)?\b
 KLUDP_FN_RE    = kl_udp_[A-Za-z0-9_]+
-KLUDP_FN_ALLOW = kl_udp_parse_[a-z0-9_]+|kl_udp_build_control|kl_udp_send_family|kl_udp_win_[a-z0-9_]+
+KLUDP_FN_ALLOW = kl_udp_win_[a-z0-9_]+
 check-no-kludp:
 	@bad=0; \
-	canary='KlUdp x; kl_udp_parse_tos(a); kl_udp_init(b)'; \
+	canary='KlUdp x; kl_udp_win_is_icmp_report(e); kl_udp_init(b)'; \
 	if ! printf '%s\n' "$$canary" | grep -qE '$(KLUDP_TYPES_RE)'; then \
 	  echo "check-no-kludp: SELF-TEST FAILED, object-type regex no longer detects KlUdp on a mixed line"; exit 1; fi; \
 	leak=`printf '%s\n' "$$canary" | grep -oE '$(KLUDP_FN_RE)' | grep -vxE '$(KLUDP_FN_ALLOW)'`; \
@@ -1958,9 +1983,9 @@ check-no-kludp:
 	types=`grep -rInE '$(KLUDP_TYPES_RE)' src include tests integrations 2>/dev/null`; \
 	if [ -n "$$types" ]; then echo "$$types"; echo "check-no-kludp: FAILED, a deleted KlUdp object TYPE reappeared (rejected tree-wide)"; bad=1; fi; \
 	fns=`grep -rInoE '$(KLUDP_FN_RE)' src include tests integrations 2>/dev/null | grep -vE ':($(KLUDP_FN_ALLOW))$$'`; \
-	if [ -n "$$fns" ]; then echo "$$fns"; echo "check-no-kludp: FAILED, a deleted kl_udp_* object function reappeared (allowlist: cmsg helper families only)"; bad=1; fi; \
+	if [ -n "$$fns" ]; then echo "$$fns"; echo "check-no-kludp: FAILED, a deleted kl_udp_* object function reappeared (allowlist: the kl_udp_win_* inline helpers only)"; bad=1; fi; \
 	if [ $$bad -ne 0 ]; then exit 1; fi; \
-	echo "check-no-kludp: OK (object types rejected tree-wide; every kl_udp_* token is a retained cmsg helper)"
+	echo "check-no-kludp: OK (object types rejected tree-wide; every kl_udp_* token is a retained Winsock inline helper)"
 
 # Stale-name gate (T4): the HTTP taxonomy rename (KlServer->KlHttpServer, KlClient->KlHttpClient,
 # KlRequest/KlResponse/KlConn/KlRouter/.../KlH2*->KlHttp*/KlHttp1*/KlHttp2*, kl_server_/kl_client_/kl_h2_
@@ -1973,7 +1998,7 @@ check-no-kludp:
 #      KL_CHUNK_/KL_MP_/KL_CORS_/KL_CPOOL_/KL_REDIRECT_/KL_TRANSPORT_/KL_LOG_) + the exact stragglers.
 #   3. Function TOKENS -- old kl_ families extracted individually (grep -o); the retained generic roots
 #      (kl_socket_/kl_stream_/kl_datagram_/kl_event_/kl_compress_/kl_decompress_/kl_ws_/...) never match,
-#      and the new kl_http*/kl_comp_http2_ names are outside every pattern.
+#      and the new kl_http*/kl_internal_comp_http2_ names are outside every pattern.
 #   4. Deleted module FILENAMES -- the old header/TU names (server.h, request.h, connection.c, server_h2.c,
 #      client_async.c, h2_client.h, proto_hooks.c, keel_h2_nghttp2.h, ...) so living docs/comments never
 #      point at a nonexistent file. Bare-anchored for unambiguous names; the two basenames that also exist
@@ -2420,7 +2445,7 @@ freestanding-headers:
 # provider, so the kl_sockdef_* ops are legitimately undefined (whitelisted).
 # completion_life.c is a hard LINK dependency of completion_core.c: the generic
 # completion loop's datagram-completion release site (7B-2a) calls
-# kl_comp_life_dispatch/target/release. That branch is dead on the client (no
+# kl_internal_comp_life_dispatch/target/release. That branch is dead on the client (no
 # KL_COMP_DGRAM_* events ever arrive), but the symbols must resolve; and
 # completion_life.c is a transport-neutral refcount token (alloc-only, no UDP/DNS
 # I/O, no syscall), so it is completion infrastructure, not the UDP/DNS surface
@@ -2983,7 +3008,7 @@ uefi-dgram-gate:
 	if [ "$$got" -eq 0 ]; then echo "  SKIP: no PE arch compiled (no false green)"; exit 0; fi; \
 	echo "== uefi-dgram-gate OK ($$got/$$want arch(es): datagram [tcp4+udp4+event_efi] + TCP-only [tcp4+event_efi]) =="
 
-.PHONY: check-backend-isolation check-state-dispatch check-state-dispatch-selftest check-tla check-tla-full check-tla-subset check-tla-manifest check-tla-record check-tla-selftest check-tla-scope check-tla-sync check-tla-sync-selftest FORCE version-sync check-version-drift release check-release-artifacts check-release-artifacts-strict check-workflows rc-validate check-install check-installed-consumer check-public-headers check-public-coverage check-allocator-boundaries check-sockaddr-neutral check-tier1-boundary check-pipe-seam check-no-dgram-life check-cloexec check-doc-refs check-test-layout check-no-kludp check-no-httplegacy check-substrate-purity check-protocol-no-integration check-integration-seam check-protocol-home check-old-layout check-no-milestones check-no-em-dash check-no-eventloop-fd check-no-fsnode-in-protocols check-site freestanding-headers freestanding-lib freestanding-lib-dgram freestanding-dgram freestanding-dgram-link freestanding-lib-dns freestanding-dns freestanding-dns-link freestanding-dns-harness uefi-dgram-gate freestanding-lib-selfcontained freestanding-lib-server freestanding-lib-server-selfcontained freestanding-lib-dns-selfcontained freestanding-lib-dgram-selfcontained freestanding-link freestanding-harness
+.PHONY: check-backend-isolation check-state-dispatch check-state-dispatch-selftest check-tla check-tla-full check-tla-subset check-tla-manifest check-tla-record check-tla-selftest check-tla-scope check-tla-sync check-tla-sync-selftest FORCE version-sync check-version-drift release check-release-artifacts check-release-artifacts-strict check-workflows rc-validate check-install check-installed-consumer check-public-headers check-public-coverage check-allocator-boundaries check-sockaddr-neutral check-tier1-boundary check-pipe-seam check-no-dgram-life check-symbol-namespace check-symbol-namespace-selftest check-symbol-namespace-freestanding check-cloexec check-doc-refs check-test-layout check-no-kludp check-no-httplegacy check-substrate-purity check-protocol-no-integration check-integration-seam check-protocol-home check-old-layout check-no-milestones check-no-em-dash check-no-eventloop-fd check-no-fsnode-in-protocols check-site freestanding-headers freestanding-lib freestanding-lib-dgram freestanding-dgram freestanding-dgram-link freestanding-lib-dns freestanding-dns freestanding-dns-link freestanding-dns-harness uefi-dgram-gate freestanding-lib-selfcontained freestanding-lib-server freestanding-lib-server-selfcontained freestanding-lib-dns-selfcontained freestanding-lib-dgram-selfcontained freestanding-link freestanding-harness
 .PHONY: all test clean examples debug debug-test analyze cppcheck fuzz fuzz-replay docs smoke \
         smoke-tcp smoke-dns install uninstall coverage bench bench-build \
         smoke-completion-inject smoke-completion-inject-asan

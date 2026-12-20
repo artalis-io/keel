@@ -26,32 +26,32 @@ static void hooks_set_once(_Atomic(const void *) *slot, const void *next) {
 static _Atomic(const void *) g_ws_hooks = NULL;
 static _Atomic(const void *) g_h2_hooks = NULL;
 
-const KlWsServerHooks *kl_ws_server_hooks(void) { return atomic_load(&g_ws_hooks); }
-void kl_ws_server_hooks_set(const KlWsServerHooks *hooks) {
+const KlWsServerHooks *kl_internal_ws_server_hooks(void) { return atomic_load(&g_ws_hooks); }
+void kl_internal_ws_server_hooks_set(const KlWsServerHooks *hooks) {
     hooks_set_once(&g_ws_hooks, hooks);
 }
 
-const KlHttp2ServerHooks *kl_http2_server_hooks(void) { return atomic_load(&g_h2_hooks); }
-void kl_http2_server_hooks_set(const KlHttp2ServerHooks *hooks) {
+const KlHttp2ServerHooks *kl_internal_http2_server_hooks(void) { return atomic_load(&g_h2_hooks); }
+void kl_internal_http2_server_hooks_set(const KlHttp2ServerHooks *hooks) {
     hooks_set_once(&g_h2_hooks, hooks);
 }
 
 static _Atomic(const void *) g_ws_comp_hooks = NULL;
 static _Atomic(const void *) g_h2_comp_hooks = NULL;
 
-const KlWsCompHooks *kl_ws_comp_hooks(void) { return atomic_load(&g_ws_comp_hooks); }
-void kl_ws_comp_hooks_set(const KlWsCompHooks *hooks) {
+const KlWsCompHooks *kl_internal_ws_comp_hooks(void) { return atomic_load(&g_ws_comp_hooks); }
+void kl_internal_ws_comp_hooks_set(const KlWsCompHooks *hooks) {
     hooks_set_once(&g_ws_comp_hooks, hooks);
 }
 
-const KlHttp2CompHooks *kl_http2_comp_hooks(void) { return atomic_load(&g_h2_comp_hooks); }
-void kl_http2_comp_hooks_set(const KlHttp2CompHooks *hooks) {
+const KlHttp2CompHooks *kl_internal_http2_comp_hooks(void) { return atomic_load(&g_h2_comp_hooks); }
+void kl_internal_http2_comp_hooks_set(const KlHttp2CompHooks *hooks) {
     hooks_set_once(&g_h2_comp_hooks, hooks);
 }
 
 static _Atomic(const void *) g_proxy_hooks = NULL;
 
-const KlProxyHooks *kl_proxy_hooks(void) { return atomic_load(&g_proxy_hooks); }
-void kl_proxy_hooks_set(const KlProxyHooks *hooks) {
+const KlProxyHooks *kl_internal_proxy_hooks(void) { return atomic_load(&g_proxy_hooks); }
+void kl_internal_proxy_hooks_set(const KlProxyHooks *hooks) {
     hooks_set_once(&g_proxy_hooks, hooks);
 }

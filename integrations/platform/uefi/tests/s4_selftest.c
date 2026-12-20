@@ -18,7 +18,7 @@
  *   kl_http_server_route(GET "/", handler)       → 200 + a short body (borrowed static)
  *   manual socket/bind(:80)/listen          → kl_http_server_bind_listener is hosted-only, so
  *                                             the entry drives the socket seam directly
- *   loop: kl_http_server_run_completion_loop(&s) → auto-primes accepts, drains KL_COMP_ACCEPT
+ *   loop: kl_internal_http_server_run_completion_loop(&s) → auto-primes accepts, drains KL_COMP_ACCEPT
  *                                             into comp_on_accept, pumps recv/send/close;
  *                                             all model-blind (the SAME loop io_uring/
  *                                             IOCP/pollcomp run)
@@ -56,9 +56,9 @@
 #define S4_BIND_PORT   80
 #define S4_BACKLOG     4
 
-/* kl_http_server_run_completion_loop is the internal completion-loop tick (internal.h,
+/* kl_internal_http_server_run_completion_loop is the internal completion-loop tick (internal.h,
  * not a public header); declare it here to avoid pulling the hosted internal.h. */
-extern int kl_http_server_run_completion_loop(KlHttpServer *s);
+extern int kl_internal_http_server_run_completion_loop(KlHttpServer *s);
 
 /* ── tiny ASCII console (no libc) ─────────────────────────────────────────────── */
 static EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *g_out;
@@ -126,7 +126,7 @@ int efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *st) {
     cfg.max_connections = S4_BACKLOG;
     cfg.alloc = &alloc;
     cfg.event_provider = ep;
-    /* cfg.sockets == NULL → kl_http_server_init adopts kl_event_native_provider (the EFI
+    /* cfg.sockets == NULL → kl_http_server_init adopts kl_internal_event_native_provider (the EFI
      * socket provider) for the completion loop. Same masking the client relies on. */
 
     KlHttpServer s;
@@ -166,13 +166,13 @@ int efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *st) {
     }
     print_line("S-4: listening on :80");
 
-    /* Run the completion loop. Each tick auto-primes accepts (kl_comp_prime_accepts),
+    /* Run the completion loop. Each tick auto-primes accepts (kl_internal_comp_prime_accepts),
      * drains KL_COMP_ACCEPT into the model-blind comp_on_accept, then pumps recv/send/
      * close + timers. The handler prints its GO marker on the first served request; the
      * loop keeps serving (a real server runs until power-off; the harness times out
      * QEMU once curl has its 200). Bounded so a network-less OVMF still parks. */
     for (long tick = 0; tick < 100000000L; tick++) {
-        if (kl_http_server_run_completion_loop(&s) < 0) {
+        if (kl_internal_http_server_run_completion_loop(&s) < 0) {
             print_line("S-4: completion loop reported fatal error");
             break;
         }

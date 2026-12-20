@@ -6,7 +6,7 @@
 (* comp_on_write), the dispatch carry (carry_due, the resume, the carry    *)
 (* pass's deferred drive), suspension and resume, keep-alive reuse, the    *)
 (* close / drain / linger paths, the cancels, and the release of the slot  *)
-(* back to its pool (kl_http_server_conn_release), for MaxTenants          *)
+(* back to its pool (kl_internal_http_server_conn_release), for MaxTenants          *)
 (* connections in turn.                                                    *)
 (*                                                                         *)
 (* The completion backend is NOT modelled here: each op is an abstract     *)
@@ -23,41 +23,41 @@
 \* Models: (a source file, then the symbols in it this spec abstracts; tools/check_tla_sync.sh fails
 \*         when one no longer exists in its file, and when a file changes without this spec or a
 \*         recorded "model unchanged" note; see verification/tla/README.md)
-\*   src/protocols/http/completion_http_server.c: kl_comp_post_recv kl_comp_post_send kl_comp_post_sendfile comp_post_recv_buf comp_send_response comp_start_body_read comp_drain_receive comp_after_send_complete comp_tlsq_kick comp_tlsq_idle comp_tlsq_settle kl_comp_tls_flush kl_comp_queue_write kl_comp_close kl_comp_close_after_output kl_comp_recv_after_output kl_http_comp_tls_finish kl_http_comp_linger comp_after_state comp_try_reading comp_drive_reading comp_drive_body comp_tls_drive comp_tls_drive_once comp_setup_accepted comp_on_read comp_tls_on_write comp_on_write comp_server_conn_dispatch kl_http_comp_resume kl_http_comp_post_read kl_http_comp_carry_drive kl_http_comp_run
-\*   src/protocols/http/http_server_core.c: kl_http_server_carry kl_http_server_carry_due kl_http_conn_carry_mark kl_http_conn_carry_clear kl_http_conn_carry_resumed kl_http_conn_resumed_this_iteration kl_http_conn_carry_drivable kl_http_server_run_completion_loop kl_http_server_conn_release kl_http_server_sweep_conn_timeouts kl_408_response
-\*   src/protocols/http/http_connection.c: kl_http_conn_acquire kl_http_conn_release conn_comp_tlsq_reset conn_keepalive_reset conn_send_complete kl_http_conn_begin_drain kl_http_conn_reject_final kl_http_conn_idle kl_http_conn_note_head_bytes
+\*   src/protocols/http/completion_http_server.c: kl_internal_comp_post_recv kl_internal_comp_post_send kl_internal_comp_post_sendfile comp_post_recv_buf comp_send_response comp_start_body_read comp_drain_receive comp_after_send_complete comp_tlsq_kick comp_tlsq_idle comp_tlsq_settle kl_internal_comp_tls_flush kl_internal_comp_queue_write kl_internal_comp_close kl_internal_comp_close_after_output kl_internal_comp_recv_after_output kl_internal_http_comp_tls_finish kl_internal_http_comp_linger comp_after_state comp_try_reading comp_drive_reading comp_drive_body comp_tls_drive comp_tls_drive_once comp_setup_accepted comp_on_read comp_tls_on_write comp_on_write comp_server_conn_dispatch kl_internal_http_comp_resume kl_internal_http_comp_post_read kl_internal_http_comp_carry_drive kl_internal_http_comp_run
+\*   src/protocols/http/http_server_core.c: kl_internal_http_server_carry kl_internal_http_server_carry_due kl_internal_http_conn_carry_mark kl_internal_http_conn_carry_clear kl_internal_http_conn_carry_resumed kl_internal_http_conn_resumed_this_iteration kl_internal_http_conn_carry_drivable kl_internal_http_server_run_completion_loop kl_internal_http_server_conn_release kl_internal_http_server_sweep_conn_timeouts kl_408_response
+\*   src/protocols/http/http_connection.c: kl_internal_http_conn_acquire kl_internal_http_conn_release conn_comp_tlsq_reset conn_keepalive_reset conn_send_complete kl_internal_http_conn_begin_drain kl_internal_http_conn_reject_final kl_internal_http_conn_idle kl_internal_http_conn_note_head_bytes
 \*   src/protocols/http/http_conn_internal.h: comp_ops comp_closing comp_recv_posted comp_driven carry_due carry_resume_iter served_request comp_tlsq_then_close comp_tlsq_then_recv comp_gen
 \*   src/protocols/http/http_server.c: kl_http_server_run completion_loop server_accept_listener_start server_accept_on_accept
-\*   src/protocols/http/async.c: kl_async_complete kl_async_suspend kl_async_cancel_detached async_cancel_close async_on_hangup kl_async_cancel
-\*   src/completion_core.c: kl_comp_run comp_conn_dispatch
-\*   src/completion_dispatch.c: kl_comp_cancel kl_comp_post_recv_raw kl_comp_post_send_raw
+\*   src/protocols/http/async.c: kl_async_complete kl_async_suspend kl_internal_async_cancel_detached async_cancel_close async_on_hangup kl_async_cancel
+\*   src/completion_core.c: kl_internal_comp_run comp_conn_dispatch
+\*   src/completion_dispatch.c: kl_internal_comp_cancel kl_internal_comp_post_recv_raw kl_internal_comp_post_send_raw
 \* End of models.
 \*
 \* Action map (one line each; the symbols above; lines at 1ea68028):
-\*   Accept          comp_setup_accepted (completion_http_server.c:1084): kl_http_conn_acquire, the
-\*                   carry mark cleared (:1096), comp_driven = 1 (:1097), the first kl_comp_post_recv
+\*   Accept          comp_setup_accepted (completion_http_server.c:1084): kl_internal_http_conn_acquire, the
+\*                   carry mark cleared (:1096), comp_driven = 1 (:1097), the first kl_internal_comp_post_recv
 \*                   (:1137). The readiness accept (server_accept_on_accept) never runs on a
 \*                   completion loop (http_server.c: server_accept_listener_start only when
 \*                   !completion_loop)
-\*   CarryPass       kl_http_server_carry (http_server_core.c:722): carry_iter++ (a new iteration:
-\*                   resumed_this_iteration ends), then kl_http_comp_carry_drive of a marked,
+\*   CarryPass       kl_internal_http_server_carry (http_server_core.c:722): carry_iter++ (a new iteration:
+\*                   resumed_this_iteration ends), then kl_internal_http_comp_carry_drive of a marked,
 \*                   drivable slot (completion_http_server.c:1747), the mark cleared first
-\*   ReapRecv        comp_on_read (:1306) via comp_server_conn_dispatch, inside kl_comp_run's batch;
+\*   ReapRecv        comp_on_read (:1306) via comp_server_conn_dispatch, inside kl_internal_comp_run's batch;
 \*                   on a READING slot the bytes are a whole head (the dispatch) or only part of one
 \*                   (its plaintext stays in read_buf, read_len > 0: part, and a receive is posted
 \*                   again; with TLS, the plaintext comp_tls_drive decrypts into read_buf)
 \*   ReapSend        comp_on_write (:1584), comp_tls_on_write (:1470)
-\*   Resume          kl_async_complete (async.c:474): kl_http_conn_carry_resumed (:487), on_resume,
-\*                   then kl_http_comp_resume (completion_http_server.c:1636)
-\*   EndRun          the end of kl_http_comp_run's batch (the drain returned every completion queued)
-\*   SweepSite1      kl_http_server_sweep_conn_timeouts, the WebSocket close timeout of a connection
-\*                   the completion driver does not drive: kl_comp_cancel only (http_server_core.c:977)
-\*   SweepSite2      the same sweep, the drain's keep-alive close: kl_comp_cancel only (:1041-1045);
-\*                   its guard is kl_http_conn_idle, so a slot holding part of its next request
+\*   Resume          kl_async_complete (async.c:474): kl_internal_http_conn_carry_resumed (:487), on_resume,
+\*                   then kl_internal_http_comp_resume (completion_http_server.c:1636)
+\*   EndRun          the end of kl_internal_http_comp_run's batch (the drain returned every completion queued)
+\*   SweepSite1      kl_internal_http_server_sweep_conn_timeouts, the WebSocket close timeout of a connection
+\*                   the completion driver does not drive: kl_internal_comp_cancel only (http_server_core.c:977)
+\*   SweepSite2      the same sweep, the drain's keep-alive close: kl_internal_comp_cancel only (:1041-1045);
+\*                   its guard is kl_internal_http_conn_idle, so a slot holding part of its next request
 \*                   (part) is not idle and is left to its deadline
-\*   IdleClose       in SweepRest: an expired slot that is idle (kl_http_conn_idle: READING, no
+\*   IdleClose       in SweepRest: an expired slot that is idle (kl_internal_http_conn_idle: READING, no
 \*                   plaintext of a request received, read_len = 0 apart from the one ignored empty
-\*                   line, not marked for the carry pass): kl_http_server_conn_release, no 408 (closed quietly). The 408
+\*                   line, not marked for the carry pass): kl_internal_http_server_conn_release, no 408 (closed quietly). The 408
 \*                   (Timeout408) is for a slot holding part of its request (part) or a body
 \*   SweepRest       the rest of the sweep for this slot (:910-1151): close-after-output's idle
 \*                   timeout (:920), DRAINING's deadline (:943-946), the driven WebSocket's close
@@ -65,8 +65,8 @@
 \*                   (:1090-1093), the guarded cancel (:1143-1146)
 \*   Hangup          a suspension ended by a cancel (async_on_hangup, the deadline sweep,
 \*                   kl_async_cancel): async_cancel_close (async.c:646), on_cancel, CLOSED, then
-\*                   kl_http_server_conn_release
-\*   AppWrite        a producer that writes to a connection being released: kl_comp_queue_write
+\*                   kl_internal_http_server_conn_release
+\*   AppWrite        a producer that writes to a connection being released: kl_internal_comp_queue_write
 \*                   refuses it (comp_closing, :481)
 \*   CompleteLive    the provider completes a posted op (completion_retire: its own completion)
 \*   CompleteCancelled  the provider completes a cancelled op (completion_retire L2: CancelledRetires)
@@ -76,19 +76,19 @@
 \*   Stop            kl_http_server_stop with a drain: s->draining set
 \*
 \* Operators (the code they stand for):
-\*   KlPostRecv      kl_comp_post_recv: refused when comp_closing; a READING or READING_BODY
-\*                   connection resumed in this iteration is marked (kl_http_conn_carry_mark) and
+\*   KlPostRecv      kl_internal_comp_post_recv: refused when comp_closing; a READING or READING_BODY
+\*                   connection resumed in this iteration is marked (kl_internal_http_conn_carry_mark) and
 \*                   the call returns 0 BEFORE comp_ops++ (no op, nothing counted, :105-109);
 \*                   otherwise comp_ops++ and the raw post (comp_recv_posted = 1)
-\*   QueueSend       kl_comp_post_send / kl_comp_post_sendfile / kl_comp_queue_write + comp_tlsq_kick:
+\*   QueueSend       kl_internal_comp_post_send / kl_internal_comp_post_sendfile / kl_internal_comp_queue_write + comp_tlsq_kick:
 \*                   one send in flight per connection (a send, a sendfile or splice, a queued
 \*                   TLS record run: one op to this model), refused when comp_closing
-\*   Release         kl_http_server_conn_release: the mark cleared (:834); comp_closing returns
+\*   Release         kl_internal_http_server_conn_release: the mark cleared (:834); comp_closing returns
 \*                   (:838); a suspension cancelled (:844); comp_ops > 0 sets comp_closing and
-\*                   cancels (:846-849); else kl_http_conn_release (the slot back to the pool)
-\*   CloseAfterOutput kl_comp_close_after_output (:573)
-\*   AfterSendComplete kl_http_conn_send_complete + comp_after_send_complete (:225)
-\*   Dispatch        kl_http_conn_dispatch_request + comp_after_state (:761)
+\*                   cancels (:846-849); else kl_internal_http_conn_release (the slot back to the pool)
+\*   CloseAfterOutput kl_internal_comp_close_after_output (:573)
+\*   AfterSendComplete kl_internal_http_conn_send_complete + comp_after_send_complete (:225)
+\*   Dispatch        kl_internal_http_conn_dispatch_request + comp_after_state (:761)
 
 EXTENDS Naturals, FiniteSets
 
@@ -116,7 +116,7 @@ ASSUME ResumeTo \subseteq {"answer", "reading", "body"}
 ASSUME Bugs \subseteq BugNames
 
 VARIABLES
-  phase,     \* the server loop's iteration: the carry pass, the batch (kl_http_comp_run), the sweep
+  phase,     \* the server loop's iteration: the carry pass, the batch (kl_internal_http_comp_run), the sweep
   draining,  \* s->draining
   c          \* the slot (fields below)
 
@@ -131,7 +131,7 @@ vars == <<phase, draining, c>>
      rposted         c->comp_recv_posted
      closing         c->comp_closing
      carry           c->carry_due
-     resumed         kl_http_conn_resumed_this_iteration(c)
+     resumed         kl_internal_http_conn_resumed_this_iteration(c)
      held            the TLS engine holds the client's next request (pending() may not report it)
      part            plaintext of the next request has been received and is held (read_len > 0
                      beyond the one ignored empty line): the slot is not idle. Transport bytes (ciphertext of a record
@@ -172,17 +172,17 @@ TypeOK ==
 -----------------------------------------------------------------------------
 (* The code's helpers, each a function of the slot *)
 
-\* kl_http_conn_release: the slot back on the free list (conn_comp_tlsq_reset: comp_ops = comp_closing
+\* kl_internal_http_conn_release: the slot back on the free list (conn_comp_tlsq_reset: comp_ops = comp_closing
 \* = 0). The provider's ops are not the slot's to reset: an op still posted is recorded (gRel).
 FreeSlot(x) ==
   [x EXCEPT !.state = "FREE", !.ops = 0, !.closing = FALSE, !.carry = FALSE, !.held = FALSE,
             !.part = FALSE, !.thenClose = FALSE, !.thenRecv = FALSE, !.expired = FALSE,
             !.gRel = @ \/ ~NoOp(x)]
 
-\* kl_comp_cancel(fd): every op of the descriptor; a cancel retires nothing (completion_retire G3).
+\* kl_internal_comp_cancel(fd): every op of the descriptor; a cancel retires nothing (completion_retire G3).
 Cancel(x) == [x EXCEPT !.op = [k \in Kinds |-> IF x.op[k] = "live" THEN "canc" ELSE x.op[k]]]
 
-\* kl_http_server_conn_release.
+\* kl_internal_http_server_conn_release.
 Release(x) ==
   LET y == [x EXCEPT !.carry = FALSE] IN
   IF y.closing THEN y
@@ -194,7 +194,7 @@ RawSend(x) == [x EXCEPT !.ops = @ + 1, !.op.send = "live"]
 
 DeferStates == {"READING", "BODY"}
 
-\* kl_comp_post_recv. Refused while closing: every caller then closes (kl_comp_close).
+\* kl_internal_comp_post_recv. Refused while closing: every caller then closes (kl_internal_comp_close).
 KlPostRecv(x) ==
   IF x.closing THEN Release(x)
   ELSE IF x.state \in DeferStates /\ x.resumed THEN
@@ -203,21 +203,21 @@ KlPostRecv(x) ==
   ELSE RawRecv(x)
 
 \* One send in flight (comp_tlsq_kick posts only when none is; a direct response waits for an idle
-\* queue). Refused while closing (kl_comp_post_send, kl_comp_queue_write): nothing is posted.
+\* queue). Refused while closing (kl_internal_comp_post_send, kl_internal_comp_queue_write): nothing is posted.
 QueueSend(x) ==
   IF x.closing THEN
     IF "PostIgnoresClosing" \in Bugs /\ ~SendBusy(x) THEN [RawSend(x) EXCEPT !.gPost = TRUE] ELSE x
   ELSE IF SendBusy(x) THEN x
   ELSE RawSend(x)
 
-\* kl_comp_close_after_output.
+\* kl_internal_comp_close_after_output.
 CloseAfterOutput(x) ==
   IF SendBusy(x) THEN [x EXCEPT !.state = "CLOSED", !.thenClose = TRUE, !.expired = FALSE]
   ELSE Release(x)
 
 Mark(x) == [x EXCEPT !.carry = TRUE]
 
-\* kl_http_conn_dispatch_request + comp_after_state, for a request whose head (or whose body) is in.
+\* kl_internal_http_conn_dispatch_request + comp_after_state, for a request whose head (or whose body) is in.
 Dispatch(x, o) ==
   CASE o = "answer"  -> QueueSend([x EXCEPT !.state = "SENDING"])
     [] o = "close"   -> CloseAfterOutput(QueueSend([x EXCEPT !.state = "CLOSED"]))
@@ -225,12 +225,12 @@ Dispatch(x, o) ==
     [] o = "body"    -> KlPostRecv([x EXCEPT !.state = "BODY"])    \* comp_start_body_read
     [] o = "ws"      -> LET y == QueueSend([x EXCEPT !.state = "WS"]) IN   \* the 101
                         IF "WsNoThenRecv" \in Bugs THEN y
-                        ELSE [y EXCEPT !.thenRecv = TRUE]                    \* kl_comp_recv_after_output
+                        ELSE [y EXCEPT !.thenRecv = TRUE]                    \* kl_internal_comp_recv_after_output
 
 \* A body's handler: the head was dispatched already; only these outcomes apply.
 BodyOutcomes == Outcomes \cap {"answer", "close", "suspend"}
 
-\* kl_http_conn_send_complete + comp_after_send_complete. k: what send_complete decides when the
+\* kl_internal_http_conn_send_complete + comp_after_send_complete. k: what send_complete decides when the
 \* client allows keep-alive ("keep"), or not ("drain": input may be unread; "close"). A drain forces
 \* keep-alive off (conn_send_complete), and then nothing outstanding means CLOSED.
 AfterSendComplete(x, k) ==
@@ -241,7 +241,7 @@ AfterSendComplete(x, k) ==
   ELSE IF k = "drain" THEN
     LET y == [x EXCEPT !.state = "DRAINING", !.expired = FALSE] IN                   \* comp_drain_receive
     IF y.rposted THEN y ELSE KlPostRecv(y)
-  ELSE Release([x EXCEPT !.state = "CLOSED"])                                        \* kl_comp_close
+  ELSE Release([x EXCEPT !.state = "CLOSED"])                                        \* kl_internal_comp_close
 
 \* comp_on_read / comp_on_write of a closing connection: the last completion releases it.
 DoneClosing(y) ==
@@ -255,7 +255,7 @@ OnRead(x, r, o, d, p) ==
   LET y == [x EXCEPT !.rposted = FALSE, !.ops = @ - 1, !.op.recv = "none"] IN
   IF y.closing THEN DoneClosing(y)
   ELSE IF r \in {"reof", "rfail"} THEN
-    LET z == IF y.state = "BODY" THEN [y EXCEPT !.state = "CLOSED"] ELSE y IN   \* kl_http_conn_body_cut
+    LET z == IF y.state = "BODY" THEN [y EXCEPT !.state = "CLOSED"] ELSE y IN   \* kl_internal_http_conn_body_cut
     IF r = "reof" /\ SendBusy(z) THEN CloseAfterOutput(z) ELSE Release(z)
   ELSE IF y.state = "CLOSED" THEN (IF y.thenClose THEN y ELSE Release(y))
   ELSE LET a == [y EXCEPT !.expired = FALSE] IN
@@ -264,7 +264,7 @@ OnRead(x, r, o, d, p) ==
                                ELSE Dispatch([a EXCEPT !.held = (r = "rdata2"), !.part = FALSE], o)
     [] a.state = "BODY"     -> Dispatch(a, o)
     [] a.state = "WS"       -> KlPostRecv(a)                 \* the WebSocket drive reads on
-    [] OTHER                -> a                             \* kl_http_conn_stray_input
+    [] OTHER                -> a                             \* kl_internal_http_conn_stray_input
 
 \* comp_on_write with result r; k: what send_complete decides.
 OnWrite(x, r, k) ==
@@ -279,7 +279,7 @@ OnWrite(x, r, k) ==
                               ELSE KlPostRecv([a EXCEPT !.thenRecv = FALSE])
     [] OTHER               -> a     \* DRAINING: the 408's half-close (comp_tlsq_then_shutwr)
 
-\* kl_http_comp_carry_drive (after kl_http_server_carry cleared the mark).
+\* kl_internal_http_comp_carry_drive (after kl_internal_http_server_carry cleared the mark).
 CarryDrive(x, o) ==
   IF ~x.driven THEN x
   ELSE CASE x.state = "READING" -> IF Tls /\ x.held THEN Dispatch([x EXCEPT !.held = FALSE], o)
@@ -287,10 +287,10 @@ CarryDrive(x, o) ==
          [] x.state = "BODY"    -> IF x.rposted THEN x ELSE KlPostRecv(x)
          [] OTHER               -> x
 
-\* kl_http_conn_carry_drivable.
+\* kl_internal_http_conn_carry_drivable.
 Drivable(x) == ~x.closing /\ x.state \in {"READING", "BODY", "WS"}
 
-\* kl_http_comp_resume, after kl_async_complete marked the slot resumed in this iteration.
+\* kl_internal_http_comp_resume, after kl_async_complete marked the slot resumed in this iteration.
 DoResume(x, r) ==
   CASE r = "answer"  -> QueueSend([x EXCEPT !.state = "SENDING"])
     [] r = "reading" -> LET y == [x EXCEPT !.state = "READING"] IN
@@ -314,15 +314,15 @@ Site2(x) ==
 Timeout408(x) ==
   LET y == QueueSend([x EXCEPT !.carry = FALSE]) IN
   IF x.state = "READING" THEN CloseAfterOutput([y EXCEPT !.state = "CLOSED"])
-  ELSE [y EXCEPT !.state = "DRAINING", !.expired = FALSE]    \* kl_http_comp_tls_finish(s, tc, 1)
+  ELSE [y EXCEPT !.state = "DRAINING", !.expired = FALSE]    \* kl_internal_http_comp_tls_finish(s, tc, 1)
 
-\* kl_http_conn_idle: READING, no byte of a request received (not part), not marked for the carry
+\* kl_internal_http_conn_idle: READING, no byte of a request received (not part), not marked for the carry
 \* pass. A request held whole in the TLS engine (held) is kept from being idle by its carry mark
 \* alone, as in the code (pending() may not report it, and read_len is 0 after the keep-alive reset).
 Idle(x) == x.state = "READING" /\ ~x.carry /\ (~x.part \/ "PartialQuiet" \in Bugs)
 
 \* The idle close (the sweep's timed_out branch): an expired idle slot owes no response:
-\* kl_http_server_conn_release, no 408.
+\* kl_internal_http_server_conn_release, no 408.
 IdleClose(x) ==
   Release([x EXCEPT !.gPartQuiet = @ \/ x.part, !.gIdleHeld = @ \/ x.held, !.wIdle = @ \/ ~NoOp(x)])
 
@@ -415,7 +415,7 @@ SweepRest ==
 Sweep == SweepSite1 \/ SweepSite2 \/ SweepRest
 
 \* A suspension ended by a cancel (the hang-up watch, its deadline, kl_async_cancel): async_cancel_close
-\* commits the slot CLOSED, then kl_http_server_conn_release.
+\* commits the slot CLOSED, then kl_internal_http_server_conn_release.
 Hangup ==
   /\ c.state = "SUSP" /\ ~c.closing /\ c.fin
   /\ c' = Release([c EXCEPT !.state = "CLOSED"])

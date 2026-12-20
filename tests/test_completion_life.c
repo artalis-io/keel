@@ -20,10 +20,10 @@ static void on_final(void *ctx) { (void)ctx; g_final++; }
 UTEST(comp_life, owner_only) {
     KlAllocator a = kl_allocator_default();
     g_final = 0;
-    KlCompLife *l = kl_comp_life_create(&a, (void *)0x1234, on_final, NULL, (KlCompLifeDispatchFn)0);
+    KlCompLife *l = kl_internal_comp_life_create(&a, (void *)0x1234, on_final, NULL, (KlCompLifeDispatchFn)0);
     ASSERT_TRUE(l != NULL);
-    ASSERT_EQ(kl_comp_life_target(l), (void *)0x1234);   /* live target */
-    kl_comp_life_release(l);                              /* final release */
+    ASSERT_EQ(kl_internal_comp_life_target(l), (void *)0x1234);   /* live target */
+    kl_internal_comp_life_release(l);                              /* final release */
     ASSERT_EQ(g_final, 1);
 }
 
@@ -31,11 +31,11 @@ UTEST(comp_life, owner_only) {
 UTEST(comp_life, mark_dead_then_release) {
     KlAllocator a = kl_allocator_default();
     g_final = 0;
-    KlCompLife *l = kl_comp_life_create(&a, (void *)0x1, on_final, NULL, (KlCompLifeDispatchFn)0);
-    kl_comp_life_mark_dead(l);
-    ASSERT_EQ(kl_comp_life_target(l), NULL);              /* dead → NULL target */
+    KlCompLife *l = kl_internal_comp_life_create(&a, (void *)0x1, on_final, NULL, (KlCompLifeDispatchFn)0);
+    kl_internal_comp_life_mark_dead(l);
+    ASSERT_EQ(kl_internal_comp_life_target(l), NULL);              /* dead → NULL target */
     ASSERT_EQ(g_final, 0);                                 /* mark_dead does not free */
-    kl_comp_life_release(l);
+    kl_internal_comp_life_release(l);
     ASSERT_EQ(g_final, 1);
 }
 
@@ -44,17 +44,17 @@ UTEST(comp_life, mark_dead_then_release) {
 UTEST(comp_life, op_outlives_owner) {
     KlAllocator a = kl_allocator_default();
     g_final = 0;
-    KlCompLife *l = kl_comp_life_create(&a, (void *)0x1, on_final, NULL, (KlCompLifeDispatchFn)0);
-    kl_comp_life_retain(l);                               /* a posted op takes a ref (refs=2) */
+    KlCompLife *l = kl_internal_comp_life_create(&a, (void *)0x1, on_final, NULL, (KlCompLifeDispatchFn)0);
+    kl_internal_comp_life_retain(l);                               /* a posted op takes a ref (refs=2) */
 
     /* owner drop: mark dead + drop owner ref; storage NOT freed (op still holds a ref) */
-    kl_comp_life_mark_dead(l);
-    kl_comp_life_release(l);
+    kl_internal_comp_life_mark_dead(l);
+    kl_internal_comp_life_release(l);
     ASSERT_EQ(g_final, 0);
-    ASSERT_EQ(kl_comp_life_target(l), NULL);              /* dead: a late completion sees no owner */
+    ASSERT_EQ(kl_internal_comp_life_target(l), NULL);              /* dead: a late completion sees no owner */
 
     /* op reaped later: releases the last ref → final release frees the storage exactly once */
-    kl_comp_life_release(l);
+    kl_internal_comp_life_release(l);
     ASSERT_EQ(g_final, 1);
 }
 
@@ -62,11 +62,11 @@ UTEST(comp_life, op_outlives_owner) {
 UTEST(comp_life, many_ops_final_once) {
     KlAllocator a = kl_allocator_default();
     g_final = 0;
-    KlCompLife *l = kl_comp_life_create(&a, (void *)0x1, on_final, NULL, (KlCompLifeDispatchFn)0);
-    for (int i = 0; i < 5; i++) kl_comp_life_retain(l);   /* 5 posted ops (refs=6) */
-    kl_comp_life_release(l);                              /* owner drops */
-    for (int i = 0; i < 4; i++) { kl_comp_life_release(l); ASSERT_EQ(g_final, 0); }
-    kl_comp_life_release(l);                              /* the last op */
+    KlCompLife *l = kl_internal_comp_life_create(&a, (void *)0x1, on_final, NULL, (KlCompLifeDispatchFn)0);
+    for (int i = 0; i < 5; i++) kl_internal_comp_life_retain(l);   /* 5 posted ops (refs=6) */
+    kl_internal_comp_life_release(l);                              /* owner drops */
+    for (int i = 0; i < 4; i++) { kl_internal_comp_life_release(l); ASSERT_EQ(g_final, 0); }
+    kl_internal_comp_life_release(l);                              /* the last op */
     ASSERT_EQ(g_final, 1);                                 /* exactly once */
 }
 
@@ -74,17 +74,17 @@ UTEST(comp_life, many_ops_final_once) {
 UTEST(comp_life, idempotent_and_null_safe) {
     KlAllocator a = kl_allocator_default();
     g_final = 0;
-    KlCompLife *l = kl_comp_life_create(&a, (void *)0x9, on_final, NULL, (KlCompLifeDispatchFn)0);
-    kl_comp_life_mark_dead(l);
-    kl_comp_life_mark_dead(l);                            /* idempotent */
-    ASSERT_EQ(kl_comp_life_target(l), NULL);
-    kl_comp_life_release(l);
+    KlCompLife *l = kl_internal_comp_life_create(&a, (void *)0x9, on_final, NULL, (KlCompLifeDispatchFn)0);
+    kl_internal_comp_life_mark_dead(l);
+    kl_internal_comp_life_mark_dead(l);                            /* idempotent */
+    ASSERT_EQ(kl_internal_comp_life_target(l), NULL);
+    kl_internal_comp_life_release(l);
     ASSERT_EQ(g_final, 1);
     /* NULL safety */
-    kl_comp_life_retain(NULL);
-    kl_comp_life_release(NULL);
-    kl_comp_life_mark_dead(NULL);
-    ASSERT_EQ(kl_comp_life_target(NULL), NULL);
+    kl_internal_comp_life_retain(NULL);
+    kl_internal_comp_life_release(NULL);
+    kl_internal_comp_life_mark_dead(NULL);
+    ASSERT_EQ(kl_internal_comp_life_target(NULL), NULL);
 }
 
 UTEST_MAIN();

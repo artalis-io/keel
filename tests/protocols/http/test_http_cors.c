@@ -1,6 +1,6 @@
 #include "utest.h"
 #include <keel/http_cors.h>
-#include "http_response_internal.h"   /* kl_http_response_app_fields */
+#include "http_response_internal.h"   /* kl_internal_http_response_app_fields */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -389,12 +389,12 @@ UTEST(cors_limit, preflight_all_or_500) {
         EXPECT_EQ(rc, 1);
         if (pre == 58) {
             EXPECT_EQ(res.status, 204);
-            EXPECT_EQ(kl_http_response_app_fields(&res), 64);
+            EXPECT_EQ(kl_internal_http_response_app_fields(&res), 64);
             EXPECT_TRUE(has_text(&res, "Access-Control-Max-Age: 86400\r\n"));
             EXPECT_TRUE(has_text(&res, "Vary: Origin\r\n"));
         } else {
             EXPECT_EQ(res.status, 500);
-            EXPECT_EQ(kl_http_response_app_fields(&res), 59);
+            EXPECT_EQ(kl_internal_http_response_app_fields(&res), 59);
             EXPECT_FALSE(has_text(&res, "Access-Control-"));
             EXPECT_FALSE(has_text(&res, "Vary: Origin"));
             EXPECT_TRUE(has_text(&res, "Content-Type: text/plain"));

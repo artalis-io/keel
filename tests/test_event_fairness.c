@@ -29,8 +29,8 @@
 #include <keel/sockaddr.h>
 #include <keel/handle.h>
 #include "../src/socket.h"          /* kl_sockdef_*: full-width KlSocketHandle pairs on every platform */
-#include "../src/completion.h"      /* kl_comp_post_recv_raw, KlCompletionEvent */
-#include "../src/completion_io.h"   /* kl_comp_cancel */
+#include "../src/completion.h"      /* kl_internal_comp_post_recv_raw, KlCompletionEvent */
+#include "../src/completion_io.h"   /* kl_internal_comp_cancel */
 #include "../src/event_caps.h"
 #include "net_compat.h"
 #include <stddef.h>
@@ -172,7 +172,7 @@ static int count_live(void) {
 }
 
 static int is_readiness(const KlEventLoop *loop) {
-    return (kl_event_caps(loop) & KL_EVENT_CAP_READINESS) != 0;
+    return (kl_internal_event_caps(loop) & KL_EVENT_CAP_READINESS) != 0;
 }
 
 /* ── Readiness: kl_event_wait directly ─────────────────────────────────────────────────────── */
@@ -570,7 +570,7 @@ static void on_comp(struct KlEventCtx *ctx, const void *evp) {
     const int i = stream_index(s);
     if (i < 0 || !g_live[i]) return;
     note_service(i, g_round);
-    if (kl_comp_post_recv_raw(s, &g_rbuf[i], 1) != 0) g_repost_fail = 1;
+    if (kl_internal_comp_post_recv_raw(s, &g_rbuf[i], 1) != 0) g_repost_fail = 1;
 }
 
 typedef struct { KlEventCtx ctx; KlAllocator a; } CompFix;
@@ -579,7 +579,7 @@ static int comp_setup(CompFix *f) {
     memset(f, 0, sizeof(*f));
     f->a = kl_allocator_default();
     if (kl_event_ctx_init(&f->ctx, &f->a) != 0) return -1;
-    if (!(kl_event_caps(&f->ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&f->ctx); return 1; }
+    if (!(kl_internal_event_caps(&f->ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&f->ctx); return 1; }
     f->ctx.comp_conn_dispatch = on_comp;
     if (listener_open() < 0) return -1;
     reset_accounting();
@@ -596,7 +596,7 @@ static int comp_setup(CompFix *f) {
         if (await_readable(i) != 0) return -1;
     }
     for (int i = 0; i < N_REG; i++) {
-        if (kl_comp_post_recv_raw(&g_st[i], &g_rbuf[i], 1) != 0) return -1;
+        if (kl_internal_comp_post_recv_raw(&g_st[i], &g_rbuf[i], 1) != 0) return -1;
         g_live[i] = 1;
     }
     return 0;
@@ -607,7 +607,7 @@ static int comp_setup(CompFix *f) {
 static void comp_teardown(CompFix *f) {
     for (int i = 0; i < N_REG; i++) g_live[i] = 0;
     for (int i = 0; i < N_REG; i++) {
-        kl_comp_cancel(&f->ctx, g_end[i]);
+        kl_internal_comp_cancel(&f->ctx, g_end[i]);
         kl_event_del(&f->ctx.loop, g_end[i]);
     }
     for (int i = 0; i < 20; i++) (void)kl_event_ctx_run(&f->ctx, MAXEV, 5);

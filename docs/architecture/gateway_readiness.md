@@ -313,7 +313,7 @@ Grouped into independently reviewable PRs. No release numbers are assigned.
   `kl_http_compress_stream_try_write` refuses input while pending exceeds capacity minus a worst
   case expansion. SSE helpers gain `try` variants only if a consumer needs them; raw bytes suffice
   for the gateway.
-- **Compatibility:** additive; `kl_http_response_stream_write` keeps its current (fatal) semantics
+- **Compatibility:** additive; `kl_internal_http_response_stream_write` keeps its current (fatal) semantics
   and `streaming.md` is corrected to describe both.
 - **Application chain:** on WOULD_BLOCK the relay returns `KL_HTTP_CLIENT_BODY_PAUSE` upstream and
   keeps the fragment; in `on_writable` it retries and, on ACCEPTED, calls `kl_http_client_resume`.

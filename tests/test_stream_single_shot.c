@@ -27,8 +27,8 @@
 #include <keel/sockaddr.h>          /* KlSockAddr, kl_sockaddr_from_ipv4 */
 #include <keel/handle.h>            /* KlSocketHandle, kl_handle_valid */
 #include "../src/socket.h"          /* kl_sockdef_* default socket seam (KlSocketHandle-native) */
-#include "../src/completion.h"      /* kl_comp_post_recv_raw/_send_raw, KlCompletionEvent, KL_COMP_* */
-#include "../src/event_caps.h"      /* kl_event_caps */
+#include "../src/completion.h"      /* kl_internal_comp_post_recv_raw/_send_raw, KlCompletionEvent, KL_COMP_* */
+#include "../src/event_caps.h"      /* kl_internal_event_caps */
 #include "net_compat.h"             /* portable platform-socket include boundary → AF_INET/SOCK_STREAM */
 #include <string.h>
 
@@ -73,7 +73,7 @@ UTEST(stream_single_shot, one_completion_per_op) {
     KlEventCtx ctx;
     ASSERT_EQ(kl_event_ctx_init(&ctx, &a), 0);
 
-    if (!(kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) {
+    if (!(kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) {
         /* Readiness build: no submitted-op / completion model: single-shot is N/A here. Skip. */
         kl_event_ctx_free(&ctx);
         return;
@@ -97,7 +97,7 @@ UTEST(stream_single_shot, one_completion_per_op) {
 
     /* ── READ: one posted recv → exactly one completion ────────────────────────────────────────── */
     char rbuf[64];
-    ASSERT_EQ(kl_comp_post_recv_raw(&st, rbuf, sizeof(rbuf)), 0);
+    ASSERT_EQ(kl_internal_comp_post_recv_raw(&st, rbuf, sizeof(rbuf)), 0);
     ASSERT_EQ((long)kl_sockdef_send(peer, "hello", 5), 5L);        /* peer sends → `end` readable */
     for (int i = 0; i < 40 && g_reads == 0; i++)
         ASSERT_TRUE(kl_event_ctx_run(&ctx, 16, 25) >= 0);
@@ -112,7 +112,7 @@ UTEST(stream_single_shot, one_completion_per_op) {
     /* ── WRITE: one posted send → exactly one completion ───────────────────────────────────────── */
     char wbuf[] = "data";
     KlIoVec iov = { .base = wbuf, .len = 4 };
-    ASSERT_EQ(kl_comp_post_send_raw(&st, &iov, 1, 4), 0);
+    ASSERT_EQ(kl_internal_comp_post_send_raw(&st, &iov, 1, 4), 0);
     for (int i = 0; i < 40 && g_writes == 0; i++)
         ASSERT_TRUE(kl_event_ctx_run(&ctx, 16, 25) >= 0);
     ASSERT_EQ(g_writes, 1);                                        /* the sole terminal completion */

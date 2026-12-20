@@ -29,7 +29,7 @@
 #include <keel/handle.h>
 #include <keel/event_ctx.h>
 #include <keel/timer.h>           /* kl_timer_fire: counts the deferred checks still pending */
-#include "../src/stream_write.h"  /* kl_stream_set_owner_hold (internal adapter hook) */
+#include "../src/stream_write.h"  /* kl_internal_stream_set_owner_hold (internal adapter hook) */
 #include "../src/socket.h"        /* kl_sockdef_*: the default socket seam (live section) */
 #include "net_compat.h"           /* AF_INET / SOCK_STREAM */
 #include <errno.h>
@@ -818,7 +818,7 @@ UTEST(stream_writable, late_install_owner_hold_keeps_the_stream_alive_across_the
     kl_stream_write_init(s, &g_alloc, 64);
     kl_stream_set_writer(s, rw_write, &w);
     kl_stream_close_init(s, owner_on_close, &o);
-    ASSERT_EQ(kl_stream_set_owner_hold(s, owner_retain, owner_release, &o), 0);
+    ASSERT_EQ(kl_internal_stream_set_owner_hold(s, owner_retain, owner_release, &o), 0);
     refuse_then_drain(s, &w, &p);
     ASSERT_EQ(kl_stream_on_writable(s, owner_drop_cb, &o), 0);
     ASSERT_EQ(kl_timer_fire(&g_ev), 1);

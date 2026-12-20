@@ -34,7 +34,7 @@
 #include "platform_thread.h"
 #include "platform_socket.h"
 #include "kl_atomic.h"
-#include "event_caps.h" /* kl_event_caps: skip a readiness-only fault injection */
+#include "event_caps.h" /* kl_internal_event_caps: skip a readiness-only fault injection */
 #include "socket.h"   /* kl_sockdef_recv / kl_sockdef_send / kl_sockdef_io_status (mock TLS) */
 #include <stdio.h>
 #include <stdlib.h>
@@ -67,7 +67,7 @@ static char pattern_at(size_t i) { return (char)('a' + (i * 7 + i / 13) % 26); }
 
 static int peer_listen(Peer *p) {
     memset(p, 0, sizeof(*p));
-    if (kl_plat_socket_runtime_init() != 0) return -1;
+    if (kl_internal_plat_socket_runtime_init() != 0) return -1;
     KlSocketHandle fd = (KlSocketHandle)socket(AF_INET, SOCK_STREAM, 0);
     if (!kl_handle_valid(fd)) return -1;
     struct sockaddr_in a;
@@ -140,11 +140,11 @@ out:
     kl_test_closesock(c);
 }
 
-static void peer_start(Peer *p) { kl_plat_thread_create(&p->tid, peer_thread, p); }
+static void peer_start(Peer *p) { kl_internal_plat_thread_create(&p->tid, peer_thread, p); }
 
 static void peer_finish(Peer *p) {
     kl_atomic_store_int(&p->stop, 1);
-    kl_plat_thread_join(&p->tid);
+    kl_internal_plat_thread_join(&p->tid);
     kl_test_closesock(p->listen_fd);
 }
 
@@ -1508,7 +1508,7 @@ UTEST(lifecycle, watcher_reregistration_failure_fails_the_request) {
     /* A completion engine (pollcomp builds its poll set per drain) allocates from the same
      * allocator on every loop tick, so failing it stops the loop itself before the client is
      * reached. The client's re-registration path is engine-independent; inject on readiness. */
-    if (kl_event_caps(kl_event_ctx_loop(&ev)) & KL_EVENT_CAP_COMPLETION) {
+    if (kl_internal_event_caps(kl_event_ctx_loop(&ev)) & KL_EVENT_CAP_COMPLETION) {
         kl_event_ctx_free(&ev);
         kl_test_closesock(p.listen_fd);
         UTEST_SKIP("allocator fault injection here would fail the completion engine, not the client");

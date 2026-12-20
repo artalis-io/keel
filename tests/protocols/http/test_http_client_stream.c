@@ -471,7 +471,7 @@ static void start_stream_server(void)
     kl_http_server_route(&stream_test_server, "POST", "/echo",
                     srv_echo, (void *)(size_t)TEST_MAX_BODY,
                     kl_http_body_reader_buffer);
-    kl_plat_thread_create(&stream_test_tid, stream_server_thread, NULL);
+    kl_internal_plat_thread_create(&stream_test_tid, stream_server_thread, NULL);
     wait_for_bind(&stream_test_server);
     stream_test_port = kl_http_server_bound_port(&stream_test_server);
 }
@@ -479,7 +479,7 @@ static void start_stream_server(void)
 static void stop_stream_server(void)
 {
     kl_http_server_stop(&stream_test_server);
-    kl_plat_thread_join(&stream_test_tid);
+    kl_internal_plat_thread_join(&stream_test_tid);
     kl_http_server_free(&stream_test_server);
 }
 

@@ -57,12 +57,12 @@
 #include <keel/listener_detail.h> /* embed the KlListener */
 #include <keel/event_ctx.h>       /* KlEventCtx.alloc, kl_watcher_* */
 #include <keel/allocator.h>
-#include "event_caps.h"           /* kl_event_caps: does the loop watch native descriptors? */
+#include "event_caps.h"           /* kl_internal_event_caps: does the loop watch native descriptors? */
 #include "completion.h"           /* KlCompletionEvent, KL_COMP_PIPE_* */
 #include "completion_pipe.h"
 #include "platform_pipe.h"
 #include "completion_life.h"
-#include "stream_write.h"          /* kl_stream_set_owner_hold (internal) */
+#include "stream_write.h"          /* kl_internal_stream_set_owner_hold (internal) */
 
 #include <string.h>
 
@@ -81,7 +81,7 @@ struct KlPipeStream {
     int           terminal_delivered; /* the one ok=0 delivery has happened */
     /* Readiness mode (POSIX anonymous pair) only. */
     int            readiness;         /* 1 = watcher-driven readiness, 0 = completion */
-    KlSocketHandle pfd;               /* the registration value (kl_plat_pipe_pollable) */
+    KlSocketHandle pfd;               /* the registration value (kl_internal_plat_pipe_pollable) */
     int            want_read;         /* a receive is armed */
     int            want_write;        /* the writer left bytes queued */
     KlEventMask    watched;           /* the mask currently registered; 0 = no watcher */
@@ -111,7 +111,7 @@ struct KlPipeListener {
 static void pipe_final(void *vp) {
     KlPipeStream *p = vp;
     KlAllocator *alloc = p->alloc;
-    kl_plat_pipe_close(p->h);
+    kl_internal_plat_pipe_close(p->h);
     if (p->stream.wq_inited) {
         /* No op can reference the queue any more (this is the final release). A loop torn down with
          * a write still posted released that op's ref without dispatching it, so the stream never
@@ -134,9 +134,9 @@ static int pipe_post(KlPipeStream *p, KlPipeOpKind kind, const char *data, size_
     op.life = p->life;
     if (kind == KL_PIPE_OP_READ)       op.buf = p->rbuf;
     else if (kind == KL_PIPE_OP_WRITE) op.data = data;
-    kl_comp_life_retain(p->life);                 /* transferred into the op on success */
-    if (kl_comp_pipe_post(p->ctx, &op) < 0) {
-        kl_comp_life_release(p->life);            /* failed post took nothing */
+    kl_internal_comp_life_retain(p->life);                 /* transferred into the op on success */
+    if (kl_internal_comp_pipe_post(p->ctx, &op) < 0) {
+        kl_internal_comp_life_release(p->life);            /* failed post took nothing */
         return -1;
     }
     return 0;
@@ -153,13 +153,13 @@ static int pipe_arm(void *vp) {
 
 static int pipe_cancel_recv(void *vp) {
     KlPipeStream *p = vp;
-    kl_comp_pipe_cancel(p->ctx, p->life, KL_PIPE_OP_READ);
+    kl_internal_comp_pipe_cancel(p->ctx, p->life, KL_PIPE_OP_READ);
     return 0;
 }
 
 static int pipe_cancel_send(void *vp) {
     KlPipeStream *p = vp;
-    kl_comp_pipe_cancel(p->ctx, p->life, KL_PIPE_OP_WRITE);
+    kl_internal_comp_pipe_cancel(p->ctx, p->life, KL_PIPE_OP_WRITE);
     return 0;
 }
 
@@ -174,8 +174,8 @@ static void pipe_deliver(void *vp, const char *buf, size_t len, int ok) {
 
 /* The stream's owner-hold pair: the late-install writable check fires from a loop timer, outside
  * pipe_ready / a completion, so the stream holds the token across that callback as they do. */
-static void pipe_hold(void *vp)    { kl_comp_life_retain(((KlPipeStream *)vp)->life); }
-static void pipe_unhold(void *vp)  { kl_comp_life_release(((KlPipeStream *)vp)->life); }
+static void pipe_hold(void *vp)    { kl_internal_comp_life_retain(((KlPipeStream *)vp)->life); }
+static void pipe_unhold(void *vp)  { kl_internal_comp_life_release(((KlPipeStream *)vp)->life); }
 
 static void pipe_on_close(void *vp) {
     KlPipeStream *p = vp;
@@ -216,7 +216,7 @@ static void rd_disarm(void *vp) {
 static kl_ssize_t rd_write(const char *data, size_t len, void *vp) {
     KlPipeStream *p = vp;
     int wb = 0;
-    kl_ssize_t n = kl_plat_pipe_write(p->h, data, len, &wb);
+    kl_ssize_t n = kl_internal_plat_pipe_write(p->h, data, len, &wb);
     if (n < 0) {
         if (!wb) return -1;          /* EPIPE or another error: terminal */
         n = 0;
@@ -231,10 +231,10 @@ static kl_ssize_t rd_write(const char *data, size_t len, void *vp) {
 static void pipe_ready(KlSocketHandle fd, KlEventMask ready, void *vp) {
     KlPipeStream *p = vp;
     (void)fd; (void)ready;           /* any readiness means "try what is wanted" (see the banner) */
-    kl_comp_life_retain(p->life);    /* the consumer may kl_pipe_free from a callback below */
+    kl_internal_comp_life_retain(p->life);    /* the consumer may kl_pipe_free from a callback below */
     if (p->want_read && !p->freed) {
         int wb = 0;
-        kl_ssize_t n = kl_plat_pipe_read(p->h, p->rbuf, p->rcap, &wb);
+        kl_ssize_t n = kl_internal_plat_pipe_read(p->h, p->rbuf, p->rcap, &wb);
         if (!(n < 0 && wb)) {        /* EAGAIN: nothing now; stay armed */
             p->want_read = 0;        /* this receive retires; the stream re-arms if it wants more */
             int ok = n > 0;
@@ -247,7 +247,7 @@ static void pipe_ready(KlSocketHandle fd, KlEventMask ready, void *vp) {
         if (kl_stream_flush(&p->stream) != 1) p->want_write = 0;
     }
     if (!p->freed) (void)pipe_watch(p);
-    kl_comp_life_release(p->life);   /* may be the final release */
+    kl_internal_comp_life_release(p->life);   /* may be the final release */
 }
 
 /* ── Completion routing (the token's dispatch) ─────────────────────────────────────────────── */
@@ -270,7 +270,7 @@ static void pipe_dispatch(void *target, const KlCompletionEvent *ev) {
             listener_accept_done(p, ev->ok);
         }
     }
-    if (!ev->retain_life) kl_comp_life_release(ev->life);   /* may be the final release */
+    if (!ev->retain_life) kl_internal_comp_life_release(ev->life);   /* may be the final release */
 }
 
 /* ── Construction shared by the client and the listener ────────────────────────────────────── */
@@ -304,40 +304,40 @@ static KlPipeStatus pipe_new(struct KlEventCtx *ctx, KlPipeHandle *h, size_t rca
     if (!(facets & PIPE_FACET_READ)) rcap = 1;   /* the base init needs a buffer; nothing reads into it */
 
     KlPipeStream *p = kl_malloc(alloc, sizeof(*p));
-    if (!p) { kl_plat_pipe_close(h); return KL_PIPE_NOMEM; }
+    if (!p) { kl_internal_plat_pipe_close(h); return KL_PIPE_NOMEM; }
     memset(p, 0, sizeof(*p));
     p->ctx   = ctx;
     p->alloc = alloc;
     p->rcap  = rcap;
     p->rbuf  = kl_malloc(alloc, rcap);
-    if (!p->rbuf) { kl_free(alloc, p, sizeof(*p)); kl_plat_pipe_close(h); return KL_PIPE_NOMEM; }
+    if (!p->rbuf) { kl_free(alloc, p, sizeof(*p)); kl_internal_plat_pipe_close(h); return KL_PIPE_NOMEM; }
     if (kl_stream_init(&p->stream, p->rbuf, rcap) != 0) {
-        kl_free(alloc, p->rbuf, rcap); kl_free(alloc, p, sizeof(*p)); kl_plat_pipe_close(h);
+        kl_free(alloc, p->rbuf, rcap); kl_free(alloc, p, sizeof(*p)); kl_internal_plat_pipe_close(h);
         return KL_PIPE_ERROR;
     }
-    p->life = kl_comp_life_create(alloc, p, pipe_final, p, pipe_dispatch);
+    p->life = kl_internal_comp_life_create(alloc, p, pipe_final, p, pipe_dispatch);
     if (!p->life) {
-        kl_free(alloc, p->rbuf, rcap); kl_free(alloc, p, sizeof(*p)); kl_plat_pipe_close(h);
+        kl_free(alloc, p->rbuf, rcap); kl_free(alloc, p, sizeof(*p)); kl_internal_plat_pipe_close(h);
         return KL_PIPE_NOMEM;
     }
     /* From here every failure is one owner release: pipe_final undoes whatever was built. */
     p->h = h;
     p->readiness = readiness;
     p->pfd = KL_INVALID_SOCKET;
-    if (readiness) p->pfd = kl_plat_pipe_pollable(h);
-    else if (kl_comp_pipe_attach(ctx, p->h) != 0) { kl_comp_life_release(p->life); return KL_PIPE_ERROR; }
+    if (readiness) p->pfd = kl_internal_plat_pipe_pollable(h);
+    else if (kl_internal_comp_pipe_attach(ctx, p->h) != 0) { kl_internal_comp_life_release(p->life); return KL_PIPE_ERROR; }
 
     p->stream.alloc = alloc;
     p->stream.ctx   = ctx;
-    (void)kl_stream_set_owner_hold(&p->stream, pipe_hold, pipe_unhold, p);
+    (void)kl_internal_stream_set_owner_hold(&p->stream, pipe_hold, pipe_unhold, p);
     if (facets & PIPE_FACET_WRITE) {
         if (kl_stream_write_init(&p->stream, alloc, wcap) != 0) {
-            kl_comp_life_release(p->life);
+            kl_internal_comp_life_release(p->life);
             return KL_PIPE_NOMEM;
         }
         if ((readiness ? kl_stream_set_writer(&p->stream, rd_write, p)
                        : kl_stream_set_submit(&p->stream, pipe_submit, p, /*copying=*/1)) != 0) {
-            kl_comp_life_release(p->life);
+            kl_internal_comp_life_release(p->life);
             return KL_PIPE_ERROR;
         }
     }
@@ -347,7 +347,7 @@ static KlPipeStatus pipe_new(struct KlEventCtx *ctx, KlPipeHandle *h, size_t rca
         kl_stream_close_init(&p->stream, pipe_on_close, p) != 0 ||
         /* Readiness has no operation in flight to cancel. */
         (!readiness && kl_stream_set_cancel(&p->stream, pipe_cancel_recv, pipe_cancel_send) != 0)) {
-        kl_comp_life_release(p->life);
+        kl_internal_comp_life_release(p->life);
         return KL_PIPE_ERROR;
     }
     *out = p;
@@ -361,10 +361,10 @@ KlPipeStatus kl_pipe_connect(struct KlEventCtx *ctx, const char *path, const KlP
     if (out) *out = NULL;
     if (!ctx || !path || !cfg || !cfg->on_data || !out || !ctx->alloc) return KL_PIPE_INVALID;
     /* Decided before any OS call: only the native IOCP engine carries pipe ops. */
-    if (!kl_comp_pipe_available(ctx)) return KL_PIPE_UNSUPPORTED;
+    if (!kl_internal_comp_pipe_available(ctx)) return KL_PIPE_UNSUPPORTED;
 
     KlPipeHandle *h = NULL;
-    KlPipeStatus st = map_open(kl_plat_pipe_open_client(path, &h));
+    KlPipeStatus st = map_open(kl_internal_plat_pipe_open_client(path, &h));
     if (st != KL_PIPE_OK) return st;
     KlPipeStream *p = NULL;
     st = pipe_new(ctx, h, cfg->read_capacity, cfg->write_capacity, PIPE_FACET_DUPLEX, 0, &p);
@@ -395,33 +395,33 @@ KlPipeStatus kl_anon_pipe_create(struct KlEventCtx *ctx, KlAnonPipeDir dir, cons
      * numbers, not host descriptors, so a host pipe's readiness would never be reported. The
      * completion check above makes the same call for IOCP. */
     int readiness = 0;
-    if (!kl_comp_pipe_available(ctx)) {
-        if (!kl_plat_pipe_readiness() || ctx->loop.ops ||
-            !(kl_event_caps(&ctx->loop) & KL_EVENT_CAP_NATIVE_FD))
+    if (!kl_internal_comp_pipe_available(ctx)) {
+        if (!kl_internal_plat_pipe_readiness() || ctx->loop.ops ||
+            !(kl_internal_event_caps(&ctx->loop) & KL_EVENT_CAP_NATIVE_FD))
             return KL_PIPE_UNSUPPORTED;
         readiness = 1;
     }
 
     KlPipeHandle *parent = NULL, *child = NULL;
-    KlPipeStatus st = map_open(kl_plat_pipe_create_pair(dir == KL_ANON_PIPE_READS, &parent, &child));
+    KlPipeStatus st = map_open(kl_internal_plat_pipe_create_pair(dir == KL_ANON_PIPE_READS, &parent, &child));
     if (st != KL_PIPE_OK) return st;
     KlPipeStream *p = NULL;
     st = pipe_new(ctx, parent, cfg->read_capacity, cfg->write_capacity,
                   dir == KL_ANON_PIPE_READS ? PIPE_FACET_READ : PIPE_FACET_WRITE, readiness, &p);
     if (st != KL_PIPE_OK) {            /* pipe_new already closed the parent end */
-        kl_plat_pipe_close(child);
+        kl_internal_plat_pipe_close(child);
         return st;
     }
     p->on_data   = cfg->on_data;
     p->on_close  = cfg->on_close;
     p->user_data = cfg->user_data;
     *stream = p;
-    kl_plat_pipe_end_adopt(peer, child);
+    kl_internal_plat_pipe_end_adopt(peer, child);
     return KL_PIPE_OK;
 }
 
 void kl_anon_pipe_end_close(KlAnonPipeEnd *peer) {
-    if (peer) kl_plat_pipe_end_release(peer);
+    if (peer) kl_internal_plat_pipe_end_release(peer);
 }
 
 KlStream *kl_pipe_stream(KlPipeStream *p) {
@@ -444,7 +444,7 @@ void kl_pipe_free(KlPipeStream *p) {
         p->want_read = p->want_write = 0;
         (void)pipe_watch(p);
     }
-    kl_comp_life_release(p->life);      /* the owner ref; final once the last op has retired */
+    kl_internal_comp_life_release(p->life);      /* the owner ref; final once the last op has retired */
 }
 
 /* ── Listener: KlListener's object handoff family over pipe instances ──────────────────────── */
@@ -473,7 +473,7 @@ static int listener_arm(void *vp) {
     KlPipeListener *pl = vp;
     KlPipeHandle *h = pl->first_h;
     pl->first_h = NULL;
-    if (!h && kl_plat_pipe_create_instance(pl->path, /*first=*/0, &h) != KL_PIPE_OPEN_OK) return -1;
+    if (!h && kl_internal_plat_pipe_create_instance(pl->path, /*first=*/0, &h) != KL_PIPE_OPEN_OK) return -1;
     KlPipeStream *p = NULL;
     if (pipe_new(pl->ctx, h, pl->rcap, pl->wcap, PIPE_FACET_DUPLEX, 0, &p) != KL_PIPE_OK)
         return -1;                                                  /* h consumed */
@@ -491,7 +491,7 @@ static int listener_arm(void *vp) {
 static void listener_cancel(void *vp) {
     KlPipeListener *pl = vp;
     for (const KlPipeStream *p = pl->pending; p; p = p->pend_next)
-        kl_comp_pipe_cancel(pl->ctx, p->life, KL_PIPE_OP_ACCEPT);
+        kl_internal_comp_pipe_cancel(pl->ctx, p->life, KL_PIPE_OP_ACCEPT);
 }
 
 static void listener_on_accept_obj(void *vp, void *conn, KlSlotLease lease) {
@@ -534,7 +534,7 @@ KlPipeStatus kl_pipe_listen(struct KlEventCtx *ctx, const char *path, const KlPi
     if (out) *out = NULL;
     if (!ctx || !path || !cfg || !cfg->on_accept || !out || !ctx->alloc || cfg->instances < 0)
         return KL_PIPE_INVALID;
-    if (!kl_comp_pipe_available(ctx)) return KL_PIPE_UNSUPPORTED;
+    if (!kl_internal_comp_pipe_available(ctx)) return KL_PIPE_UNSUPPORTED;
 
     KlAllocator *alloc = ctx->alloc;
     KlPipeListener *pl = kl_malloc(alloc, sizeof(*pl));
@@ -553,7 +553,7 @@ KlPipeStatus kl_pipe_listen(struct KlEventCtx *ctx, const char *path, const KlPi
     memcpy(pl->path, path, pl->path_size);
 
     /* Claim the name NOW, so a squatter or a second server is reported here rather than later. */
-    KlPipeStatus st = map_open(kl_plat_pipe_create_instance(pl->path, /*first=*/1, &pl->first_h));
+    KlPipeStatus st = map_open(kl_internal_plat_pipe_create_instance(pl->path, /*first=*/1, &pl->first_h));
     if (st != KL_PIPE_OK) {
         kl_free(alloc, pl->path, pl->path_size); kl_free(alloc, pl, sizeof(*pl));
         return st;
@@ -569,7 +569,7 @@ KlPipeStatus kl_pipe_listen(struct KlEventCtx *ctx, const char *path, const KlPi
     int window = cfg->instances ? cfg->instances : KL_PIPE_LISTEN_INSTANCES_DEFAULT;
     if (kl_listener_init(&pl->l, /*completion_mode=*/1, &hooks, pl) != 0 ||
         kl_listener_set_accept_window(&pl->l, window) != 0) {
-        kl_plat_pipe_close(pl->first_h);
+        kl_internal_plat_pipe_close(pl->first_h);
         kl_free(alloc, pl->path, pl->path_size); kl_free(alloc, pl, sizeof(*pl));
         return KL_PIPE_INVALID;
     }
@@ -580,7 +580,7 @@ KlPipeStatus kl_pipe_listen(struct KlEventCtx *ctx, const char *path, const KlPi
     pl->starting = 0;
     if (kl_listener_state(&pl->l) != KL_LISTENER_STATE_LISTENING) {
         if (kl_listener_is_detached(&pl->l)) {
-            kl_plat_pipe_close(pl->first_h);   /* NULL unless the first arm never ran */
+            kl_internal_plat_pipe_close(pl->first_h);   /* NULL unless the first arm never ran */
             kl_free(alloc, pl->path, pl->path_size); kl_free(alloc, pl, sizeof(*pl));
             return KL_PIPE_ERROR;
         }
@@ -599,7 +599,7 @@ int kl_pipe_listener_free(KlPipeListener *pl) {
     if (!pl) return -1;
     if (!kl_listener_is_detached(&pl->l)) return -1;   /* posted accepts still reference it */
     KlAllocator *alloc = pl->alloc;
-    kl_plat_pipe_close(pl->first_h);                   /* NULL unless the first arm never ran */
+    kl_internal_plat_pipe_close(pl->first_h);                   /* NULL unless the first arm never ran */
     kl_free(alloc, pl->path, pl->path_size);
     kl_free(alloc, pl, sizeof(*pl));
     return 0;

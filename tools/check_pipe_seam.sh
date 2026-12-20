@@ -10,8 +10,8 @@
 #       the port) and src/platform_pipe_win.c (open/close).
 #   R2  No blocking pipe I/O on the loop: WaitNamedPipe appears nowhere, and every ReadFile / WriteFile /
 #       ConnectNamedPipe call passes an OVERLAPPED (`&op->ov`).
-#   R3  The pipe never enters the socket axis: no pipe symbol (KlPipeHandle, kl_plat_pipe_*,
-#       kl_comp_pipe_*, KL_COMP_PIPE_*, KL_IOCP_PIPE_*) in a socket provider / socket seam TU, and no
+#   R3  The pipe never enters the socket axis: no pipe symbol (KlPipeHandle, kl_internal_plat_pipe_*,
+#       kl_internal_comp_pipe_*, KL_COMP_PIPE_*, KL_IOCP_PIPE_*) in a socket provider / socket seam TU, and no
 #       cast of a pipe handle to a socket or integer type in the pipe TUs.
 #   R4  Protocol code does not open pipes: nothing under src/protocols/ includes <keel/pipe.h> or a
 #       pipe seam header. (The Tier-1 gate separately forbids completion_pipe.h / platform_pipe.h.)
@@ -29,7 +29,7 @@
 #       transport suppresses SIGPIPE per write, per thread, and never changes the disposition.
 #   R3 also forbids the pipe transport from calling the socket seam (kl_sock_* / kl_sockdef_*): a POSIX
 #       pipe end is a file descriptor, never a socket. Its one registration conversion to KlSocketHandle
-#       for the watcher API is kl_plat_pipe_pollable in platform_pipe_posix.c, which is also the one TU
+#       for the watcher API is kl_internal_plat_pipe_pollable in platform_pipe_posix.c, which is also the one TU
 #       exempt from the no-integer-cast rule (on POSIX the native pipe handle IS a descriptor, encoded in
 #       the opaque pointer there and nowhere else).
 #
@@ -41,7 +41,7 @@ CALL_RE='\b(CreateNamedPipe[AW]?|ConnectNamedPipe|DisconnectNamedPipe|PeekNamedP
 WAIT_RE='\bWaitNamedPipe[AW]?[[:space:]]*\('
 RW_RE='\b(ReadFile|WriteFile|ConnectNamedPipe)[[:space:]]*\('
 OVL_RE='&op->ov'
-SYM_RE='KlPipeHandle|kl_plat_pipe_|kl_comp_pipe_|KL_COMP_PIPE_|KL_IOCP_PIPE_'
+SYM_RE='KlPipeHandle|kl_internal_plat_pipe_|kl_internal_comp_pipe_|KL_COMP_PIPE_|KL_IOCP_PIPE_'
 CAST_RE='\((KlSocketHandle|SOCKET|int|unsigned|long|intptr_t|uintptr_t)\)[[:space:]]*(p->h|h|op->op_handle|pop->h)\b'
 INC_RE='#[[:space:]]*include[[:space:]]*[<"](keel/pipe|pipe|completion_pipe|platform_pipe)\.h[>"]'
 NEUTRAL_RE='ssh|agent|\b(stdin|stdout|stderr|mcp|jsonrpc)\b'
@@ -50,7 +50,7 @@ PIPE_RE='\b(pipe|pipe2)[[:space:]]*\('
 PIPE_ALLOWED="src/platform_pipe_posix.c src/platform_wakeup_posix.c src/event_iouring.c"
 SIGPIPE_RE='\b(signal|sigaction)[[:space:]]*\([[:space:]]*SIGPIPE\b'
 SIGPIPE_ALLOWED="src/protocols/http/http_server_plat_posix.c"
-SOCKSEAM_RE='\bkl_sock(def)?_[a-z_]+[[:space:]]*\('
+SOCKSEAM_RE='\bkl_(internal_)?sock(def)?_[a-z_]+[[:space:]]*\('
 CAST_EXEMPT="src/platform_pipe_posix.c"
 # Blank C comments (keeping newlines, so line numbers stay exact) before the R6 / R7 / R8 scans.
 STRIP='s{/\*(.*?)\*/}{ my $c = $1; " " . ("\n" x ($c =~ tr/\n//)) }gse; s{//[^\n]*}{}g;'
@@ -80,20 +80,21 @@ selftest() {
     chk "$NEUTRAL_RE" "-i" '/* SSH_AUTH_SOCK */' 1
     chk "$NEUTRAL_RE" "-i" '/* hand B to the child as its STDIN */' 1
     chk "$NEUTRAL_RE" "-i" 'an MCP server over the pair' 1
-    chk "$NEUTRAL_RE" "-i" 'kl_comp_pipe_post(ctx, &op);' 0
+    chk "$NEUTRAL_RE" "-i" 'kl_internal_comp_pipe_post(ctx, &op);' 0
     chk "$PROC_RE" "" 'pid_t pid = fork();' 1
     chk "$PROC_RE" "" 'ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);' 1
     chk "$PROC_RE" "" 'if (posix_spawnp(&pid, argv[0], NULL, NULL, argv, envp) != 0)' 1
     chk "$PROC_RE" "" 'kl_platform_forkless_init();' 0
     chk "$PIPE_RE" "" 'if (pipe2(fds, O_CLOEXEC) < 0)' 1
     chk "$PIPE_RE" "" 'if (pipe(fds) < 0)' 1
-    chk "$PIPE_RE" "" 'kl_plat_pipe_close(h);' 0
+    chk "$PIPE_RE" "" 'kl_internal_plat_pipe_close(h);' 0
     chk "$SIGPIPE_RE" "" 'signal(SIGPIPE, SIG_IGN);' 1
     chk "$SIGPIPE_RE" "" 'sigaction(SIGPIPE, &sa, NULL);' 1
     chk "$SIGPIPE_RE" "" 'sigaddset(&pipe_only, SIGPIPE);' 0
     chk "$SOCKSEAM_RE" "" 'n = kl_sockdef_send(fd, b, n);' 1
     chk "$SOCKSEAM_RE" "" 'n = kl_sock_recv(prov, fd, b, n);' 1
-    chk "$SOCKSEAM_RE" "" 'n = kl_plat_pipe_write(p->h, d, n, &wb);' 0
+    chk "$SOCKSEAM_RE" "" 'n = kl_internal_sock_recv(prov, fd, b, n);' 1
+    chk "$SOCKSEAM_RE" "" 'n = kl_internal_plat_pipe_write(p->h, d, n, &wb);' 0
     t=$(printf '/* not inherited across fork(), mark it */\nx = 1; // exec(\ny = waitpid(p, &s, 0);\n' | perl -0pe "$STRIP")
     printf '%s\n' "$t" | grep -nE "$PROC_RE" | grep -q '^3:' || { echo "check-pipe-seam: SELF-TEST FAILED: stripper lost a real call or shifted lines"; fail=1; }
     [ "$(printf '%s\n' "$t" | grep -cE "$PROC_RE")" = 1 ] || { echo "check-pipe-seam: SELF-TEST FAILED: stripper kept a commented call"; fail=1; }

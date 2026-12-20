@@ -26,7 +26,7 @@
 #include <keel/socket.h>         /* kl_socket_provider_posix */
 
 #include "../src/socket.h"       /* KlSocketProvider / KlSocketOps / kl_sock_get_local_addr */
-#include "../src/event_caps.h"   /* kl_event_caps: completion detection (backend-adaptive tests) */
+#include "../src/event_caps.h"   /* kl_internal_event_caps: completion detection (backend-adaptive tests) */
 
 #include <string.h>
 
@@ -275,7 +275,7 @@ UTEST(datagram_socket, queue_policy_selection_and_unknown) {
 UTEST(datagram_socket, gro_on_completion_capture_disabled) {
     g_alloc = kl_allocator_default();
     KlEventCtx ctx; ASSERT_EQ(0, kl_event_ctx_init(&ctx, &g_alloc));
-    int completion = (kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    int completion = (kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) != 0;
     if (!completion) { kl_event_ctx_free(&ctx); return; }   /* readiness path covered by test_datagram_batch */
 
     KlDatagram rx; memset(&rx, 0, sizeof(rx));

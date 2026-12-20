@@ -4,11 +4,11 @@
  * Runtime-tests WebSocket over the completion loop (comp_ws_drive): a KlHttpServer on
  * the pollcomp completion loop with a WS echo route, hit by a hand-rolled raw WS client
  * (HTTP Upgrade handshake + one masked text frame; reads the server's unmasked echo).
- * The completion driver reuses kl_ws_server_on_readable_data verbatim: this test proves
+ * The completion driver reuses kl_internal_ws_server_on_readable_data verbatim: this test proves
  * that plumbing end to end. No dependency on the async kl_ws_client.
  */
 #include <keel/keel.h>
-#include "socket.h"     /* internal kl_socket_provider_pollcomp() */
+#include "socket.h"     /* internal kl_internal_socket_provider_pollcomp() */
 
 #include <pthread.h>
 #include <string.h>
@@ -108,7 +108,7 @@ static int ws_roundtrip(void) {
 
 int main(void) {
     KlHttpServerConfig cfg = { .port = PORT, .bind_addr = "127.0.0.1",
-                     .sockets = kl_socket_provider_pollcomp() };
+                     .sockets = kl_internal_socket_provider_pollcomp() };
     if (kl_http_server_init(&g_srv, &cfg) < 0) {
         fprintf(stderr, "smoke-pollcomp-ws: server init failed (err=%d)\n", g_srv.last_error);
         return 1;

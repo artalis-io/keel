@@ -53,13 +53,13 @@
 \*   src/event_ctx.c: kl_watcher_add kl_watcher_del kl_event_ctx_dispatch_begin kl_event_ctx_dispatch_end kl_ctx_reclaim_retired dispatch_watcher keel__event_dispatch_watcher kl_event_ctx_run watcher_tag retired dispatch_depth
 \*   include/keel/event_ctx.h: kl_watcher_del kl_watcher_add kl_event_dispatch keel__event_dispatch_watcher kl_event_ctx_dispatch_begin kl_event_ctx_dispatch_end
 \*   include/keel/event.h: kl_event_del KlEventOps kl_event_add
-\*   src/completion_core.c: kl_comp_run kl_comp_drain KL_COMP_WATCHER kl_event_ctx_dispatch_begin kl_event_ctx_dispatch_end
+\*   src/completion_core.c: kl_internal_comp_run kl_internal_comp_drain KL_COMP_WATCHER kl_event_ctx_dispatch_begin kl_event_ctx_dispatch_end
 \*   src/protocols/http/http_server.c: kl_event_ctx_dispatch_begin kl_event_ctx_dispatch_end kl_event_wait kl_event_dispatch
 \*   src/event_epoll.c: kl_event_del_builtin EPOLL_CTL_DEL kl_event_add_builtin
 \*   src/event_kqueue.c: kl_event_del_builtin EV_DELETE kl_event_add_builtin kq_rollback EV_RECEIPT
 \*   src/event_poll.c: kl_event_del_builtin fd_to_idx kl_event_add_builtin
 \*   src/event_winselect.c: kl_event_del_builtin find_slot kl_event_add_builtin
-\*   src/event_pollcomp.c: kl_pollcomp_ev_del KL_COMP_WATCHER kl_pollcomp_ev_add
+\*   src/event_pollcomp.c: kl_internal_pollcomp_ev_del KL_COMP_WATCHER kl_internal_pollcomp_ev_add
 \*   src/event_iouring.c: kl_event_del_builtin removed io_uring_prep_poll_remove IOU_WATCH kl_event_add_builtin iou_arm_watch
 \*   src/event_iocp.c: kl_event_del_builtin watcher_removed watch_rearm CancelIoEx KL_IOCP_WATCHER kl_event_add_builtin
 \*   integrations/platform/lwip/event_lwip.c: lwev_del lwev_add
@@ -78,9 +78,9 @@
 \*             (:355); the backend's del per Backend (README.md, per-backend table)
 \*   Fire      the backend produces a report (kernel / provider state; not Keel code)
 \*   Begin     kl_event_ctx_dispatch_begin (event_ctx.c:378-383), at kl_event_ctx_run :420,
-\*             kl_comp_run (completion_core.c:41), the server loop (http_server.c:755); nested:
+\*             kl_internal_comp_run (completion_core.c:41), the server loop (http_server.c:755); nested:
 \*             a callback that runs its own tick
-\*   Drain     kl_event_wait (event_ctx.c:426, http_server.c:761) / kl_comp_drain
+\*   Drain     kl_event_wait (event_ctx.c:426, http_server.c:761) / kl_internal_comp_drain
 \*             (completion_core.c:43): a batch of reports carrying watcher_tag
 \*   Dispatch  kl_event_dispatch -> keel__event_dispatch_watcher -> dispatch_watcher
 \*             (event_ctx.c:453-486): the membership scan by address (:457-461), then on_ready

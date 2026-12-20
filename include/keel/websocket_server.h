@@ -100,9 +100,8 @@ int kl_ws_server_enable_drain(KlWsServerConn *ws, size_t max_size);
  */
 int kl_ws_server_peer_cred(const KlWsServerConn *ws, KlPeerCred *out);
 
-/* The server-internal WebSocket driver seam (kl_ws_server_upgrade/on_readable/on_writable/
- * drain_pending/cleanup/drain_close/check_close_timeout/auto_ping/on_readable_data), which takes a
- * KlHttpConn *, is INTERNAL and lives in src/protocols/websocket/websocket_server_internal.h. */
+/* The server-internal WebSocket driver seam (upgrade, readable and writable driving, drain, cleanup,
+ * close and ping timers), which takes a KlHttpConn *, is INTERNAL and lives in src/protocols/websocket/websocket_server_internal.h. */
 
 #ifdef __cplusplus
 }

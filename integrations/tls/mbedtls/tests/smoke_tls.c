@@ -16,7 +16,7 @@
 #include <keel/keel.h>
 #include <keel_tls_mbedtls.h>
 #ifdef SMOKE_TLS_COMPLETION
-#include "event_caps.h"   /* kl_event_caps: assert the server runs on a completion loop */
+#include "event_caps.h"   /* kl_internal_event_caps: assert the server runs on a completion loop */
 #endif
 #include <pthread.h>
 #include <string.h>
@@ -183,7 +183,7 @@ int main(void) {
 #ifdef SMOKE_TLS_COMPLETION
     /* Guard: this gate is meaningless unless the loop really is completion: fail loudly if built
      * against a readiness backend (build with BACKEND=pollcomp or BACKEND=iouring). */
-    if (!(kl_event_caps(&g_srv.ev.loop) & KL_EVENT_CAP_COMPLETION)) {
+    if (!(kl_internal_event_caps(&g_srv.ev.loop) & KL_EVENT_CAP_COMPLETION)) {
         fprintf(stderr, "smoke-tls: not a completion loop, build with BACKEND=pollcomp|iouring\n");
         kl_http_server_free(&g_srv);
         kl_tls_mbedtls_ctx_destroy(srv_ctx);

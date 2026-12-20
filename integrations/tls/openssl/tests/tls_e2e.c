@@ -950,7 +950,7 @@ static void test_second_handshake_after_reset(KlAllocator *alloc, PemPair *ca,
 /* ── reset() after a clean close: each connection on a fresh SSL object ─────────────────────── */
 
 /* A server connection slot ends its connection with shutdown() (close_notify sent) and reset(), as
- * kl_http_conn_release does, and the next peer handshakes on the same KlTls. The SSL_clear() reset
+ * kl_internal_http_conn_release does, and the next peer handshakes on the same KlTls. The SSL_clear() reset
  * kept the closed connection's SSL_SESSION, and an OpenSSL 3.0 server before 3.0.17 took it as
  * resumed by the next TLS 1.3 ClientHello: the ServerHello carried a pre_shared_key extension the
  * client never offered, and the client aborted. Each round below is a new peer. */

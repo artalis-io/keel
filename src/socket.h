@@ -31,7 +31,7 @@
  * meet. Kept OUT of the public header on purpose: completion-mode I/O is an internal
  * event-axis concern; the provider's data plane is driven by the completion loop's
  * overlapped submit path (WSARecv/WSASend) rather than the synchronous send/recv ops.
- * A completion event loop negotiates against this bit (see kl_caps_compatible), and a
+ * A completion event loop negotiates against this bit (see kl_internal_caps_compatible), and a
  * shared bit would make every provider advertising the public flag read as overlapped. */
 #define KL_SOCK_CAP_OVERLAPPED (1ull << 63)
 
@@ -56,21 +56,21 @@ static inline int kl_socket_provider_ops_valid(const KlSocketProvider *p) {
  * (defined in event_iocp.c, Windows/BACKEND=iocp only). Internal; kept out of the
  * public header alongside its capability. Declared unconditionally; only ever
  * defined/called in the IOCP build. */
-const KlSocketProvider *kl_socket_provider_iocp(void);
+const KlSocketProvider *kl_internal_socket_provider_iocp(void);
 
 /* The overlapped socket provider that pairs with the portable poll() completion
  * backend (defined in event_pollcomp.c, BACKEND=pollcomp only). Reuses the POSIX
  * control-plane ops + the OVERLAPPED capability the capability negotiation keys on, so
  * the completion driver can run (and be tested) on Linux/macOS. Internal; declared
  * unconditionally, defined/called only in the pollcomp build. */
-const KlSocketProvider *kl_socket_provider_pollcomp(void);
+const KlSocketProvider *kl_internal_socket_provider_pollcomp(void);
 
 /* The overlapped socket provider that pairs with the completion-native io_uring backend
  * (defined in event_iouring.c, Linux/BACKEND=iouring only). Like the pollcomp
  * provider it reuses the POSIX control-plane ops + the OVERLAPPED capability; io_uring
  * performs the async I/O over real fds. Internal; declared unconditionally, defined/called
  * only in the iouring build. */
-const KlSocketProvider *kl_socket_provider_iouring(void);
+const KlSocketProvider *kl_internal_socket_provider_iouring(void);
 
 /*
  * Platform default socket ops: the raw syscall for each operation, DEFINED
@@ -80,6 +80,9 @@ const KlSocketProvider *kl_socket_provider_iouring(void);
  * `kl_sockdef_send`/`recv` keep the EINTR-retry + SIGPIPE-suppression behaviour;
  * `kl_sockdef_sendfile`'s `in_fd` is a *file* descriptor and `offset` a byte
  * offset (uint64_t, matching the public op) translated to off_t in the TU.
+ *
+ * Supported porting interface for platform integrations; not part of the public application API.
+ * See compatibility.md for stability guarantees.
  */
 int            kl_sockdef_set_nonblocking(KlSocketHandle fd);
 int            kl_sockdef_set_blocking(KlSocketHandle fd);

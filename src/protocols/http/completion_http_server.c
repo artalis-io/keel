@@ -2,7 +2,7 @@
  * completion_http_server.c: the server + TLS leg of the completion driver.
  *
  * The KlHttpConn/HTTP-1 connection state machine over *completion* events, PLUS the
- * server-side memory-BIO TLS path (comp_tls_*). The generic tick (kl_comp_run) lives in
+ * server-side memory-BIO TLS path (comp_tls_*). The generic tick (kl_internal_comp_run) lives in
  * completion_core.c and the h2/ws drives in completion_http2.c / completion_ws.c.
  *
  * TLS is folded into this TU rather than a separate completion_tls.c: comp_tls_drive ↔
@@ -11,8 +11,8 @@
  * is core (generic, client-linkable) vs server (server-only), which this achieves.
  *
  * This TU installs comp_server_conn_dispatch on the ctx's comp_conn_dispatch hook (in
- * kl_http_comp_run, the single always-hit server-completion-init point,
- * before any accept is primed), so completion_core.c's kl_comp_run routes
+ * kl_internal_http_comp_run, the single always-hit server-completion-init point,
+ * before any accept is primed), so completion_core.c's kl_internal_comp_run routes
  * ACCEPT/READ/WRITE here without a static reference; a client-only build links neither.
  *
  * Contains NO platform (Win32/IOCP) type or symbol; a future io_uring-completion /
@@ -22,15 +22,15 @@
 #include <keel/http_connection.h>
 #include <keel/tls.h>            /* KlTls vtable ops: TLS-over-completion */
 #include <keel/event_ctx.h>      /* KlEventCtx (comp_conn_dispatch hook) */
-#include "http_internal.h"            /* kl_http_server_conn_release */
-#include "http_conn_internal.h"       /* kl_http_conn_dispatch_request / kl_http_conn_send_complete */
-#include "http_response_internal.h"   /* kl_http_response_build_iovec */
-#include "completion.h"          /* the neutral completion axis (kl_comp_*_raw + kl_comp_drain) */
-#include "completion_http.h"     /* the HTTP completion seam this TU DEFINES (wrappers + kl_http_comp_*) */
+#include "http_internal.h"            /* kl_internal_http_server_conn_release */
+#include "http_conn_internal.h"       /* kl_internal_http_conn_dispatch_request / kl_internal_http_conn_send_complete */
+#include "http_response_internal.h"   /* kl_internal_http_response_build_iovec */
+#include "completion.h"          /* the neutral completion axis (kl_internal_comp_*_raw + kl_internal_comp_drain) */
+#include "completion_http.h"     /* the HTTP completion seam this TU DEFINES (wrappers + kl_internal_http_comp_*) */
 #include "completion_internal.h" /* the cross-TU h2/ws drives + exported server helpers */
-#include "completion_io.h"           /* kl_comp_run (the neutral generic tick) */
+#include "completion_io.h"           /* kl_internal_comp_run (the neutral generic tick) */
 #include "socket.h"              /* kl_sock_* (close / tcp_nodelay via the seam) */
-#include "event_caps.h"          /* kl_event_caps: a response's loop drive model */
+#include "event_caps.h"          /* kl_internal_event_caps: a response's loop drive model */
 #include <keel/sockaddr.h>       /* kl_sockaddr_family: neutral accept addrs from the event */
 #include "platform.h"            /* kl_plat_file_pread: TLS file body chunks */
 #include <keel/proxy_protocol.h> /* kl_cidr_match: PROXY-over-completion accept gate */
@@ -56,8 +56,8 @@
 #define KL_COMP_TLS_FILE_CHUNK 16384
 
 /* Exported (completion_internal.h): release the connection. Called by the h2/ws drives. */
-void kl_comp_close(struct KlHttpServer *s, KlHttpConn *c) {
-    kl_http_server_conn_release(s, c);   /* closes the socket + returns the pool slot */
+void kl_internal_comp_close(struct KlHttpServer *s, KlHttpConn *c) {
+    kl_internal_http_server_conn_release(s, c);   /* closes the socket + returns the pool slot */
 }
 
 /* Recover the containing KlHttpConn from a completion event's KlStream target. KlStream is the
@@ -67,14 +67,14 @@ static inline KlHttpConn *conn_of_stream(KlStream *st) {
     return (KlHttpConn *)((char *)st - offsetof(KlHttpConn, stream));
 }
 
-/* The TLS output queue (defined below, with kl_comp_tls_flush). */
+/* The TLS output queue (defined below, with kl_internal_comp_tls_flush). */
 static int comp_tlsq_idle(const KlHttpConn *c);
 static int comp_tlsq_settle(struct KlHttpServer *s, KlHttpConn *c);
 static void comp_tls_drive(struct KlHttpServer *s, KlHttpConn *c);
 
 /* ── HTTP-adapter completion helpers (KlHttpConn form) ────────────────────────
  * These own ALL the TLS/PROXY/connection-state knowledge for posting transport I/O; the
- * raw backend (kl_comp_post_*_raw → the vtable) sees only (stream, buffer). */
+ * raw backend (kl_internal_comp_post_*_raw → the vtable) sees only (stream, buffer). */
 
 /* Choose the receive buffer for the connection's current phase, then post the raw recv:
  *   - PROXY header phase → plaintext read_buf (even on a TLS conn, the header is pre-TLS);
@@ -86,25 +86,25 @@ static int comp_post_recv_buf(KlHttpConn *c) {
         /* comp_cipher is preallocated at server init for TLS+completion slots (kl_http_server_init);
          * a NULL here is a misconfiguration, not a runtime allocation; fail the recv. */
         if (!c->comp_cipher) return -1;
-        return kl_comp_post_recv_raw(&c->stream, c->comp_cipher, c->comp_cipher_cap);
+        return kl_internal_comp_post_recv_raw(&c->stream, c->comp_cipher, c->comp_cipher_cap);
     }
     size_t space = c->stream.read_cap - c->stream.read_len;
     if (space == 0) return -1;   /* headers overflowed */
-    return kl_comp_post_recv_raw(&c->stream, c->stream.read_buf + c->stream.read_len, space);
+    return kl_internal_comp_post_recv_raw(&c->stream, c->stream.read_buf + c->stream.read_len, space);
 }
 
 /* Every op posted on a connection is counted (comp_ops) until its completion arrives: a connection can
  * hold a receive and a send at once (TLS output drains while the next input is read), and it may only
- * go back to the pool once no completion can still arrive for it (kl_http_server_conn_release defers
+ * go back to the pool once no completion can still arrive for it (kl_internal_http_server_conn_release defers
  * to the last one). A closing connection posts nothing new. */
-int kl_comp_post_recv(KlHttpConn *c) {
+int kl_internal_comp_post_recv(KlHttpConn *c) {
     if (c->comp_closing) return -1;
     /* A request or body resumed in this iteration: a receive posted now could complete in this
      * iteration's batch and feed it there. Its input is the next iteration's: mark it, and the carry
      * drive posts the receive. */
     if ((c->state == KL_HTTP_CONN_READING || c->state == KL_HTTP_CONN_READING_BODY) &&
-        kl_http_conn_resumed_this_iteration(c)) {
-        kl_http_conn_carry_mark(c);
+        kl_internal_http_conn_resumed_this_iteration(c)) {
+        kl_internal_http_conn_carry_mark(c);
         return 0;
     }
     c->comp_ops++;
@@ -114,30 +114,30 @@ int kl_comp_post_recv(KlHttpConn *c) {
     return r;
 }
 
-int kl_comp_post_send(KlHttpConn *c, const KlIoVec *iov, int iovcnt, size_t total) {
+int kl_internal_comp_post_send(KlHttpConn *c, const KlIoVec *iov, int iovcnt, size_t total) {
     if (c->comp_closing) return -1;
     c->comp_ops++;
-    int r = kl_comp_post_send_raw(&c->stream, iov, iovcnt, total);
+    int r = kl_internal_comp_post_send_raw(&c->stream, iov, iovcnt, total);
     if (r < 0) c->comp_ops--;
     return r;
 }
 
 /* Accept/sendfile HTTP wrappers: each forwards the neutral arg (&s->ev, s->listen_fd, &c->stream)
- * to the neutral kl_comp_*_raw entry point. The backend never sees an HTTP type. */
-int kl_comp_prime_accepts(struct KlHttpServer *s) {
-    return kl_comp_prime_accepts_raw(&s->ev, s->listen_fd);
+ * to the neutral kl_internal_comp_*_raw entry point. The backend never sees an HTTP type. */
+int kl_internal_comp_prime_accepts(struct KlHttpServer *s) {
+    return kl_internal_comp_prime_accepts_raw(&s->ev, s->listen_fd);
 }
-int kl_comp_post_accept(struct KlHttpServer *s) {
-    return kl_comp_post_accept_raw(&s->ev);
+int kl_internal_comp_post_accept(struct KlHttpServer *s) {
+    return kl_internal_comp_post_accept_raw(&s->ev);
 }
-int kl_comp_shutdown_accepts(struct KlHttpServer *s) {
-    return kl_comp_shutdown_accepts_raw(&s->ev);
+int kl_internal_comp_shutdown_accepts(struct KlHttpServer *s) {
+    return kl_internal_comp_shutdown_accepts_raw(&s->ev);
 }
-int kl_comp_post_sendfile(KlHttpConn *c, const KlIoVec *head_iov, int head_n,
+int kl_internal_comp_post_sendfile(KlHttpConn *c, const KlIoVec *head_iov, int head_n,
                           size_t head_total, int file_fd, uint64_t count) {
     if (c->comp_closing) return -1;
     c->comp_ops++;
-    int r = kl_comp_post_sendfile_raw(&c->stream, head_iov, head_n, head_total, file_fd, count);
+    int r = kl_internal_comp_post_sendfile_raw(&c->stream, head_iov, head_n, head_total, file_fd, count);
     if (r < 0) c->comp_ops--;
     return r;
 }
@@ -153,47 +153,47 @@ static int comp_send_response(KlHttpConn *c) {
     char cl_buf[48];
     KlIoVec iov[7];
     size_t total = 0;
-    int n = kl_http_response_build_iovec(&c->res, iov, 7, cl_buf, sizeof(cl_buf), &total);
+    int n = kl_internal_http_response_build_iovec(&c->res, iov, 7, cl_buf, sizeof(cl_buf), &total);
     if (n < 0) return -1;
     /* FILE mode: the iovec is head-only; append the file bytes with sendfile. A HEAD
      * request has no body, so it falls through to the plain head send. */
     if (c->res.body_mode == KL_HTTP_BODY_FILE && !c->res.head_request)
-        return kl_comp_post_sendfile(c, iov, n, total,
+        return kl_internal_comp_post_sendfile(c, iov, n, total,
                                      c->res.file_fd, (uint64_t)c->res.file_size);
-    size_t smax = kl_comp_send_max_raw(&c->stream);
+    size_t smax = kl_internal_comp_send_max_raw(&c->stream);
     if (smax && total > smax)
         return comp_queue_response(c, iov, n, total);
-    return kl_comp_post_send(c, iov, n, total);
+    return kl_internal_comp_post_send(c, iov, n, total);
 }
 
 /* Start (or continue) a request-body read: reset the sliding-window buffer and post
- * the next receive. The body core (kl_http_conn_ingest_body) feeds read_buf[0..nread].
+ * the next receive. The body core (kl_internal_http_conn_ingest_body) feeds read_buf[0..nread].
  * Read-side flow control (kl_http_request_pause_body): while paused, do NOT post the next recv;
  * the conn parks with no outstanding op until kl_http_request_resume_body re-posts it. */
 static void comp_start_body_read(struct KlHttpServer *s, KlHttpConn *c) {
     /* Send what dispatch wrote before the body (a 100 Continue): a client may wait for it before it
      * sends the body. With TLS it is still in the engine's output. */
-    if (kl_comp_tls_flush(c) < 0) { kl_comp_close(s, c); return; }
+    if (kl_internal_comp_tls_flush(c) < 0) { kl_internal_comp_close(s, c); return; }
     if (c->comp_recv_posted) return;     /* one receive at a time: it lands at read_buf[0] */
     /* Body bytes kept at read_buf[0..] are fed before anything is read: by the carry pass when the
      * read is not paused (a drive that stopped feeding them, a suspension completed in its own
-     * frame), by the un-pause otherwise (kl_http_comp_post_read marks then). No receive is posted
+     * frame), by the un-pause otherwise (kl_internal_http_comp_post_read marks then). No receive is posted
      * over them. */
     if (c->body_kept) {
-        if (!c->stream.read_paused) kl_http_conn_carry_mark(c);
+        if (!c->stream.read_paused) kl_internal_http_conn_carry_mark(c);
         return;
     }
     c->stream.read_len = 0;
-    /* Paused: the resume re-posts via kl_http_comp_post_read. Over: its answer drives on, unless its
+    /* Paused: the resume re-posts via kl_internal_http_comp_post_read. Over: its answer drives on, unless its
      * on_complete is owed and the read not paused, which the carry pass delivers. */
     if (kl_http_conn_body_read_stopped(c)) {
-        if (c->body_complete_owed && !c->stream.read_paused) kl_http_conn_carry_mark(c);
+        if (c->body_complete_owed && !c->stream.read_paused) kl_internal_http_conn_carry_mark(c);
         return;
     }
     /* TLS: body records that came with the headers may already be in the engine; read those first
      * (the drive posts the receive once the engine wants the network). */
     if (c->tls) { comp_tls_drive(s, c); return; }
-    if (kl_comp_post_recv(c) < 0) kl_comp_close(s, c);
+    if (kl_internal_comp_post_recv(c) < 0) kl_internal_comp_close(s, c);
 }
 
 /* A connection in the drain (DRAINING), its last output possibly still queued (with TLS, possibly
@@ -203,21 +203,21 @@ static void comp_start_body_read(struct KlHttpServer *s, KlHttpConn *c) {
  * bounds. A receive already posted (the one that discarded the body while a streamed answer went
  * out, an HTTP/2 connection's read alongside its output) is that receive. */
 static void comp_drain_receive(struct KlHttpServer *s, KlHttpConn *c) {
-    if (kl_comp_tls_flush(c) < 0) { kl_comp_close(s, c); return; }
+    if (kl_internal_comp_tls_flush(c) < 0) { kl_internal_comp_close(s, c); return; }
     if (comp_tlsq_settle(s, c)) return;
     c->comp_tlsq_then_recv = 0;
     if (c->comp_recv_posted) return;
     c->stream.read_len = 0;
-    if (kl_comp_post_recv(c) < 0) kl_comp_close(s, c);
+    if (kl_internal_comp_post_recv(c) < 0) kl_internal_comp_close(s, c);
 }
 
-/* Act on what kl_http_conn_send_complete() decided once a response is fully out. Shared by the
+/* Act on what kl_internal_http_conn_send_complete() decided once a response is fully out. Shared by the
  * buffered/file path (comp_on_write) and the streaming path (comp_tls_on_write) so the two cannot
  * drift: both previously treated anything that was not READING as "close now", which silently
  * swallowed the post-rejection DRAINING state and closed on top of unread request bytes, the exact
  * abortive close the drain exists to prevent.
  *
- * This helper exists to hold the invariant in ONE place: every state kl_http_conn_send_complete()
+ * This helper exists to hold the invariant in ONE place: every state kl_internal_http_conn_send_complete()
  * can return is dispatched on its own terms, never collapsed into READING-vs-close. The bug was
  * possible because the return type grew while four call sites encoded an implicit two-state
  * assumption, so the fix is a single owner rather than four corrected branches. Add the arm here
@@ -228,8 +228,8 @@ static void comp_after_send_complete(struct KlHttpServer *s, KlHttpConn *c, KlHt
         /* A pipelined request may be in the engine (pending() cannot tell whole records still held
          * as ciphertext): the carry pass reads it on, one head per drive, and posts the receive once
          * the engine wants the network. Never read on here, inside the drive that answered. */
-        if (c->tls) { kl_http_conn_carry_mark(c); break; }
-        if (!c->comp_recv_posted && kl_comp_post_recv(c) < 0) kl_comp_close(s, c);
+        if (c->tls) { kl_internal_http_conn_carry_mark(c); break; }
+        if (!c->comp_recv_posted && kl_internal_comp_post_recv(c) < 0) kl_internal_comp_close(s, c);
         break;
     case KL_HTTP_CONN_DRAINING:
         /* Final response physically retired: the half-close left to the output queue (empty by
@@ -237,7 +237,7 @@ static void comp_after_send_complete(struct KlHttpServer *s, KlHttpConn *c, KlHt
         comp_drain_receive(s, c);
         break;
     case KL_HTTP_CONN_CLOSED:             /* response was final and nothing is outstanding */
-        kl_comp_close(s, c);
+        kl_internal_comp_close(s, c);
         break;
     /* send_complete() decides only between those three. Reaching any other state here means the
      * state machine moved under us, which is not recoverable on a connection whose response is
@@ -251,7 +251,7 @@ static void comp_after_send_complete(struct KlHttpServer *s, KlHttpConn *c, KlHt
     case KL_HTTP_CONN_WEBSOCKET:
     case KL_HTTP_CONN_HTTP2:
     case KL_HTTP_CONN_SUSPENDED:
-        kl_comp_close(s, c);
+        kl_internal_comp_close(s, c);
         break;
     }
 }
@@ -261,9 +261,9 @@ static void comp_after_send_complete(struct KlHttpServer *s, KlHttpConn *c, KlHt
  * stream; every other streamed response goes through the output queue (comp_tls_send_stream). */
 static void comp_send_stream(struct KlHttpServer *s, KlHttpConn *c) {
     int r;
-    do { r = kl_http_response_send_driven(&c->res); } while (r == 1 && c->res.stream_ended);
-    if (r < 0) { kl_comp_close(s, c); return; }
-    comp_after_send_complete(s, c, kl_http_conn_send_complete(c));
+    do { r = kl_internal_http_response_send_driven(&c->res); } while (r == 1 && c->res.stream_ended);
+    if (r < 0) { kl_internal_comp_close(s, c); return; }
+    comp_after_send_complete(s, c, kl_internal_http_conn_send_complete(c));
 }
 
 /* ── TLS output queue ──────────────────────────────────────────────────────────────────────────
@@ -377,11 +377,11 @@ static int comp_tlsq_kick(KlHttpConn *c) {
     size_t n = comp_tlsq_unposted(c);
     if (n == 0) return 0;
     size_t cap = KL_COMP_QUEUE_POST_MAX;
-    size_t bmax = kl_comp_send_max_raw(&c->stream);
+    size_t bmax = kl_internal_comp_send_max_raw(&c->stream);
     if (bmax && bmax < cap) cap = bmax;
     if (n > cap) n = cap;
     KlIoVec iov = { c->comp_tlsq + c->comp_tlsq_head, n };
-    if (kl_comp_post_send(c, &iov, 1, n) < 0) return -1;
+    if (kl_internal_comp_post_send(c, &iov, 1, n) < 0) return -1;
     c->comp_tlsq_inflight = 1;
     c->comp_tlsq_inflight_len = n;
     return 0;
@@ -411,12 +411,12 @@ static void comp_tlsq_shrink_idle(KlHttpConn *c) {
  * not touch it), else 0. */
 static int comp_tlsq_settle(struct KlHttpServer *s, KlHttpConn *c) {
     if (!comp_tlsq_idle(c)) return 0;
-    if (c->comp_tlsq_then_close) { kl_comp_close(s, c); return 1; }
+    if (c->comp_tlsq_then_close) { kl_internal_comp_close(s, c); return 1; }
     if (c->comp_tlsq_then_send) {
         /* Posted directly (a file body goes out zero-copy), so only once the queue is idle: two
          * sends in flight could reorder, and their completions could not be told apart. */
         c->comp_tlsq_then_send = 0;
-        if (comp_send_response(c) < 0) { kl_comp_close(s, c); return 1; }
+        if (comp_send_response(c) < 0) { kl_internal_comp_close(s, c); return 1; }
         return 0;
     }
     if (c->comp_tlsq_then_shutwr) {
@@ -425,18 +425,18 @@ static int comp_tlsq_settle(struct KlHttpServer *s, KlHttpConn *c) {
         (void)kl_sock_shutdown(sp, c->stream.fd, KL_SHUT_WR);
         /* The drain's output is out now: its time bound starts here, not when the drain began
          * with the output still queued. */
-        kl_http_conn_drain_restart(c, kl_monotonic_ms());
+        kl_internal_http_conn_drain_restart(c, kl_monotonic_ms());
     }
     if (c->comp_tlsq_then_recv) {
         c->comp_tlsq_then_recv = 0;
-        if (!c->comp_recv_posted && kl_comp_post_recv(c) < 0) { kl_comp_close(s, c); return 1; }
+        if (!c->comp_recv_posted && kl_internal_comp_post_recv(c) < 0) { kl_internal_comp_close(s, c); return 1; }
     }
     return 0;
 }
 
 /* Queue whatever the TLS engine has produced and start sending it. Never blocks. Exported
  * (completion_internal.h): the h2/ws drives call it after feeding their session. 0 or -1. */
-int kl_comp_tls_flush(KlHttpConn *c) {
+int kl_internal_comp_tls_flush(KlHttpConn *c) {
     if (c->tls && comp_tlsq_absorb_ring(c) < 0) return -1;
     return comp_tlsq_kick(c);
 }
@@ -456,9 +456,9 @@ static int comp_stream_queue_full(const KlHttpConn *c, size_t add) {
 }
 
 /* http_internal.h: a TLS WebSocket write of `add` bytes on a completion loop must wait (the producer
- * bound a plaintext WebSocket has in kl_comp_queue_write). Checked before the engine encrypts it:
+ * bound a plaintext WebSocket has in kl_internal_comp_queue_write). Checked before the engine encrypts it:
  * the engine's output goes onto the queue at once, so the engine itself never refuses. */
-int kl_comp_ws_queue_full(const KlHttpConn *c, size_t add) {
+int kl_internal_comp_ws_queue_full(const KlHttpConn *c, size_t add) {
     return c->state == KL_HTTP_CONN_WEBSOCKET && comp_stream_queue_full(c, add);
 }
 
@@ -467,7 +467,7 @@ int kl_comp_ws_queue_full(const KlHttpConn *c, size_t add) {
  * never fit and the connection would stall for good: an idle queue (nothing unposted) takes it, and
  * everything after it waits for it as usual. (The bundled nghttp2 session writes at most one 16 KiB
  * DATA frame or one header block at a time; a custom session may write more.) */
-int kl_comp_http2_queue_full(const KlHttpConn *c, size_t add) {
+int kl_internal_comp_http2_queue_full(const KlHttpConn *c, size_t add) {
     if (c->state != KL_HTTP_CONN_HTTP2) return 0;
     if (add > KL_COMP_STREAM_QUEUE_MAX && comp_tlsq_unposted(c) == 0) return 0;
     return comp_stream_queue_full(c, add);
@@ -476,7 +476,7 @@ int kl_comp_http2_queue_full(const KlHttpConn *c, size_t add) {
 /* http_internal.h: conn_write on a plaintext completion-driven connection. Queue the bytes and start
  * sending them; the queue takes everything (as the TLS engine's ring does once absorbed), so a frame
  * or a response is never cut short. len, or -1 on allocation failure or a closing connection. */
-kl_ssize_t kl_comp_queue_write(KlHttpConn *c, const void *buf, size_t len) {
+kl_ssize_t kl_internal_comp_queue_write(KlHttpConn *c, const void *buf, size_t len) {
     if (len == 0) return 0;
     if (c->comp_closing || len > (size_t)INTPTR_MAX) return -1;
     /* A WebSocket client that does not read its frames: would-block, as a full socket is on
@@ -500,8 +500,8 @@ kl_ssize_t kl_comp_queue_write(KlHttpConn *c, const void *buf, size_t len) {
 }
 
 /* http_response_internal.h: the response's loop drives its connections by completion. */
-int kl_http_comp_stream_driven(const KlHttpResponse *res) {
-    return res->ctx && (kl_event_caps(&res->ctx->loop) & KL_EVENT_CAP_COMPLETION) != 0;
+int kl_internal_http_comp_stream_driven(const KlHttpResponse *res) {
+    return res->ctx && (kl_internal_event_caps(&res->ctx->loop) & KL_EVENT_CAP_COMPLETION) != 0;
 }
 
 /* http_response_internal.h: the streamed response's outbound-buffer writer on a completion loop. Only
@@ -510,20 +510,20 @@ int kl_http_comp_stream_driven(const KlHttpResponse *res) {
  * standalone one) is refused rather than taken for a connection it is not part of. While the handler
  * runs, or while the driver itself moves the buffer onto the queue, everything is taken: nothing can
  * drain meanwhile. */
-kl_ssize_t kl_http_comp_stream_write(KlHttpResponse *res, const char *data, size_t len) {
+kl_ssize_t kl_internal_http_comp_stream_write(KlHttpResponse *res, const char *data, size_t len) {
     if (!res->stream_inflight) return -1;
     KlHttpConn *c = (KlHttpConn *)((char *)res - offsetof(KlHttpConn, res));
     if (!c->comp_driven) return -1;
     if (!c->comp_stream_flushing && c->state != KL_HTTP_CONN_PROCESSING &&
         comp_stream_queue_full(c, len))
         return 0;
-    return kl_comp_queue_write(c, data, len);
+    return kl_internal_comp_queue_write(c, data, len);
 }
 
 /* http_response_internal.h: whether the completion machinery owns this response's transmission. Only
  * the response embedded in a pooled connection has a driver here (the stream_inflight mark), and only
  * a connection accepted on a completion loop is driven by it (comp_driven). */
-int kl_http_comp_owns_output(const KlHttpResponse *res) {
+int kl_internal_http_comp_owns_output(const KlHttpResponse *res) {
     if (!res || !res->stream_inflight) return 0;
     const KlHttpConn *c = (const KlHttpConn *)((const char *)res - offsetof(KlHttpConn, res));
     return c->comp_driven;
@@ -532,7 +532,7 @@ int kl_http_comp_owns_output(const KlHttpResponse *res) {
 /* http_response_internal.h: what the connection's output queue holds of a pooled, completion-driven
  * response and has not seen completed. While the response streams, the queue carries only its
  * output (the head, the chunks; ciphertext with TLS), so the appended-but-not-sent count is it. */
-size_t kl_http_comp_stream_queued(const KlHttpResponse *res) {
+size_t kl_internal_http_comp_stream_queued(const KlHttpResponse *res) {
     if (!res->stream_inflight) return 0;
     const KlHttpConn *c = (const KlHttpConn *)((const char *)res - offsetof(KlHttpConn, res));
     if (!c->comp_driven) return 0;
@@ -550,11 +550,11 @@ static KlHttpConn *comp_stream_tls_conn(KlHttpResponse *res) {
 }
 
 /* http_response_internal.h: before a streamed TLS write. The producer gets the bound a plaintext one
- * has (kl_http_comp_stream_write): past it the write is refused as would-block before it reaches the
+ * has (kl_internal_http_comp_stream_write): past it the write is refused as would-block before it reaches the
  * engine (whose ring is bounded and fails the connection when full), so the response's drain
  * buffers it, itself bounded, and then the producer is told. Each send that completes moves the
  * drain on (comp_tls_on_write). */
-int kl_http_comp_stream_tls_full(KlHttpResponse *res) {
+int kl_internal_http_comp_stream_tls_full(KlHttpResponse *res) {
     const KlHttpConn *c = comp_stream_tls_conn(res);
     return c && c->state != KL_HTTP_CONN_PROCESSING &&
            comp_tlsq_unposted(c) >= KL_COMP_STREAM_QUEUE_MAX;
@@ -563,14 +563,14 @@ int kl_http_comp_stream_tls_full(KlHttpResponse *res) {
 /* http_response_internal.h: after a streamed TLS write the engine took. The driver moves the output
  * itself while it sends the stream; anywhere else (the handler, a timer while suspended) it goes
  * onto the queue now. */
-int kl_http_comp_stream_tls_flush(KlHttpResponse *res) {
+int kl_internal_http_comp_stream_tls_flush(KlHttpResponse *res) {
     KlHttpConn *c = comp_stream_tls_conn(res);
-    return c ? kl_comp_tls_flush(c) : 0;
+    return c ? kl_internal_comp_tls_flush(c) : 0;
 }
 
 /* Close once the queued output is out (a Close frame, an alert, a final response), or now when
  * nothing is queued. Exported (completion_internal.h). */
-void kl_comp_close_after_output(struct KlHttpServer *s, KlHttpConn *c) {
+void kl_internal_comp_close_after_output(struct KlHttpServer *s, KlHttpConn *c) {
     if (!comp_tlsq_idle(c)) {
         /* CLOSED, so the idle sweep times it out if the client never reads; and the idle clock starts
          * now, so output just queued (after a long suspension, say) gets its full timeout. */
@@ -579,7 +579,7 @@ void kl_comp_close_after_output(struct KlHttpServer *s, KlHttpConn *c) {
         c->last_active_ms = kl_monotonic_ms();
         return;
     }
-    kl_comp_close(s, c);
+    kl_internal_comp_close(s, c);
 }
 
 /* completion_internal.h: a TLS read failed. If it is the client's clean end (its close_notify,
@@ -587,22 +587,22 @@ void kl_comp_close_after_output(struct KlHttpServer *s, KlHttpConn *c) {
  * server's own close_notify, then the close once that is out (a close over nothing unread is a FIN,
  * not a reset). The release cannot send the alert itself on a completion loop (nothing is posted on
  * a closing connection), so it is written here, once. Any other failure closes now. */
-void kl_comp_tls_read_failed(struct KlHttpServer *s, KlHttpConn *c) {
-    if (!(c->tls->at_eof && c->tls->at_eof(c->tls))) { kl_comp_close(s, c); return; }
+void kl_internal_comp_tls_read_failed(struct KlHttpServer *s, KlHttpConn *c) {
+    if (!(c->tls->at_eof && c->tls->at_eof(c->tls))) { kl_internal_comp_close(s, c); return; }
     if (!c->tls_shutdown_sent) {
         KlTlsResult r = c->tls->shutdown(c->tls, c->stream.fd);
         c->tls_shutdown_sent = 1;
         if (r == KL_TLS_WANT_WRITE || r == KL_TLS_ERROR) c->tls_shutdown_abandoned = 1;
     }
-    if (kl_comp_tls_flush(c) < 0) { kl_comp_close(s, c); return; }
-    kl_comp_close_after_output(s, c);
+    if (kl_internal_comp_tls_flush(c) < 0) { kl_internal_comp_close(s, c); return; }
+    kl_internal_comp_close_after_output(s, c);
 }
 
 /* Read the next recv once the queued output is out (h2: no new input while output is pending), or
  * now when nothing is queued. Exported (completion_internal.h). */
-void kl_comp_recv_after_output(struct KlHttpServer *s, KlHttpConn *c) {
+void kl_internal_comp_recv_after_output(struct KlHttpServer *s, KlHttpConn *c) {
     if (!comp_tlsq_idle(c)) { c->comp_tlsq_then_recv = 1; return; }
-    if (kl_comp_post_recv(c) < 0) kl_comp_close(s, c);
+    if (kl_internal_comp_post_recv(c) < 0) kl_internal_comp_close(s, c);
 }
 
 /* An HTTP/2 connection reads while its output is queued, as a readiness loop does (READ stays
@@ -610,29 +610,29 @@ void kl_comp_recv_after_output(struct KlHttpServer *s, KlHttpConn *c) {
  * client's frames for its other streams (RST_STREAM, WINDOW_UPDATE, new requests) must not wait
  * behind it. What the input can make the server hold is bounded by the session (concurrent streams,
  * queued control-frame acknowledgements) and the output queue's producer bound
- * (kl_comp_http2_queue_full). One receive at a time: it lands at read_buf[0] (the ciphertext
+ * (kl_internal_comp_http2_queue_full). One receive at a time: it lands at read_buf[0] (the ciphertext
  * scratch with TLS). */
-void kl_comp_recv_alongside_output(struct KlHttpServer *s, KlHttpConn *c) {
+void kl_internal_comp_recv_alongside_output(struct KlHttpServer *s, KlHttpConn *c) {
     c->comp_tlsq_then_recv = 0;
     if (c->comp_recv_posted) return;
-    if (kl_comp_post_recv(c) < 0) kl_comp_close(s, c);
+    if (kl_internal_comp_post_recv(c) < 0) kl_internal_comp_close(s, c);
 }
 
 /* completion_http.h: send a final response the engine holds (the sweep's 408), then half-close for
  * the drain or close, each once it is out. A receive still posted completes on its own: a closing
  * connection is released by the last of its completions. */
-void kl_http_comp_tls_finish(struct KlHttpServer *s, KlHttpConn *c, int draining) {
-    if (kl_comp_tls_flush(c) < 0) { kl_comp_close(s, c); return; }
+void kl_internal_http_comp_tls_finish(struct KlHttpServer *s, KlHttpConn *c, int draining) {
+    if (kl_internal_comp_tls_flush(c) < 0) { kl_internal_comp_close(s, c); return; }
     if (draining) { (void)comp_tlsq_settle(s, c); return; }
-    kl_comp_close_after_output(s, c);
+    kl_internal_comp_close_after_output(s, c);
 }
 
-/* completion_http.h: a connection that entered the lingering half-close (kl_http_conn_begin_linger)
+/* completion_http.h: a connection that entered the lingering half-close (kl_internal_http_conn_begin_linger)
  * with output possibly still queued, or still in its TLS engine (the close_notify among it): send
  * it, half-close once it is out (comp_tlsq_then_shutwr), and keep one receive posted, whose
  * completion discards (the DRAINING branch of comp_on_read). A receive already posted (an HTTP/2
  * connection reads alongside its output) is that receive. */
-void kl_http_comp_linger(struct KlHttpServer *s, KlHttpConn *c) {
+void kl_internal_http_comp_linger(struct KlHttpServer *s, KlHttpConn *c) {
     comp_drain_receive(s, c);
 }
 
@@ -664,7 +664,7 @@ static int comp_tls_queue_plaintext(KlHttpConn *c, const KlIoVec *iov, int n) {
             kl_ssize_t w = c->tls->write(c->tls, c->stream.fd,
                                          (const char *)iov[i].base + off, iov[i].len - off);
             if (w < 0) {                   /* the session failed: nothing more to it */
-                kl_http_conn_tls_failed(c);
+                kl_internal_http_conn_tls_failed(c);
                 return -1;
             }
             off += (size_t)w;
@@ -713,15 +713,15 @@ static void comp_tls_send_response(struct KlHttpServer *s, KlHttpConn *c) {
     KlIoVec iov[7];
     size_t total = 0;
     /* For FILE mode this is head-only; the file bytes follow (comp_on_write). */
-    int n = kl_http_response_build_iovec(&c->res, iov, 7, cl_buf, sizeof(cl_buf), &total);
-    if (n < 0) { kl_comp_close(s, c); return; }
-    if (comp_tls_post_encrypted(c, iov, n) < 0) kl_comp_close(s, c);
+    int n = kl_internal_http_response_build_iovec(&c->res, iov, 7, cl_buf, sizeof(cl_buf), &total);
+    if (n < 0) { kl_internal_comp_close(s, c); return; }
+    if (comp_tls_post_encrypted(c, iov, n) < 0) kl_internal_comp_close(s, c);
 }
 
 /* Chunked/streaming response (KL_HTTP_BODY_STREAM) through the output queue. The streaming write
- * path (kl_http_response_send_driven → response_drain_writer) puts it there: with TLS by encrypting
+ * path (kl_internal_http_response_send_driven → response_drain_writer) puts it there: with TLS by encrypting
  * into the engine's out ring, which is moved onto the queue after each send (making room in the
- * ring); in plaintext directly (kl_http_comp_stream_write). Then mark the end. The response
+ * ring); in plaintext directly (kl_internal_http_comp_stream_write). Then mark the end. The response
  * completes (comp_on_write) once the queue has sent up to the mark, so a client that reads slowly
  * holds only its own connection. */
 static void comp_tls_send_stream(struct KlHttpServer *s, KlHttpConn *c) {
@@ -738,13 +738,13 @@ static void comp_tls_send_stream(struct KlHttpServer *s, KlHttpConn *c) {
         if (cb) c->res.drain.on_drain = NULL;
         c->comp_stream_flushing = 1;                /* the outbound buffer goes onto the queue whole */
         do {
-            r = kl_http_response_send_driven(&c->res);
+            r = kl_internal_http_response_send_driven(&c->res);
             if (r < 0) break;
-            if (kl_comp_tls_flush(c) < 0) { r = -1; break; }   /* ring → queue (TLS), then send */
+            if (kl_internal_comp_tls_flush(c) < 0) { r = -1; break; }   /* ring → queue (TLS), then send */
         } while (r == 1 && c->res.stream_ended);
         c->comp_stream_flushing = 0;
         if (cb) c->res.drain.on_drain = cb;
-        if (r < 0) { kl_comp_close(s, c); return; }
+        if (r < 0) { kl_internal_comp_close(s, c); return; }
         if (!cb || !had_pending || kl_drain_pending(&c->res.drain)) break;
         const unsigned gen = c->comp_gen;
         cb(cb_ctx);                                 /* may write (bounded), end or cancel */
@@ -759,7 +759,7 @@ static void comp_tls_send_stream(struct KlHttpServer *s, KlHttpConn *c) {
     c->comp_tlsq_resp_pending = 1;
     if (comp_tlsq_idle(c)) {                        /* nothing to send: complete now */
         c->comp_tlsq_resp_pending = 0;
-        comp_after_send_complete(s, c, kl_http_conn_send_complete(c));
+        comp_after_send_complete(s, c, kl_internal_http_conn_send_complete(c));
     }
 }
 
@@ -770,7 +770,7 @@ static void comp_after_state(struct KlHttpServer *s, KlHttpConn *c, KlHttpConnSt
         /* The answer to a rejected request: discard the rest of its body meanwhile (one receive). */
         if (c->reject_discard && !c->reject_input_done && !c->comp_recv_posted) {
             c->stream.read_len = 0;
-            if (kl_comp_post_recv(c) < 0) { kl_comp_close(s, c); return; }
+            if (kl_internal_comp_post_recv(c) < 0) { kl_internal_comp_close(s, c); return; }
         }
         if (c->res.body_mode == KL_HTTP_BODY_STREAM && (c->tls || c->res.drain_enabled)) {
             comp_tls_send_stream(s, c);        /* through the output queue */
@@ -781,7 +781,7 @@ static void comp_after_state(struct KlHttpServer *s, KlHttpConn *c, KlHttpConnSt
         } else if (!comp_tlsq_idle(c)) {
             c->comp_tlsq_then_send = 1;        /* after the interim output still going out */
         } else if (comp_send_response(c) < 0) {
-            kl_comp_close(s, c);
+            kl_internal_comp_close(s, c);
         }
         break;
     case KL_HTTP_CONN_DRAINING:
@@ -800,22 +800,22 @@ static void comp_after_state(struct KlHttpServer *s, KlHttpConn *c, KlHttpConnSt
          * read window so the next recv starts a fresh h2 frame buffer (the HTTP/1.1
          * upgrade request must not be re-fed), then read h2 frames. */
         c->stream.read_len = 0;
-        if (kl_comp_tls_flush(c) < 0) { kl_comp_close(s, c); break; }
-        kl_comp_recv_alongside_output(s, c);
+        if (kl_internal_comp_tls_flush(c) < 0) { kl_internal_comp_close(s, c); break; }
+        kl_internal_comp_recv_alongside_output(s, c);
         break;
     case KL_HTTP_CONN_WEBSOCKET:
-        /* WS upgrade done during dispatch: kl_ws_server_upgrade wrote the 101 handshake
+        /* WS upgrade done during dispatch: kl_internal_ws_server_upgrade wrote the 101 handshake
          * (and processed any leftover frames) through conn_write; for TLS that ciphertext
          * is in the out ring. Flush it, reset the read window, then read WS frames once it is out
          * (no new input while output is pending: a client that does not read stops being read). */
         c->stream.read_len = 0;
-        if (kl_comp_tls_flush(c) < 0) { kl_comp_close(s, c); break; }
-        kl_comp_recv_after_output(s, c);
+        if (kl_internal_comp_tls_flush(c) < 0) { kl_internal_comp_close(s, c); break; }
+        kl_internal_comp_recv_after_output(s, c);
         break;
     case KL_HTTP_CONN_SUSPENDED:
         /* Handler suspended for async I/O: leave the connection parked; it holds
          * no pending op and is exempt from the idle sweep. kl_async_complete resumes it
-         * (via kl_http_comp_resume) once the async op finishes. Do nothing. */
+         * (via kl_internal_http_comp_resume) once the async op finishes. Do nothing. */
         break;
     /* The old if-chain's final `else` caught all of these, and they keep its exact behaviour: a TLS
      * streaming flush, then close. READING belongs here because a dispatch result of READING means
@@ -831,8 +831,8 @@ static void comp_after_state(struct KlHttpServer *s, KlHttpConn *c, KlHttpConnSt
         /* Whatever was written during dispatch (a rejection's final response) is on the output queue
          * (with TLS, possibly still ciphertext in the engine's ring): send it and close once it is
          * out, so the response is delivered. Nothing queued closes now. */
-        if (kl_comp_tls_flush(c) < 0) { kl_comp_close(s, c); break; }
-        kl_comp_close_after_output(s, c);
+        if (kl_internal_comp_tls_flush(c) < 0) { kl_internal_comp_close(s, c); break; }
+        kl_internal_comp_close_after_output(s, c);
         break;
 
     }
@@ -848,7 +848,7 @@ static int comp_try_reading(struct KlHttpServer *s, KlHttpConn *c) {
      * into h2 by sending the 24-byte preface; upgrade and feed the leftover. */
     if (c->h2_config != NULL) {
         static const char h2_preface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-        const KlHttp2ServerHooks *h2h = kl_http2_server_hooks();
+        const KlHttp2ServerHooks *h2h = kl_internal_http2_server_hooks();
         if (c->stream.read_len >= 24 && h2h && h2h->upgrade) {
             if (memcmp(c->stream.read_buf, h2_preface, 24) == 0) {
                 /* Hand the session the FULL preface, magic included, as the readiness path does:
@@ -868,27 +868,27 @@ static int comp_try_reading(struct KlHttpServer *s, KlHttpConn *c) {
     /* Only the bytes the parser has not seen yet: it holds its place across reads. */
     const char *rest = NULL;
     size_t rest_len = 0;
-    KlHttp1ParseResult pr = kl_http_conn_parse_headers(c, &rest, &rest_len);
+    KlHttp1ParseResult pr = kl_internal_http_conn_parse_headers(c, &rest, &rest_len);
     if (pr == KL_HTTP1_PARSE_INCOMPLETE) {
         /* A max_header_size below the read buffer's size is reached before the buffer fills. */
         if (c->stream.read_len >= c->max_header_size) {
-            comp_after_state(s, c, kl_http_conn_reject_head(c, KL_HTTP_431_RESPONSE, sizeof(KL_HTTP_431_RESPONSE) - 1));
+            comp_after_state(s, c, kl_internal_http_conn_reject_head(c, KL_HTTP_431_RESPONSE, sizeof(KL_HTTP_431_RESPONSE) - 1));
             return 0;
         }
         return 1;
     }
-    if (pr == KL_HTTP1_PARSE_ERROR) { kl_comp_close(s, c); return 0; }
+    if (pr == KL_HTTP1_PARSE_ERROR) { kl_internal_comp_close(s, c); return 0; }
 
     c->comp_drive_head = 1;      /* this drive's one head (comp_tls_drive) */
     KlHttpConnState st = (pr == KL_HTTP1_PARSE_HEADERS_OK)
-        ? kl_http_conn_dispatch_request(c, &s->router, rest, rest_len)
-        : kl_http_conn_dispatch_request(c, &s->router, NULL, 0);
+        ? kl_internal_http_conn_dispatch_request(c, &s->router, rest, rest_len)
+        : kl_internal_http_conn_dispatch_request(c, &s->router, NULL, 0);
     comp_after_state(s, c, st);
     return 0;
 }
 
 /* Honor max_header_size on the completion path, mirroring the readiness path
- * (kl_http_conn_on_readable): when the read buffer is full but the request headers are
+ * (kl_internal_http_conn_on_readable): when the read buffer is full but the request headers are
  * still incomplete, grow it (doubling, capped at max_header_size); once it has reached
  * max_header_size, best-effort a 431 Request Header Fields Too Large and close. This keeps
  * the two event models observably equivalent for over-limit headers (a configured
@@ -899,18 +899,18 @@ static int comp_grow_headers_or_431(struct KlHttpServer *s, KlHttpConn *c) {
     if (c->stream.read_len < c->stream.read_cap)
         return 0;                                   /* room remains: read into it as-is */
     if (c->stream.read_cap >= c->max_header_size) {
-        comp_after_state(s, c, kl_http_conn_reject_head(c, KL_HTTP_431_RESPONSE, sizeof(KL_HTTP_431_RESPONSE) - 1));
+        comp_after_state(s, c, kl_internal_http_conn_reject_head(c, KL_HTTP_431_RESPONSE, sizeof(KL_HTTP_431_RESPONSE) - 1));
         return -1;
     }
     size_t new_cap = c->stream.read_cap * 2;
     if (new_cap > c->max_header_size) new_cap = c->max_header_size;
     if (new_cap <= c->stream.read_cap || new_cap > SIZE_MAX / 2) {
-        comp_after_state(s, c, kl_http_conn_reject_head(c, KL_HTTP_431_RESPONSE, sizeof(KL_HTTP_431_RESPONSE) - 1));
+        comp_after_state(s, c, kl_internal_http_conn_reject_head(c, KL_HTTP_431_RESPONSE, sizeof(KL_HTTP_431_RESPONSE) - 1));
         return -1;
     }
     char *nb = kl_realloc(c->stream.alloc, c->stream.read_buf, c->stream.read_cap, new_cap);
     if (!nb) {
-        comp_after_state(s, c, kl_http_conn_reject_head(c, KL_HTTP_431_RESPONSE, sizeof(KL_HTTP_431_RESPONSE) - 1));
+        comp_after_state(s, c, kl_internal_http_conn_reject_head(c, KL_HTTP_431_RESPONSE, sizeof(KL_HTTP_431_RESPONSE) - 1));
         return -1;
     }
     c->stream.read_buf = nb;
@@ -927,29 +927,29 @@ static int comp_grow_headers_or_431(struct KlHttpServer *s, KlHttpConn *c) {
 static void comp_drive_reading(struct KlHttpServer *s, KlHttpConn *c) {
     if (comp_try_reading(s, c) == 1) {
         if (comp_grow_headers_or_431(s, c) < 0) return;   /* over-limit: 431 sent + closed */
-        if (kl_comp_post_recv(c) < 0) kl_comp_close(s, c);
+        if (kl_internal_comp_post_recv(c) < 0) kl_internal_comp_close(s, c);
     }
 }
 
 /* Feed a completed body read through the model-blind body core, then act. */
 static void comp_drive_body(struct KlHttpServer *s, KlHttpConn *c) {
 #ifdef KEEL_DEBUG
-    /* No receive is in flight while body bytes are kept (kl_http_comp_post_read refuses, the resume
+    /* No receive is in flight while body bytes are kept (kl_internal_http_comp_post_read refuses, the resume
      * and the carry drive feed them first): this receive's bytes are the only ones in read_buf. */
     assert(c->body_kept == 0 && "a body receive completed while kept body bytes were unfed");
 #endif
     /* While the body core consumes read_buf, a resume from on_data must not post a receive into
      * it; comp_after_state below posts the next one (the pause is already cleared). */
     c->comp_in_body_drive = 1;
-    KlHttpConnState st = kl_http_conn_ingest_body(c, c->stream.read_len);
+    KlHttpConnState st = kl_internal_http_conn_ingest_body(c, c->stream.read_len);
     c->comp_in_body_drive = 0;
     comp_after_state(s, c, st);
 }
 
 /* Drive a TLS connection after the backend has fed newly-received ciphertext to the
- * engine (kl_comp_drain → tls->feed_input). Handshake, then decrypt into read_buf and
- * run the model-blind core: reusing kl_http_conn_on_handshake / comp_try_reading /
- * kl_http_conn_ingest_body verbatim. Because TLS records can arrive coalesced in one recv,
+ * engine (kl_internal_comp_drain → tls->feed_input). Handshake, then decrypt into read_buf and
+ * run the model-blind core: reusing kl_internal_http_conn_on_handshake / comp_try_reading /
+ * kl_internal_http_conn_ingest_body verbatim. Because TLS records can arrive coalesced in one recv,
  * each decrypt phase loops on pending() so buffered plaintext isn't stranded waiting
  * for the next network read. Ciphertext output is flushed synchronously. */
 static void comp_tls_drive_once(struct KlHttpServer *s, KlHttpConn *c);
@@ -971,7 +971,7 @@ static void comp_tls_drive(struct KlHttpServer *s, KlHttpConn *c) {
          * with the connection waiting for its next one, is left to the carry pass. The body of the
          * request it dispatched is still this drive's to continue. */
         if (c->comp_drive_head && c->state == KL_HTTP_CONN_READING) {
-            kl_http_conn_carry_mark(c);
+            kl_internal_http_conn_carry_mark(c);
             break;
         }
     }
@@ -982,30 +982,30 @@ static void comp_tls_drive_once(struct KlHttpServer *s, KlHttpConn *c) {
     /* Upgraded connections drive through the completion-drive seam (NULL in a
      * freestanding HTTP/1.1 build, which never reaches these states). */
     if (c->state == KL_HTTP_CONN_HTTP2) {
-        const KlHttp2CompHooks *h2c = kl_http2_comp_hooks();
+        const KlHttp2CompHooks *h2c = kl_internal_http2_comp_hooks();
         if (h2c && h2c->drive) h2c->drive(s, c);       /* ALPN h2 */
         return;
     }
     if (c->state == KL_HTTP_CONN_WEBSOCKET) {
-        const KlWsCompHooks *wsc = kl_ws_comp_hooks();
+        const KlWsCompHooks *wsc = kl_internal_ws_comp_hooks();
         if (wsc && wsc->drive) wsc->drive(s, c);       /* WS/TLS */
         return;
     }
 
     if (c->state == KL_HTTP_CONN_TLS_HANDSHAKE) {
-        KlHttpConnState st = kl_http_conn_on_handshake(c);      /* reads fed ciphertext */
-        if (kl_comp_tls_flush(c) < 0) { kl_comp_close(s, c); return; }   /* push HS records */
+        KlHttpConnState st = kl_internal_http_conn_on_handshake(c);      /* reads fed ciphertext */
+        if (kl_internal_comp_tls_flush(c) < 0) { kl_internal_comp_close(s, c); return; }   /* push HS records */
         if (st == KL_HTTP_CONN_TLS_HANDSHAKE) {             /* still handshaking: read more */
-            if (kl_comp_post_recv(c) < 0) kl_comp_close(s, c);
+            if (kl_internal_comp_post_recv(c) < 0) kl_internal_comp_close(s, c);
             return;
         }
         if (st == KL_HTTP_CONN_HTTP2) {                     /* ALPN h2: SETTINGS flushed above */
             c->stream.read_len = 0;
-            const KlHttp2CompHooks *h2c = kl_http2_comp_hooks();
+            const KlHttp2CompHooks *h2c = kl_internal_http2_comp_hooks();
             if (h2c && h2c->drive) h2c->drive(s, c);   /* process any buffered h2 frames */
             return;
         }
-        if (st != KL_HTTP_CONN_READING) { kl_comp_close_after_output(s, c); return; }   /* an alert */
+        if (st != KL_HTTP_CONN_READING) { kl_internal_comp_close_after_output(s, c); return; }   /* an alert */
         /* Handshake complete. Fall through to the read logic below to process any
          * application data already buffered with the handshake (TLS 1.3 0-RTT / a
          * client's Finished coalesced with its first request) rather than blindly
@@ -1023,23 +1023,23 @@ static void comp_tls_drive_once(struct KlHttpServer *s, KlHttpConn *c) {
              * on_complete owed is marked too: the carry pass delivers it (a paused one is not
              * drivable until it is resumed). */
             if (kl_http_conn_body_read_stopped(c)) {
-                if (c->stream.read_paused || c->body_complete_owed) kl_http_conn_carry_mark(c);
+                if (c->stream.read_paused || c->body_complete_owed) kl_internal_http_conn_carry_mark(c);
                 return;
             }
             if (c->comp_recv_posted) return;           /* one receive at a time */
-            if (c->body_kept) { kl_http_conn_carry_mark(c); return; }   /* never over kept body bytes */
+            if (c->body_kept) { kl_internal_http_conn_carry_mark(c); return; }   /* never over kept body bytes */
             /* A suspension of this request completed in this iteration (inside its own frame): the
              * records the engine holds wait for the carry pass of a subsequent iteration. */
-            if (kl_http_conn_resumed_this_iteration(c)) { kl_http_conn_carry_mark(c); return; }
+            if (kl_internal_http_conn_resumed_this_iteration(c)) { kl_internal_http_conn_carry_mark(c); return; }
             kl_ssize_t p = c->tls->read(c->tls, c->stream.fd, c->stream.read_buf, c->stream.read_cap);
             if (p < 0) {                               /* its close_notify, or a failure */
                 c->state = KL_HTTP_CONN_CLOSED;        /* committed first: the body ends short */
-                kl_http_conn_body_cut(c);              /* then its reader is told, as on readiness */
-                kl_comp_tls_read_failed(s, c);
+                kl_internal_http_conn_body_cut(c);              /* then its reader is told, as on readiness */
+                kl_internal_comp_tls_read_failed(s, c);
                 return;
             }
             if (p == 0) {                              /* WANT_READ: need the network */
-                if (kl_comp_post_recv(c) < 0) kl_comp_close(s, c);
+                if (kl_internal_comp_post_recv(c) < 0) kl_internal_comp_close(s, c);
                 return;
             }
             c->stream.read_len = (size_t)p;
@@ -1047,7 +1047,7 @@ static void comp_tls_drive_once(struct KlHttpServer *s, KlHttpConn *c) {
             assert(c->body_kept == 0 && "a TLS body read over kept body bytes still unfed");
 #endif
             c->comp_in_body_drive = 1;
-            KlHttpConnState st = kl_http_conn_ingest_body(c, c->stream.read_len);
+            KlHttpConnState st = kl_internal_http_conn_ingest_body(c, c->stream.read_len);
             c->comp_in_body_drive = 0;
             if (st != KL_HTTP_CONN_READING_BODY) { comp_after_state(s, c, st); return; }
             /* paused by on_data, or complete: the loop's head stops, posting nothing */
@@ -1067,10 +1067,10 @@ static void comp_tls_drive_once(struct KlHttpServer *s, KlHttpConn *c) {
             /* grew: read_cap increased, off (== read_len) unchanged, so space is now available */
         }
         kl_ssize_t p = c->tls->read(c->tls, c->stream.fd, c->stream.read_buf + off, c->stream.read_cap - off);
-        if (p < 0) { kl_comp_tls_read_failed(s, c); return; }   /* its close_notify, or a failure */
+        if (p < 0) { kl_internal_comp_tls_read_failed(s, c); return; }   /* its close_notify, or a failure */
         if (p == 0) {                                  /* WANT_READ: need the network */
             if (c->comp_recv_posted) return;           /* one receive at a time */
-            if (kl_comp_post_recv(c) < 0) kl_comp_close(s, c);
+            if (kl_internal_comp_post_recv(c) < 0) kl_internal_comp_close(s, c);
             return;
         }
         c->stream.read_len += (size_t)p;
@@ -1084,12 +1084,12 @@ static void comp_tls_drive_once(struct KlHttpServer *s, KlHttpConn *c) {
  * peer address + response allocator, choose the initial state (PROXY header / TLS handshake / HTTP
  * read), register the socket with the loop (identity = the raw KlStream), and post the first recv.
  * `lease` is the pool-owned release capability committed to this conn (consumed exactly once on
- * close via kl_http_server_conn_release); on the legacy autonomous path it is a zero lease (no credit
+ * close via kl_internal_http_server_conn_release); on the legacy autonomous path it is a zero lease (no credit
  * accounting). On ANY failure the fd is closed and the lease consumed; the caller must not touch
  * `fd` afterward. Shared by the post-driven listener hook and the autonomous accept path. */
 static void comp_setup_accepted(struct KlHttpServer *s, KlSocketHandle fd,
                                 const KlSockAddr *peer, KlSlotLease lease) {
-    KlHttpConn *nc = kl_http_conn_acquire(&s->pool, fd);
+    KlHttpConn *nc = kl_internal_http_conn_acquire(&s->pool, fd);
     if (!nc) {
         /* Post-driven path: a credit was reserved, so a free slot is guaranteed; reaching here is
          * an invariant failure. Autonomous path: the pool is full (accept-and-drop). Either way,
@@ -1099,7 +1099,7 @@ static void comp_setup_accepted(struct KlHttpServer *s, KlSocketHandle fd,
         return;
     }
     nc->slot_lease = lease;                        /* consumed once on close (zero lease → no-op) */
-    kl_http_conn_carry_clear(s, nc);                   /* a slot never starts marked */
+    kl_internal_http_conn_carry_clear(s, nc);                   /* a slot never starts marked */
     nc->comp_driven = 1;                           /* TLS output goes through the output queue */
     nc->peer_source = KL_HTTP_PEER_SOCKET;
     /* The backend already converted the native accept peer to the neutral KlSockAddr
@@ -1109,13 +1109,13 @@ static void comp_setup_accepted(struct KlHttpServer *s, KlSocketHandle fd,
     (void)kl_sock_set_tcp_nodelay(nc->stream.ctx ? nc->stream.ctx->sockets : NULL, nc->stream.fd, 1);
 
     /* HTTP/2 over the completion loop is supported: h2_config is left intact, so
-     * kl_http_conn_on_handshake may run the ALPN-h2 upgrade and comp_tls_drive / comp_after_
-     * state route KL_HTTP_CONN_HTTP2 to kl_comp_http2_drive. */
+     * kl_internal_http_conn_on_handshake may run the ALPN-h2 upgrade and comp_tls_drive / comp_after_
+     * state route KL_HTTP_CONN_HTTP2 to kl_internal_comp_http2_drive. */
 
     /* TLS needs the backend's memory-BIO ops (feed_input/drain_output) on a completion loop:
      * reject a backend that lacks them before doing anything else. */
     if (nc->tls && (!nc->tls->feed_input || !nc->tls->drain_output)) {
-        kl_comp_close(s, nc);   /* backend can't do completion-mode TLS (releases conn + lease) */
+        kl_internal_comp_close(s, nc);   /* backend can't do completion-mode TLS (releases conn + lease) */
         return;
     }
 
@@ -1124,7 +1124,7 @@ static void comp_setup_accepted(struct KlHttpServer *s, KlSocketHandle fd,
      * freestanding firmware server (proxy_protocol.c not linked; proxy_trusted_cidrs
      * never set), so this is skipped and the archive omits the hosted PROXY parser.
      * Mirrors the readiness accept gate (http_server.c). */
-    const KlProxyHooks *ph = kl_proxy_hooks();
+    const KlProxyHooks *ph = kl_internal_proxy_hooks();
     if (s->proxy_cidr_count > 0 && ph && ph->cidr_match &&
         kl_sockaddr_family(&nc->stream.peer_addr) != KL_AF_UNSPEC &&
         ph->cidr_match(s->proxy_cidrs, s->proxy_cidr_count, &nc->stream.peer_addr)) {
@@ -1140,8 +1140,8 @@ static void comp_setup_accepted(struct KlHttpServer *s, KlSocketHandle fd,
      * is the raw KlStream, matching the READ/WRITE completion target and the readiness
      * path; the owning KlHttpConn is recovered at the HTTP adapter boundary. */
     if (kl_event_add(&s->ev.loop, nc->stream.fd, KL_EVENT_READ, &nc->stream) < 0 ||
-        kl_comp_post_recv(nc) < 0) {
-        kl_comp_close(s, nc);
+        kl_internal_comp_post_recv(nc) < 0) {
+        kl_internal_comp_close(s, nc);
     }
 }
 
@@ -1152,11 +1152,11 @@ static void comp_setup_accepted(struct KlHttpServer *s, KlSocketHandle fd,
  * (EFI/lwip, prime_accepts → 0) keep their own capacity gate and never install this. ───────────── */
 static int comp_accept_reserve(void *ctx) {
     KlHttpServer *s = ctx;
-    return kl_http_conn_pool_reserve(&s->pool);
+    return kl_internal_http_conn_pool_reserve(&s->pool);
 }
 static void comp_accept_release(void *ctx) {
     KlHttpServer *s = ctx;
-    kl_http_conn_pool_return_credit(&s->pool);               /* free_credits++ ... */
+    kl_internal_http_conn_pool_return_credit(&s->pool);               /* free_credits++ ... */
     if (!kl_atomic_load_int(&s->draining))              /* a drain accepts nothing new */
         kl_listener_notify_slot_free(&s->accept_listener);   /* ...then resume the accept if paused */
 }
@@ -1174,15 +1174,15 @@ static int comp_accept_arm(void *ctx) {
     }
     /* Post ONE accept op. A backend fails a post only for a moment (no memory for the op, a full
      * submission queue, a socket or AcceptEx that failed now): never close the listener over it.
-     * It pauses, and the sweep tries again (kl_http_server_sweep_conn_timeouts). */
-    return kl_comp_post_accept(s) < 0 ? KL_LISTENER_ARM_RETRY : 0;
+     * It pauses, and the sweep tries again (kl_internal_http_server_sweep_conn_timeouts). */
+    return kl_internal_comp_post_accept(s) < 0 ? KL_LISTENER_ARM_RETRY : 0;
 }
 static void comp_accept_cancel(void *ctx) {
     KlHttpServer *s = ctx;
     /* Batch-cancel every posted accept on the listen fd; each completes as failed
      * (kl_listener_on_accept_failed → returns its credit + decrements inflight), so the
      * listener detaches only once every posted accept has retired (confirmed detachment). */
-    kl_comp_cancel(&s->ev, s->listen_fd);
+    kl_internal_comp_cancel(&s->ev, s->listen_fd);
 }
 static void comp_accept_dispose(void *ctx, KlSocketHandle fd) {
     kl_sock_close(((KlHttpServer *)ctx)->ev.sockets, fd);   /* no local var: read-only, keep ctx void* */
@@ -1219,8 +1219,8 @@ static void comp_on_accept(struct KlHttpServer *s, const KlCompletionEvent *ev) 
      * Guarded because a freestanding HTTP/1.1 archive links neither completion TU
      * (nor their installers); it never upgrades, so the dispatch sees NULL hooks.
      * This is the one irreducible build-axis line the pure seam can't absorb. */
-    kl_ws_comp_hooks_install();
-    kl_http2_comp_hooks_install();
+    kl_internal_ws_comp_hooks_install();
+    kl_internal_http2_comp_hooks_install();
 #endif
 
     if (s->accept_via_listener) {
@@ -1259,19 +1259,19 @@ static void comp_on_accept(struct KlHttpServer *s, const KlCompletionEvent *ev) 
         KlSlotLease none = {0};
         comp_setup_accepted(s, ev->accepted_fd, &ev->peer, none);
     }
-    (void)kl_comp_post_accept(s);   /* keep the accept backlog topped up */
+    (void)kl_internal_comp_post_accept(s);   /* keep the accept backlog topped up */
 }
 
 /* PROXY protocol header phase over the completion loop: the plaintext header arrived in
- * read_buf via an overlapped recv. Parse it (kl_http_conn_ingest_proxy), then enter the real
+ * read_buf via an overlapped recv. Parse it (kl_internal_http_conn_ingest_proxy), then enter the real
  * initial state: TLS handshake (enable the memory-BIO, feed the buffered ClientHello) or HTTP
  * read, processing any bytes that followed the header this tick. The header recv is plaintext
  * even for a TLS conn (post_recv skips the TLS branch while state == KL_HTTP_CONN_PROXY_HEADER). */
 static void comp_drive_proxy(struct KlHttpServer *s, KlHttpConn *c) {
-    int consumed = kl_http_conn_ingest_proxy(c, c->stream.read_len);
-    if (consumed == -1) { kl_comp_close(s, c); return; }       /* malformed / oversized */
+    int consumed = kl_internal_http_conn_ingest_proxy(c, c->stream.read_len);
+    if (consumed == -1) { kl_internal_comp_close(s, c); return; }       /* malformed / oversized */
     if (consumed == -2) {                                    /* need more header bytes */
-        if (kl_comp_post_recv(c) < 0) kl_comp_close(s, c);
+        if (kl_internal_comp_post_recv(c) < 0) kl_internal_comp_close(s, c);
         return;
     }
     if (consumed > 0) {                                      /* drop the header, keep remainder */
@@ -1285,7 +1285,7 @@ static void comp_drive_proxy(struct KlHttpServer *s, KlHttpConn *c) {
         c->tls->feed_input(c->tls, NULL, 0);                /* enable memory-BIO mode */
         if (c->stream.read_len > 0) {                              /* buffered ClientHello ciphertext */
             if (c->tls->feed_input(c->tls, c->stream.read_buf, c->stream.read_len) < 0) {
-                kl_comp_close(s, c); return;
+                kl_internal_comp_close(s, c); return;
             }
             c->stream.read_len = 0;
         }
@@ -1294,19 +1294,19 @@ static void comp_drive_proxy(struct KlHttpServer *s, KlHttpConn *c) {
         c->state = KL_HTTP_CONN_READING;
         if (c->stream.read_len > 0)
             comp_drive_reading(s, c);                       /* parse buffered HTTP bytes */
-        else if (kl_comp_post_recv(c) < 0)
-            kl_comp_close(s, c);
+        else if (kl_internal_comp_post_recv(c) < 0)
+            kl_internal_comp_close(s, c);
     }
 }
 
-/* The drain's receive ended it (kl_http_conn_drain_ingest returned CLOSED). At its deadline the drain
- * is over: the progress was counted first (kl_http_conn_comp_note_progress), so a deadline that still
+/* The drain's receive ended it (kl_internal_http_conn_drain_ingest returned CLOSED). At its deadline the drain
+ * is over: the progress was counted first (kl_internal_http_conn_comp_note_progress), so a deadline that still
  * passed means the output did not move for a whole window, and the release (cancelling what is
  * queued) is due now, as the sweep's would be. Any other end (the budget past a rejection) closes once
  * the queued output is out. */
 static void comp_drain_ingest_closed(struct KlHttpServer *s, KlHttpConn *c, uint64_t now) {
-    if (now >= c->drain_deadline_ms) kl_comp_close(s, c);
-    else kl_comp_close_after_output(s, c);
+    if (now >= c->drain_deadline_ms) kl_internal_comp_close(s, c);
+    else kl_internal_comp_close_after_output(s, c);
 }
 
 static void comp_on_read(struct KlHttpServer *s, const KlCompletionEvent *ev) {
@@ -1314,7 +1314,7 @@ static void comp_on_read(struct KlHttpServer *s, const KlCompletionEvent *ev) {
     c->comp_recv_posted = 0;
     c->comp_ops--;
     if (c->comp_closing) {                     /* being released: the last completion does it */
-        if (c->comp_ops == 0) { c->comp_closing = 0; kl_http_server_conn_release(s, c); }
+        if (c->comp_ops == 0) { c->comp_closing = 0; kl_internal_http_server_conn_release(s, c); }
         return;
     }
     /* The client finished sending while the answer to its rejected request is still going out:
@@ -1331,23 +1331,23 @@ static void comp_on_read(struct KlHttpServer *s, const KlCompletionEvent *ev) {
          * release). */
         if (c->state == KL_HTTP_CONN_READING_BODY) {
             c->state = KL_HTTP_CONN_CLOSED;
-            kl_http_conn_body_cut(c);
+            kl_internal_http_conn_body_cut(c);
         }
         /* A half-close (EOF) while a final response is still queued (a TLS 408 or 413): send it
          * first. An error closes now. */
-        if (ev->ok && !comp_tlsq_idle(c)) { kl_comp_close_after_output(s, c); return; }
-        kl_comp_close(s, c);
+        if (ev->ok && !comp_tlsq_idle(c)) { kl_internal_comp_close_after_output(s, c); return; }
+        kl_internal_comp_close(s, c);
         return;
     }
     /* CLOSED: either closing once its queued output is out (the input is not wanted), or set CLOSED
      * by a path that only cancelled, whose cancel lost the race with this read (IOCP reports such a
      * read as a success): then nothing else will close it. */
     if (c->state == KL_HTTP_CONN_CLOSED) {
-        if (!c->comp_tlsq_then_close) kl_comp_close(s, c);
+        if (!c->comp_tlsq_then_close) kl_internal_comp_close(s, c);
         return;
     }
     c->last_active_ms = kl_monotonic_ms();      /* progress: an active transfer is not idle */
-    kl_http_conn_note_head_bytes(c, c->last_active_ms);   /* a new request's bytes start its deadline */
+    kl_internal_http_conn_note_head_bytes(c, c->last_active_ms);   /* a new request's bytes start its deadline */
     /* The rest of a rejected request's body, read while its streamed answer is sent: discard it
      * within the drain's bounds, then read on. TLS: ciphertext in comp_cipher, decrypted to read_buf
      * as the drain below does. */
@@ -1355,48 +1355,48 @@ static void comp_on_read(struct KlHttpServer *s, const KlCompletionEvent *ev) {
         KlHttpConnState st = KL_HTTP_CONN_SENDING;
         /* No read on a failed session. A defensive second guard: a marked connection is closed
          * before it discards a rejected body on every path a test reaches. */
-        if (c->tls && c->tls_failed) { kl_comp_close(s, c); return; }
+        if (c->tls && c->tls_failed) { kl_internal_comp_close(s, c); return; }
         if (c->tls) {
-            if (c->tls->feed_input(c->tls, c->comp_cipher, ev->bytes) < 0) { kl_comp_close(s, c); return; }
+            if (c->tls->feed_input(c->tls, c->comp_cipher, ev->bytes) < 0) { kl_internal_comp_close(s, c); return; }
             for (;;) {
                 kl_ssize_t p = c->tls->read(c->tls, c->stream.fd, c->stream.read_buf, c->stream.read_cap);
-                if (p < 0) { kl_comp_close(s, c); return; }
+                if (p < 0) { kl_internal_comp_close(s, c); return; }
                 if (p == 0) break;                     /* WANT_READ */
-                st = kl_http_conn_discard_ingest(c, (size_t)p, kl_monotonic_ms());
+                st = kl_internal_http_conn_discard_ingest(c, (size_t)p, kl_monotonic_ms());
                 if (st != KL_HTTP_CONN_SENDING || c->reject_input_done) break;
             }
         } else {
-            st = kl_http_conn_discard_ingest(c, ev->bytes, kl_monotonic_ms());
+            st = kl_internal_http_conn_discard_ingest(c, ev->bytes, kl_monotonic_ms());
         }
         c->stream.read_len = 0;
         (void)st;   /* SENDING: a bound reached only stops the reading (reject_input_done) */
         if (c->reject_input_done) return;              /* the answer goes on; no more receives */
-        if (kl_comp_post_recv(c) < 0) kl_comp_close(s, c);
+        if (kl_internal_comp_post_recv(c) < 0) kl_internal_comp_close(s, c);
         return;
     }
     /* Post-rejection drain (#278): the bytes that just arrived are leftover request body after a
      * final response, so account for them and discard, never parse them as a new request. One
      * bounded recv was posted per completion, so this is the non-blocking drain progression. */
     /* The drain's deadline is checked below as well as by the sweep: count a send that moved since
-     * the sweep last looked first, as the sweep would (kl_http_conn_comp_note_progress restarts the
+     * the sweep last looked first, as the sweep would (kl_internal_http_conn_comp_note_progress restarts the
      * deadline while the drain's output is still queued), so a receive that lands between sweeps
      * does not end a drain whose tail is still going out. */
-    if (c->state == KL_HTTP_CONN_DRAINING) (void)kl_http_conn_comp_note_progress(c, c->last_active_ms);
+    if (c->state == KL_HTTP_CONN_DRAINING) (void)kl_internal_http_conn_comp_note_progress(c, c->last_active_ms);
     if (c->state == KL_HTTP_CONN_DRAINING && c->tls) {
         /* TLS: the bytes are ciphertext in comp_cipher. Decrypt into read_buf and drain the
          * plaintext, so the framing (a terminal chunk) is seen as on any other transport. */
-        if (c->tls->feed_input(c->tls, c->comp_cipher, ev->bytes) < 0) { kl_comp_close(s, c); return; }
+        if (c->tls->feed_input(c->tls, c->comp_cipher, ev->bytes) < 0) { kl_internal_comp_close(s, c); return; }
         for (;;) {
             kl_ssize_t p = c->tls->read(c->tls, c->stream.fd, c->stream.read_buf, c->stream.read_cap);
-            if (p < 0) { kl_comp_tls_read_failed(s, c); return; }   /* its close_notify, or a failure */
+            if (p < 0) { kl_internal_comp_tls_read_failed(s, c); return; }   /* its close_notify, or a failure */
             if (p == 0) break;                         /* WANT_READ */
             uint64_t now = kl_monotonic_ms();
-            KlHttpConnState st = kl_http_conn_drain_ingest(c, (size_t)p, now);
+            KlHttpConnState st = kl_internal_http_conn_drain_ingest(c, (size_t)p, now);
             c->stream.read_len = 0;
             if (st == KL_HTTP_CONN_CLOSED) { comp_drain_ingest_closed(s, c, now); return; }
             if (c->answer_linger_stopped) break;   /* past the linger's cap */
         }
-        if (kl_comp_tls_flush(c) < 0) { kl_comp_close(s, c); return; }
+        if (kl_internal_comp_tls_flush(c) < 0) { kl_internal_comp_close(s, c); return; }
         if (comp_tlsq_settle(s, c)) return;
         /* Past the linger's cap: no more receives; the idle sweep closes it at the deadline. */
         if (c->answer_linger_stopped) return;
@@ -1404,10 +1404,10 @@ static void comp_on_read(struct KlHttpServer *s, const KlCompletionEvent *ev) {
          * the completion-side "would block". Close (after the queued response) instead of holding the
          * slot to the deadline; a client that over-sends fills the buffer and keeps being drained. */
         if (c->request_body_complete && ev->bytes < c->comp_cipher_cap) {
-            kl_comp_close_after_output(s, c);
+            kl_internal_comp_close_after_output(s, c);
             return;
         }
-        if (kl_comp_post_recv(c) < 0) kl_comp_close(s, c);
+        if (kl_internal_comp_post_recv(c) < 0) kl_internal_comp_close(s, c);
         return;
     }
     if (c->state == KL_HTTP_CONN_DRAINING) {
@@ -1415,22 +1415,22 @@ static void comp_on_read(struct KlHttpServer *s, const KlCompletionEvent *ev) {
          * uses, so completion terminates on the terminal chunk exactly as readiness does rather than
          * counting bytes. Never parsed as a new request. */
         uint64_t now = kl_monotonic_ms();
-        KlHttpConnState st = kl_http_conn_drain_ingest(c, ev->bytes, now);
+        KlHttpConnState st = kl_internal_http_conn_drain_ingest(c, ev->bytes, now);
         c->stream.read_len = 0;
         if (st == KL_HTTP_CONN_CLOSED) { comp_drain_ingest_closed(s, c, now); return; }
         if (c->answer_linger_stopped) return;   /* past the linger's cap: held to the deadline */
         /* As for TLS above: framing complete and a short receive means nothing more is queued. */
         if (c->request_body_complete && ev->bytes < c->stream.read_cap) {
-            kl_comp_close_after_output(s, c);
+            kl_internal_comp_close_after_output(s, c);
             return;
         }
-        if (kl_comp_post_recv(c) < 0) kl_comp_close(s, c);
+        if (kl_internal_comp_post_recv(c) < 0) kl_internal_comp_close(s, c);
         return;
     }
 
     /* PROXY header phase (plaintext, before TLS/HTTP): must run before the TLS branch since a
      * PROXY+TLS conn has c->tls set but hasn't started the handshake yet. The recv used the
-     * plaintext read_buf (kl_comp_post_recv picks it while state == PROXY_HEADER). */
+     * plaintext read_buf (kl_internal_comp_post_recv picks it while state == PROXY_HEADER). */
     if (c->state == KL_HTTP_CONN_PROXY_HEADER) {
         c->stream.read_len += ev->bytes;
         comp_drive_proxy(s, c);
@@ -1445,9 +1445,9 @@ static void comp_on_read(struct KlHttpServer *s, const KlCompletionEvent *ev) {
              * readiness loop. Committed to the close first, then the reader is told. */
             if (c->state == KL_HTTP_CONN_READING_BODY) {
                 c->state = KL_HTTP_CONN_CLOSED;
-                kl_http_conn_body_cut(c);
+                kl_internal_http_conn_body_cut(c);
             }
-            kl_comp_close(s, c);
+            kl_internal_comp_close(s, c);
             return;
         }
         comp_tls_drive(s, c);
@@ -1457,11 +1457,11 @@ static void comp_on_read(struct KlHttpServer *s, const KlCompletionEvent *ev) {
     /* Body reads use a fresh sliding window (read_len was reset to 0 before the
      * post), so read_len == the bytes just received. Headers accumulate. */
     if (c->state == KL_HTTP_CONN_HTTP2) {
-        const KlHttp2CompHooks *h2c = kl_http2_comp_hooks();
+        const KlHttp2CompHooks *h2c = kl_internal_http2_comp_hooks();
         if (h2c && h2c->drive) h2c->drive(s, c);   /* plaintext h2 (h2c) frames */
     }
     else if (c->state == KL_HTTP_CONN_WEBSOCKET) {
-        const KlWsCompHooks *wsc = kl_ws_comp_hooks();
+        const KlWsCompHooks *wsc = kl_internal_ws_comp_hooks();
         if (wsc && wsc->drive) wsc->drive(s, c);   /* plaintext WebSocket frames */
     }
     else if (c->state == KL_HTTP_CONN_READING_BODY)
@@ -1469,7 +1469,7 @@ static void comp_on_read(struct KlHttpServer *s, const KlCompletionEvent *ev) {
     else if (c->state == KL_HTTP_CONN_READING)
         comp_drive_reading(s, c);
     else
-        kl_http_conn_stray_input(c, ev->bytes);      /* neither a head nor the body is being read */
+        kl_internal_http_conn_stray_input(c, ev->bytes);      /* neither a head nor the body is being read */
 }
 
 /* A TLS connection's write completion: the output queue's in-flight send is out. Once the queue has
@@ -1504,7 +1504,7 @@ static void comp_tls_on_write(struct KlHttpServer *s, KlHttpConn *c) {
             c->res.drain.drain_ctx = cb_ctx;
             if (fr == 0) { drained = cb; drained_ctx = cb_ctx; }
         }
-        if (fr < 0 || (c->tls && comp_tlsq_absorb_ring(c) < 0)) { kl_comp_close(s, c); return; }
+        if (fr < 0 || (c->tls && comp_tlsq_absorb_ring(c) < 0)) { kl_internal_comp_close(s, c); return; }
         if (drained) {
             const unsigned gen = c->comp_gen;
             drained(drained_ctx);          /* may write (bounded), end, complete or cancel */
@@ -1517,7 +1517,7 @@ static void comp_tls_on_write(struct KlHttpServer *s, KlHttpConn *c) {
          * here, with the queue's bound in force again (comp_stream_flushing clear). */
         if (c->state == KL_HTTP_CONN_SUSPENDED && c->res.stream_writable_armed) {
             const unsigned gen = c->comp_gen;
-            kl_http_response_stream_progress(&c->res);
+            kl_internal_http_response_stream_progress(&c->res);
             /* cppcheck-suppress knownConditionTrueFalse */
             if (c->comp_gen != gen || c->comp_closing)
                 return;                    /* the callback ended the connection */
@@ -1525,32 +1525,32 @@ static void comp_tls_on_write(struct KlHttpServer *s, KlHttpConn *c) {
     }
     /* A WebSocket's frames held back while the queue was full: move them on now there is room. */
     if (c->state == KL_HTTP_CONN_WEBSOCKET) {
-        const KlWsServerHooks *wsh = kl_ws_server_hooks();
+        const KlWsServerHooks *wsh = kl_internal_ws_server_hooks();
         if (wsh && wsh->drain_pending && wsh->on_writable && wsh->drain_pending(c) &&
             wsh->on_writable(c) != KL_HTTP_CONN_WEBSOCKET) {
-            if (c->tls && kl_comp_tls_flush(c) < 0) { kl_comp_close(s, c); return; }
-            kl_comp_close_after_output(s, c);
+            if (c->tls && kl_internal_comp_tls_flush(c) < 0) { kl_internal_comp_close(s, c); return; }
+            kl_internal_comp_close_after_output(s, c);
             return;
         }
-        if (c->tls && comp_tlsq_absorb_ring(c) < 0) { kl_comp_close(s, c); return; }
+        if (c->tls && comp_tlsq_absorb_ring(c) < 0) { kl_internal_comp_close(s, c); return; }
     }
     /* HTTP/2 frames the session held back while the queue was at its bound: send them now. */
     if (c->state == KL_HTTP_CONN_HTTP2) {
-        const KlHttp2CompHooks *h2 = kl_http2_comp_hooks();
+        const KlHttp2CompHooks *h2 = kl_internal_http2_comp_hooks();
         if (h2 && h2->sent) {
             const unsigned gen = c->comp_gen;
             KlHttpConnState st = h2->sent(c);   /* may fire a producer's writable edge */
             /* cppcheck-suppress knownConditionTrueFalse */
             if (c->comp_gen != gen || c->comp_closing) return;
             if (st != KL_HTTP_CONN_HTTP2) {
-                if (c->tls && kl_comp_tls_flush(c) < 0) { kl_comp_close(s, c); return; }
-                kl_comp_close_after_output(s, c);
+                if (c->tls && kl_internal_comp_tls_flush(c) < 0) { kl_internal_comp_close(s, c); return; }
+                kl_internal_comp_close_after_output(s, c);
                 return;
             }
         }
-        if (c->tls && comp_tlsq_absorb_ring(c) < 0) { kl_comp_close(s, c); return; }
+        if (c->tls && comp_tlsq_absorb_ring(c) < 0) { kl_internal_comp_close(s, c); return; }
     }
-    if (comp_tlsq_kick(c) < 0) { kl_comp_close(s, c); return; }   /* anything queued since */
+    if (comp_tlsq_kick(c) < 0) { kl_internal_comp_close(s, c); return; }   /* anything queued since */
     /* A streamed response that is SENDING: what its producer wrote since the end mark was set (from
      * the on_drain above, which may also have ended the stream) is this response's too. Its end is
      * everything appended so far, and while the outbound buffer still holds bytes it is not over:
@@ -1568,7 +1568,7 @@ static void comp_tls_on_write(struct KlHttpServer *s, KlHttpConn *c) {
             c->comp_stream_flushing = 0;
             c->res.drain.on_drain = cb;
             c->res.drain.drain_ctx = cb_ctx;
-            if (fr < 0 || kl_comp_tls_flush(c) < 0) { kl_comp_close(s, c); return; }
+            if (fr < 0 || kl_internal_comp_tls_flush(c) < 0) { kl_internal_comp_close(s, c); return; }
         }
         c->comp_tlsq_resp_mark = c->comp_tlsq_appended;
     }
@@ -1580,11 +1580,11 @@ static void comp_tls_on_write(struct KlHttpServer *s, KlHttpConn *c) {
          * HEAD requests carry no body. */
         if (c->tls && c->res.body_mode == KL_HTTP_BODY_FILE && !c->res.head_request) {
             int r = comp_tls_send_file_chunk(c);
-            if (r < 0) { kl_comp_close(s, c); return; }
+            if (r < 0) { kl_internal_comp_close(s, c); return; }
             if (r == 1) return;                /* another chunk queued, with its own mark */
         }
         comp_tlsq_shrink_idle(c);
-        comp_after_send_complete(s, c, kl_http_conn_send_complete(c));
+        comp_after_send_complete(s, c, kl_internal_http_conn_send_complete(c));
         return;
     }
     (void)comp_tlsq_settle(s, c);
@@ -1594,10 +1594,10 @@ static void comp_on_write(struct KlHttpServer *s, const KlCompletionEvent *ev) {
     KlHttpConn *c = conn_of_stream(ev->target);
     c->comp_ops--;
     if (c->comp_closing) {                     /* being released: the last completion does it */
-        if (c->comp_ops == 0) { c->comp_closing = 0; kl_http_server_conn_release(s, c); }
+        if (c->comp_ops == 0) { c->comp_closing = 0; kl_internal_http_server_conn_release(s, c); }
         return;
     }
-    if (!ev->ok || ev->bytes == 0) { kl_comp_close(s, c); return; }
+    if (!ev->ok || ev->bytes == 0) { kl_internal_comp_close(s, c); return; }
     c->last_active_ms = kl_monotonic_ms();      /* progress: an active transfer is not idle */
     /* Every send on a TLS connection is the output queue's; in plaintext, the queue's send is the only
      * one in flight while it is (a direct response waits for the queue to be idle). */
@@ -1605,7 +1605,7 @@ static void comp_on_write(struct KlHttpServer *s, const KlCompletionEvent *ev) {
     /* A directly-posted plaintext response (buffered, or a file zero-copy). The backend only reports a
      * WRITE once the whole response is out (it handles partial sends internally). Response fully
      * sent: keep-alive reset, bounded drain, or close. */
-    comp_after_send_complete(s, c, kl_http_conn_send_complete(c));
+    comp_after_send_complete(s, c, kl_internal_http_conn_send_complete(c));
 }
 
 /* Recover the server from its embedded event ctx. Every pooled connection's ctx is
@@ -1617,7 +1617,7 @@ static inline struct KlHttpServer *server_of_ctx(struct KlEventCtx *ctx) {
 
 /* The comp_conn_dispatch hook (completion_core.c → here): route a TCP conn completion
  * (ACCEPT/READ/WRITE) to its server handler. Registered on the ctx in
- * kl_http_comp_run, so completion_core.c's kl_comp_run reaches the server
+ * kl_internal_http_comp_run, so completion_core.c's kl_internal_comp_run reaches the server
  * without a static reference; a client-only build links neither this TU nor these
  * handlers. The event is a const KlCompletionEvent* (opaque const void* at the hook seam,
  * exactly as KlEventOps.completion). */
@@ -1642,24 +1642,24 @@ static void comp_server_conn_dispatch(struct KlEventCtx *ctx, const void *evp) {
  * drive the completion send path for the state on_resume produced: the same path a
  * normal request's dispatch takes. The completion seam kl_async_complete calls (only on a
  * completion loop). Keeps the async runtime free of completion knowledge. */
-void kl_http_comp_resume(struct KlHttpServer *s, struct KlHttpConn *conn) {
+void kl_internal_http_comp_resume(struct KlHttpServer *s, struct KlHttpConn *conn) {
     /* A suspension is exempt from the idle timeout; the response it produces starts a fresh one. */
     conn->last_active_ms = kl_monotonic_ms();
     /* The answer the resume selected is sent from here; nothing else of the connection
      * runs inside the resume. Input it may hold (a next request in the TLS engine, the body bytes
      * kept across the suspend, engine-held body records) is marked, and the carry pass drives it in
-     * a subsequent iteration (kl_http_comp_carry_drive feeds the kept bytes first). */
+     * a subsequent iteration (kl_internal_http_comp_carry_drive feeds the kept bytes first). */
     if (conn->state == KL_HTTP_CONN_READING) {   /* handler yielded without a response: read on */
         conn->stream.read_len = 0;
-        if (conn->tls) { kl_http_conn_carry_mark(conn); return; }   /* input may be held in the engine */
-        if (!conn->comp_recv_posted && kl_comp_post_recv(conn) < 0) kl_comp_close(s, conn);
+        if (conn->tls) { kl_internal_http_conn_carry_mark(conn); return; }   /* input may be held in the engine */
+        if (!conn->comp_recv_posted && kl_internal_comp_post_recv(conn) < 0) kl_internal_comp_close(s, conn);
         return;
     }
     if (conn->state == KL_HTTP_CONN_READING_BODY) {
         /* Resumed into the body phase. Held body input (kept bytes, an owed on_complete, a TLS
          * engine) is the carry pass's; with none, the next receive is posted now, which runs no
          * callback (a paused body posts nothing: kl_http_request_resume_body posts it). */
-        if (conn->tls || conn->body_kept > 0 || conn->body_complete_owed) { kl_http_conn_carry_mark(conn); return; }
+        if (conn->tls || conn->body_kept > 0 || conn->body_complete_owed) { kl_internal_http_conn_carry_mark(conn); return; }
         comp_after_state(s, conn, conn->state);
         return;
     }
@@ -1677,7 +1677,7 @@ static int comp_stream_edge_idle(const KlAsyncOp *op) {
            kl_http_response_stream_pending(&c->res) < kl_http_response_stream_capacity(&c->res);
 }
 
-/* completion_http.h: the completion loop's counterpart of kl_async_sync_stream_interest, run by the
+/* completion_http.h: the completion loop's counterpart of kl_internal_async_sync_stream_interest, run by the
  * server's tick just before it waits. A send completion is the usual progress point (comp_tls_on_write);
  * this one covers an edge whose callback was installed after the last completion. Everything that can
  * install a callback ran in the previous tick (dispatch, sweeps, deadlines, timers), so the edge fires
@@ -1693,7 +1693,7 @@ static int comp_stream_edge_idle(const KlAsyncOp *op) {
  * edge would still be eligible: firing it again in this pass, or forcing a zero wait for it, would spin
  * the loop. Instead it waits for the next tick's pass. Only an edge that became due during the pass
  * without having fired in it (a callback that installed another connection's) forces a zero wait. */
-int kl_http_comp_stream_edges(struct KlHttpServer *s) {
+int kl_internal_http_comp_stream_edges(struct KlHttpServer *s) {
     unsigned budget = 0;
     for (KlAsyncOp *op = s->async_ops; op; op = op->next) {
         budget++;
@@ -1705,7 +1705,7 @@ int kl_http_comp_stream_edges(struct KlHttpServer *s) {
             if (comp_stream_edge_idle(op) && !op->conn->comp_edge_fired) { hit = op; break; }
         if (!hit) return 0;
         hit->conn->comp_edge_fired = 1;
-        kl_http_response_stream_progress(&hit->conn->res);   /* disarms, then calls */
+        kl_internal_http_response_stream_progress(&hit->conn->res);   /* disarms, then calls */
     }
     for (const KlAsyncOp *op = s->async_ops; op; op = op->next)
         if (comp_stream_edge_idle(op) && !op->conn->comp_edge_fired)
@@ -1717,7 +1717,7 @@ int kl_http_comp_stream_edges(struct KlHttpServer *s) {
  * completion seam on a completion loop): feed the body bytes kept while it was paused, else post a
  * fresh recv; on failure release via the normal completion path. Mirrors comp_start_body_read's
  * post, window reset included. */
-void kl_http_comp_post_read(struct KlHttpConn *c) {
+void kl_internal_http_comp_post_read(struct KlHttpConn *c) {
     /* Only a body read that is waiting for its next receive takes one. Not while the body core is
      * consuming read_buf (a resume from on_data: the drive posts once it is done), not when a
      * receive is already posted, and not in any other state (a resume after the body completed). */
@@ -1734,7 +1734,7 @@ void kl_http_comp_post_read(struct KlHttpConn *c) {
      * (its caller is a timer, a done_fn or another connection's callback). A receive posted now would
      * land behind kept bytes, and a TLS drive here would run the body's callbacks nested. */
     if (c->tls || c->body_kept > 0 || c->body_complete_owed) {
-        kl_http_conn_carry_mark(c);
+        kl_internal_http_conn_carry_mark(c);
         return;
     }
     /* Nothing in read_buf is waiting for the body core (kept bytes are marked above, everything else
@@ -1743,28 +1743,28 @@ void kl_http_comp_post_read(struct KlHttpConn *c) {
      * the body). */
     c->stream.read_len = 0;
     struct KlHttpServer *s = server_of_ctx(c->stream.ctx);
-    if (kl_comp_post_recv(c) < 0)
-        kl_comp_close(s, c);
+    if (kl_internal_comp_post_recv(c) < 0)
+        kl_internal_comp_close(s, c);
 }
 
-/* The completion family's carry drive (kl_http_server_carry): drive a marked connection as a READ
+/* The completion family's carry drive (kl_internal_http_server_carry): drive a marked connection as a READ
  * completion in its state would, from no frame of its own. A request head is read on through
  * comp_tls_drive (one head per drive; it posts the receive once the engine wants the network). A
  * body resumed or holding input feeds the bytes kept across its suspension first (as the resume used
  * to, before anything is posted or read), then the engine or the next receive (comp_after_state).
  * WebSocket and HTTP/2 connections read their engine through the same drive. */
-void kl_http_comp_carry_drive(struct KlHttpServer *s, struct KlHttpConn *c) {
+void kl_internal_http_comp_carry_drive(struct KlHttpServer *s, struct KlHttpConn *c) {
     if (!c->comp_driven || c->comp_closing) return;
     switch (c->state) {
     case KL_HTTP_CONN_READING:
         if (c->tls) { comp_tls_drive(s, c); return; }
-        if (!c->comp_recv_posted && kl_comp_post_recv(c) < 0) kl_comp_close(s, c);
+        if (!c->comp_recv_posted && kl_internal_comp_post_recv(c) < 0) kl_internal_comp_close(s, c);
         return;
     case KL_HTTP_CONN_READING_BODY: {
         /* As in comp_drive_body, a resume from on_data must not post a receive into read_buf while
          * the body core consumes it. */
         c->comp_in_body_drive = 1;
-        KlHttpConnState st = kl_http_conn_resume_body(c);
+        KlHttpConnState st = kl_internal_http_conn_resume_body(c);
         c->comp_in_body_drive = 0;
         comp_after_state(s, c, st);
         return;
@@ -1793,10 +1793,10 @@ void kl_http_comp_carry_drive(struct KlHttpServer *s, struct KlHttpConn *c) {
  * posted accept and PAUSEs (kernel backlog queues) when the pool is full instead of accept-and-
  * dropping. window==0 is an AUTONOMOUS backend (EFI/lwip) that gates capacity in its own drain; it
  * gets no listener and is re-primed each tick so a freed slot re-opens its gate (EFI top-up). */
-int kl_http_comp_accept_setup(struct KlHttpServer *s) {
+int kl_internal_http_comp_accept_setup(struct KlHttpServer *s) {
     s->ev.comp_conn_dispatch = comp_server_conn_dispatch;
     if (s->accept_setup_done) return 0;
-    int window = kl_comp_prime_accepts(s);       /* one-time setup; returns the accept window */
+    int window = kl_internal_comp_prime_accepts(s);       /* one-time setup; returns the accept window */
     if (window < 0) return -1;                   /* setup NOT latched; a retry re-attempts */
     if (window >= 1) {
         /* Post-driven: start the listener BEFORE latching setup_done, so a start failure
@@ -1810,49 +1810,49 @@ int kl_http_comp_accept_setup(struct KlHttpServer *s) {
     return 0;
 }
 
-int kl_http_comp_run(struct KlHttpServer *s, int timeout_ms) {
+int kl_internal_http_comp_run(struct KlHttpServer *s, int timeout_ms) {
     if (!s->accept_setup_done) {
-        if (kl_http_comp_accept_setup(s) < 0) return -1;
+        if (kl_internal_http_comp_accept_setup(s) < 0) return -1;
     } else {
         s->ev.comp_conn_dispatch = comp_server_conn_dispatch;
-        if (!s->accept_via_listener && kl_comp_prime_accepts(s) < 0)
+        if (!s->accept_via_listener && kl_internal_comp_prime_accepts(s) < 0)
             return -1;                           /* autonomous: re-arm the gate each tick */
     }
-    return kl_comp_run(&s->ev, KL_COMP_MAX_EVENTS, timeout_ms) < 0 ? -1 : 0;
+    return kl_internal_comp_run(&s->ev, KL_COMP_MAX_EVENTS, timeout_ms) < 0 ? -1 : 0;
 }
 
 /* Teardown accept quiescence: force every posted accept to completion, then reap
- * to CONFIRMED DETACHMENT with a TEARDOWN-SPECIFIC dispatcher: NOT the live kl_comp_run tick.
+ * to CONFIRMED DETACHMENT with a TEARDOWN-SPECIFIC dispatcher: NOT the live kl_internal_comp_run tick.
  *
  * Called from kl_http_server_free() AFTER higher-level consumers (async ops, file_io) are torn down, so
- * the live tick is unsafe here: kl_comp_run would advance the HTTP state machine on READ/WRITE, run
+ * the live tick is unsafe here: kl_internal_comp_run would advance the HTTP state machine on READ/WRITE, run
  * watcher/connect/UDP callbacks, and fire timers, invoking application/consumer code against
- * logically destroyed state. Instead this drains raw completions (kl_comp_drain, no dispatch) and:
+ * logically destroyed state. Instead this drains raw completions (kl_internal_comp_drain, no dispatch) and:
  *   - routes ONLY KL_COMP_ACCEPT to the server dispatcher, so the KlListener retires each posted
  *     accept (a shutdown-race ok=1 fd is disposed by the CLOSING listener) and reaches detachment;
  *   - DROPS every other completion (READ/WRITE/UDP/WATCHER/CONNECT) without dispatch: the backend
  *     drain already freed each op record, and the owning conn/udp/watcher is freed by its own
  *     teardown, so no callback, HTTP step, or timer runs;
- *   - but still releases a dropped completion's transferred life reference, as kl_comp_run does
+ *   - but still releases a dropped completion's transferred life reference, as kl_internal_comp_run does
  *     for one with no handler. A datagram abandoned during teardown (the DNS resolver of an HTTP
  *     client freed from an async op's on_cancel) leaves its posted recv owning the inbound buffer
  *     through that reference; dropping it without the release leaked the buffer and the token;
  *   - never calls kl_timer_fire.
- * Terminating: kl_comp_shutdown_accepts guaranteed every posted accept will complete, and each
- * blocking kl_comp_drain reaps the pending completions. Returns 0, or -1 if the force could not be
+ * Terminating: kl_internal_comp_shutdown_accepts guaranteed every posted accept will complete, and each
+ * blocking kl_internal_comp_drain reaps the pending completions. Returns 0, or -1 if the force could not be
  * guaranteed (caller leaves the backend close as the physical backstop). The listen socket must be
  * closed by the caller first (forces IOCP AcceptEx completion). */
-int kl_http_comp_quiesce_accepts(struct KlHttpServer *s) {
-    if (kl_comp_shutdown_accepts(s) < 0) return -1;
+int kl_internal_http_comp_quiesce_accepts(struct KlHttpServer *s) {
+    if (kl_internal_comp_shutdown_accepts(s) < 0) return -1;
     while (!kl_listener_is_detached(&s->accept_listener)) {
         KlCompletionEvent evs[KL_COMP_MAX_EVENTS];
-        int n = kl_comp_drain(&s->ev, evs, KL_COMP_MAX_EVENTS, KL_ACCEPT_QUIESCE_TIMEOUT_MS);
+        int n = kl_internal_comp_drain(&s->ev, evs, KL_COMP_MAX_EVENTS, KL_ACCEPT_QUIESCE_TIMEOUT_MS);
         if (n < 0) return -1;
         for (int i = 0; i < n; i++) {
             if (evs[i].kind == KL_COMP_ACCEPT)
                 comp_server_conn_dispatch(&s->ev, &evs[i]);   /* accept → listener retire only */
             else if (evs[i].life && !evs[i].retain_life)
-                kl_comp_life_release(evs[i].life);           /* dropped, but its reference is not */
+                kl_internal_comp_life_release(evs[i].life);           /* dropped, but its reference is not */
         }
     }
     return 0;

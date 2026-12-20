@@ -22,10 +22,10 @@
 #include <keel/datagram.h>     /* the POSIX datagram ops (socket_dgram_posix.c) */
 
 /* Datagram data-plane for this provider (defined in socket_dgram_posix.c). */
-extern const KlDatagramOps kl_socket_posix_dgram_ops;
+extern const KlDatagramOps kl_internal_socket_posix_dgram_ops;
 
 /* The default datagram ops when no provider is set (KlEventCtx.sockets == NULL). */
-const struct KlDatagramOps *kl_sockdef_dgram(void) { return &kl_socket_posix_dgram_ops; }
+const struct KlDatagramOps *kl_sockdef_dgram(void) { return &kl_internal_socket_posix_dgram_ops; }
 
 #include <fcntl.h>
 #include <limits.h>   /* CHAR_BIT (KL_OFF_T_MAX) */
@@ -380,7 +380,7 @@ static const KlSocketOps POSIX_OPS = {
 static const KlSocketProvider POSIX_PROVIDER = {
     &POSIX_OPS, NULL,
     KL_SOCK_CAP_NATIVE_FD | KL_SOCK_CAP_WRITEV | KL_SOCK_CAP_SENDFILE | KL_SOCK_CAP_DATAGRAM,
-    &kl_socket_posix_dgram_ops,
+    &kl_internal_socket_posix_dgram_ops,
 };
 
 const KlSocketProvider *kl_socket_provider_posix(void) {

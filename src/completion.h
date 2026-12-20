@@ -101,8 +101,8 @@ typedef struct KlCompletionEvent {
      * Set (==1) only by the EFI drain for a QUARANTINED recv terminal: the backend op keeps the ref
      * forever (fail-closed: the abandoned firmware op may still write the inbound storage). Default 0
      * (transferred ref, released after dispatch: the invariant for every other event). This governs ref
-     * ownership at EVERY release site BEFORE routing: kl_comp_run's no-handler fallback AND the owner
-     * dispatch handler (kl_datagram_comp_dispatch) release iff !retain_life.
+     * ownership at EVERY release site BEFORE routing: kl_internal_comp_run's no-handler fallback AND the owner
+     * dispatch handler (kl_internal_datagram_comp_dispatch) release iff !retain_life.
      * MUST default 0; every backend zero-inits the event; only the EFI QUARANTINED branch sets it. */
     int            retain_life;
     /* ACCEPT with ok == 0 only: 1 when the accept failed for lack of a descriptor or kernel memory
@@ -120,7 +120,7 @@ typedef struct KlCompletionEvent {
 
 struct KlEventCtx;
 
-/* The generic completion tick kl_comp_run() is declared in completion_io.h (the event-
+/* The generic completion tick kl_internal_comp_run() is declared in completion_io.h (the event-
  * model seam), so async.c's kl_event_ctx_run can reach it without pulling the whole
  * completion backend contract. */
 
@@ -133,7 +133,7 @@ struct KlEventCtx;
  * kl_comp_ops_builtin() (the backend's own table), so that path stays a single,
  * perfectly-predicted branch with no behavioral change.
  *
- * The `kl_comp_*` free functions below remain the call surface used by callers + the
+ * The `kl_internal_comp_*` free functions below remain the call surface used by callers + the
  * generic driver; completion_dispatch.c OWNS those names and routes each through this
  * vtable. Each completion backend renames its impls (static, e.g. iou_post_recv) and
  * exposes them via kl_comp_ops_builtin(). See docs/archive/designs/event_provider_design.md. */
@@ -191,7 +191,7 @@ typedef struct KlCompletionOps {
     /* Datagram cancel/retire seam: key an op by its KlCompLife token + kind (no transport
      * deref). cancel_dgram requests cancellation (idempotent, no ref release: the terminal completion
      * releases); retire_dgram is a pure §4.3 classifier query (PENDING/RETIRED/QUARANTINED). The public
-     * facade binds the KlDgramClose cancel/retire hooks to these. See completion_io.h kl_comp_cancel_dgram. */
+     * facade binds the KlDgramClose cancel/retire hooks to these. See completion_io.h kl_internal_comp_cancel_dgram. */
     int  (*cancel_dgram)(struct KlEventCtx *ctx, struct KlCompLife *life, KlDgramOpKind kind);
     KlDgramRetireResult (*retire_dgram)(struct KlEventCtx *ctx, struct KlCompLife *life,
                                         KlDgramOpKind kind, int *transport_err);
@@ -199,24 +199,24 @@ typedef struct KlCompletionOps {
      * to `addr`; its completion is surfaced as KL_COMP_CONNECT targeting `watcher_udata`
      * (the tagged KlWatcher the client registered on `fd`): the client-side
      * outbound counterpart of post_accept. Returns 0 only when the connect is posted (it then
-     * reports exactly once, unless cancelled); on -1 it owes no completion. kl_comp_post_connect
+     * reports exactly once, unless cancelled); on -1 it owes no completion. kl_internal_comp_post_connect
      * marks the watcher only on 0, and that mark is what makes kl_watcher_del cancel (A-d1-1,
      * A-d1-2 at cancel). See completion.h KL_COMP_CONNECT + the async HTTP client (http_client_async.c). */
     int  (*post_connect)(struct KlEventCtx *ctx, KlSocketHandle fd,
                          const KlSockAddr *addr, void *watcher_udata);
     /* Teardown accept-side FORCE-COMPLETION. Called once at server teardown, AFTER
      * kl_listener_close() and AFTER the listen socket has been closed. GUARANTEE, by construction,
-     * that every posted accept WILL complete promptly, so the caller's subsequent kl_comp_run drain
+     * that every posted accept WILL complete promptly, so the caller's subsequent kl_internal_comp_run drain
      * is certain to reap + retire each: io_uring UNCONDITIONALLY submits a cancel per posted accept
      * (not relying on iou_comp_cancel having found an SQE; a full SQ could have skipped it) and
      * flushes them; pollcomp marks each posted accept aborted (its next drain emits the abort);
      * IOCP relies on the already-closed listen socket (its AcceptEx are all completing). This does
      * NOT itself reap or dispatch; the SERVER drives the drain through the normal completion path
-     * (kl_comp_run), so every dequeued entry (accept / read / write / udp / watcher) gets its
+     * (kl_internal_comp_run), so every dequeued entry (accept / read / write / udp / watcher) gets its
      * ordinary routing and NONE is lost. Returns 0 on success, -1 if the force could not be
      * guaranteed (the caller then skips the reap loop rather than risk an unbounded wait). Post-
      * driven backends only; an autonomous backend (EFI/lwip) never installs a listener → NULL slot,
-     * treated as success (0) by kl_comp_shutdown_accepts_raw. */
+     * treated as success (0) by kl_internal_comp_shutdown_accepts_raw. */
     int (*shutdown_accepts)(struct KlEventCtx *ctx);
     /* 0, or the largest `total` the backend wants in one post_send. On a backend with a bounded
      * send buffer it is a hard limit: post_send fails a longer post (EFI: KL_EFI_SNDBUF). On
@@ -236,7 +236,9 @@ typedef struct KlCompletionOps {
 
 /* The compiled-in completion backend's vtable (one per completion backend TU). A
  * readiness build links a stub returning NULL (never dereferenced: a readiness loop
- * lacks KL_EVENT_CAP_COMPLETION so the server never enters the completion branch). */
+ * lacks KL_EVENT_CAP_COMPLETION so the server never enters the completion branch).
+ * Supported porting interface for platform integrations; not part of the public application API.
+ * See compatibility.md for stability guarantees. */
 const KlCompletionOps *kl_comp_ops_builtin(void);
 
 /* ── Backend contract (implemented once per completion platform) ──────── */
@@ -244,30 +246,30 @@ const KlCompletionOps *kl_comp_ops_builtin(void);
 /* Drain up to `max` finished ops into `out`, waiting at most `timeout_ms`. Server-
  * agnostic (keyed on the ctx's loop); accept priming is separate (kl_comp_prime).
  * Returns the number of events (>= 0), or -1 on a fatal loop error. */
-int kl_comp_drain(struct KlEventCtx *ctx, KlCompletionEvent *out, int max, int timeout_ms);
+int kl_internal_comp_drain(struct KlEventCtx *ctx, KlCompletionEvent *out, int max, int timeout_ms);
 
 /* Prime a completion loop's accept backlog from `listen_fd` (idempotent: the backend latches after
- * the first call). Neutral: the HTTP wrapper kl_comp_prime_accepts(KlHttpServer*) in
- * completion_http.h passes &s->ev + s->listen_fd. Keeps kl_comp_drain loop-agnostic. */
-int kl_comp_prime_accepts_raw(struct KlEventCtx *ctx, KlSocketHandle listen_fd);
+ * the first call). Neutral: the HTTP wrapper kl_internal_comp_prime_accepts(KlHttpServer*) in
+ * completion_http.h passes &s->ev + s->listen_fd. Keeps kl_internal_comp_drain loop-agnostic. */
+int kl_internal_comp_prime_accepts_raw(struct KlEventCtx *ctx, KlSocketHandle listen_fd);
 
 /* Teardown accept-side force-completion: guarantee every posted accept will
- * complete so the caller's kl_comp_run drain reaps + retires each. See
+ * complete so the caller's kl_internal_comp_run drain reaps + retires each. See
  * KlCompletionOps.shutdown_accepts. Returns 0 (incl. a NULL/autonomous/readiness no-op), -1 if the
  * force could not be guaranteed. Call only after kl_listener_close() + closing the listen socket. */
-int kl_comp_shutdown_accepts_raw(struct KlEventCtx *ctx);
+int kl_internal_comp_shutdown_accepts_raw(struct KlEventCtx *ctx);
 /* KlCompletionOps.teardown_begin, or nothing when the backend has none. */
-void kl_comp_teardown_begin_raw(struct KlEventCtx *ctx);
+void kl_internal_comp_teardown_begin_raw(struct KlEventCtx *ctx);
 
 /* Raw receive (dispatch router, completion_dispatch.c): post one async recv of up to `cap`
  * bytes into `buf` on `stream`. buf != NULL and cap > 0 are validated by the backend. On
  * completion a KL_COMP_READ targeting `stream` reports the byte count. The HTTP-adapter helper
- * kl_comp_post_recv(KlHttpConn*) (completion_http.h) chooses the buffer, then calls this. */
-int kl_comp_post_recv_raw(KlStream *stream, void *buf, size_t cap);
+ * kl_internal_comp_post_recv(KlHttpConn*) (completion_http.h) chooses the buffer, then calls this. */
+int kl_internal_comp_post_recv_raw(KlStream *stream, void *buf, size_t cap);
 
 /* Raw send (dispatch router): post one async send of the (already-serialized) iovec on `stream`.
  * The backend handles partial completion internally, so the driver sees only a fully-completed WRITE
- * event targeting `stream`. The HTTP wrapper kl_comp_post_send(KlHttpConn*) (completion_http.h) forwards
+ * event targeting `stream`. The HTTP wrapper kl_internal_comp_post_send(KlHttpConn*) (completion_http.h) forwards
  * &c->stream here.
  *
  * RESPONSE-SEGMENT LIFETIME CONTRACT. A backend MAY defensively copy the iov bytes for
@@ -277,29 +279,29 @@ int kl_comp_post_recv_raw(KlStream *stream, void *buf, size_t cap);
  * segments valid until the completion: comp_send_response() builds the iovec from the LIVE
  * c->res (res->hdr_buf, res->body) + static literals + a small stack Content-Length scratch,
  * and the driver does NOT reset or reuse c->res between the send post and comp_on_write()
- * (it only resets in kl_http_conn_send_complete, which runs FROM comp_on_write). The one transient
+ * (it only resets in kl_internal_http_conn_send_complete, which runs FROM comp_on_write). The one transient
  * segment (the stack Content-Length scratch) is tiny; a backend that references in place must
  * snapshot small segments itself. Copying backends are unaffected by this note. */
-int kl_comp_post_send_raw(KlStream *stream, const KlIoVec *iov, int iovcnt, size_t total);
+int kl_internal_comp_post_send_raw(KlStream *stream, const KlIoVec *iov, int iovcnt, size_t total);
 
 /* The backend's KlCompletionOps.send_max: 0, or the largest total a caller may post in one
  * post_send (a hard limit where the backend sets it as one; see KlCompletionOps.send_max). */
-size_t kl_comp_send_max_raw(const KlStream *stream);
+size_t kl_internal_comp_send_max_raw(const KlStream *stream);
 
 /* Post one async accept on the loop's latched listen socket (refill the backlog). Neutral:
- * the HTTP wrapper kl_comp_post_accept(KlHttpServer*) passes &s->ev. */
-int kl_comp_post_accept_raw(struct KlEventCtx *ctx);
+ * the HTTP wrapper kl_internal_comp_post_accept(KlHttpServer*) passes &s->ev. */
+int kl_internal_comp_post_accept_raw(struct KlEventCtx *ctx);
 
 /* Post one async file send: the serialized response head (`head_iov`) followed by `count` bytes from
  * `file_fd` at offset 0, on `stream`. On IOCP this is a single TransmitFile (head as the transmit
  * head-buffer, offset via OVERLAPPED); a future backend uses its own zero-copy file send. Reports a
- * KL_COMP_WRITE on completion. Neutral: the HTTP wrapper kl_comp_post_sendfile(KlHttpConn*)
+ * KL_COMP_WRITE on completion. Neutral: the HTTP wrapper kl_internal_comp_post_sendfile(KlHttpConn*)
  * forwards &c->stream. */
-int kl_comp_post_sendfile_raw(KlStream *stream, const KlIoVec *head_iov, int head_n,
+int kl_internal_comp_post_sendfile_raw(KlStream *stream, const KlIoVec *head_iov, int head_n,
                               size_t head_total, int file_fd, uint64_t count);
 
 /* Post one outbound connect. Declared in completion_io.h (the shared event-model seam)
  * so the async client reaches it without pulling the whole backend contract, mirroring
- * kl_comp_run / kl_comp_post_udp_*. See completion_io.h + KL_COMP_CONNECT above. */
+ * kl_internal_comp_run / kl_comp_post_udp_*. See completion_io.h + KL_COMP_CONNECT above. */
 
 #endif /* KEEL_SRC_COMPLETION_H */

@@ -46,7 +46,7 @@ static void hs_init(KlHttpServer *s, int n) {
     s->alloc_storage = kl_allocator_default();
     s->ev.alloc = &s->alloc_storage;
     (void)kl_event_ctx_init(&s->ev, &s->alloc_storage);
-    (void)kl_http_conn_pool_init(&s->pool, n, &s->alloc_storage);
+    (void)kl_internal_http_conn_pool_init(&s->pool, n, &s->alloc_storage);
     for (int i = 0; i < n; i++) {
         s->pool.conns[i].parser = kl_http1_parser_llhttp(&s->alloc_storage);
         s->pool.conns[i].stream.ctx = &s->ev;
@@ -55,7 +55,7 @@ static void hs_init(KlHttpServer *s, int n) {
 static void hs_free(KlHttpServer *s) {
     for (int i = 0; i < s->pool.capacity; i++) s->pool.conns[i].stream.fd = -1;
     kl_event_ctx_free(&s->ev);
-    kl_http_conn_pool_free(&s->pool);
+    kl_internal_http_conn_pool_free(&s->pool);
 }
 /* A connection handling a keep-alive request (as conn_init_response leaves it). */
 static KlHttpConn *hs_conn(KlHttpServer *s, int i) {
@@ -135,8 +135,8 @@ UTEST(end_keepalive, a_hand_off_thread_acts_only_after_transfer_in) {
     ho_without = ho_with = ho_after = 99;
     KlHttpFrame f = kl_http_conn_frame_enter(ho_conn);                 /* the loop thread, blocked */
     KlPlatThread t;
-    ASSERT_EQ(kl_plat_thread_create(&t, ho_thread, NULL), 0);
-    kl_plat_thread_join(&t);
+    ASSERT_EQ(kl_internal_plat_thread_create(&t, ho_thread, NULL), 0);
+    kl_internal_plat_thread_join(&t);
     kl_http_conn_frame_leave(ho_conn, f);
     EXPECT_EQ(ho_without, -1);
     EXPECT_TRUE(same(ho_snap_before, ho_snap_without));
@@ -443,7 +443,7 @@ static void h_handoff(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
     g_ho_req = req;
     g_ho_annotate = ud != NULL;
     KlPlatThread t;
-    if (kl_plat_thread_create(&t, ho_body, NULL) == 0) kl_plat_thread_join(&t);
+    if (kl_internal_plat_thread_create(&t, ho_body, NULL) == 0) kl_internal_plat_thread_join(&t);
     kl_http_response_json(res, 200, "{}", 2);
 }
 
@@ -489,11 +489,11 @@ static int server_start(int tls, int drain_ms) {
     else { memset(&g_h2cfg, 0, sizeof g_h2cfg); g_h2cfg.factory = no_session; cfg.h2 = &g_h2cfg; }
     if (kl_http_server_init(&g_srv, &cfg) < 0) return -1;
     if (!tls) {
-        g_h2_orig = kl_http2_server_hooks();
+        g_h2_orig = kl_internal_http2_server_hooks();
         g_h2h = *g_h2_orig;
         g_h2h.upgrade_from_h1 = count_h2c;
-        kl_http2_server_hooks_set(NULL);                 /* installed once: reset, then replace */
-        kl_http2_server_hooks_set(&g_h2h);
+        kl_internal_http2_server_hooks_set(NULL);                 /* installed once: reset, then replace */
+        kl_internal_http2_server_hooks_set(&g_h2h);
     }
     g_h2c_attempts = 0;
     kl_http_server_use(&g_srv, "*", "/*", mw_end, NULL);
@@ -532,17 +532,17 @@ static int server_start(int tls, int drain_ms) {
     }
     KlThreadPoolConfig pc = { .num_workers = 1, .queue_capacity = 4 };
     g_pool = kl_thread_pool_create(kl_http_server_event_ctx(&g_srv), &pc);
-    kl_plat_thread_create(&g_tid, server_thread_fn, &g_srv);
+    kl_internal_plat_thread_create(&g_tid, server_thread_fn, &g_srv);
     g_srv_running = 1;
     for (int i = 0; i < 300 && kl_http_server_bound_port(&g_srv) == 0; i++) kl_test_sleep_ms(10);
     return kl_http_server_bound_port(&g_srv);
 }
 static void server_stop(void) {
-    if (g_srv_running) { kl_http_server_stop(&g_srv); kl_plat_thread_join(&g_tid); g_srv_running = 0; }
+    if (g_srv_running) { kl_http_server_stop(&g_srv); kl_internal_plat_thread_join(&g_tid); g_srv_running = 0; }
     if (g_pool) { kl_thread_pool_free(g_pool); g_pool = NULL; }
     if (g_wk_open) { kl_watcher_del(kl_http_server_event_ctx(&g_srv), g_wk.rd); kl_wakeup_close(&g_wk); g_wk_open = 0; }
     kl_http_server_free(&g_srv);
-    if (g_h2_orig) { kl_http2_server_hooks_set(NULL); kl_http2_server_hooks_set(g_h2_orig); g_h2_orig = NULL; }
+    if (g_h2_orig) { kl_internal_http2_server_hooks_set(NULL); kl_internal_http2_server_hooks_set(g_h2_orig); g_h2_orig = NULL; }
     mock_tls_read_max = 0;
 }
 
@@ -935,7 +935,7 @@ UTEST(end_keepalive_wire, graceful_drain) {
     read_response(fd, 0, 2000);
     read_until(fd, 2000);
     kl_test_closesock(fd);
-    kl_plat_thread_join(&g_tid);
+    kl_internal_plat_thread_join(&g_tid);
     g_srv_running = 0;
     EXPECT_EQ(g_rc[1], 0);
     EXPECT_EQ(strncmp(g_first, "HTTP/1.1 200", 12), 0);
@@ -975,10 +975,10 @@ static void after_run_case(int *utest_result, int call) {
     for (int i = 0; i < 200 && !g_kept; i++) kl_test_sleep_ms(10);
     ASSERT_TRUE(g_kept != NULL);
     kl_http_server_stop(&g_srv);
-    kl_plat_thread_join(&g_tid);                         /* the run returned */
+    kl_internal_plat_thread_join(&g_tid);                         /* the run returned */
     g_srv_running = 0;
     KlHttpConn *kc = kl_http_request_conn(g_kept);
-    const int completion = (kl_event_caps(&g_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    const int completion = (kl_internal_event_caps(&g_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
     T_STORE(g_release, 1);
     kl_thread_pool_free(g_pool);                         /* done_fn: kl_async_complete */
     g_pool = NULL;

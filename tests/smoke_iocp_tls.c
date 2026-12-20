@@ -2,7 +2,7 @@
  * smoke_iocp_tls.c: TLS-over-IOCP roundtrip on Windows (mock-TLS backend).
  *
  * Runtime-tests the IOCP-SPECIFIC TLS mechanics in event_iocp.c that pollcomp cannot
- * cover: the KL_IOCP_TLS_RECV op (WSARecv ciphertext into the op buffer), kl_comp_drain
+ * cover: the KL_IOCP_TLS_RECV op (WSARecv ciphertext into the op buffer), kl_internal_comp_drain
  * feeding it to the engine (tls->feed_input) before surfacing a READ, and the overlapped
  * WSASend of the drained response ciphertext. It uses the portable identity mock TLS
  * (mock_tls.h) so no mbedTLS is needed; a KlHttpServer pinned to the IOCP completion loop
@@ -14,7 +14,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <keel/keel.h>
-#include "../src/socket.h"     /* internal kl_socket_provider_iocp() */
+#include "../src/socket.h"     /* internal kl_internal_socket_provider_iocp() */
 #include "mock_tls.h"
 
 #include <pthread.h>
@@ -82,7 +82,7 @@ static int req(KlAllocator *alloc, KlHttpClientConfig *ccfg, const char *method,
 int main(void) {
     KlTlsConfig srv_tls = { .ctx = NULL, .factory = mock_tls_create, .ctx_destroy = NULL };
     KlHttpServerConfig cfg = { .port = PORT, .bind_addr = "127.0.0.1",
-                     .sockets = kl_socket_provider_iocp(), .tls = &srv_tls };
+                     .sockets = kl_internal_socket_provider_iocp(), .tls = &srv_tls };
     if (kl_http_server_init(&g_srv, &cfg) < 0) {
         fprintf(stderr, "smoke-iocp-tls: server init failed (err=%d)\n", g_srv.last_error);
         return 1;

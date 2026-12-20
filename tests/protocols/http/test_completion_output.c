@@ -20,7 +20,7 @@
 #include "atomic_flags.h"        /* flags shared by loop callbacks and the test thread */
 #include "mock_tls.h"
 #include "event_caps.h"
-#include "http_internal.h"              /* kl_comp_http2_queue_full / kl_comp_ws_queue_full */
+#include "http_internal.h"              /* kl_internal_comp_http2_queue_full / kl_internal_comp_ws_queue_full */
 #include "http_conn_internal.h"          /* white-box: the server-side socket, to shrink its send buffer */
 #include "websocket_server_internal.h"   /* white-box: the WebSocket's connection */
 #include <string.h>
@@ -120,7 +120,7 @@ UTEST(completion_output, a_stalled_stream_reader_does_not_block_other_connection
     kl_http_server_route(&st_srv, "GET", "/big", handle_bigstream, NULL, NULL);
     kl_http_server_route(&st_srv, "GET", "/hello", handle_hello, NULL, NULL);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &st_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &st_srv);
     wait_for_bind(&st_srv);
     int port = kl_http_server_bound_port(&st_srv);
 
@@ -133,7 +133,7 @@ UTEST(completion_output, a_stalled_stream_reader_does_not_block_other_connection
     int answered = hello_answered(port);
     if (a >= 0) kl_test_closesock(a);                      /* unblocks a loop stuck on A */
     kl_http_server_stop(&st_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&st_srv);
     ASSERT_TRUE(answered);                                 /* was (completion): no answer in 2 s */
 }
@@ -158,7 +158,7 @@ UTEST(completion_output, a_stalled_websocket_reader_does_not_block_other_connect
     ASSERT_EQ(0, kl_http_server_ws_upgrade(&ws_srv, "/ws", &wcfg));
     kl_http_server_route(&ws_srv, "GET", "/hello", handle_hello, NULL, NULL);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &ws_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &ws_srv);
     wait_for_bind(&ws_srv);
     int port = kl_http_server_bound_port(&ws_srv);
 
@@ -173,7 +173,7 @@ UTEST(completion_output, a_stalled_websocket_reader_does_not_block_other_connect
     int answered = hello_answered(port);
     if (a >= 0) kl_test_closesock(a);
     kl_http_server_stop(&ws_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&ws_srv);
     ASSERT_TRUE(answered);                                 /* was (completion): no answer in 2 s */
 }
@@ -282,7 +282,7 @@ UTEST(completion_output, a_slow_websocket_reader_answering_pings_is_kept_alive) 
     uint64_t sw_start_ms = kl_monotonic_ms();
     ASSERT_EQ(0, kl_http_server_ws_upgrade(&sw_srv, "/ws", &wcfg));
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &sw_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &sw_srv);
     wait_for_bind(&sw_srv);
 
     SlowWsReader rd;
@@ -319,7 +319,7 @@ UTEST(completion_output, a_slow_websocket_reader_answering_pings_is_kept_alive) 
     uint64_t client_done_ms = kl_monotonic_ms();
     if (fd >= 0) kl_test_closesock(fd);
     kl_http_server_stop(&sw_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&sw_srv);
     int released_early = g_sw_closed_ms != 0 && g_sw_closed_ms < client_done_ms;
     printf("  slow reader: %zu bytes in 4 s, pings answered %d, close %d, eof %d, released early %d"
@@ -352,7 +352,7 @@ UTEST(completion_output, tls_100_continue_is_sent_before_the_body) {
     ASSERT_EQ(0, kl_http_server_init(&ct_srv, &cfg));
     kl_http_server_route(&ct_srv, "POST", "/up", handle_upload, NULL, kl_http_body_reader_buffer);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &ct_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &ct_srv);
     wait_for_bind(&ct_srv);
 
     char interim[256], final[1024];
@@ -372,7 +372,7 @@ UTEST(completion_output, tls_100_continue_is_sent_before_the_body) {
         kl_test_closesock(fd);
     }
     kl_http_server_stop(&ct_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&ct_srv);
     ASSERT_TRUE(strstr(interim, "100 Continue") != NULL);  /* was (completion): nothing in 1 s */
     ASSERT_TRUE(strstr(interim, "200 OK") != NULL || strstr(final, "200 OK") != NULL);
@@ -449,7 +449,7 @@ UTEST(completion_output, a_long_streamed_download_that_moves_is_not_timed_out) {
     ASSERT_EQ(0, kl_http_server_init(&ls_srv, &cfg));
     kl_http_server_route(&ls_srv, "GET", "/long", handle_long_stream, NULL, NULL);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &ls_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &ls_srv);
     wait_for_bind(&ls_srv);
     size_t got = 0;
     int closed = 0;
@@ -461,7 +461,7 @@ UTEST(completion_output, a_long_streamed_download_that_moves_is_not_timed_out) {
         kl_test_closesock(fd);
     }
     kl_http_server_stop(&ls_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&ls_srv);
     ASSERT_TRUE(got > (size_t)LONG_STREAM_CHUNKS * BIG_CHUNK);   /* was (completion): cut at ~200 ms */
     ASSERT_TRUE(closed);
@@ -495,7 +495,7 @@ UTEST(completion_output, a_long_file_download_that_moves_is_not_timed_out) {
     ASSERT_EQ(0, kl_http_server_init(&lf_srv, &cfg));
     kl_http_server_route(&lf_srv, "GET", "/file", handle_long_file, NULL, NULL);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &lf_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &lf_srv);
     wait_for_bind(&lf_srv);
     size_t got = 0;
     int closed = 0;
@@ -507,7 +507,7 @@ UTEST(completion_output, a_long_file_download_that_moves_is_not_timed_out) {
         kl_test_closesock(fd);
     }
     kl_http_server_stop(&lf_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&lf_srv);
     unlink(g_long_file);
     ASSERT_TRUE(got > (size_t)LONG_BYTES);                 /* was (pollcomp): cut at ~400 ms */
@@ -543,7 +543,7 @@ UTEST(completion_output, a_websocket_backlog_to_a_stalled_reader_is_bounded) {
     ASSERT_EQ(0, kl_http_server_ws_upgrade(&wsb_srv, "/ws", &wcfg));
     g_ws_sent_ok = -1;
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &wsb_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &wsb_srv);
     wait_for_bind(&wsb_srv);
     int a = connect_rcvbuf(kl_http_server_bound_port(&wsb_srv), 4096);
     if (a >= 0) {
@@ -557,7 +557,7 @@ UTEST(completion_output, a_websocket_backlog_to_a_stalled_reader_is_bounded) {
     int sent_ok = T_LOAD(g_ws_sent_ok);
     if (a >= 0) kl_test_closesock(a);
     kl_http_server_stop(&wsb_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&wsb_srv);
     ASSERT_TRUE(sent_ok >= 0);
     ASSERT_LT(sent_ok, BIG_CHUNKS);                        /* was (completion): all 64 MiB accepted */
@@ -585,7 +585,7 @@ static KlHttpServer wso_srv;
 UTEST(completion_output, one_http2_frame_larger_than_the_queue_bound_goes_out_when_idle) {
     KlHttpServerConfig cfg = { .port = 0, .max_connections = 2 };
     ASSERT_EQ(0, kl_http_server_init(&wso_srv, &cfg));
-    int completion = (kl_event_caps(&wso_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    int completion = (kl_internal_event_caps(&wso_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
     kl_http_server_free(&wso_srv);
     if (!completion) UTEST_SKIP("The transport queue allowance applies only to completion backends");
 
@@ -593,21 +593,21 @@ UTEST(completion_output, one_http2_frame_larger_than_the_queue_bound_goes_out_wh
     KlHttpConn c;
     memset(&c, 0, sizeof(c));
     c.state = KL_HTTP_CONN_HTTP2;
-    EXPECT_EQ(0, kl_comp_http2_queue_full(&c, bound));
-    EXPECT_EQ(0, kl_comp_http2_queue_full(&c, 2 * bound));   /* was 1: refused while idle, forever */
+    EXPECT_EQ(0, kl_internal_comp_http2_queue_full(&c, bound));
+    EXPECT_EQ(0, kl_internal_comp_http2_queue_full(&c, 2 * bound));   /* was 1: refused while idle, forever */
     c.comp_tlsq_len = 1;                                     /* one byte waiting to be posted */
-    EXPECT_EQ(1, kl_comp_http2_queue_full(&c, 2 * bound));
-    EXPECT_EQ(1, kl_comp_http2_queue_full(&c, bound));       /* the allowance, not the frame, is short */
-    EXPECT_EQ(0, kl_comp_http2_queue_full(&c, bound - 1));
+    EXPECT_EQ(1, kl_internal_comp_http2_queue_full(&c, 2 * bound));
+    EXPECT_EQ(1, kl_internal_comp_http2_queue_full(&c, bound));       /* the allowance, not the frame, is short */
+    EXPECT_EQ(0, kl_internal_comp_http2_queue_full(&c, bound - 1));
     c.comp_tlsq_len = 0;
     c.state = KL_HTTP_CONN_WEBSOCKET;
-    EXPECT_EQ(1, kl_comp_ws_queue_full(&c, 2 * bound));      /* a WebSocket keeps the strict bound */
+    EXPECT_EQ(1, kl_internal_comp_ws_queue_full(&c, 2 * bound));      /* a WebSocket keeps the strict bound */
 }
 
 UTEST(completion_output, one_oversized_websocket_write_cannot_cross_the_queue_bound) {
     KlHttpServerConfig cfg = { .port = 0, .max_connections = 2 };
     ASSERT_EQ(0, kl_http_server_init(&wso_srv, &cfg));
-    if (!(kl_event_caps(&wso_srv.ev.loop) & KL_EVENT_CAP_COMPLETION)) {
+    if (!(kl_internal_event_caps(&wso_srv.ev.loop) & KL_EVENT_CAP_COMPLETION)) {
         kl_http_server_free(&wso_srv);
         UTEST_SKIP("The transport queue allowance applies only to completion backends");
     }
@@ -616,7 +616,7 @@ UTEST(completion_output, one_oversized_websocket_write_cannot_cross_the_queue_bo
     wcfg.callbacks.on_open = ws_open_oversized_frame;
     ASSERT_EQ(0, kl_http_server_ws_upgrade(&wso_srv, "/ws", &wcfg));
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &wso_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &wso_srv);
     wait_for_bind(&wso_srv);
     g_oversized_frame_rc = 1;
     int fd = connect_rcvbuf(kl_http_server_bound_port(&wso_srv), 4096);
@@ -629,7 +629,7 @@ UTEST(completion_output, one_oversized_websocket_write_cannot_cross_the_queue_bo
     for (int i = 0; i < 300 && g_oversized_frame_rc == 1; i++) kl_test_sleep_ms(10);
     if (fd >= 0) kl_test_closesock(fd);
     kl_http_server_stop(&wso_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&wso_srv);
     ASSERT_EQ(-1, g_oversized_frame_rc);
 }
@@ -661,7 +661,7 @@ static void large_ws_drain_case(int *utest_result, int many) {
     ASSERT_TRUE(buf != NULL);
     buf[0] = '\0';
     KlPlatThread thread;
-    ASSERT_EQ(0, kl_plat_thread_create(&thread, server_thread_fn, &server));
+    ASSERT_EQ(0, kl_internal_plat_thread_create(&thread, server_thread_fn, &server));
     wait_for_bind(&server);
     int fd = connect_rcvbuf(kl_http_server_bound_port(&server), 0);
     size_t got = 0;
@@ -675,7 +675,7 @@ static void large_ws_drain_case(int *utest_result, int many) {
         kl_test_closesock(fd);
     }
     kl_http_server_stop(&server);
-    kl_plat_thread_join(&thread);
+    kl_internal_plat_thread_join(&thread);
     kl_http_server_free(&server);
     int rc = g_large_drain_rc;
     char *head_end = strstr(buf, "\r\n\r\n");
@@ -724,7 +724,7 @@ UTEST(completion_output, a_tls_websocket_auto_ping_reaches_an_idle_client) {
     wcfg.ping_interval_ms = 150;
     ASSERT_EQ(0, kl_http_server_ws_upgrade(&tp_srv, "/ws", &wcfg));
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &tp_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &tp_srv);
     wait_for_bind(&tp_srv);
 
     int pings = 0, close_seen = 0, eof = 0;
@@ -777,7 +777,7 @@ UTEST(completion_output, a_tls_websocket_auto_ping_reaches_an_idle_client) {
         kl_test_closesock(fd);
     }
     kl_http_server_stop(&tp_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&tp_srv);
     ASSERT_GT(pings, 0);
     ASSERT_FALSE(close_seen);                              /* was (completion): Close 1001 */
@@ -805,7 +805,7 @@ UTEST(completion_output, a_stream_after_a_response_reset_still_goes_out) {
     ASSERT_EQ(0, kl_http_server_init(&rs_srv, &cfg));
     kl_http_server_route(&rs_srv, "GET", "/rs", handle_reset_then_stream, NULL, NULL);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &rs_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &rs_srv);
     wait_for_bind(&rs_srv);
     char buf[1024];
     int closed = 0;
@@ -818,7 +818,7 @@ UTEST(completion_output, a_stream_after_a_response_reset_still_goes_out) {
         kl_test_closesock(fd);
     }
     kl_http_server_stop(&rs_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&rs_srv);
     ASSERT_TRUE(strstr(buf, "streamed-after-reset") != NULL);   /* was (completion): no body */
 }
@@ -852,7 +852,7 @@ UTEST(completion_output, a_send_from_on_close_after_an_abnormal_closure_is_refus
     KlTestStatsProbe probe;
     ASSERT_EQ(0, kl_test_stats_probe_init(&probe, &bc_srv));
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &bc_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &bc_srv);
     wait_for_bind(&bc_srv);
     int port = kl_http_server_bound_port(&bc_srv);
     g_bye_sent = g_bye_closes = 0;
@@ -875,7 +875,7 @@ UTEST(completion_output, a_send_from_on_close_after_an_abnormal_closure_is_refus
     int served = 0;
     for (int i = 0; i < 4; i++) served += hello_answered(port);
     kl_http_server_stop(&bc_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_test_stats_probe_free(&probe);
     kl_http_server_free(&bc_srv);
     ASSERT_EQ(g_bye_closes, 4);                            /* every dead client's on_close ran */
@@ -930,7 +930,7 @@ UTEST(completion_output, a_tls_stream_written_while_suspended_goes_out) {
     ASSERT_EQ(0, kl_http_server_init(&ss_srv, &cfg));
     kl_http_server_route(&ss_srv, "GET", "/feed", handle_suspended_stream, NULL, NULL);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &ss_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &ss_srv);
     wait_for_bind(&ss_srv);
     char buf[2048];
     size_t have = 0;
@@ -950,7 +950,7 @@ UTEST(completion_output, a_tls_stream_written_while_suspended_goes_out) {
         kl_test_closesock(fd);
     }
     kl_http_server_stop(&ss_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&ss_srv);
     ASSERT_TRUE(strstr(buf, "first;") != NULL);
     ASSERT_TRUE(strstr(buf, "pushed-while-suspended") != NULL);   /* was (completion): at resume */
@@ -1008,7 +1008,7 @@ UTEST(completion_output, a_suspended_tls_stream_to_a_stalled_client_is_bounded) 
     ASSERT_EQ(0, kl_http_server_init(&bp_srv, &cfg));
     kl_http_server_route(&bp_srv, "GET", "/bp", handle_bp_stream, NULL, NULL);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &bp_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &bp_srv);
     wait_for_bind(&bp_srv);
     int fd = connect_rcvbuf(kl_http_server_bound_port(&bp_srv), 4096);    /* reads nothing */
     if (fd >= 0) {
@@ -1018,7 +1018,7 @@ UTEST(completion_output, a_suspended_tls_stream_to_a_stalled_client_is_bounded) 
         kl_test_closesock(fd);
     }
     kl_http_server_stop(&bp_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&bp_srv);
     ASSERT_TRUE(g_bp.suspended);
     ASSERT_TRUE(g_bp.pushed);
@@ -1085,7 +1085,7 @@ UTEST(completion_output, a_suspended_connection_that_dies_is_cancelled_not_resum
     KlTestStatsProbe probe;
     ASSERT_EQ(0, kl_test_stats_probe_init(&probe, &ds_srv));
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &ds_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &ds_srv);
     wait_for_bind(&ds_srv);
     int port = kl_http_server_bound_port(&ds_srv);
     int fd = connect_rcvbuf(port, 0);
@@ -1116,7 +1116,7 @@ UTEST(completion_output, a_suspended_connection_that_dies_is_cancelled_not_resum
     int served = 0;
     for (int i = 0; i < 4; i++) served += hello_answered(port);
     kl_http_server_stop(&ds_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_test_stats_probe_free(&probe);
     kl_http_server_free(&ds_srv);
     ASSERT_TRUE(g_ds.suspended);
@@ -1143,7 +1143,7 @@ UTEST(completion_output, a_tls_websocket_backlog_to_a_stalled_reader_is_bounded)
     ASSERT_EQ(0, kl_http_server_ws_upgrade(&twsb_srv, "/ws", &wcfg));
     g_ws_sent_ok = -1;
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &twsb_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &twsb_srv);
     wait_for_bind(&twsb_srv);
     int a = connect_rcvbuf(kl_http_server_bound_port(&twsb_srv), 4096);
     if (a >= 0) {
@@ -1157,7 +1157,7 @@ UTEST(completion_output, a_tls_websocket_backlog_to_a_stalled_reader_is_bounded)
     int sent_ok = T_LOAD(g_ws_sent_ok);
     if (a >= 0) kl_test_closesock(a);
     kl_http_server_stop(&twsb_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&twsb_srv);
     ASSERT_TRUE(sent_ok >= 0);
     ASSERT_LT(sent_ok, BIG_CHUNKS);                        /* was (completion): all 64 MiB accepted */
@@ -1169,7 +1169,7 @@ UTEST(completion_output, one_oversized_tls_websocket_write_cannot_cross_the_queu
     KlTlsConfig tls_cfg = { .ctx = NULL, .factory = mock_tls_create };
     KlHttpServerConfig cfg = { .port = 0, .tls = &tls_cfg, .max_connections = 2 };
     ASSERT_EQ(0, kl_http_server_init(&twso_srv, &cfg));
-    if (!(kl_event_caps(&twso_srv.ev.loop) & KL_EVENT_CAP_COMPLETION)) {
+    if (!(kl_internal_event_caps(&twso_srv.ev.loop) & KL_EVENT_CAP_COMPLETION)) {
         kl_http_server_free(&twso_srv);
         UTEST_SKIP("The transport queue allowance applies only to completion backends");
     }
@@ -1178,7 +1178,7 @@ UTEST(completion_output, one_oversized_tls_websocket_write_cannot_cross_the_queu
     wcfg.callbacks.on_open = ws_open_oversized_frame;
     ASSERT_EQ(0, kl_http_server_ws_upgrade(&twso_srv, "/ws", &wcfg));
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &twso_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &twso_srv);
     wait_for_bind(&twso_srv);
     g_oversized_frame_rc = 1;
     int fd = connect_rcvbuf(kl_http_server_bound_port(&twso_srv), 4096);
@@ -1191,7 +1191,7 @@ UTEST(completion_output, one_oversized_tls_websocket_write_cannot_cross_the_queu
     for (int i = 0; i < 300 && g_oversized_frame_rc == 1; i++) kl_test_sleep_ms(10);
     if (fd >= 0) kl_test_closesock(fd);
     kl_http_server_stop(&twso_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&twso_srv);
     ASSERT_EQ(-1, g_oversized_frame_rc);                   /* was (completion): taken whole */
 }
@@ -1221,7 +1221,7 @@ static KlHttpServer ff_srv;
 static int run_oversized_counted(KlTlsConfig *tls_cfg) {
     KlHttpServerConfig cfg = { .port = 0, .tls = tls_cfg, .max_connections = 2 };
     if (kl_http_server_init(&ff_srv, &cfg) != 0) return -1;
-    if (!(kl_event_caps(&ff_srv.ev.loop) & KL_EVENT_CAP_COMPLETION)) {
+    if (!(kl_internal_event_caps(&ff_srv.ev.loop) & KL_EVENT_CAP_COMPLETION)) {
         kl_http_server_free(&ff_srv);
         return 1;
     }
@@ -1233,7 +1233,7 @@ static int run_oversized_counted(KlTlsConfig *tls_cfg) {
         return -1;
     }
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &ff_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &ff_srv);
     wait_for_bind(&ff_srv);
     g_fast_fail_rc = 1;
     g_fast_fail_refusals = 0;
@@ -1247,7 +1247,7 @@ static int run_oversized_counted(KlTlsConfig *tls_cfg) {
     for (int i = 0; i < 300 && g_fast_fail_rc == 1; i++) kl_test_sleep_ms(10);
     if (fd >= 0) kl_test_closesock(fd);
     kl_http_server_stop(&ff_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&ff_srv);
     return 0;
 }
@@ -1309,7 +1309,7 @@ UTEST(completion_output, a_stream_on_a_provider_stamped_without_the_overlapped_b
     g_stamp_done = 0;
     g_stamp_orig = NULL;
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &stamp_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &stamp_srv);
     wait_for_bind(&stamp_srv);
     int port = kl_http_server_bound_port(&stamp_srv);
 
@@ -1328,9 +1328,9 @@ UTEST(completion_output, a_stream_on_a_provider_stamped_without_the_overlapped_b
         kl_test_closesock(a);
     }
     int stamped = g_stamp_done;
-    int completion = (kl_event_caps(&stamp_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    int completion = (kl_internal_event_caps(&stamp_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
     kl_http_server_stop(&stamp_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     if (g_stamp_done) kl_http_server_event_ctx(&stamp_srv)->sockets = g_stamp_orig;
     kl_http_server_free(&stamp_srv);
     ASSERT_TRUE(stamped || !completion);                  /* the stamp took on a completion loop */
@@ -1418,7 +1418,7 @@ UTEST(completion_output, a_websocket_backlog_sent_from_another_connection_goes_o
     g_xw_opened = 0;
     g_xw_sent = 0;
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &xw_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &xw_srv);
     wait_for_bind(&xw_srv);
     int port = kl_http_server_bound_port(&xw_srv);
 
@@ -1444,7 +1444,7 @@ UTEST(completion_output, a_websocket_backlog_sent_from_another_connection_goes_o
     if (a >= 0) kl_test_closesock(a);
     if (b >= 0) kl_test_closesock(b);
     kl_http_server_stop(&xw_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&xw_srv);
     printf("  cross-connection backlog: %zu of %zu bytes, %d frames queued\n", got, want, g_xw_sent);
     ASSERT_TRUE(a >= 0 && b >= 0);
@@ -1515,7 +1515,7 @@ UTEST(completion_output, a_stream_written_while_suspended_keeps_moving) {
     ASSERT_EQ(0, kl_http_server_init(&sf_srv, &cfg));
     kl_http_server_route(&sf_srv, "GET", "/feed", handle_suspended_feed, NULL, NULL);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &sf_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &sf_srv);
     wait_for_bind(&sf_srv);
     char last[16];
     snprintf(last, sizeof last, "<D%03d>", SF_CHUNKS - 1);
@@ -1541,7 +1541,7 @@ UTEST(completion_output, a_stream_written_while_suspended_keeps_moving) {
         kl_test_closesock(fd);
     }
     kl_http_server_stop(&sf_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     uint64_t resumed_ms = g_sf.resumed_ms;                 /* read after the join */
     int pushed = g_sf.next, failed = g_sf.failed;
     kl_http_server_free(&sf_srv);
@@ -1622,7 +1622,7 @@ UTEST(completion_output, a_suspended_stream_paced_on_on_drain_completes) {
     ASSERT_EQ(0, kl_http_server_init(&pace_srv, &cfg));
     kl_http_server_route(&pace_srv, "GET", "/paced", handle_paced, NULL, NULL);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &pace_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &pace_srv);
     wait_for_bind(&pace_srv);
     size_t got = 0;
     int ended = 0;
@@ -1648,7 +1648,7 @@ UTEST(completion_output, a_suspended_stream_paced_on_on_drain_completes) {
     }
     int cancelled = T_LOAD(g_pace_cancelled);   /* before the stop: its teardown must not count */
     kl_http_server_stop(&pace_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     int drains = g_pace.drains, failed = g_pace.failed;
     kl_http_server_free(&pace_srv);
     printf("  paced stream: %zu bytes read, %d drains, cancelled %d, failed %d\n",
@@ -1670,7 +1670,7 @@ static void pace_abandon_case(int *utest_result, KlHttpSuspendHangup policy) {
     ASSERT_EQ(0, kl_http_server_init(&pace_srv, &cfg));
     kl_http_server_route(&pace_srv, "GET", "/paced", handle_paced, NULL, NULL);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &pace_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &pace_srv);
     wait_for_bind(&pace_srv);
     int fd = connect_rcvbuf(kl_http_server_bound_port(&pace_srv), 4096);
     size_t got = 0;
@@ -1689,7 +1689,7 @@ static void pace_abandon_case(int *utest_result, KlHttpSuspendHangup policy) {
     }
     int cancelled = T_LOAD(g_pace_cancelled);   /* before the stop: the stop's own teardown must not count */
     kl_http_server_stop(&pace_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     int ended = g_pace.ended;
     /* Nothing is left suspended, so nothing is left on the hang-up sweep: a reset reported to the
      * write watch as a bare READ (macOS poll) once cancelled the op but kept its sweep count, and the
@@ -1740,7 +1740,7 @@ static void half_close_case(int *utest_result, KlHttpSuspendHangup policy) {
     ASSERT_EQ(0, kl_http_server_init(&pace_srv, &cfg));
     kl_http_server_route(&pace_srv, "GET", "/paced", handle_paced, NULL, NULL);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &pace_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &pace_srv);
     wait_for_bind(&pace_srv);
     int fd = connect_rcvbuf(kl_http_server_bound_port(&pace_srv), 4096);
     size_t got = 0;
@@ -1779,7 +1779,7 @@ static void half_close_case(int *utest_result, KlHttpSuspendHangup policy) {
     }
     int cancelled = T_LOAD(g_pace_cancelled);   /* before the stop, as above */
     kl_http_server_stop(&pace_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     int failed = g_pace.failed, drains = g_pace.drains;
     size_t sent = g_pace.sent;
     kl_http_server_free(&pace_srv);
@@ -1870,7 +1870,7 @@ UTEST(completion_output, a_buffered_response_above_send_max_arrives_whole) {
     ASSERT_EQ(0, kl_http_server_init(&smax_srv, &cfg));
     kl_http_server_route(&smax_srv, "GET", "/big", handle_smax, NULL, NULL);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &smax_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &smax_srv);
     wait_for_bind(&smax_srv);
 
     static char buf[SMAX_BODY + 1024];
@@ -1885,7 +1885,7 @@ UTEST(completion_output, a_buffered_response_above_send_max_arrives_whole) {
     }
     int oversized = g_smax_oversized;
     kl_http_server_stop(&smax_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&smax_srv);
 
     const char *body = strstr(buf, "\r\n\r\n");
@@ -1945,7 +1945,7 @@ UTEST(completion_output, the_queue_gives_back_a_large_response_buffer_at_keep_al
     kl_http_server_route(&smax_srv, "GET", "/big", handle_smax, NULL, NULL);
     kl_http_server_route(&smax_srv, "GET", "/cap", handle_smax_cap, NULL, NULL);
     static KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &smax_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &smax_srv);
     wait_for_bind(&smax_srv);
 
     static char buf[SMAX_BODY + 1024];
@@ -1964,7 +1964,7 @@ UTEST(completion_output, the_queue_gives_back_a_large_response_buffer_at_keep_al
         kl_test_closesock(fd);
     }
     kl_http_server_stop(&smax_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&smax_srv);
 
     const char *body = strstr(buf, "\r\n\r\n");
@@ -2031,7 +2031,7 @@ static void run_unended_stream(int use_tls, size_t *got, int *closed) {
     if (kl_http_server_init(&ue_srv, &cfg) < 0) return;
     kl_http_server_route(&ue_srv, "GET", "/unended", handle_unended, NULL, NULL);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &ue_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &ue_srv);
     wait_for_bind(&ue_srv);
     int fd = connect_rcvbuf(kl_http_server_bound_port(&ue_srv), 4096);
     if (fd >= 0) {
@@ -2042,7 +2042,7 @@ static void run_unended_stream(int use_tls, size_t *got, int *closed) {
         kl_test_closesock(fd);
     }
     kl_http_server_stop(&ue_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&ue_srv);
 }
 
@@ -2109,7 +2109,7 @@ UTEST(completion_output, a_stream_resumed_unended_with_a_backlog_ends_the_connec
     ASSERT_EQ(0, kl_http_server_init(&ur_srv, &cfg));
     kl_http_server_route(&ur_srv, "GET", "/resume", handle_unended_resume, NULL, NULL);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &ur_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &ur_srv);
     wait_for_bind(&ur_srv);
     size_t got = 0;
     int closed = 0;
@@ -2123,7 +2123,7 @@ UTEST(completion_output, a_stream_resumed_unended_with_a_backlog_ends_the_connec
     }
     int accepted = g_ur.accepted, resumed = g_ur.resumed;
     kl_http_server_stop(&ur_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&ur_srv);
     printf("  resumed unended: %d chunks taken, %zu bytes, closed %d\n", accepted, got, closed);
     ASSERT_TRUE(resumed);
@@ -2171,7 +2171,7 @@ UTEST(completion_output, an_idle_suspended_event_stream_outlives_the_read_timeou
     ASSERT_EQ(0, kl_http_server_init(&is_srv, &cfg));
     kl_http_server_route(&is_srv, "GET", "/events", handle_idle_sse, NULL, NULL);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &is_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &is_srv);
     wait_for_bind(&is_srv);
     static char buf[4096];
     int closed = 0;
@@ -2186,7 +2186,7 @@ UTEST(completion_output, an_idle_suspended_event_stream_outlives_the_read_timeou
     }
     int resumed = g_is.resumed;
     kl_http_server_stop(&is_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&is_srv);
     ASSERT_TRUE(resumed);
     ASSERT_TRUE(strstr(buf, "b\r\ndata: one\n\n\r\n") != NULL);  /* one chunk per event */
@@ -2250,7 +2250,7 @@ static void te_run(void) {
     if (kl_http_server_init(&te_srv, &cfg) < 0) return;
     kl_http_server_route(&te_srv, "GET", "/twice", handle_end_twice, NULL, NULL);
     KlPlatThread tid;
-    if (kl_plat_thread_create(&tid, server_thread_fn, &te_srv) != 0) {
+    if (kl_internal_plat_thread_create(&tid, server_thread_fn, &te_srv) != 0) {
         kl_http_server_free(&te_srv);
         return;
     }
@@ -2263,7 +2263,7 @@ static void te_run(void) {
         kl_test_closesock(fd);
     }
     kl_http_server_stop(&te_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&te_srv);
 }
 
@@ -2384,14 +2384,14 @@ static void legacy_drain_case(int *utest_result, int tls, int early) {
     KlTlsConfig tls_cfg = { .ctx = NULL, .factory = mock_tls_create };
     KlHttpServerConfig cfg = { .port = 0, .max_connections = 2, .tls = tls ? &tls_cfg : NULL };
     ASSERT_EQ(0, kl_http_server_init(&ld_srv, &cfg));
-    if (!(kl_event_caps(&ld_srv.ev.loop) & KL_EVENT_CAP_COMPLETION)) {
+    if (!(kl_internal_event_caps(&ld_srv.ev.loop) & KL_EVENT_CAP_COMPLETION)) {
         kl_http_server_free(&ld_srv);
         UTEST_SKIP("The output queue's driver bypass exists only on completion backends");
     }
     kl_http_server_route(&ld_srv, "GET", "/ld", handle_legacy_drain, NULL, NULL);
     g_ld_early = early;
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &ld_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &ld_srv);
     wait_for_bind(&ld_srv);
     size_t got = 0;
     int closed = 0;
@@ -2404,7 +2404,7 @@ static void legacy_drain_case(int *utest_result, int tls, int early) {
         kl_test_closesock(fd);
     }
     kl_http_server_stop(&ld_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&ld_srv);
     printf("  legacy on_drain (%s%s): %d chunks in %d calls, at most %d per call, %zu bytes read\n",
            tls ? "tls" : "plain", early ? ", completed early" : "", g_ld.total, g_ld.calls, g_ld.max_per_call, got);
@@ -2586,7 +2586,7 @@ static void bounded_stream_case(int *utest_result, int tls, int mixed) {
     ASSERT_EQ(0, kl_http_server_init(&sa_srv, &cfg));
     kl_http_server_route(&sa_srv, "GET", "/sa", handle_sa, NULL, NULL);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &sa_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &sa_srv);
     wait_for_bind(&sa_srv);
     size_t raw_cap = SA_TOTAL + SA_TOTAL / 8 + 65536;
     char *raw = malloc(raw_cap);
@@ -2612,7 +2612,7 @@ static void bounded_stream_case(int *utest_result, int tls, int mixed) {
         kl_test_closesock(fd);
     }
     kl_http_server_stop(&sa_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&sa_srv);
     int ended = 0;
     long got = sa_dechunk(raw, raw_len, body, SA_TOTAL, &ended);
@@ -2655,7 +2655,7 @@ UTEST(completion_output, a_bounded_stream_whose_client_leaves_is_cancelled_witho
     ASSERT_EQ(0, kl_http_server_init(&sa_srv, &cfg));
     kl_http_server_route(&sa_srv, "GET", "/sa", handle_sa, NULL, NULL);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &sa_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &sa_srv);
     wait_for_bind(&sa_srv);
     int fd = connect_rcvbuf(kl_http_server_bound_port(&sa_srv), 4096);
     size_t got = 0;
@@ -2676,7 +2676,7 @@ UTEST(completion_output, a_bounded_stream_whose_client_leaves_is_cancelled_witho
     }
     int cancelled = T_LOAD(g_sa_cancelled);      /* before the stop: its teardown must not count */
     kl_http_server_stop(&sa_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     int edges_after = g_sa.edges_after_end, wb = g_sa.would_blocks;
     kl_http_server_free(&sa_srv);
     ASSERT_TRUE(got > 0);
@@ -2765,7 +2765,7 @@ static void idle_case(int *utest_result, int no_callback) {
     ASSERT_EQ(0, kl_test_stats_probe_init(&probe, &id_srv));
     probe.on_loop = id_sample_on_loop;
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &id_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &id_srv);
     wait_for_bind(&id_srv);
     int fd = connect_rcvbuf(kl_http_server_bound_port(&id_srv), 8192);
     int ended = 0, watched_idle = -1, suspended_idle = 0, edges_at_start = 0;
@@ -2808,7 +2808,7 @@ static void idle_case(int *utest_result, int no_callback) {
         kl_test_closesock(fd);
     }
     kl_http_server_stop(&id_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_test_stats_probe_free(&probe);
     int edges = T_LOAD(g_id_edges), wb = T_LOAD(g_id_wb), writes_after = g_id.writes_after_edge;
     /* Read after the join: the stream's end is written before kl_async_complete runs on_resume, so
@@ -3004,7 +3004,7 @@ static void late_install_case(int *utest_result, int mode, int tls) {
     KlHttpServerConfig cfg = { .port = 0, .max_connections = 4, .stream_capacity = SA_CAP,
                                .tls = tls ? &tls_cfg : NULL };
     ASSERT_EQ(0, kl_http_server_init(&la_srv, &cfg));
-    if (mode == LA_SPIN && !(kl_event_caps(&la_srv.ev.loop) & KL_EVENT_CAP_COMPLETION)) {
+    if (mode == LA_SPIN && !(kl_internal_event_caps(&la_srv.ev.loop) & KL_EVENT_CAP_COMPLETION)) {
         kl_http_server_free(&la_srv);
         /* Readiness watches the socket for an armed edge: a writable socket reports at every wait, so
          * this unreachable state is level-triggered there by design. */
@@ -3012,7 +3012,7 @@ static void late_install_case(int *utest_result, int mode, int tls) {
     }
     kl_http_server_route(&la_srv, "GET", "/la", handle_la, NULL, NULL);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &la_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &la_srv);
     wait_for_bind(&la_srv);
     char *raw = malloc(LA_RAW_CAP);
     unsigned char *body = malloc(LA_RAW_CAP);
@@ -3039,7 +3039,7 @@ static void late_install_case(int *utest_result, int mode, int tls) {
         kl_test_sleep_ms(100);                       /* any late edge would fire meanwhile */
     }
     kl_http_server_stop(&la_srv);
-    kl_plat_thread_join(&tid);                       /* everything below reads after the join */
+    kl_internal_plat_thread_join(&tid);                       /* everything below reads after the join */
     kl_http_server_free(&la_srv);
     int ended = 0;
     long got = raw_len ? sa_dechunk(raw, raw_len, body, LA_RAW_CAP, &ended) : -1;
@@ -3190,9 +3190,9 @@ static void direct_send_case(int *utest_result, int use_tls) {
     ASSERT_EQ(0, kl_http_server_init(&dsend_srv, &cfg));
     kl_http_server_route(&dsend_srv, "GET", "/direct", handle_direct_send, NULL, NULL);
     const int completion =
-        (kl_event_caps(&kl_http_server_event_ctx(&dsend_srv)->loop) & KL_EVENT_CAP_COMPLETION) != 0;
+        (kl_internal_event_caps(&kl_http_server_event_ctx(&dsend_srv)->loop) & KL_EVENT_CAP_COMPLETION) != 0;
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &dsend_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &dsend_srv);
     wait_for_bind(&dsend_srv);
 
     char r1[1024], r2[1024];
@@ -3211,7 +3211,7 @@ static void direct_send_case(int *utest_result, int use_tls) {
         kl_test_closesock(fd);
     }
     kl_http_server_stop(&dsend_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&dsend_srv);
 
     printf("  direct send (%s): rc %d/%d, extra bytes %zu/%zu\n", completion ? "completion" : "readiness",

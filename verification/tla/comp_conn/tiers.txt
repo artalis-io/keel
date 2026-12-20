@@ -24,16 +24,16 @@
 axes Tls
 
 subset MC_Buggy_ClosingNeverReleases 4 control: the last completion of a closing connection does not release it: the slot is never returned
-subset MC_Buggy_CountDeferred 1 control: kl_comp_post_recv counts a deferred receive (comp_ops++ before the carry check): comp_ops no longer matches the posted ops
-subset MC_Buggy_DeferNoMark 1 control: kl_comp_post_recv defers without kl_http_conn_carry_mark: a connection waits for input with nothing posted and nothing marked
+subset MC_Buggy_CountDeferred 1 control: kl_internal_comp_post_recv counts a deferred receive (comp_ops++ before the carry check): comp_ops no longer matches the posted ops
+subset MC_Buggy_DeferNoMark 1 control: kl_internal_comp_post_recv defers without kl_internal_http_conn_carry_mark: a connection waits for input with nothing posted and nothing marked
 subset MC_Buggy_DeferNoMarkDrain 3 control: the same mutation against F4's liveness: in a drain the keep-alive close cancels nothing on every sweep, and nothing ends the connection
-subset MC_Buggy_DrainPartQuiet 1 control: the drain's keep-alive close without kl_http_conn_idle's read_len test: it ends quietly a kept-alive connection holding part of its next request
+subset MC_Buggy_DrainPartQuiet 1 control: the drain's keep-alive close without kl_internal_http_conn_idle's read_len test: it ends quietly a kept-alive connection holding part of its next request
 subset MC_Buggy_IdleSends408 1 control: the sweep without its idle close: an idle connection's timeout writes the 408 a request that never started is not owed
 subset MC_Buggy_IdleTlsKeepAliveNoMark 1 control: a kept-alive TLS connection posts its receive instead of being marked: the idle close ends it over a request its engine holds
 subset MC_Buggy_NoCarryGuard 1 control: site 2 without its !carry_due condition: it cancels a connection whose receive is deferred, with no op outstanding
 subset MC_Buggy_PartialQuiet 1 control: the idle test without its read_len test: a connection holding part of its request is closed quietly at its timeout instead of answered 408
 subset MC_Buggy_PostIgnoresClosing 2 control: the send posts ignore comp_closing: a producer's write posts on a connection being released
-subset MC_Buggy_ReleaseIgnoresOps 1 control: kl_http_server_conn_release without its comp_ops check: the slot goes back with an op posted, whose completion then lands on the free slot
+subset MC_Buggy_ReleaseIgnoresOps 1 control: kl_internal_http_server_conn_release without its comp_ops check: the slot goes back with an op posted, whose completion then lands on the free slot
 subset MC_Buggy_Site2FreesSlot 1 control: the drain's keep-alive close returns the slot right after its cancel (the cancel taken as the op's end): the slot goes back with the receive posted
 subset MC_Buggy_TlsKeepAliveNoMark 1 control: a kept-alive TLS connection posts its receive instead of being marked: the drain's quiet close ends it over a request its engine holds
 subset MC_Buggy_UndrivenAccept 1 control: comp_setup_accepted without comp_driven = 1: a completion loop holds a connection it does not drive (site 1 becomes reachable)

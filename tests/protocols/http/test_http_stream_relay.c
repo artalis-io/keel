@@ -428,9 +428,9 @@ static int relay_servers_up(KlPlatThread *up_tid, KlPlatThread *rl_tid, int mode
     if (kl_http_server_init(&rl_srv, &rcfg) != 0) return -1;
     kl_http_server_route(&rl_srv, "GET", "/relay", handle_relay, NULL, NULL);
     if (arm_ready(&up_srv, &g_up_ready) < 0 || arm_ready(&rl_srv, &g_rl_ready) < 0) return -1;
-    kl_plat_thread_create(up_tid, server_thread_fn, &up_srv);
+    kl_internal_plat_thread_create(up_tid, server_thread_fn, &up_srv);
     g_rl_run_done = 0;
-    kl_plat_thread_create(rl_tid, rl_thread_fn, &rl_srv);
+    kl_internal_plat_thread_create(rl_tid, rl_thread_fn, &rl_srv);
     if (!wait_ready(&g_up_ready) || !wait_ready(&g_rl_ready)) return -1;
     snprintf(g_up_url, sizeof g_up_url, "%s://127.0.0.1:%d/up",
              (mode & RL_UP_REAL) ? "https" : "http", kl_http_server_bound_port(&up_srv));
@@ -438,10 +438,10 @@ static int relay_servers_up(KlPlatThread *up_tid, KlPlatThread *rl_tid, int mode
 }
 static void relay_servers_down(KlPlatThread *up_tid, KlPlatThread *rl_tid) {
     kl_http_server_stop(&rl_srv);
-    kl_plat_thread_join(rl_tid);
+    kl_internal_plat_thread_join(rl_tid);
     kl_http_server_free(&rl_srv);
     kl_http_server_stop(&up_srv);
-    kl_plat_thread_join(up_tid);
+    kl_internal_plat_thread_join(up_tid);
     kl_http_server_free(&up_srv);
 #if defined(KEEL_RELAY_MBEDTLS)
     if (g_cli_tls.ctx) kl_tls_mbedtls_ctx_destroy(g_cli_tls.ctx);   /* clients' contexts are ours */

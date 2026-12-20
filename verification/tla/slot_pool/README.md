@@ -26,7 +26,7 @@ One module, one variable `w` (a record; the actions compose as functions on it):
 | Field | Code |
 | --- | --- |
 | `st[s]` | the slot: `free` (on the free list, `KL_HTTP_CONN_CLOSED`), `idle` (a connection waiting for its next head: READING, TLS_HANDSHAKE, PROXY_HEADER), `busy` (a request in progress outside its frames: READING_BODY, SENDING), `susp` (SUSPENDED), `closing` (`comp_closing`: a release waiting for its last completion) |
-| `fl` | `pool->free_list` through `next_free`, a LIFO (push at `kl_http_conn_release` :367-368, pop at `kl_http_conn_acquire` :178-179) |
+| `fl` | `pool->free_list` through `next_free`, a LIFO (push at `kl_internal_http_conn_release` :367-368, pop at `kl_internal_http_conn_acquire` :178-179) |
 | `ops[s]` | `comp_ops`, as the set of tenants whose posted op is outstanding (so a stale completion is visible) |
 | `cgen[s]` | `comp_gen` (http_connection.c:347) |
 | `ctx[s]` | `req._server_ctx` set (http_connection.c:518 sets it; :215, :366, :1681 clear it) |
@@ -80,8 +80,8 @@ in progress on this slot", not an identity:
 | Where | What happens to `_server_ctx` |
 | --- | --- |
 | `conn_init_response` (http_connection.c:518) | **set** to the slot, at the start of every request, the first one of a new tenant included |
-| `kl_http_conn_release` (http_connection.c:366) | cleared: the slot goes back to the free list |
-| `kl_http_conn_acquire` (http_connection.c:215) | cleared (`memset(&c->req)`) |
+| `kl_internal_http_conn_release` (http_connection.c:366) | cleared: the slot goes back to the free list |
+| `kl_internal_http_conn_acquire` (http_connection.c:215) | cleared (`memset(&c->req)`) |
 | `conn_keepalive_reset` (http_connection.c:1681) | cleared between two requests of a kept-alive connection |
 | the head re-parse (http_connection.c:1407, :1485; completion_http_server.c:915) | cleared |
 
@@ -103,7 +103,7 @@ is internal: no request API reads it, and it would not separate two requests of 
 | **`_server_ctx` only** (callable outside frames by design) | `kl_http_request_pause_body` (http_server_core.c:1307), `kl_http_request_resume_body` (:1318), `kl_http_request_peer_cred`, `_peer_label`, `_peer_sockaddr`, `_peer_addr`, `_peer_cert` (http_server.c:142-195), and `kl_http_request_conn` itself (http_request.h:119) | refused while the slot holds no request (`CtxRefusesReleased`, `MC_Witness_CtxRefused`; `CtxRefusesIdle`, `MC_Witness_CtxRefusedIdle`); **accepted for any later request of the slot**: the next tenant's body is paused or resumed, the next client's address or certificate is read (`MC_Witness_CtxABA`) |
 | **`_server_ctx` and the frame authority** | `kl_http_request_await_body` (http_server_core.c:1438), `kl_http_request_send_response` (:1467), both through `request_handling_conn` (:1407-1410: `kl_http_conn_in_driving_frame`, then the state), and `kl_http_request_end_keepalive` (:1479) | refused outside every frame that drives the slot (`OutsideFrameRefused`, `MC_Witness_FrameRefused`): a timer, a watcher or a done_fn cannot use a kept pointer here. Inside a frame driving the slot's later request (its handler or a body reader reading a global it kept) the pointer is that request's pointer and the call is accepted (`MC_Witness_FrameABA`) |
 | `kl_async_suspend(s, conn, ...)` (async.c:375) | pool membership, the state and the frame authority, on a raw `KlHttpConn *`: no generation | the same as the line above: refused outside a driving frame; inside one, the kept pointer is the current tenant's connection |
-| **Neither: the caller obligation only** | `kl_http_conn_response` / `_const` (http_connection.c:225-231), `kl_http_conn_peer_addr` (:221), every `kl_http_response_*` writer on that pointer, `kl_http_response_send` (http_response.c:635) included; the inline request readers (`kl_http_request_header`, `_param`, the fields); `kl_async_suspended(s, conn)` (async.c:694: the slot's current state); `kl_http_cors_middleware` (http_cors.c:83), `kl_http_router_run_middleware` (http_router.c:223), `_run_post_middleware`, `kl_http_router_dispatch_synthetic` (:303), the body-reader factories `kl_http_body_reader_buffer` (http_body_reader_buffer.c:62) and `kl_http_body_reader_multipart` (http_body_reader_multipart.c:730), all called on a kept request or response; a kept `KlHttpSse` (`kl_http_sse_begin`, http_sse.c:5) or `KlHttpCompressStream` (`kl_http_compress_stream_begin`, http_compress.c:233) handle, which writes through the response's stream writers | accepted always: a write lands on whatever response the slot holds now, the next tenant's included (`MC_Witness_ResABA`, `MC_Witness_TenantABA`). The stream writers (and the SSE and compression handles over them) are sealed between requests (`stream_ended`, http_connection.c:1672, and `kl_http_response_free` at the release) and answer CLOSED there, until the next request begins a stream. A buffered response is not sealed, but between two requests it is unbound from the wire (hardened): `kl_http_response_reset` keeps its `conn_fd`, `tls` and `ctx`, and `conn_keepalive_reset` then sets `conn_fd` invalid and `tls` NULL until the next request's `conn_init_response` binds it again, so a kept pointer's `kl_http_response_send` there is refused on readiness too (`res_has_wire`), as a completion-driven slot already refused it (`kl_http_comp_owns_output`), and the buffered write is reset by the next request: a lost write. Before the hardening the readiness send wrote a whole response onto the idle connection; the model now records the send as refused on every model (`MC_Witness_ResIdleRefused`). A buffered writer on a released slot's response is refused: each head and body setter checks `kl_http_response_released` (http_response_internal.h) first, and `kl_http_response_send` has no write target there; see [Production finding](#production-finding) (hardened) |
+| **Neither: the caller obligation only** | `kl_http_conn_response` / `_const` (http_connection.c:225-231), `kl_http_conn_peer_addr` (:221), every `kl_http_response_*` writer on that pointer, `kl_http_response_send` (http_response.c:635) included; the inline request readers (`kl_http_request_header`, `_param`, the fields); `kl_async_suspended(s, conn)` (async.c:694: the slot's current state); `kl_http_cors_middleware` (http_cors.c:83), `kl_http_router_run_middleware` (http_router.c:223), `_run_post_middleware`, `kl_http_router_dispatch_synthetic` (:303), the body-reader factories `kl_http_body_reader_buffer` (http_body_reader_buffer.c:62) and `kl_http_body_reader_multipart` (http_body_reader_multipart.c:730), all called on a kept request or response; a kept `KlHttpSse` (`kl_http_sse_begin`, http_sse.c:5) or `KlHttpCompressStream` (`kl_http_compress_stream_begin`, http_compress.c:233) handle, which writes through the response's stream writers | accepted always: a write lands on whatever response the slot holds now, the next tenant's included (`MC_Witness_ResABA`, `MC_Witness_TenantABA`). The stream writers (and the SSE and compression handles over them) are sealed between requests (`stream_ended`, http_connection.c:1672, and `kl_http_response_free` at the release) and answer CLOSED there, until the next request begins a stream. A buffered response is not sealed, but between two requests it is unbound from the wire (hardened): `kl_http_response_reset` keeps its `conn_fd`, `tls` and `ctx`, and `conn_keepalive_reset` then sets `conn_fd` invalid and `tls` NULL until the next request's `conn_init_response` binds it again, so a kept pointer's `kl_http_response_send` there is refused on readiness too (`res_has_wire`), as a completion-driven slot already refused it (`kl_internal_http_comp_owns_output`), and the buffered write is reset by the next request: a lost write. Before the hardening the readiness send wrote a whole response onto the idle connection; the model now records the send as refused on every model (`MC_Witness_ResIdleRefused`). A buffered writer on a released slot's response is refused: each head and body setter checks `kl_internal_http_response_released` (http_response_internal.h) first, and `kl_http_response_send` has no write target there; see [Production finding](#production-finding) (hardened) |
 
 **The caller obligation** that closes the last two rows is include/keel/async.h:129-135 (outside a frame
 the request's storage is used only through `kl_async_conn(token)`, while that token is pending, and the
@@ -138,7 +138,7 @@ of the slot's later request (`FrameUse`), through each of the three kinds of cal
     (http_connection.c:1678-1679 at 309cc233; `kl_http_response_reset` alone keeps them) until the
     next request's `conn_init_response` binds it again (:526-527). So `kl_http_response_send` is
     refused on readiness (`res_has_wire`, http_response.c:430 at 1ea68028, read at :683) and writes nothing, as on
-    completion, where it was always refused (`kl_http_comp_owns_output`, :674); the buffered write is
+    completion, where it was always refused (`kl_internal_http_comp_owns_output`, :674); the buffered write is
     reset by the next request: a lost write (`resIdleRefused`, every model; `MC_Witness_ResIdleRefused`
     reaches it on readiness). It is not a `crossRaw`. Before this hardening the readiness send wrote a
     whole response onto the idle connection, which the client read as the answer to its next request,
@@ -148,7 +148,7 @@ of the slot's later request (`FrameUse`), through each of the three kinds of cal
     `a_stale_send_between_tls_requests_writes_nothing`);
   - on a free slot, or on its next tenant before that tenant's first request, the response the release
     freed: a buffered write there is the [production finding](#production-finding)
-    (`MC_Witness_ResOnFreed`), now refused (`kl_http_response_released`): a lost write.
+    (`MC_Witness_ResOnFreed`), now refused (`kl_internal_http_response_released`): a lost write.
 - The witnesses separate the cases: `MC_Witness_CtxRefused` and `MC_Witness_CtxRefusedIdle` (the
   windows in which `_server_ctx` does refuse: released, between requests), `MC_Witness_CtxABA` (it accepts a later request), `MC_Witness_FrameABA` (the frame authority
   accepts it inside the later request's frame), `MC_Witness_ResABA` (no check at all),
@@ -177,9 +177,9 @@ Both results are conditional. The assumptions, each on its own:
 | --- | --- | --- | --- |
 | the loop runs: a batch is taken and dispatched | `LoopFair` (weak) | `kl_http_server_run` keeps ticking | `MC_Limit_LoopStops` (`PausedResumes`) |
 | completion (C, A): every slot taken is eventually given back | `EndFair` (strong) | **A-SP4** = comp_conn G-SP4 (`Ends`, `DrainEndsIdle`), itself conditional on comp_conn's four assumptions. comp_conn models the completion driver only | `MC_Limit_SlotsHeld_C` (`PausedResumes`) |
-| readiness (R): every slot taken is eventually given back | `EndFair` (strong: the sweep runs only between batches, so the end is enabled intermittently) | **A-R-END**, a separate assumption that no model discharges. The readiness sweep (`kl_http_server_sweep_conn_timeouts` with `completion_loop = 0`, run every iteration after the batch, http_server.c:1023) ends a connection whose read, header or body deadline passed (http_server_core.c:1053-1071): a 408 and the answer's drain, which ends at its own deadline (:943 onwards; h2_linger's `Termination`), or a release (:1149). A suspended connection is exempt (:928-929) and ends by the application (`kl_async_complete` / `kl_async_cancel`), its deadline (`kl_async_sweep_deadlines`, http_server.c:1026; async_op's `Progress`, given a deadline) or the hang-up (`async_on_hangup`, async.c:281; `kl_async_hup_sweep_run`, :150; under the `suspended_hangup` policy). A suspension with no deadline that the application never ends holds its slot, by the documented contract | `MC_Limit_SlotsHeld` (`PausedResumes`): it serves this assumption |
+| readiness (R): every slot taken is eventually given back | `EndFair` (strong: the sweep runs only between batches, so the end is enabled intermittently) | **A-R-END**, a separate assumption that no model discharges. The readiness sweep (`kl_internal_http_server_sweep_conn_timeouts` with `completion_loop = 0`, run every iteration after the batch, http_server.c:1023) ends a connection whose read, header or body deadline passed (http_server_core.c:1053-1071): a 408 and the answer's drain, which ends at its own deadline (:943 onwards; h2_linger's `Termination`), or a release (:1149). A suspended connection is exempt (:928-929) and ends by the application (`kl_async_complete` / `kl_async_cancel`), its deadline (`kl_internal_async_sweep_deadlines`, http_server.c:1026; async_op's `Progress`, given a deadline) or the hang-up (`async_on_hangup`, async.c:281; `kl_internal_async_hup_sweep_run`, :150; under the `suspended_hangup` policy). A suspension with no deadline that the application never ends holds its slot, by the documented contract | `MC_Limit_SlotsHeld` (`PausedResumes`): it serves this assumption |
 | the cancelled op of a closing slot completes | `RetireFair` (weak) | completion_retire L2 `CancelledRetires` through G-SP4 (comp_conn's `CancelFair`) | `MC_Limit_CancelNeverRetires` (`PausedResumes`) |
-| a transient accept-post failure clears, and some sweep finds the post succeeding | `RetryFair`: weak on `ArmFailOff`, strong on `SweepNotify /\ ~af` | the failure is a moment's (no memory for the op, a full submission queue, the accept back-off); `kl_http_server_sweep_conn_timeouts` notifies the listener every tick (http_server_core.c:905-909) | `MC_Limit_RetryNeverSucceeds` (`ReleasedAcquirable`) |
+| a transient accept-post failure clears, and some sweep finds the post succeeding | `RetryFair`: weak on `ArmFailOff`, strong on `SweepNotify /\ ~af` | the failure is a moment's (no memory for the op, a full submission queue, the accept back-off); `kl_internal_http_server_sweep_conn_timeouts` notifies the listener every tick (http_server_core.c:905-909) | `MC_Limit_RetryNeverSucceeds` (`ReleasedAcquirable`) |
 
 On readiness the listener's resume also assumes that re-arming the listen interest never fails: a
 failed `server_accept_arm` (-1) makes `l_pump` close the listener for good (listener.c:171,
@@ -210,22 +210,22 @@ notify in `server_accept_release` (http_server.c:239) is the only resume.
 Every file the `Models:` block names was reviewed against the spec at `4fa9e8be`, and the two that
 changed since, `http_server.c` and `http_server_core.c`, again at `74654daf`. The notes are in
 `model-sync.txt`; a re-recorded note keeps the one it replaces after "previously:". What changed:
-route and middleware registration is refused once the run starts (`kl_http_server_open_run` claims
+route and middleware registration is refused once the run starts (`kl_internal_http_server_open_run` claims
 the run with an atomic compare-and-swap of `run_started` and seals the router, where `server_run`
 tested and set `run_started` before), and the completion loop's tick body moved, its statements and
-their order unchanged, into `kl_http_server_completion_tick`, which the hosted run calls directly and
-the freestanding entry `kl_http_server_run_completion_loop` calls after its first-tick claim. Neither
+their order unchanged, into `kl_internal_http_server_completion_tick`, which the hosted run calls directly and
+the freestanding entry `kl_internal_http_server_run_completion_loop` calls after its first-tick claim. Neither
 touches a slot, a credit, the listener, a generation or a request pointer, and the sweep still runs
 once per completion tick, so the model is unchanged; only line numbers moved. The decisions that carry
 the model:
 
 | Source | Spec |
 | --- | --- |
-| `kl_http_conn_pool_init` (http_connection.c:71-113): every slot on the free list, `free_credits = capacity` | `Init` (`fl`, `cr`) |
-| `kl_http_conn_acquire` (:175-218): pop the head, `active_count++`, `async_op = NULL` (:199), the request cleared (:215), the carry and completion fields reset (G-SP3) | `Acquire` |
-| `kl_http_server_conn_release` (http_server_core.c:831-867): the mark cleared; `comp_closing` returns (:838); `kl_async_cancel_detached` (:844); `comp_ops > 0` defers and cancels (:846-850); the listener path: the slot back first, then the lease (:851-859) | `Release` |
-| `kl_http_conn_release` (http_connection.c:314-370): `comp_gen++` (:347), `async_op = NULL` (:361), `_server_ctx = NULL` (:366), pushed on the free list (:367-368) | `FreeSlot` |
-| `kl_slot_lease_release` (listener.c:18-30) -> `server_accept_release` (http_server.c:236-240) / `comp_accept_release` (completion_http_server.c:1151-1156): `kl_http_conn_pool_return_credit`, then `kl_listener_notify_slot_free` | `ReturnCredit` |
+| `kl_internal_http_conn_pool_init` (http_connection.c:71-113): every slot on the free list, `free_credits = capacity` | `Init` (`fl`, `cr`) |
+| `kl_internal_http_conn_acquire` (:175-218): pop the head, `active_count++`, `async_op = NULL` (:199), the request cleared (:215), the carry and completion fields reset (G-SP3) | `Acquire` |
+| `kl_internal_http_server_conn_release` (http_server_core.c:831-867): the mark cleared; `comp_closing` returns (:838); `kl_internal_async_cancel_detached` (:844); `comp_ops > 0` defers and cancels (:846-850); the listener path: the slot back first, then the lease (:851-859) | `Release` |
+| `kl_internal_http_conn_release` (http_connection.c:314-370): `comp_gen++` (:347), `async_op = NULL` (:361), `_server_ctx = NULL` (:366), pushed on the free list (:367-368) | `FreeSlot` |
+| `kl_slot_lease_release` (listener.c:18-30) -> `server_accept_release` (http_server.c:236-240) / `comp_accept_release` (completion_http_server.c:1151-1156): `kl_internal_http_conn_pool_return_credit`, then `kl_listener_notify_slot_free` | `ReturnCredit` |
 | `l_pump` (listener.c:114-179): `l_reserve`; no credit with nothing posted PAUSEs and disarms (:126-134); `KL_LISTENER_ARM_RETRY` returns the credit (:157) and with nothing posted PAUSEs (:161-169); else `inflight++` and arm | `Pump`, `PumpStep` |
 | `kl_listener_notify_slot_free` (listener.c:292-297) | `Notify` |
 | `l_on_accepted` (listener.c:236-256): `inflight--`, the lease to `on_accept`, then `l_pump`; `server_accept_on_accept` (http_server.c:267-296) and `comp_setup_accepted` (completion_http_server.c:1084-1094): a NULL acquire closes the fd and releases the lease | `AcceptCredit`, `DispatchListen`, `AcceptC` |
@@ -237,7 +237,7 @@ the model:
 | `kl_async_suspend` (async.c:375-430): refused unless the slot is one of the pool's, handling a request in a frame driving it, not closing and not pending; `gen = ++async_gen_last` skipping 0 (:405-406); the token (server, `pool_slot`, gen) | `Suspend` (in a frame outcome only) |
 | `async_lookup` (async.c:319-326) for `kl_async_complete` / `_cancel` / `_conn` | `TokenMatch`, `HolderTok` |
 | `conn_init_response` (http_connection.c:517-518) / `conn_keepalive_reset` (:1666-1678) | a frame outcome sets `ctx`; `KeepAlive` clears it |
-| `request_handling_conn` (http_server_core.c:1407-1410), the `_server_ctx`-only APIs (:1307, :1318; http_server.c:142-195), the unchecked ones (`kl_http_conn_response`, http_connection.c:225; the `kl_http_response_*` setters check only `kl_http_response_released`, which the model does not represent: `api` = `res` accepts every use, and `resOnFreed` records that a write was attempted on a freed response, which production refuses) | `RawFacts` (`api` = `frame`, `ctx`, `res`) |
+| `request_handling_conn` (http_server_core.c:1407-1410), the `_server_ctx`-only APIs (:1307, :1318; http_server.c:142-195), the unchecked ones (`kl_http_conn_response`, http_connection.c:225; the `kl_http_response_*` setters check only `kl_internal_http_response_released`, which the model does not represent: `api` = `res` accepts every use, and `resOnFreed` records that a write was attempted on a freed response, which production refuses) | `RawFacts` (`api` = `frame`, `ctx`, `res`) |
 
 ### Guards and what enforces them
 
@@ -250,12 +250,12 @@ the model:
 | `Release` | a suspension does not survive its slot | :831, then :361 (`async_op = NULL`); the acquire resets it again (:199). async_op's `MC_Buggy_ReleaseSkipsCancel` is the control of the cancel |
 | `FreeSlot` | the request is gone with the slot | http_connection.c:366 (`MC_Buggy_NoCtxClear`, `_NoCtxClearUse`) |
 | `ReturnCredit` | a returned credit resumes a paused listener | http_server.c:239, completion_http_server.c:1155 (`MC_Buggy_ReleaseNoNotify*`; on completion also the sweep, http_server_core.c:909) |
-| `Pump` | no accept without a credit | `kl_http_conn_pool_reserve` (http_connection.c:116-121) (`MC_Buggy_ReserveIgnoresCredit`) |
+| `Pump` | no accept without a credit | `kl_internal_http_conn_pool_reserve` (http_connection.c:116-121) (`MC_Buggy_ReserveIgnoresCredit`) |
 | `Pump` | a failed post returns its credit | listener.c:157 (`MC_Buggy_RetryKeepsCredit`) |
 | `HolderTok` | a token resolves only its own suspension | the generation check, async.c:324, and the server-wide counter, :405 (`MC_Buggy_TokenNoGen`, `MC_Buggy_TokenCompGen`) |
 | `HolderRaw` (`frame`) | no request writer from outside a frame | http_server_core.c:1410 (`MC_Buggy_NoFrameCheck`) |
 | `HolderRaw` (`ctx`) | no guarded call on a slot without a request | http_connection.c:366 and the clears above |
-| `ReturnCredit` order | the slot is back on the free list before its credit returns | http_server_core.c:851-859. **Not exercised:** a credit-backed accept the returned credit's pump posts completes in a later dispatch on every shipped backend (completions are queued and reaped by `kl_comp_run`; readiness arms an interest), so the order matters only to an arm hook that completes inline, which `KlListener` allows (listener.h) and no shipped backend does; the model's release is one step |
+| `ReturnCredit` order | the slot is back on the free list before its credit returns | http_server_core.c:851-859. **Not exercised:** a credit-backed accept the returned credit's pump posts completes in a later dispatch on every shipped backend (completions are queued and reaped by `kl_internal_comp_run`; readiness arms an interest), so the order matters only to an arm hook that completes inline, which `KlListener` allows (listener.h) and no shipped backend does; the model's release is one step |
 | `CompDeliverOp`, `Retire` | a completion only for a posted op; a cancelled op still completes | **assumed**: completion_retire G1, G3 through comp_conn (G-SP1, G-SP2) |
 | `Suspend` | only in a frame of the slot's current request; never on a free, closing or pending slot | async.c:375-401 (async_op's model and `async_identity.*`); here a suspension is only a frame's outcome |
 
@@ -296,7 +296,7 @@ To the slot's users, within A-SP1 to A-SP5, A-M1-S4, A-M1-S6, A-AO and the bound
 | G-P8 | the request API, kept pointers | **not a derived guarantee: the caller obligation restated.** If the caller drops a request, response or connection pointer when its request ends, nothing reaches another request through it; the model shows only that nothing else in the pool breaks this, and what breaking the obligation costs | `NoCrossTenantRawWrite` (obligation assumed); `MC_Limit_RawPointerKept*` (not assumed) |
 
 To comp_conn: its open item "What slot_pool must still show itself: the pool's free list and credits,
-the lease's single release, and that `kl_http_conn_acquire` hands out only a slot on the free list" is
+the lease's single release, and that `kl_internal_http_conn_acquire` hands out only a slot on the free list" is
 G-P1 and G-P2 (the lease is released once: `lease[s]` is cleared with the credit, `CreditBalance`).
 
 ## Bounds and abstraction
@@ -342,7 +342,7 @@ G-P1 and G-P2 (the lease is released once: `lease[s]` is cleared with the credit
 - HTTP/2 and WebSocket beyond holding a slot: a session's connection is `busy` (or `idle`) like any
   other; its cleanup at the release (`wsh->cleanup`, `h2h->cleanup`) is part of `FreeSlot`. A
   WebSocket connection's state is not in the slot: `KlWsServerConn` is allocated at the upgrade
-  (http_server_ws.c:393) and freed at the release (`kl_ws_server_cleanup`, :737-755). A
+  (http_server_ws.c:393) and freed at the release (`kl_internal_ws_server_cleanup`, :737-755). A
   `KlWsServerConn *` kept past its connection (a broadcast list not updated in `on_close`) is a
   use-after-free, not the slot ABA this model states; it is not modelled.
 - The per-connection completion lifecycle (comp_conn's), the backends (completion_retire's), the op
@@ -357,7 +357,7 @@ G-P1 and G-P2 (the lease is released once: `lease[s]` is cleared with the credit
 such a write is now refused.** CONFIRMED by a standalone reproduction before the hardening. The model
 only reaches the situation (`MC_Witness_ResOnFreed`: a response write through a pointer kept past its
 request, after the release; a caller-obligation violation); the memory effect was the reproduction's.
-`kl_http_conn_release` frees the slot's response (`kl_http_response_free`, http_connection.c:352-354),
+`kl_internal_http_conn_release` frees the slot's response (`kl_http_response_free`, http_connection.c:352-354),
 which leaves `hdr_buf = NULL` and `hdr_cap = 0`, until the slot's next request sets it up again
 (`conn_init_response`, http_connection.c:519-525, which allocates only when `hdr_buf` is NULL). Before
 the hardening, a later `kl_http_response_header` (and through it `kl_http_response_json`,
@@ -379,7 +379,7 @@ on glibc (the independent review's reproduction).
 
 It needs the documented misuse (a pointer kept past its request, async.h:129-135, :200), so it was a
 hardening item, not a contract break. **The hardening (done):** a response with no header buffer
-(`kl_http_response_released`, src/protocols/http/http_response_internal.h) is refused by the head and body
+(`kl_internal_http_response_released`, src/protocols/http/http_response_internal.h) is refused by the head and body
 setters before anything changes: `kl_http_response_header` (and so `_json`, `_error`, SSE and compression),
 `_status`, `_body_borrow`, `_body_copy`, `_body_compress` and `_file`; `hdr_append` keeps the same check
 as defence in depth (its only caller, `kl_http_response_header`, refuses first). A refused

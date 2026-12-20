@@ -4,10 +4,10 @@
  *
  * This is the bounded-queue substrate the generic KlStream write path is built on
  * (docs/contracts/stream.md §2): atomic all-or-none acceptance over a
- * capacity that is reserved at init, so kl_drain_reserve_write() performs NO allocation
+ * capacity that is reserved at init, so kl_internal_drain_reserve_write() performs NO allocation
  * and an oversized write is a permanent KL_DRAIN_TOO_LARGE rather than transient
  * backpressure. Kept internal (not in public <keel/drain.h>). The extra state lives on KlDrain (drain.h),
- * dormant unless kl_drain_prealloc()/kl_drain_set_low_water() are called.
+ * dormant unless kl_internal_drain_prealloc()/kl_internal_drain_set_low_water() are called.
  */
 #ifndef KEEL_SRC_DRAIN_RESERVE_H
 #define KEEL_SRC_DRAIN_RESERVE_H
@@ -23,11 +23,11 @@ typedef enum {
 } KlDrainWriteStatus;
 
 /* Preallocate the drain's buffer to a FIXED `capacity` bytes and enter reservation mode:
- * kl_drain_reserve_write() then never allocates (capacity is a check, not a realloc), and
+ * kl_internal_drain_reserve_write() then never allocates (capacity is a check, not a realloc), and
  * `capacity` is the hard cap (sets max_size). One allocation, here, at init. Returns 0 on
  * success, -1 on allocation failure (the drain is left usable in non-prealloc mode).
  * capacity must be > 0. */
-int kl_drain_prealloc(KlDrain *d, size_t capacity);
+int kl_internal_drain_prealloc(KlDrain *d, size_t capacity);
 
 /* Atomic, allocation-free write against the reserved capacity (reservation mode only):
  *   - len == 0                                  -> KL_DRAIN_ACCEPTED (no-op)
@@ -37,13 +37,13 @@ int kl_drain_prealloc(KlDrain *d, size_t capacity);
  *     the remainder into the reserved space                        -> KL_DRAIN_ACCEPTED
  * The remainder copy never allocates (space was reserved). Ordering is preserved: while the
  * buffer is non-empty the whole write is appended (no direct send). */
-KlDrainWriteStatus kl_drain_reserve_write(KlDrain *d, const char *data, size_t len);
+KlDrainWriteStatus kl_internal_drain_reserve_write(KlDrain *d, const char *data, size_t len);
 
 /* Buffer-only atomic reservation (reservation mode only): identical capacity semantics to
- * kl_drain_reserve_write (TOO_LARGE / WOULD_BLOCK / ACCEPTED) but NEVER attempts a direct send:
+ * kl_internal_drain_reserve_write (TOO_LARGE / WOULD_BLOCK / ACCEPTED) but NEVER attempts a direct send:
  * the whole write is copied into the reserved queue. For the completion write path, where output
  * leaves via an async submit rather than a synchronous write_fn. No allocation. */
-KlDrainWriteStatus kl_drain_reserve_buffer(KlDrain *d, const char *data, size_t len);
+KlDrainWriteStatus kl_internal_drain_reserve_buffer(KlDrain *d, const char *data, size_t len);
 
 /* Set the low-water mark. When buffered output crosses from above to <= `low_water` (via
  * kl_drain_flush / kl_drain_consume), the on_writable callback fires ONCE for that crossing.
@@ -56,9 +56,9 @@ KlDrainWriteStatus kl_drain_reserve_buffer(KlDrain *d, const char *data, size_t 
  * MAY synchronously issue more writes (refilling the buffer) but MUST NOT free the drain (use
  * the close path for teardown); flush honors a refill by returning 1. on_drain (the legacy
  * empty callback) is treated as a destructive tail: nothing touches the drain after it. */
-void kl_drain_set_low_water(KlDrain *d, size_t low_water);
+void kl_internal_drain_set_low_water(KlDrain *d, size_t low_water);
 
 /* Register the low-water writable callback (NULL to clear). Must not free the drain. */
-void kl_drain_on_writable(KlDrain *d, KlDrainCb cb, void *ctx);
+void kl_internal_drain_on_writable(KlDrain *d, KlDrainCb cb, void *ctx);
 
 #endif /* KEEL_SRC_DRAIN_RESERVE_H */

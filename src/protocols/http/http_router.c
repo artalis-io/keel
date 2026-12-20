@@ -239,7 +239,7 @@ int kl_http_router_use_post(KlHttpRouter *r, const char *method, const char *pat
     if (!r || !method || !pattern || !fn) return -1;
     if (kl_atomic_load_int(&r->sealed)) return -1;
     /* The connection records which post-body middleware match in a 64-bit set (see
-     * kl_http_router_post_match), so refuse more rather than skip them silently later. */
+     * kl_internal_http_router_post_match), so refuse more rather than skip them silently later. */
     if (r->post_mw_count >= KL_HTTP_ROUTER_MAX_POST_MIDDLEWARE) return -1;
     if (r->post_mw_count >= r->post_mw_capacity) {
         int new_cap;
@@ -270,7 +270,7 @@ int kl_http_router_use_post(KlHttpRouter *r, const char *method, const char *pat
     return 0;
 }
 
-uint64_t kl_http_router_post_match(const KlHttpRouter *r, const KlHttpRequest *req) {
+uint64_t kl_internal_http_router_post_match(const KlHttpRouter *r, const KlHttpRequest *req) {
     uint64_t matched = 0;
     for (int i = 0; i < r->post_mw_count; i++) {
         const KlHttpMiddlewareEntry *mw = &r->post_middleware[i];
@@ -283,7 +283,7 @@ uint64_t kl_http_router_post_match(const KlHttpRouter *r, const KlHttpRequest *r
     return matched;
 }
 
-int kl_http_router_run_post_matched(KlHttpRouter *r, KlHttpRequest *req, KlHttpResponse *res,
+int kl_internal_http_router_run_post_matched(KlHttpRouter *r, KlHttpRequest *req, KlHttpResponse *res,
                                     uint64_t matched) {
     for (int i = 0; i < r->post_mw_count; i++) {
         if (!(matched & ((uint64_t)1 << i))) continue;
@@ -295,7 +295,7 @@ int kl_http_router_run_post_matched(KlHttpRouter *r, KlHttpRequest *req, KlHttpR
 }
 
 int kl_http_router_run_post_middleware(KlHttpRouter *r, KlHttpRequest *req, KlHttpResponse *res) {
-    return kl_http_router_run_post_matched(r, req, res, kl_http_router_post_match(r, req));
+    return kl_internal_http_router_run_post_matched(r, req, res, kl_internal_http_router_post_match(r, req));
 }
 
 /* ── Synthetic request dispatch ─────────────────────────────────────── */

@@ -738,23 +738,23 @@ UTEST(close, close_timeout_check) {
     ws.close_received = 0;
     ws.close_deadline_ms = 1000;
 
-    /* Create a minimal KlHttpConn to test kl_ws_server_check_close_timeout */
+    /* Create a minimal KlHttpConn to test kl_internal_ws_server_check_close_timeout */
     KlHttpConn conn;
     memset(&conn, 0, sizeof(conn));
     conn.ws = &ws;
 
     /* Before deadline */
-    ASSERT_EQ(kl_ws_server_check_close_timeout(&conn, 999), 0);
+    ASSERT_EQ(kl_internal_ws_server_check_close_timeout(&conn, 999), 0);
 
     /* At deadline */
-    ASSERT_EQ(kl_ws_server_check_close_timeout(&conn, 1000), 1);
+    ASSERT_EQ(kl_internal_ws_server_check_close_timeout(&conn, 1000), 1);
 
     /* After deadline */
-    ASSERT_EQ(kl_ws_server_check_close_timeout(&conn, 1001), 1);
+    ASSERT_EQ(kl_internal_ws_server_check_close_timeout(&conn, 1001), 1);
 
     /* Not timed out if close was received */
     ws.close_received = 1;
-    ASSERT_EQ(kl_ws_server_check_close_timeout(&conn, 2000), 0);
+    ASSERT_EQ(kl_internal_ws_server_check_close_timeout(&conn, 2000), 0);
 }
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -794,7 +794,7 @@ UTEST(cleanup, abnormal_closure_calls_on_close) {
     cleanup_on_close_called = 0;
     cleanup_on_close_code = 0;
 
-    kl_ws_server_cleanup(&conn);
+    kl_internal_ws_server_cleanup(&conn);
 
     ASSERT_EQ(cleanup_on_close_called, 1);
     ASSERT_EQ(cleanup_on_close_code, (uint16_t)1006);
@@ -821,7 +821,7 @@ UTEST(cleanup, no_callback_if_close_received) {
     conn.ws = ws;
 
     cleanup_on_close_called = 0;
-    kl_ws_server_cleanup(&conn);
+    kl_internal_ws_server_cleanup(&conn);
 
     ASSERT_EQ(cleanup_on_close_called, 0);
     ASSERT_TRUE(conn.ws == NULL);
@@ -869,10 +869,10 @@ UTEST(auto_ping, sends_ping) {
     ws->conn = &conn;
 
     /* Before deadline → no ping */
-    ASSERT_EQ(kl_ws_server_auto_ping(&conn, 999, 30000), 0);
+    ASSERT_EQ(kl_internal_ws_server_auto_ping(&conn, 999, 30000), 0);
 
     /* At deadline → sends ping */
-    ASSERT_EQ(kl_ws_server_auto_ping(&conn, 1000, 30000), 1);
+    ASSERT_EQ(kl_internal_ws_server_auto_ping(&conn, 1000, 30000), 1);
 
     /* Read the ping frame from the other end */
     uint8_t buf[16];
@@ -908,7 +908,7 @@ UTEST(auto_ping, reschedules) {
     conn.ws = ws;
     ws->conn = &conn;
 
-    kl_ws_server_auto_ping(&conn, 1000, 30000);
+    kl_internal_ws_server_auto_ping(&conn, 1000, 30000);
     /* next_ping_ms should advance by interval */
     ASSERT_EQ(ws->next_ping_ms, (uint64_t)1200);
 
@@ -936,7 +936,7 @@ UTEST(auto_ping, skips_closing) {
     memset(&conn, 0, sizeof(conn));
     conn.ws = &ws;
 
-    ASSERT_EQ(kl_ws_server_auto_ping(&conn, 2000, 30000), 0);
+    ASSERT_EQ(kl_internal_ws_server_auto_ping(&conn, 2000, 30000), 0);
 }
 
 UTEST(auto_ping, not_before_deadline) {
@@ -953,7 +953,7 @@ UTEST(auto_ping, not_before_deadline) {
     memset(&conn, 0, sizeof(conn));
     conn.ws = &ws;
 
-    ASSERT_EQ(kl_ws_server_auto_ping(&conn, 500, 30000), 0);
+    ASSERT_EQ(kl_internal_ws_server_auto_ping(&conn, 500, 30000), 0);
 }
 
 /* Read from fd until `want` bytes arrived or nothing more comes within 200 ms. */
@@ -991,12 +991,12 @@ UTEST(auto_ping, unanswered_ping_fails_the_connection) {
     conn.ws = ws;
     ws->conn = &conn;
 
-    int pinged    = kl_ws_server_auto_ping(&conn, 1000, 30000);   /* the ping */
-    int early     = kl_ws_server_auto_ping(&conn, 1050, 30000);   /* inside the interval: nothing */
+    int pinged    = kl_internal_ws_server_auto_ping(&conn, 1000, 30000);   /* the ping */
+    int early     = kl_internal_ws_server_auto_ping(&conn, 1050, 30000);   /* inside the interval: nothing */
     int open_mid  = !ws->close_sent;
-    (void)kl_ws_server_auto_ping(&conn, 1100, 30000);             /* a whole interval, nothing received */
+    (void)kl_internal_ws_server_auto_ping(&conn, 1100, 30000);             /* a whole interval, nothing received */
     int closing   = ws->close_sent;
-    int due       = kl_ws_server_check_close_timeout(&conn, 1100);
+    int due       = kl_internal_ws_server_check_close_timeout(&conn, 1100);
 
     uint8_t buf[64];
     size_t got = read_upto(fds[1], buf, sizeof buf, 6);    /* PING (2) + CLOSE 1001 (4) */
@@ -1042,10 +1042,10 @@ UTEST(auto_ping, a_frame_after_the_ping_keeps_the_connection) {
 
     static const uint8_t mask[4] = {0x11, 0x22, 0x33, 0x44};
     uint8_t pong[16];
-    int r1 = kl_ws_server_auto_ping(&conn, 1000, 30000);
+    int r1 = kl_internal_ws_server_auto_ping(&conn, 1000, 30000);
     size_t fl = build_frame(pong, 1, 0xA, 1, mask, NULL, 0);
-    int st = kl_ws_server_on_readable_data(&conn, pong, fl);
-    int r2 = kl_ws_server_auto_ping(&conn, 1100, 30000);          /* answered: the next ping */
+    int st = kl_internal_ws_server_on_readable_data(&conn, pong, fl);
+    int r2 = kl_internal_ws_server_auto_ping(&conn, 1100, 30000);          /* answered: the next ping */
     int open_after = !ws->close_sent;
 
     uint8_t buf[16];
@@ -1113,13 +1113,13 @@ UTEST(auto_pong, pings_while_output_is_backed_up_queue_one_pong) {
         payload[1] = (uint8_t)i;
         uint8_t frame[128];
         size_t fl = build_frame(frame, 1, 0x9, 1, mask, payload, sizeof payload);
-        if (kl_ws_server_on_readable_data(&conn, frame, fl) != KL_HTTP_CONN_WEBSOCKET) all_open = 0;
+        if (kl_internal_ws_server_on_readable_data(&conn, frame, fl) != KL_HTTP_CONN_WEBSOCKET) all_open = 0;
     }
     size_t buffered = ws->drain.buf_len;
 
     g_wb_block = 0;                                        /* the client reads again */
-    int st = kl_ws_server_on_writable(&conn);
-    int pending = kl_ws_server_drain_pending(&conn);
+    int st = kl_internal_ws_server_on_writable(&conn);
+    int pending = kl_internal_ws_server_drain_pending(&conn);
     size_t out = g_wb_len;
 
     kl_drain_free(&ws->drain);
@@ -1166,16 +1166,16 @@ UTEST(auto_ping, send_progress_after_the_ping_keeps_the_connection) {
     conn.ws = ws;
     ws->conn = &conn;
 
-    (void)kl_ws_server_auto_ping(&conn, 1000, 1000);      /* the interval waits behind it */
+    (void)kl_internal_ws_server_auto_ping(&conn, 1000, 1000);      /* the interval waits behind it */
     int watching = ws->ping_unanswered && ws->ping_behind;
     conn.stream.send_progress += 64 * 1024;                /* the backlog keeps going out */
-    (void)kl_ws_server_auto_ping(&conn, 1100, 1000);      /* nothing read: progress answers it */
+    (void)kl_internal_ws_server_auto_ping(&conn, 1100, 1000);      /* nothing read: progress answers it */
     int open_mid = !ws->close_sent;
     /* No progress since then: the peer may still be reading what the kernel holds, so the
      * backlog gets the stall bound (the server's read timeout) before the peer is taken for dead. */
-    (void)kl_ws_server_auto_ping(&conn, 1200, 1000);
+    (void)kl_internal_ws_server_auto_ping(&conn, 1200, 1000);
     int open_stalled = !ws->close_sent;
-    (void)kl_ws_server_auto_ping(&conn, 2200, 1000);      /* stalled for the whole bound: gone */
+    (void)kl_internal_ws_server_auto_ping(&conn, 2200, 1000);      /* stalled for the whole bound: gone */
     int closing = ws->close_sent;
 
     uint8_t buf[16];
@@ -1228,14 +1228,14 @@ UTEST(auto_ping, no_ping_into_a_full_completion_queue) {
     conn.ws = ws;
     ws->conn = &conn;
 
-    (void)kl_ws_server_auto_ping(&conn, 1000, 1000);
+    (void)kl_internal_ws_server_auto_ping(&conn, 1000, 1000);
     int open_first = !ws->close_sent;                      /* was 0: the PING's send failed */
     conn.stream.send_progress += posted;                   /* the peer is reading, slowly */
-    (void)kl_ws_server_auto_ping(&conn, 1100, 1000);
+    (void)kl_internal_ws_server_auto_ping(&conn, 1100, 1000);
     int open_moving = !ws->close_sent;
-    (void)kl_ws_server_auto_ping(&conn, 1200, 1000);      /* stalled, inside the bound */
+    (void)kl_internal_ws_server_auto_ping(&conn, 1200, 1000);      /* stalled, inside the bound */
     int open_stalled = !ws->close_sent;
-    (void)kl_ws_server_auto_ping(&conn, 2200, 1000);      /* stalled for the whole bound */
+    (void)kl_internal_ws_server_auto_ping(&conn, 2200, 1000);      /* stalled for the whole bound */
     int closing = ws->close_sent;
     size_t queued = conn.comp_tlsq_len;
 
@@ -1273,9 +1273,9 @@ UTEST(auto_ping, the_pings_own_send_is_not_an_answer) {
     conn.ws = ws;
     ws->conn = &conn;
 
-    int r1 = kl_ws_server_auto_ping(&conn, 1000, 30000);          /* nothing queued: the ping goes out */
+    int r1 = kl_internal_ws_server_auto_ping(&conn, 1000, 30000);          /* nothing queued: the ping goes out */
     conn.stream.send_progress += 2;                        /* its own two bytes */
-    int r2 = kl_ws_server_auto_ping(&conn, 1100, 30000);
+    int r2 = kl_internal_ws_server_auto_ping(&conn, 1100, 30000);
     int closing = ws->close_sent;
 
     kl_test_closesock(fds[0]);
@@ -1316,15 +1316,15 @@ UTEST(auto_ping, drain_progress_after_the_ping_keeps_the_connection) {
     char backlog[1000];
     memset(backlog, 'b', sizeof backlog);
     int sent = kl_ws_server_send_binary(ws, backlog, sizeof backlog);   /* buffered */
-    (void)kl_ws_server_auto_ping(&conn, 1000, 30000);     /* behind it: no PING queued */
+    (void)kl_internal_ws_server_auto_ping(&conn, 1000, 30000);     /* behind it: no PING queued */
     size_t held = ws->drain.buf_len;
     g_wb_block = 0;                                        /* the peer reads: the drain moves */
-    int st = kl_ws_server_on_writable(&conn);
+    int st = kl_internal_ws_server_on_writable(&conn);
     size_t out_backlog = g_wb_len;
-    int r2 = kl_ws_server_auto_ping(&conn, 1100, 30000);  /* answered; nothing pending: a PING */
+    int r2 = kl_internal_ws_server_auto_ping(&conn, 1100, 30000);  /* answered; nothing pending: a PING */
     int open_after = !ws->close_sent;
     size_t out_ping = g_wb_len;
-    (void)kl_ws_server_auto_ping(&conn, 1200, 30000);     /* that PING's own send is no answer */
+    (void)kl_internal_ws_server_auto_ping(&conn, 1200, 30000);     /* that PING's own send is no answer */
     int closing = ws->close_sent;
 
     kl_drain_free(&ws->drain);
@@ -1369,7 +1369,7 @@ UTEST(cleanup, rejects_unmasked_client_frame) {
     size_t flen = build_frame(buf, 1, 0x1, 0, NULL,
                               (const uint8_t *)"hi", 2);
 
-    int rc = kl_ws_server_on_readable_data(&conn, buf, flen);
+    int rc = kl_internal_ws_server_on_readable_data(&conn, buf, flen);
     ASSERT_EQ(rc, KL_HTTP_CONN_CLOSED);
 
     kl_test_closesock(fds[0]);
@@ -1382,7 +1382,7 @@ UTEST(cleanup, null_ws_is_noop) {
     memset(&conn, 0, sizeof(conn));
     conn.ws = NULL;
 
-    kl_ws_server_cleanup(&conn);  /* Should not crash */
+    kl_internal_ws_server_cleanup(&conn);  /* Should not crash */
     ASSERT_TRUE(conn.ws == NULL);
 }
 
@@ -1437,7 +1437,7 @@ UTEST(cleanup, server_free_runs_on_close_while_the_loop_is_alive) {
     td_cancel_rc[0] = td_cancel_rc[1] = td_watch_rc = 99;
     for (int i = 0; i < 2; i++) {
         ASSERT_EQ(kl_test_socketpair(pfd[i]), 0);
-        td_conn[i] = kl_http_conn_acquire(&td_srv.pool, (KlSocketHandle)pfd[i][1]);
+        td_conn[i] = kl_internal_http_conn_acquire(&td_srv.pool, (KlSocketHandle)pfd[i][1]);
         ASSERT_TRUE(td_conn[i] != NULL);
         KlWsServerConn *ws = kl_malloc(td_conn[i]->stream.alloc, sizeof(KlWsServerConn));
         ASSERT_TRUE(ws != NULL);

@@ -28,7 +28,7 @@ UTEST(server_start, a_failed_start_restores_the_signal_handlers) {
     KlHttpServerConfig cfg = { .port = 0, .bind_addr = "127.0.0.1", .max_connections = 4,
                                .install_signal_handlers = 1 };
     ASSERT_EQ(0, kl_http_server_init(&srv, &cfg));
-    if (kl_event_caps(&srv.ev.loop) & KL_EVENT_CAP_COMPLETION) {
+    if (kl_internal_event_caps(&srv.ev.loop) & KL_EVENT_CAP_COMPLETION) {
         kl_http_server_free(&srv);
         sigaction(SIGTERM, &term_before, NULL);
         sigaction(SIGINT, &int_before, NULL);

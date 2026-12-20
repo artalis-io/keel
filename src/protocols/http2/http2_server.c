@@ -93,7 +93,7 @@ static void h2_stream_closed(KlHttp2ServerStream *stream, int completed) {
     if (!stream->streaming) return;
     stream->streaming = 0;
     stream->res.stream_ended = 1;
-    kl_http_response_stream_closed(&stream->res, completed);
+    kl_internal_http_response_stream_closed(&stream->res, completed);
 }
 
 /* Release every stream (the connection is going away). Every stream's response is sealed before
@@ -123,17 +123,17 @@ static void h2_streams_release_all(KlHttp2ServerConn *h2c) {
  * and framing lines (http_response_internal.h, where the reserve is enumerated and checked). */
 #define H2_MAX_RESP_HEADERS KL_HDR_MAX_LINES
 
-int kl_http2_head_guard_expected;
-int kl_http2_head_guard_trips;
+int kl_internal_http2_head_guard_expected;
+int kl_internal_http2_head_guard_trips;
 
 /* The head assembly guard tripped: count it, and assert in KEEL_DEBUG unless a test forced it. Both
  * knobs are process-wide and loops may run on several threads, so they are accessed atomically. */
 static void h2_head_guard_tripped(void) {
     int n;
-    do n = kl_atomic_load_int(&kl_http2_head_guard_trips);
-    while (!kl_atomic_cas_int(&kl_http2_head_guard_trips, n, n + 1));
+    do n = kl_atomic_load_int(&kl_internal_http2_head_guard_trips);
+    while (!kl_atomic_cas_int(&kl_internal_http2_head_guard_trips, n, n + 1));
 #if defined(KEEL_DEBUG) && !defined(KEEL_FREESTANDING)
-    assert(kl_atomic_load_int(&kl_http2_head_guard_expected) &&
+    assert(kl_atomic_load_int(&kl_internal_http2_head_guard_expected) &&
            "HTTP/2 response header block exceeds KL_HDR_MAX_LINES (unreachable by construction)");
 #endif
 }
@@ -141,7 +141,7 @@ static void h2_head_guard_tripped(void) {
 /* 1 when the response's header block holds more lines than the answer's arrays: the guard. Checked
  * before the block is split, so a tripped guard leaves it whole. */
 static int h2_head_overflows(const KlHttpResponse *res) {
-    return kl_http_response_hdr_lines(res) > H2_MAX_RESP_HEADERS;
+    return kl_internal_http_response_hdr_lines(res) > H2_MAX_RESP_HEADERS;
 }
 
 static int h2_extract_response_headers(char *hdr_buf, size_t hdr_len,
@@ -340,7 +340,7 @@ static void h2_flush_outside(KlHttp2ServerConn *h2c) {
     /* Readiness: output that is still held (a full socket) needs WRITE interest, which only the
      * connection's own events recompute. A completion loop sends from its queue. */
     if (h2c->session->want_write(h2c->session))
-        kl_http_conn_request_write(h2c->conn);
+        kl_internal_http_conn_request_write(h2c->conn);
 }
 
 /* Output to send soon. Never a flush from here: this runs inside a producer's call. Inside the
@@ -475,7 +475,7 @@ static int h2_sink_abort(void *ctx) {
     return 0;
 }
 
-/* The response's stream failed (kl_http_response_stream_error: a failure the response layer
+/* The response's stream failed (kl_internal_http_response_stream_error: a failure the response layer
  * recorded, or the producer's kl_http_response_stream_fail): the stream is reset as for a write that
  * could not be buffered (h2_stream_fail), whether or not the session is waiting for more body
  * (deferred). The reset and the close notification (from the session's close) come after the
@@ -558,12 +558,12 @@ static int h2_flush_ex(KlHttp2ServerConn *h2c, int force) {
         KlHttp2ServerStream *s = &h2c->streams[i];
         if (!s->in_use || !s->progress_due) continue;
         s->progress_due = 0;
-        kl_http_response_stream_progress(&s->res);
+        kl_internal_http_response_stream_progress(&s->res);
     }
     return rc;
 }
 
-KlHttpConnState kl_http2_server_comp_sent(KlHttpConn *c) {
+KlHttpConnState kl_internal_http2_server_comp_sent(KlHttpConn *c) {
     KlHttp2ServerConn *h2c = c->h2;
     if (!h2c || !h2c->session || h2c->failed) return KL_HTTP_CONN_CLOSED;
     if (!h2c->out_refused) return KL_HTTP_CONN_HTTP2;
@@ -614,7 +614,7 @@ static int h2_carry_upgrade_state(KlHttp2ServerStream *stream, const KlHttpReque
         while (colon < eol && *colon != ':') colon++;
         /* A derived line describes the HTTP/1.1-phase body, which is not carried: it goes with it. */
         if (colon < eol &&
-            !kl_http_response_line_derived(res1, (size_t)(p - res1->hdr_buf), (size_t)(eol + 2 - p))) {
+            !kl_internal_http_response_line_derived(res1, (size_t)(p - res1->hdr_buf), (size_t)(eol + 2 - p))) {
             const char *v = colon + 1;
             while (v < eol && *v == ' ') v++;
             size_t nl = (size_t)(colon - p), vl = (size_t)(eol - v);
@@ -1009,8 +1009,8 @@ static kl_ssize_t h2_out_conn_write(void *ctx, const void *data, size_t len) {
     KlHttpConn *c = h2c->conn;
     /* A completion output queue takes everything, so streamed bodies (refilled by their producers)
      * could pile up there for a client that does not read. Past the queue's producer bound the frames
-     * wait in the session instead, and a send completion flushes again (kl_http2_server_comp_sent). */
-    if (kl_http_conn_out_would_block(c, len)) {
+     * wait in the session instead, and a send completion flushes again (kl_internal_http2_server_comp_sent). */
+    if (kl_internal_http_conn_out_would_block(c, len)) {
         h2c->out_refused = 1;
         return 0;
     }
@@ -1252,7 +1252,7 @@ int kl_http2_server_upgrade_from_h1(KlHttpConn *c, KlHttpRouter *router,
     if (rc == 0 && h2_stream_find(h2c, 1))      /* not already answered by middleware */
         rc = h2_cb_on_stream_end(h2c, 1);
     h2c->upgrading = 0;
-    /* Every close below is this event's, as in kl_http2_server_feed: the streams end here, so their
+    /* Every close below is this event's, as in kl_internal_http2_server_feed: the streams end here, so their
      * producers hear of it now rather than when a completion close's queued output drains. c->h2
      * itself is freed by the connection's cleanup. A session whose flush failed while stream 1 was
      * answered can answer nothing more, so the leftover is not parsed: its requests would run
@@ -1281,7 +1281,7 @@ static int h2_session_done(const KlHttp2ServerConn *h2c) {
            !h2c->session->want_write(h2c->session);
 }
 
-/* A done session ends through the lingering half-close (kl_http_conn_begin_linger), never a close:
+/* A done session ends through the lingering half-close (kl_internal_http_conn_begin_linger), never a close:
  * the client's frames that cross the GOAWAY (PING, WINDOW_UPDATE, SETTINGS acknowledgements, the
  * normal case) would be unread input at the close, and a close over unread input is a reset that
  * drops the tail the kernel still holds of responses the server counts as sent. A done session has
@@ -1291,13 +1291,13 @@ static KlHttpConnState h2_finish_done(KlHttpConn *c, KlHttpLingerKind kind) {
     KlHttp2ServerConn *h2c = c->h2;
     if (!h2c || !h2c->session || h2c->failed) return KL_HTTP_CONN_CLOSED;
     h2_streams_release_all(h2c);
-    return kl_http_conn_begin_linger(c, kind);
+    return kl_internal_http_conn_begin_linger(c, kind);
 }
 
 /* Transport-agnostic h2 core: feed already-received plaintext to the session (parse
  * frames + flush produced output). Shared by the readiness drive below and the
  * completion driver; see internal.h. */
-KlHttpConnState kl_http2_server_feed(KlHttpConn *c, const void *data, size_t len) {
+KlHttpConnState kl_internal_http2_server_feed(KlHttpConn *c, const void *data, size_t len) {
     KlHttp2ServerConn *h2c = c->h2;
     if (!h2c || !h2c->session) return KL_HTTP_CONN_CLOSED;
     /* A failed session can answer nothing: its input would only run handlers for requests whose
@@ -1339,7 +1339,7 @@ read_more:
         return KL_HTTP_CONN_HTTP2;   /* TLS WANT_READ: part of a record arrived; wait for it */
     if (nr <= 0) return KL_HTTP_CONN_CLOSED;
 
-    KlHttpConnState st = kl_http2_server_feed(c, c->stream.read_buf, (size_t)nr);
+    KlHttpConnState st = kl_internal_http2_server_feed(c, c->stream.read_buf, (size_t)nr);
     if (st != KL_HTTP_CONN_HTTP2) return (int)st;
 
     if (c->tls && c->tls->pending(c->tls) > 0 && ++drains < 256)
@@ -1538,11 +1538,11 @@ static KlHttpConnState kl_http2_server_finish_hook(KlHttpConn *c, int timed_out)
     return h2_finish_done(c, timed_out ? KL_HTTP_LINGER_NOTICE : KL_HTTP_LINGER_AFTER_OUTPUT);
 }
 
-/* Once per loop iteration, before the loop waits, on both event models (kl_http_server_settle_h2):
+/* Once per loop iteration, before the loop waits, on both event models (kl_internal_http_server_settle_h2):
  * the flush of output written from outside the connection's events, the retry of a body resume
  * that failed, and the release of a failed session's streams (each producer told once, `completed`
  * 0), for a failure first seen outside the connection's events (a failure inside them ends the
- * streams in kl_http2_server_feed). Their streams end here, not when the connection is released: a
+ * streams in kl_internal_http2_server_feed). Their streams end here, not when the connection is released: a
  * completion close waits for the queued output, which a client that stopped reading never takes.
  * The sweep then closes it (done). */
 static void kl_http2_server_settle_hook(KlHttpConn *c) {
@@ -1587,10 +1587,10 @@ static const KlHttp2ServerHooks kl_http2_server_hooks_table = {
 
 /* No GCC constructor auto-installing this. kl_http_server_init() calls every installer
  * explicitly and is the documented mechanism, so the constructor was a second lifecycle
- * mechanism for the same thing: redundant on GCC and unavailable under MSVC. kl_proxy_hooks_install
+ * mechanism for the same thing: redundant on GCC and unavailable under MSVC. kl_internal_proxy_hooks_install
  * never had one and works the same way, which is what confirmed the explicit path is sufficient. */
-void kl_http2_server_hooks_install(void) {
-    kl_http2_server_hooks_set(&kl_http2_server_hooks_table);
+void kl_internal_http2_server_hooks_install(void) {
+    kl_internal_http2_server_hooks_set(&kl_http2_server_hooks_table);
 }
 
 

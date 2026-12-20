@@ -40,7 +40,7 @@ static void *target_thread(void *arg) {
 }
 
 static void *restore_thread(void *arg) {
-    kl_http_server_plat_signals_restore((KlHttpServer *)arg);
+    kl_internal_http_server_plat_signals_restore((KlHttpServer *)arg);
     atomic_store(&g_restored, 1);
     return NULL;
 }
@@ -70,7 +70,7 @@ UTEST(signal_handler, the_restore_waits_for_a_handler_that_saw_the_server) {
     atomic_store(&g_restored, 0);
     atomic_store(&g_target_done, 0);
     kl_http_server_test_signal_loaded = hold_after_load;
-    kl_http_server_plat_signals_install(&srv);
+    kl_internal_http_server_plat_signals_install(&srv);
 
     pthread_t t, r;
     ASSERT_EQ(0, pthread_create(&t, NULL, target_thread, NULL));
@@ -128,24 +128,24 @@ UTEST(signal_handler, overlapping_servers_put_the_original_dispositions_back) {
     ASSERT_EQ(0, kl_http_server_init(&b, &cfg));
 
     /* a returns first */
-    kl_http_server_plat_signals_install(&a);
-    kl_http_server_plat_signals_install(&b);
-    kl_http_server_plat_signals_restore(&a);
+    kl_internal_http_server_plat_signals_install(&a);
+    kl_internal_http_server_plat_signals_install(&b);
+    kl_internal_http_server_plat_signals_restore(&a);
     int still_ours = !term_is_marker();
     kl_http_server_test_signal_handler(SIGTERM);
     int b_stopped = b.stop_requested != 0, a_stopped = a.stop_requested != 0;
-    kl_http_server_plat_signals_restore(&b);
+    kl_internal_http_server_plat_signals_restore(&b);
     int back_1 = term_is_marker();
 
     /* b returns first */
     KlHttpServer c, d;
     ASSERT_EQ(0, kl_http_server_init(&c, &cfg));
     ASSERT_EQ(0, kl_http_server_init(&d, &cfg));
-    kl_http_server_plat_signals_install(&c);
-    kl_http_server_plat_signals_install(&d);
-    kl_http_server_plat_signals_restore(&d);
+    kl_internal_http_server_plat_signals_install(&c);
+    kl_internal_http_server_plat_signals_install(&d);
+    kl_internal_http_server_plat_signals_restore(&d);
     int back_2a = term_is_marker();
-    kl_http_server_plat_signals_restore(&c);
+    kl_internal_http_server_plat_signals_restore(&c);
     int back_2b = term_is_marker();
 
     kl_http_server_free(&a);

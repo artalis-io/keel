@@ -135,7 +135,7 @@ static int gate_begin(Gate *t, size_t cap) { return gate_begin_ex(t, cap, 0); }
 static void gate_progress(Gate *t) {
     t->g.open = 1;
     (void)kl_drain_flush(&t->res.drain);
-    kl_http_response_stream_progress(&t->res);
+    kl_internal_http_response_stream_progress(&t->res);
 }
 static void gate_free(Gate *t) {
     if (t->cs.comp) (void)kl_http_compress_stream_end(&t->cs);

@@ -437,7 +437,7 @@ KlHttpConnPool {
 }
 ```
 
-All connections are allocated at server init. `kl_http_conn_acquire` pops from the free list, `kl_http_conn_release` pushes back. No `malloc` during request handling. If the pool is exhausted, new connections are rejected at `accept(2)`.
+All connections are allocated at server init. `kl_internal_http_conn_acquire` pops from the free list, `kl_internal_http_conn_release` pushes back. No `malloc` during request handling. If the pool is exhausted, new connections are rejected at `accept(2)`.
 
 Each `KlHttpConn` contains an 8KB `read_buf` inline, no separate allocation for the read buffer.
 

@@ -12,7 +12,7 @@
  * request round-trips over 127.0.0.1 with no data race (NO_SYS=1 has one lwIP stack, no locks).
  *
  * How the connect maps: kl_http_client_start (numeric literal -> a synchronous numeric resolver, no
- * DNS) -> start_connect on the completion loop -> kl_comp_post_connect -> lwr_comp_post_connect ->
+ * DNS) -> start_connect on the completion loop -> kl_internal_comp_post_connect -> lwr_comp_post_connect ->
  * kl_lwr_connect -> tcp_connect + lwr_cli_connected -> per-slot pend_connect -> KL_LWR_CONNECT ->
  * KL_COMP_CONNECT (mask-encoded) -> kl_event_dispatch -> the client's connect watcher -> SENDING.
  * The request send + response recv then ride the client's readiness watcher, which the raw backend

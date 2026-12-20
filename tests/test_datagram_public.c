@@ -21,7 +21,7 @@
 
 #include "../vendor/utest.h"
 #include "net_compat.h"
-#include "platform_socket.h"   /* kl_plat_socket_runtime_init: this harness calls socket() itself */
+#include "platform_socket.h"   /* kl_internal_plat_socket_runtime_init: this harness calls socket() itself */
 
 #if !defined(_WIN32)
 #endif
@@ -34,9 +34,9 @@
 #include <keel/error.h>
 
 #include "../src/completion.h"      /* KlCompletionEvent + KL_COMP_DGRAM_* */
-#include "../src/completion_life.h"   /* kl_comp_life_dispatch/_target: drive completions like the driver */
+#include "../src/completion_life.h"   /* kl_internal_comp_life_dispatch/_target: drive completions like the driver */
 #include "../src/socket.h"          /* KlSocketProvider / KlSocketOps: the close-ordering mock provider */
-#include "../src/datagram_open.h"   /* kl_datagram_teardown: synchronous owner-destruction (Option A) */
+#include "../src/datagram_open.h"   /* kl_internal_datagram_teardown: synchronous owner-destruction (Option A) */
 #if !defined(_MSC_VER)
 #include <unistd.h>                 /* close() */
 #endif   /* MSVC has no <unistd.h>; close replaced by kl_test_closesock */
@@ -123,14 +123,14 @@ static void drive_send(int ok) {
     struct KlCompLife *life = g_mc.send_life;
     KlCompletionEvent ev; memset(&ev, 0, sizeof(ev));
     ev.kind = KL_COMP_DGRAM_SEND; ev.ok = ok; ev.life = life;
-    kl_comp_life_dispatch(life)(kl_comp_life_target(life), &ev);
+    kl_internal_comp_life_dispatch(life)(kl_internal_comp_life_target(life), &ev);
 }
 /* A failed send the backend judged a refusal of that one datagram (ev.dropped). */
 static void drive_send_dropped(void) {
     struct KlCompLife *life = g_mc.send_life;
     KlCompletionEvent ev; memset(&ev, 0, sizeof(ev));
     ev.kind = KL_COMP_DGRAM_SEND; ev.ok = 0; ev.dropped = 1; ev.life = life;
-    kl_comp_life_dispatch(life)(kl_comp_life_target(life), &ev);
+    kl_internal_comp_life_dispatch(life)(kl_internal_comp_life_target(life), &ev);
 }
 static void drive_recv(const void *data, size_t len, const KlSockAddr *peer, int truncated) {
     struct KlCompLife *life = g_mc.recv_life;
@@ -139,7 +139,7 @@ static void drive_recv(const void *data, size_t len, const KlSockAddr *peer, int
     ev.kind = KL_COMP_DGRAM_RECV; ev.ok = 1; ev.bytes = len; ev.buf = g_mc.recv_buf;
     ev.truncated = truncated; ev.life = life;
     if (peer) ev.peer = *peer;
-    kl_comp_life_dispatch(life)(kl_comp_life_target(life), &ev);
+    kl_internal_comp_life_dispatch(life)(kl_internal_comp_life_target(life), &ev);
 }
 /* Drive a recv completion carrying a received-TOS byte, like a completion backend that parsed
  * the RX TOS cmsg into ev->tos. The facade's dispatch only trusts it when the socket's accepted_rx_caps
@@ -151,7 +151,7 @@ static void drive_recv_tos(const void *data, size_t len, const KlSockAddr *peer,
     ev.kind = KL_COMP_DGRAM_RECV; ev.ok = 1; ev.bytes = len; ev.buf = g_mc.recv_buf;
     ev.tos = tos; ev.life = life;
     if (peer) ev.peer = *peer;
-    kl_comp_life_dispatch(life)(kl_comp_life_target(life), &ev);
+    kl_internal_comp_life_dispatch(life)(kl_internal_comp_life_target(life), &ev);
 }
 
 /* The cancelled (terminal) completion of an outstanding recv op, as the driver would drain it after a
@@ -160,7 +160,7 @@ static void drive_recv_cancelled(void) {
     struct KlCompLife *life = g_mc.recv_life;
     KlCompletionEvent ev; memset(&ev, 0, sizeof(ev));
     ev.kind = KL_COMP_DGRAM_RECV; ev.ok = 0; ev.life = life;
-    kl_comp_life_dispatch(life)(kl_comp_life_target(life), &ev);
+    kl_internal_comp_life_dispatch(life)(kl_internal_comp_life_target(life), &ev);
 }
 
 /* ── fixture ──────────────────────────────────────────────────────────────────────────────────── */
@@ -178,7 +178,7 @@ static int mk_ctx(void) {   /* a completion-capable mock loop; sockets=NULL → 
  * invariant itself (src/platform_socket.h). It used to be satisfied for free by the load-time
  * Winsock constructor in socket_winsock.c, which no longer exists. */
 static KlSocketHandle mk_fd(void) {
-    if (kl_plat_socket_runtime_init() != 0) return KL_INVALID_SOCKET;
+    if (kl_internal_plat_socket_runtime_init() != 0) return KL_INVALID_SOCKET;
     return (KlSocketHandle)socket(AF_INET, SOCK_DGRAM, 0);
 }
 static KlSockAddr addr4(int a, int b, int c, int d, int port) {
@@ -499,9 +499,9 @@ UTEST(datagram_public, alloc_failure_during_prep_leaves_fd_unregistered) {
  * the EFI host-mock (retire_dgram override). The public test stays on the clean DETACHED paths so
  * it is leak-free under container ASan/UBSan/LSan. */
 
-/* ── Option A: synchronous owner-destruction teardown (kl_datagram_teardown) ──────────────────────
+/* ── Option A: synchronous owner-destruction teardown (kl_internal_datagram_teardown) ──────────────────────
  *
- * kl_datagram_teardown abandons any in-flight op and reclaims the object IMMEDIATELY (no loop pump),
+ * kl_internal_datagram_teardown abandons any in-flight op and reclaims the object IMMEDIATELY (no loop pump),
  * for a consumer bound to a synchronous free contract (the DNS resolver). These drive the scripted
  * completion mock exactly like the real driver: the op's late terminal completion is delivered AFTER the
  * teardown; it must dispatch against the now-dead token (NULL owner), drop, and release the op's ref so
@@ -517,7 +517,7 @@ UTEST(datagram_public, teardown_recv_only_then_late_terminal) {
     kl_datagram_on_close(&dg, on_close, NULL); g_close_calls = 0;
     ASSERT_EQ(0, kl_datagram_recv_start(&dg, on_recv, NULL));   /* posts a recv (holds a token ref) */
 
-    ASSERT_EQ(0, kl_datagram_teardown(&dg, NULL, NULL));                    /* synchronous abandon + free */
+    ASSERT_EQ(0, kl_internal_datagram_teardown(&dg, NULL, NULL));                    /* synchronous abandon + free */
     ASSERT_EQ(0, g_close_calls);                               /* SILENT: no on_close fired (§4a) */
     ASSERT_EQ((int)KL_DGRAM_CLOSE_CLOSED, (int)kl_datagram_close_state(&dg));  /* handle memset → CLOSED */
 
@@ -535,7 +535,7 @@ UTEST(datagram_public, teardown_send_inflight_then_late_terminal) {
     ASSERT_EQ((int)KL_DATAGRAM_ACCEPTED, (int)kl_datagram_send(&dg, &m));   /* send in-flight (holds a ref) */
     ASSERT_EQ(1, g_mc.send_posted);
 
-    ASSERT_EQ(0, kl_datagram_teardown(&dg, NULL, NULL));   /* abandons the in-flight send + frees the ring (the 64B case) */
+    ASSERT_EQ(0, kl_internal_datagram_teardown(&dg, NULL, NULL));   /* abandons the in-flight send + frees the ring (the 64B case) */
 
     drive_send(1);   /* the send's late completion → dead token → drop (no send_on_complete) + release ref */
 }
@@ -550,7 +550,7 @@ UTEST(datagram_public, teardown_recv_and_send_simultaneous) {
     KlDatagramMessage m = { .data = "q", .len = 1, .peer = &peer, .local = NULL, .tos = -1, .flags = 0 };
     ASSERT_EQ((int)KL_DATAGRAM_ACCEPTED, (int)kl_datagram_send(&dg, &m));
 
-    ASSERT_EQ(0, kl_datagram_teardown(&dg, NULL, NULL));   /* both a recv AND a send in-flight at destroy */
+    ASSERT_EQ(0, kl_internal_datagram_teardown(&dg, NULL, NULL));   /* both a recv AND a send in-flight at destroy */
 
     drive_send(1);            /* late send terminal drops */
     drive_recv_cancelled();   /* late recv terminal drops → last ref → rx storage reclaimed */
@@ -564,7 +564,7 @@ UTEST(datagram_public, teardown_is_silent_no_callback) {
     kl_datagram_on_close(&dg, on_close, NULL); g_close_calls = 0;
     ASSERT_EQ(0, kl_datagram_recv_start(&dg, on_recv, NULL));
 
-    ASSERT_EQ(0, kl_datagram_teardown(&dg, NULL, NULL));
+    ASSERT_EQ(0, kl_internal_datagram_teardown(&dg, NULL, NULL));
     ASSERT_EQ(0, g_close_calls);   /* the user close callback must NEVER fire during owner-destruction */
     drive_recv_cancelled();
     ASSERT_EQ(0, g_close_calls);   /* nor when the late terminal drains */
@@ -578,7 +578,7 @@ UTEST(datagram_public, teardown_then_reuse_late_terminal_drops) {
     ASSERT_EQ(0, kl_datagram_recv_start(&dg, on_recv, NULL));
     struct KlCompLife *old_recv_life = g_mc.recv_life;   /* the FIRST datagram's recv op */
 
-    ASSERT_EQ(0, kl_datagram_teardown(&dg, NULL, NULL));
+    ASSERT_EQ(0, kl_internal_datagram_teardown(&dg, NULL, NULL));
 
     /* Re-init a NEW datagram on the same ctx (the handle was memset → reusable). */
     KlDatagramConfig c2 = cfg_for(mk_fd(), 2, 1500);
@@ -590,17 +590,17 @@ UTEST(datagram_public, teardown_then_reuse_late_terminal_drops) {
     {
         KlCompletionEvent ev; memset(&ev, 0, sizeof(ev));
         ev.kind = KL_COMP_DGRAM_RECV; ev.ok = 0; ev.life = old_recv_life;
-        kl_comp_life_dispatch(old_recv_life)(kl_comp_life_target(old_recv_life), &ev);
+        kl_internal_comp_life_dispatch(old_recv_life)(kl_internal_comp_life_target(old_recv_life), &ev);
     }
 
     /* Tear the new one down cleanly too. */
-    ASSERT_EQ(0, kl_datagram_teardown(&dg, NULL, NULL));
+    ASSERT_EQ(0, kl_internal_datagram_teardown(&dg, NULL, NULL));
     drive_recv_cancelled();   /* the new op's late terminal (g_mc.recv_life is the new one) */
 }
 
 /* ── Option A §4a: reentrancy (teardown from within a delivery frame) + idempotence ───────────────
  *
- * When kl_datagram_teardown is invoked from on_recv / on_writable / on_drain, the datagram's own machine
+ * When kl_internal_datagram_teardown is invoked from on_recv / on_writable / on_drain, the datagram's own machine
  * frame is still unwinding (close.busy > 0). The teardown must DEFER the silent terminal + reclamation to
  * the outermost frame leave (still within the same top-level dispatch) so recv_leave/send_leave never run
  * against freed state, the owner reclaim fires exactly once, and there is no UAF (ASan/UBSan; LSan). */
@@ -613,7 +613,7 @@ static void on_recv_teardown(void *ud, const void *data, size_t len, const KlSoc
     (void)data; (void)len; (void)peer; (void)local; (void)flags;
     g_recv_calls++;
     /* Tear down from WITHIN delivery (busy > 0). Must defer: the reclaim runs at the outermost leave. */
-    kl_datagram_teardown((KlDatagram *)ud, owner_reclaim_cb, NULL);
+    kl_internal_datagram_teardown((KlDatagram *)ud, owner_reclaim_cb, NULL);
     g_reclaimed_in_frame = g_owner_reclaimed;   /* must still be 0 here (deferred), asserted in the body */
 }
 
@@ -634,7 +634,7 @@ UTEST(datagram_public, teardown_from_within_on_recv_defers) {
 /* Same, from the SEND side: teardown from within on_drain (fired on the non-empty→empty edge, inside the
  * send op's busy frame). The reclaim, which frees the SEND machine, must defer to send_leave. */
 static void on_drain_teardown(void *ud) {
-    kl_datagram_teardown((KlDatagram *)ud, owner_reclaim_cb, NULL);
+    kl_internal_datagram_teardown((KlDatagram *)ud, owner_reclaim_cb, NULL);
     g_reclaimed_in_frame = g_owner_reclaimed;   /* deferred → still 0 here */
 }
 UTEST(datagram_public, teardown_from_within_on_drain_defers) {
@@ -662,9 +662,9 @@ static void on_recv_teardown_twice(void *ud, const void *data, size_t len, const
                                    const KlSockAddr *local, unsigned flags) {
     (void)data; (void)len; (void)peer; (void)local; (void)flags;
     KlDatagram *dg = ud;
-    kl_datagram_teardown(dg, owner_a, NULL);   /* first request → owner_a (deferred) */
-    kl_datagram_teardown(dg, owner_b, NULL);   /* second, deferred window: must be a no-op, keep owner_a */
-    kl_datagram_teardown(dg, NULL, NULL);      /* third with NULL owner: must NOT null the armed reclaim */
+    kl_internal_datagram_teardown(dg, owner_a, NULL);   /* first request → owner_a (deferred) */
+    kl_internal_datagram_teardown(dg, owner_b, NULL);   /* second, deferred window: must be a no-op, keep owner_a */
+    kl_internal_datagram_teardown(dg, NULL, NULL);      /* third with NULL owner: must NOT null the armed reclaim */
     g_reclaimed_in_frame = g_owner_a + g_owner_b;   /* both still 0; deferred */
 }
 UTEST(datagram_public, teardown_twice_in_frame_keeps_first_owner) {
@@ -688,10 +688,10 @@ UTEST(datagram_public, teardown_idempotent_twice) {
     ASSERT_EQ(0, kl_datagram_init(&dg, &c));
     ASSERT_EQ(0, kl_datagram_recv_start(&dg, on_recv, NULL));
     g_owner_reclaimed = 0;
-    ASSERT_EQ(0, kl_datagram_teardown(&dg, owner_reclaim_cb, NULL));   /* synchronous (not in a frame) */
+    ASSERT_EQ(0, kl_internal_datagram_teardown(&dg, owner_reclaim_cb, NULL));   /* synchronous (not in a frame) */
     ASSERT_EQ(1, g_owner_reclaimed);
     /* Second teardown on the now-cleared handle → no-op success, reclaim NOT re-invoked. */
-    ASSERT_EQ(0, kl_datagram_teardown(&dg, owner_reclaim_cb, NULL));
+    ASSERT_EQ(0, kl_internal_datagram_teardown(&dg, owner_reclaim_cb, NULL));
     ASSERT_EQ(1, g_owner_reclaimed);
     drive_recv_cancelled();   /* the posted recv's late terminal drops → rx storage reclaimed */
 }
@@ -702,7 +702,7 @@ UTEST(datagram_public, teardown_then_free_idempotent) {
     KlDatagramConfig c = cfg_for(mk_fd(), 2, 1500);
     ASSERT_EQ(0, kl_datagram_init(&dg, &c));
     ASSERT_EQ(0, kl_datagram_recv_start(&dg, on_recv, NULL));
-    ASSERT_EQ(0, kl_datagram_teardown(&dg, NULL, NULL));
+    ASSERT_EQ(0, kl_internal_datagram_teardown(&dg, NULL, NULL));
     ASSERT_EQ(0, kl_datagram_free(&dg));   /* free after teardown → no-op success (was -1) */
     drive_recv_cancelled();
 }
@@ -990,7 +990,7 @@ UTEST(datagram_public, m2_posix_provider_caps_per_family) {
     m2_close(&dg);
     /* AF_INET6 (skip if unavailable) */
     /* Same harness-owned native call as mk_fd(), for the v6 family. */
-    ASSERT_EQ(0, kl_plat_socket_runtime_init());
+    ASSERT_EQ(0, kl_internal_plat_socket_runtime_init());
     KlSocketHandle fd6 = (KlSocketHandle)socket(AF_INET6, SOCK_DGRAM, 0);
     if (kl_handle_valid(fd6)) {
         KlDatagram dg6; memset(&dg6, 0, sizeof(dg6));

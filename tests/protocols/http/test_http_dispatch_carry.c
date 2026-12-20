@@ -35,7 +35,7 @@
 #include "platform_thread.h"
 #include "../../../src/kl_atomic.h"
 #include "../../../src/protocols/http/http_internal.h"   /* white-box: the marks and the count */
-#include "event_caps.h"          /* kl_event_caps: which loops report a reset on a paused body */
+#include "event_caps.h"          /* kl_internal_event_caps: which loops report a reset on a paused body */
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -168,7 +168,7 @@ static int srv_init(int tls, int max_conns, int read_timeout_ms, int body_timeou
 static int srv_run(int count_iterations) {
     kl_atomic_store_int(&g_tick_on, count_iterations);
     if (count_iterations) (void)kl_timer_add(kl_http_server_event_ctx(&srv), 0, tick, NULL);
-    kl_plat_thread_create(&srv_tid, srv_thread, NULL);
+    kl_internal_plat_thread_create(&srv_tid, srv_thread, NULL);
     for (int i = 0; i < 300 && kl_http_server_bound_port(&srv) == 0; i++) kl_test_sleep_ms(10);
     return kl_http_server_bound_port(&srv);
 }
@@ -176,7 +176,7 @@ static int srv_run(int count_iterations) {
 static void srv_join(void) {
     kl_atomic_store_int(&g_tick_on, 0);
     kl_http_server_stop(&srv);
-    kl_plat_thread_join(&srv_tid);
+    kl_internal_plat_thread_join(&srv_tid);
 }
 
 /* ── Client helpers ──────────────────────────────────────────────────────────────────────────── */
@@ -1219,7 +1219,7 @@ UTEST(dispatch_carry, a_graceful_drain_with_held_requests_answers_at_most_one_mo
     static char buf[4096];
     int closed = 0;
     cli_read(fd, buf, sizeof buf, 0, 2500, &closed);
-    kl_plat_thread_join(&srv_tid);                /* the drain ends the run */
+    kl_internal_plat_thread_join(&srv_tid);                /* the drain ends the run */
     uint64_t took = kl_monotonic_ms() - t0;
     kl_test_closesock(fd);
     const int count_after_run = srv.carry_due_count;
@@ -1255,7 +1255,7 @@ UTEST(dispatch_carry, a_stop_dispatches_nothing_more_and_cancels_a_suspended_req
     for (int i = 0; i < 5; i++) rl += (size_t)snprintf(reqs + rl, sizeof reqs - rl, "GET /r/%d HTTP/1.1\r\nHost: x\r\n\r\n", i);
     KlSocketHandle fd = cli_connect(port);
     cli_write(fd, reqs, rl);
-    kl_plat_thread_join(&srv_tid);
+    kl_internal_plat_thread_join(&srv_tid);
     const int dispatched = g_d_count;
     kl_http_server_free(&srv);
     kl_test_closesock(fd);
@@ -1283,40 +1283,40 @@ UTEST(dispatch_carry, marks_never_outlive_their_connection) {
     KlHttpServer s;
     ASSERT_EQ(0, kl_http_server_init(&s, &cfg));
     /* Real (unconnected) sockets: the release closes them, a suspension watches its fd. */
-    KlHttpConn *a = kl_http_conn_acquire(&s.pool, socket(AF_INET, SOCK_STREAM, 0));
-    KlHttpConn *b = kl_http_conn_acquire(&s.pool, socket(AF_INET, SOCK_STREAM, 0));
+    KlHttpConn *a = kl_internal_http_conn_acquire(&s.pool, socket(AF_INET, SOCK_STREAM, 0));
+    KlHttpConn *b = kl_internal_http_conn_acquire(&s.pool, socket(AF_INET, SOCK_STREAM, 0));
     ASSERT_TRUE(a && b);
-    kl_http_conn_carry_mark(a);
-    kl_http_conn_carry_mark(a);
+    kl_internal_http_conn_carry_mark(a);
+    kl_internal_http_conn_carry_mark(a);
     EXPECT_EQ(s.carry_due_count, 1);              /* one mark per connection */
-    kl_http_conn_carry_mark(b);
+    kl_internal_http_conn_carry_mark(b);
     EXPECT_EQ(s.carry_due_count, 2);
 
     /* Close: the release clears the mark; the slot's next connection starts unmarked. */
-    kl_http_server_conn_release(&s, a);
+    kl_internal_http_server_conn_release(&s, a);
     EXPECT_EQ(a->carry_due, 0);
     EXPECT_EQ(s.carry_due_count, 1);
-    KlHttpConn *a2 = kl_http_conn_acquire(&s.pool, socket(AF_INET, SOCK_STREAM, 0));
+    KlHttpConn *a2 = kl_internal_http_conn_acquire(&s.pool, socket(AF_INET, SOCK_STREAM, 0));
     EXPECT_TRUE(a2 == a);                         /* the same slot */
     EXPECT_EQ(a2->carry_due, 0);
 
     /* Not drivable (sending): kept, not driven, not due. */
     b->state = KL_HTTP_CONN_SENDING;
     g_w_drives = 0;
-    kl_http_server_carry(&s, w_drive);
+    kl_internal_http_server_carry(&s, w_drive);
     EXPECT_EQ(g_w_drives, 0);
-    EXPECT_EQ(kl_http_server_carry_due(&s), 0);
+    EXPECT_EQ(kl_internal_http_server_carry_due(&s), 0);
     EXPECT_EQ(b->carry_due, 1);
     /* Drivable: driven once, the mark cleared at the drive's start; the reused slot never. */
     b->state = KL_HTTP_CONN_READING;
-    EXPECT_EQ(kl_http_server_carry_due(&s), 1);
-    kl_http_server_carry(&s, w_drive);
+    EXPECT_EQ(kl_internal_http_server_carry_due(&s), 1);
+    kl_internal_http_server_carry(&s, w_drive);
     EXPECT_EQ(g_w_drives, 1);
     EXPECT_TRUE(g_w_last == b);
     EXPECT_EQ(s.carry_due_count, 0);
-    EXPECT_EQ(kl_http_server_carry_due(&s), 0);
+    EXPECT_EQ(kl_internal_http_server_carry_due(&s), 0);
     /* No mark: the pass does nothing at all. */
-    kl_http_server_carry(&s, w_drive);
+    kl_internal_http_server_carry(&s, w_drive);
     EXPECT_EQ(g_w_drives, 1);
 
     /* Cancel: a marked connection whose suspension is cancelled is released, and its mark goes. */
@@ -1328,16 +1328,16 @@ UTEST(dispatch_carry, marks_never_outlive_their_connection) {
     KlHttpFrame outer = kl_http_conn_frame_enter(b);   /* the handler's frame */
     ASSERT_EQ(0, kl_async_suspend(&s, b, &op, &tok));
     kl_http_conn_frame_leave(b, outer);
-    kl_http_conn_carry_mark(b);
+    kl_internal_http_conn_carry_mark(b);
     EXPECT_EQ(s.carry_due_count, 1);
     EXPECT_EQ(0, kl_async_cancel(&s, tok));
     EXPECT_EQ(b->carry_due, 0);
     EXPECT_EQ(s.carry_due_count, 0);
 
     /* A resume during the pass: its target is not eligible again in that pass. */
-    kl_http_conn_carry_mark(a2);
+    kl_internal_http_conn_carry_mark(a2);
     s.carry_pass_running = 1;
-    kl_http_conn_carry_resumed(a2);
+    kl_internal_http_conn_carry_resumed(a2);
     s.carry_pass_running = 0;
     EXPECT_EQ(a2->carry_fired, 1);
 
@@ -1818,7 +1818,7 @@ UTEST(dispatch_carry, a_reset_reported_in_the_iteration_of_a_resume_into_a_pause
     for (int i = 0; i < 400 && g_k_err == 0; i++) kl_test_sleep_ms(5);
     kl_test_closesock(c1);
     srv_join();
-    const int completion = (kl_event_caps(&srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    const int completion = (kl_internal_event_caps(&srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
     kl_http_server_free(&srv);
     EXPECT_TRUE(strstr(r1, "[AAAAABBBBB]") != NULL);
     EXPECT_TRUE(g_k_resume2_ms > 0);
@@ -1918,8 +1918,8 @@ static void nr_b_resume(KlAsyncOp *op, void *ud) {
     (void)op; (void)ud;
     if (g_nr_handoff) {
         KlPlatThread t;               /* a hand-off: this frame blocks until the thread is done */
-        if (kl_plat_thread_create(&t, nr_resume_a, NULL) == 0)
-            kl_plat_thread_join(&t);
+        if (kl_internal_plat_thread_create(&t, nr_resume_a, NULL) == 0)
+            kl_internal_plat_thread_join(&t);
         else
             g_nr_thread_failed = 1;   /* the body is never resumed; the test reports this first */
     } else {

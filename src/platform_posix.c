@@ -33,7 +33,7 @@ uint64_t kl_monotonic_ms(void) {
     return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
 }
 
-int kl_plat_open_read(const char *path) {
+int kl_internal_plat_open_read(const char *path) {
     return open(path, O_RDONLY | O_CLOEXEC);
 }
 
@@ -78,13 +78,13 @@ int kl_plat_random(void *buf, size_t len) {
 /* kl_plat_wakeup_* live in platform_wakeup_posix.c: an overridable seam so a
  * foreign stack (lwIP) can swap the wakeup channel without touching this TU. */
 
-int kl_plat_cpu_count(void)
+int kl_internal_plat_cpu_count(void)
 {
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     return n > 0 ? (int)n : 1;
 }
 
-long kl_plat_pid(void)
+long kl_internal_plat_pid(void)
 {
     return (long)getpid();
 }
@@ -108,7 +108,7 @@ void kl_plat_file_close(int fd)
         close(fd);
 }
 
-int kl_plat_poll1(KlSocketHandle fd, int events, int timeout_ms)
+int kl_internal_plat_poll1(KlSocketHandle fd, int events, int timeout_ms)
 {
     struct pollfd pfd;
     pfd.fd = (int)fd;

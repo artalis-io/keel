@@ -14,7 +14,7 @@
 #include <ws2tcpip.h>   /* inet_ntop */
 #include <iphlpapi.h>   /* GetAdaptersAddresses, IP_ADAPTER_* */
 #include <windows.h>
-#include "platform.h" /* kl_plat_open_read: the non-inheritable open */
+#include "platform.h" /* kl_internal_plat_open_read: the non-inheritable open */
 #include <io.h>       /* _close */
 #include <stdio.h>    /* _fdopen / snprintf */
 #include <stdint.h>
@@ -70,7 +70,7 @@ static int dns_win_ns_str(const struct sockaddr *sa, char *out, size_t cap) {
     return 0;
 }
 
-int kl_dns_sys_nameservers(KlAllocator *alloc, const char *resolv_conf_path,
+int kl_internal_dns_sys_nameservers(KlAllocator *alloc, const char *resolv_conf_path,
                            char out[][KL_DNS_SYS_NS_STRMAX], int max) {
     (void)resolv_conf_path;   /* Windows discovers via iphlpapi, not a file */
     if (!alloc || max <= 0)
@@ -103,7 +103,7 @@ int kl_dns_sys_nameservers(KlAllocator *alloc, const char *resolv_conf_path,
     return n;
 }
 
-void kl_dns_sys_resolv_options(KlAllocator *alloc, const char *resolv_conf_path,
+void kl_internal_dns_sys_resolv_options(KlAllocator *alloc, const char *resolv_conf_path,
                                char search[][KL_DNS_SYS_NAME_MAX], int max_s,
                                int *nsearch, int *ndots) {
     (void)resolv_conf_path;
@@ -134,7 +134,7 @@ void kl_dns_sys_resolv_options(KlAllocator *alloc, const char *resolv_conf_path,
     kl_free(alloc, list, size);
 }
 
-void kl_dns_sys_default_hosts_path(char *out, size_t cap) {
+void kl_internal_dns_sys_default_hosts_path(char *out, size_t cap) {
     /* %SystemRoot%\System32\drivers\etc\hosts, built per call into the caller's buffer (two
      * loops on two threads may create resolvers at once; a shared static was a race). */
     if (!cap) return;
@@ -147,8 +147,8 @@ void kl_dns_sys_default_hosts_path(char *out, size_t cap) {
         snprintf(out, cap, "%s%s", path, tail);
 }
 
-FILE *kl_dns_sys_fopen_read(const char *path) {
-    int fd = kl_plat_open_read(path);
+FILE *kl_internal_dns_sys_fopen_read(const char *path) {
+    int fd = kl_internal_plat_open_read(path);
     if (fd < 0)
         return NULL;
     FILE *f = _fdopen(fd, "r");

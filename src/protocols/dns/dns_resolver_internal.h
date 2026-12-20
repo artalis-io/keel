@@ -16,7 +16,7 @@
 
 /* As kl_dns_resolver_create, with every socket made through `sp` (NULL = the built-in default)
  * rather than ctx->sockets. The provider must outlive the resolver. */
-KlResolver *kl_dns_resolver_create_sp(KlEventCtx *ctx, const KlSocketProvider *sp,
+KlResolver *kl_internal_dns_resolver_create_sp(KlEventCtx *ctx, const KlSocketProvider *sp,
                                       const KlDnsResolverConfig *cfg);
 
 #endif /* KEEL_SRC_DNS_RESOLVER_INTERNAL_H */

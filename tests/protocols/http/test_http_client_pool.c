@@ -9,7 +9,7 @@
 #include "net_compat.h"
 #include "platform_thread.h"   /* Keel PAL threads: portable to MSVC */
 #include "mock_tls.h"
-#include "http_client_internal.h"   /* kl_http_client_pool_release_sp / _acquire_sp */
+#include "http_client_internal.h"   /* kl_internal_http_client_pool_release_sp / _acquire_sp */
 #include <errno.h>
 
 /* ── Unit tests: pool init/free ──────────────────────────────────── */
@@ -501,7 +501,7 @@ UTEST(cpool, sync_pooled_reuse) {
     kl_http_server_route(&srv, "GET", "/hello", handle_hello, NULL, NULL);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &srv);
     wait_for_bind(&srv);
     ASSERT_TRUE(kl_http_server_bound_port(&srv) > 0);
 
@@ -533,7 +533,7 @@ UTEST(cpool, sync_pooled_reuse) {
 
     kl_http_client_pool_free(&pool);
     kl_http_server_stop(&srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&srv);
 }
 
@@ -554,7 +554,7 @@ UTEST(cpool, async_pooled_reuse) {
     kl_http_server_route(&srv, "GET", "/hello", handle_hello, NULL, NULL);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &srv);
     wait_for_bind(&srv);
     ASSERT_TRUE(kl_http_server_bound_port(&srv) > 0);
 
@@ -606,7 +606,7 @@ UTEST(cpool, async_pooled_reuse) {
     kl_http_client_pool_free(&pool);
     kl_event_ctx_free(&ev);
     kl_http_server_stop(&srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&srv);
 }
 
@@ -634,13 +634,13 @@ static int prov_pool_server_start(void) {
     KlHttpServerConfig cfg = { .port = 0, .max_connections = 8 };
     if (kl_http_server_init(&g_prov_pool_srv, &cfg) != 0) return -1;
     kl_http_server_route(&g_prov_pool_srv, "GET", "/hello", handle_hello, NULL, NULL);
-    kl_plat_thread_create(&g_prov_pool_tid, server_thread_fn, &g_prov_pool_srv);
+    kl_internal_plat_thread_create(&g_prov_pool_tid, server_thread_fn, &g_prov_pool_srv);
     wait_for_bind(&g_prov_pool_srv);
     return kl_http_server_bound_port(&g_prov_pool_srv) > 0 ? 0 : -1;
 }
 static void prov_pool_server_stop(void) {
     kl_http_server_stop(&g_prov_pool_srv);
-    kl_plat_thread_join(&g_prov_pool_tid);
+    kl_internal_plat_thread_join(&g_prov_pool_tid);
     kl_http_server_free(&g_prov_pool_srv);
 }
 
@@ -760,13 +760,13 @@ static int tls_pool_server_start(void) {
     KlHttpServerConfig cfg = { .port = 0, .max_connections = 8, .tls = &g_tls_srv };
     if (kl_http_server_init(&g_tls_pool_srv, &cfg) != 0) return -1;
     kl_http_server_route(&g_tls_pool_srv, "GET", "/hello", handle_hello, NULL, NULL);
-    kl_plat_thread_create(&g_tls_pool_tid, server_thread_fn, &g_tls_pool_srv);
+    kl_internal_plat_thread_create(&g_tls_pool_tid, server_thread_fn, &g_tls_pool_srv);
     wait_for_bind(&g_tls_pool_srv);
     return kl_http_server_bound_port(&g_tls_pool_srv) > 0 ? 0 : -1;
 }
 static void tls_pool_server_stop(void) {
     kl_http_server_stop(&g_tls_pool_srv);
-    kl_plat_thread_join(&g_tls_pool_tid);
+    kl_internal_plat_thread_join(&g_tls_pool_tid);
     kl_http_server_free(&g_tls_pool_srv);
 }
 
@@ -903,13 +903,13 @@ UTEST(cpool, max_per_host_is_per_provider) {
 
     /* B: the default provider (the pool has no ctx); A: the counting wrapper. */
     KlHttpClientPoolConn cb = { .fd = fb[0], .tls = NULL, .reused = 0, ._entry = NULL };
-    int rb = kl_http_client_pool_release_sp(&pool, NULL, &cb, "example.com", 80, NULL, NULL, 0);
+    int rb = kl_internal_http_client_pool_release_sp(&pool, NULL, &cb, "example.com", 80, NULL, NULL, 0);
     KlHttpClientPoolConn ca = { .fd = fa[0], .tls = NULL, .reused = 0, ._entry = NULL };
-    int ra = kl_http_client_pool_release_sp(&pool, &g_pcnt_prov, &ca, "example.com", 80, NULL,
+    int ra = kl_internal_http_client_pool_release_sp(&pool, &g_pcnt_prov, &ca, "example.com", 80, NULL,
                                             NULL, 0);
     int idle = kl_http_client_pool_idle_count(&pool);
     KlHttpClientPoolConn acq;
-    int hit_b = kl_http_client_pool_acquire_sp(&pool, NULL, "example.com", 80, NULL, NULL, 0, &acq);
+    int hit_b = kl_internal_http_client_pool_acquire_sp(&pool, NULL, "example.com", 80, NULL, NULL, 0, &acq);
     KlSocketHandle got_b = hit_b == 0 ? acq.fd : KL_INVALID_SOCKET;
     if (hit_b == 0)
         kl_test_closesock((int)acq.fd);

@@ -631,8 +631,8 @@ UTEST(h2_hdr_limit, h2c_carry_takes_64_application_fields) {
  * response is answered with the framework's 500, never a truncated head. */
 UTEST(h2_hdr_limit, guard_answers_500_for_a_mutable_response) {
     H2 h; h2_open(&h, 0);
-    kl_atomic_store_int(&kl_http2_head_guard_expected, 1);
-    int trips = kl_atomic_load_int(&kl_http2_head_guard_trips);
+    kl_atomic_store_int(&kl_internal_http2_head_guard_expected, 1);
+    int trips = kl_atomic_load_int(&kl_internal_http2_head_guard_trips);
     char path[16];
     snprintf(path, sizeof path, "/s%d", S_GUARD_BUF);
     h2_get(&h, path, "guard_buffered");
@@ -640,8 +640,8 @@ UTEST(h2_hdr_limit, guard_answers_500_for_a_mutable_response) {
     int ct = count("content-type", v, sizeof v), apps = count("x-app-00", NULL, 0);
     int n = g_m.n, status = g_m.status, submits = g_m.submits, resets = g_m.resets;
     h2_close(&h);
-    kl_atomic_store_int(&kl_http2_head_guard_expected, 0);
-    EXPECT_EQ(kl_atomic_load_int(&kl_http2_head_guard_trips), trips + 1);
+    kl_atomic_store_int(&kl_internal_http2_head_guard_expected, 0);
+    EXPECT_EQ(kl_atomic_load_int(&kl_internal_http2_head_guard_trips), trips + 1);
     EXPECT_EQ(submits, 1);
     EXPECT_EQ(status, 500);
     EXPECT_EQ(n, 1);
@@ -655,37 +655,37 @@ UTEST(h2_hdr_limit, guard_answers_500_for_a_mutable_response) {
  * stream's answer is then the framework's 500. */
 UTEST(h2_hdr_limit, guard_refuses_a_begin_then_500) {
     H2 h; h2_open(&h, 0);
-    kl_atomic_store_int(&kl_http2_head_guard_expected, 1);
-    int trips = kl_atomic_load_int(&kl_http2_head_guard_trips);
+    kl_atomic_store_int(&kl_internal_http2_head_guard_expected, 1);
+    int trips = kl_atomic_load_int(&kl_internal_http2_head_guard_trips);
     g_begin_rc = 0;
     char path[16];
     snprintf(path, sizeof path, "/s%d", S_GUARD_STREAM);
     h2_get(&h, path, "guard_stream");
     int n = g_m.n, status = g_m.status, submits = g_m.submits, ss = g_m.stream_submits;
     h2_close(&h);
-    kl_atomic_store_int(&kl_http2_head_guard_expected, 0);
+    kl_atomic_store_int(&kl_internal_http2_head_guard_expected, 0);
     EXPECT_EQ(g_begin_rc, -1);
     EXPECT_EQ(ss, 0);
     EXPECT_EQ(submits, 1);
     EXPECT_EQ(status, 500);
     EXPECT_EQ(n, 1);
-    EXPECT_EQ(kl_atomic_load_int(&kl_http2_head_guard_trips), trips + 2);  /* the begin, then the answer */
+    EXPECT_EQ(kl_atomic_load_int(&kl_internal_http2_head_guard_trips), trips + 2);  /* the begin, then the answer */
 }
 
 /* A response already committed when the guard trips is never replaced: nothing is submitted and its
  * stream is reset (INTERNAL_ERROR), as for a failed stream. */
 UTEST(h2_hdr_limit, guard_resets_a_committed_response) {
     H2 h; h2_open(&h, 0);
-    kl_atomic_store_int(&kl_http2_head_guard_expected, 1);
-    int trips = kl_atomic_load_int(&kl_http2_head_guard_trips);
+    kl_atomic_store_int(&kl_internal_http2_head_guard_expected, 1);
+    int trips = kl_atomic_load_int(&kl_internal_http2_head_guard_trips);
     char path[16];
     snprintf(path, sizeof path, "/s%d", S_GUARD_COMMITTED);
     h2_get(&h, path, "guard_committed");
     int submits = g_m.submits, ss = g_m.stream_submits, resets = g_m.resets;
     uint32_t code = g_m.reset_code;
     h2_close(&h);
-    kl_atomic_store_int(&kl_http2_head_guard_expected, 0);
-    EXPECT_EQ(kl_atomic_load_int(&kl_http2_head_guard_trips), trips + 1);
+    kl_atomic_store_int(&kl_internal_http2_head_guard_expected, 0);
+    EXPECT_EQ(kl_atomic_load_int(&kl_internal_http2_head_guard_trips), trips + 1);
     EXPECT_EQ(submits, 0);
     EXPECT_EQ(ss, 0);
     EXPECT_EQ(resets, 1);

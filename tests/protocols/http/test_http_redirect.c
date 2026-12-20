@@ -306,7 +306,7 @@ static void ensure_servers(void) {
     kl_http_server_route(&redir_srv, "*", "/same_origin_creds", handle_same_origin_creds, NULL, NULL);
     kl_http_server_route(&redir_srv, "*", "/cred_check", handle_cred_check, NULL, NULL);
 
-    kl_plat_thread_create(&redir_tid, server_thread, &redir_srv);
+    kl_internal_plat_thread_create(&redir_tid, server_thread, &redir_srv);
     wait_for_bind(&redir_srv);
     redir_port = kl_http_server_bound_port(&redir_srv);
 
@@ -315,7 +315,7 @@ static void ensure_servers(void) {
     kl_http_server_route(&redir_srv2, "*", "/auth_check", handle_auth_check, NULL, NULL);
     kl_http_server_route(&redir_srv2, "*", "/cred_check", handle_cred_check, (void *)1, NULL);
 
-    kl_plat_thread_create(&redir_tid2, server_thread, &redir_srv2);
+    kl_internal_plat_thread_create(&redir_tid2, server_thread, &redir_srv2);
     wait_for_bind(&redir_srv2);
     redir_port2 = kl_http_server_bound_port(&redir_srv2);
 }
@@ -324,11 +324,11 @@ static void ensure_servers(void) {
 static void cleanup_servers(void) {
     if (!servers_started) return;
     kl_http_server_stop(&redir_srv);
-    kl_plat_thread_join(&redir_tid);
+    kl_internal_plat_thread_join(&redir_tid);
     kl_http_server_free(&redir_srv);
 
     kl_http_server_stop(&redir_srv2);
-    kl_plat_thread_join(&redir_tid2);
+    kl_internal_plat_thread_join(&redir_tid2);
     kl_http_server_free(&redir_srv2);
     servers_started = 0;
 }

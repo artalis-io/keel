@@ -12,7 +12,7 @@
  */
 
 #include "http_server_plat.h"
-#include "http_internal.h"   /* kl_http_server_log_errno + KlHttpServer; pulls socket.h -> winsock2/afunix */
+#include "http_internal.h"   /* kl_internal_http_server_log_errno + KlHttpServer; pulls socket.h -> winsock2/afunix */
 #include "socket.h"
 #include "sockaddr_native.h" /* KlSockAddr <-> sockaddr (bind currency) */
 #include "unix_socket_node.h" /* substrate AF_UNIX filesystem-node lifecycle (transport axis) */
@@ -73,7 +73,7 @@ static BOOL WINAPI kl_ctrl_handler(DWORD type) {
 BOOL kl_http_server_test_ctrl_handler(DWORD type) { return kl_ctrl_handler(type); }
 #endif
 
-void kl_http_server_plat_signals_install(KlHttpServer *s) {
+void kl_internal_http_server_plat_signals_install(KlHttpServer *s) {
     /* No SIGPIPE on Windows; send() never raises it. */
     if (s->config.install_signal_handlers) {
         AcquireSRWLockExclusive(&kl_signal_lock);
@@ -83,8 +83,8 @@ void kl_http_server_plat_signals_install(KlHttpServer *s) {
     }
 }
 
-/* cppcheck-suppress constParameterPointer ; symmetric with kl_http_server_plat_signals_install */
-void kl_http_server_plat_signals_restore(KlHttpServer *s) {
+/* cppcheck-suppress constParameterPointer ; symmetric with kl_internal_http_server_plat_signals_install */
+void kl_internal_http_server_plat_signals_restore(KlHttpServer *s) {
     if (s->config.install_signal_handlers) {
         /* Unregister first so no new event is routed here, then wait out any run already holding
          * the server (see kl_signal_lock). Never call SetConsoleCtrlHandler with the lock held: the
@@ -123,30 +123,30 @@ static KlError unix_node_status_to_error(KlUnixNodeStatus st) {
 static void log_unix_node_failure(KlHttpServer *s, KlUnixNodeStatus st, int err) {
     switch (st) {
         case KL_UNIX_NODE_ERR_INVALID_PATH:
-            kl_http_server_log(s, KL_HTTP_SERVER_LOG_ERROR, "invalid unix socket path");
+            kl_internal_http_server_log(s, KL_HTTP_SERVER_LOG_ERROR, "invalid unix socket path");
             break;
         case KL_UNIX_NODE_ERR_UNTRUSTED_PARENT:
-            kl_http_server_log(s, KL_HTTP_SERVER_LOG_ERROR,
+            kl_internal_http_server_log(s, KL_HTTP_SERVER_LOG_ERROR,
                    "refusing unix socket cleanup: a path component is untrusted or a reparse point");
             break;
         case KL_UNIX_NODE_ERR_FOREIGN_NODE:
-            kl_http_server_log(s, KL_HTTP_SERVER_LOG_ERROR,
+            kl_internal_http_server_log(s, KL_HTTP_SERVER_LOG_ERROR,
                    "refusing unix socket cleanup: node is not the AF_UNIX node the server bound");
             break;
         case KL_UNIX_NODE_ERR_UNSUPPORTED:
-            kl_http_server_log(s, KL_HTTP_SERVER_LOG_ERROR,
+            kl_internal_http_server_log(s, KL_HTTP_SERVER_LOG_ERROR,
                    "unix socket cleanup unsupported here: identity-anchored delete requires local NTFS "
                    "with FileIdInfo + reparse + POSIX handle disposition");
             break;
         case KL_UNIX_NODE_ERR_SOCKET:
         case KL_UNIX_NODE_ERR_BIND:
         default:
-            kl_http_server_log(s, KL_HTTP_SERVER_LOG_ERROR, "unix socket bind failed (win32 error %d)", err);
+            kl_internal_http_server_log(s, KL_HTTP_SERVER_LOG_ERROR, "unix socket bind failed (win32 error %d)", err);
             break;
     }
 }
 
-int kl_http_server_plat_bind_unix(KlHttpServer *s) {
+int kl_internal_http_server_plat_bind_unix(KlHttpServer *s) {
     KlUnixNodePolicy policy = {
         .path         = s->config.unix_socket_path,
         .unlink_stale = s->config.unix_socket_unlink,
@@ -156,7 +156,7 @@ int kl_http_server_plat_bind_unix(KlHttpServer *s) {
         .set_mode     = s->config.unix_socket_mode != 0,
     };
     int err = 0;
-    KlUnixNodeStatus st = kl_unix_socket_node_bind(&policy, s->ev.sockets, &s->alloc_storage,
+    KlUnixNodeStatus st = kl_internal_unix_socket_node_bind(&policy, s->ev.sockets, &s->alloc_storage,
                                                    &s->unix_node, &s->listen_fd, &err);
     if (st != KL_UNIX_NODE_OK) {
         log_unix_node_failure(s, st, err);
@@ -167,15 +167,15 @@ int kl_http_server_plat_bind_unix(KlHttpServer *s) {
     return 0;
 }
 
-void kl_http_server_plat_unlink_owned_unix(KlHttpServer *s) {
+void kl_internal_http_server_plat_unlink_owned_unix(KlHttpServer *s) {
     if (s->unix_socket_owned)
-        (void)kl_unix_socket_node_teardown(&s->unix_node, s->config.unix_socket_unlink);
+        (void)kl_internal_unix_socket_node_teardown(&s->unix_node, s->config.unix_socket_unlink);
     s->unix_socket_owned = 0;
 }
 
 /* ── Peer credentials (unsupported on Windows AF_UNIX) ───────────────── */
 
-void kl_http_server_plat_unsetenv(const char *name) {
+void kl_internal_http_server_plat_unsetenv(const char *name) {
     (void)SetEnvironmentVariableA(name, NULL);   /* NULL value removes it */
 }
 
@@ -184,7 +184,7 @@ int kl_peer_cred_fd(KlSocketHandle fd, KlPeerCred *out) {
     return -1;
 }
 
-int kl_http_server_plat_peer_cred_readable(const KlSocketProvider *p) {
+int kl_internal_http_server_plat_peer_cred_readable(const KlSocketProvider *p) {
     (void)p;
     return 0;   /* no peer-credential or peer-label query on Windows */
 }
@@ -193,7 +193,7 @@ unsigned kl_platform_caps(void) {
     return 0;   /* no SO_PEERCRED, no systemd socket activation on Windows */
 }
 
-int kl_http_server_plat_peer_label_fd(KlSocketHandle fd, char *buf, size_t buflen) {
+int kl_internal_http_server_plat_peer_label_fd(KlSocketHandle fd, char *buf, size_t buflen) {
     (void)fd; (void)buf; (void)buflen;
     return -1;
 }

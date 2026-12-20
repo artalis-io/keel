@@ -271,20 +271,20 @@ static int server_start(void) {
     kl_http_server_route_streaming_async(&g_srv, "POST", "/await", handle_await, NULL,
                                          count_reader);
     if (kl_test_stats_probe_init(&g_probe, &g_srv) != 0) return -1;
-    kl_plat_thread_create(&g_tid, server_thread_fn, &g_srv);
+    kl_internal_plat_thread_create(&g_tid, server_thread_fn, &g_srv);
     for (int i = 0; i < 200 && kl_http_server_bound_port(&g_srv) == 0; i++) kl_test_sleep_ms(10);
     return kl_http_server_bound_port(&g_srv);
 }
 
 static void server_stop(void) {
     kl_http_server_stop(&g_srv);
-    kl_plat_thread_join(&g_tid);
+    kl_internal_plat_thread_join(&g_tid);
     kl_test_stats_probe_free(&g_probe);
     kl_http_server_free(&g_srv);
 }
 
 static const char *loop_kind(void) {
-    unsigned caps = kl_event_caps(&g_srv.ev.loop);
+    unsigned caps = kl_internal_event_caps(&g_srv.ev.loop);
     return (caps & KL_EVENT_CAP_COMPLETION) ? "completion" : "readiness";
 }
 

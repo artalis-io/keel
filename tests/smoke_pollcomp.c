@@ -15,7 +15,7 @@
 #include <keel/datagram.h>
 #include <keel/datagram_detail.h>
 #include "datagram_test_util.h"   /* kl_dg_close_free: public lifecycle */
-#include "../src/socket.h"   /* internal kl_socket_provider_pollcomp() */
+#include "../src/socket.h"   /* internal kl_internal_socket_provider_pollcomp() */
 
 #include <pthread.h>
 #include <string.h>
@@ -535,7 +535,7 @@ static void *run_server_arg(void *arg) { kl_http_server_run((KlHttpServer *)arg)
 static int proxy_over_completion_ok(void) {
     KlHttpServer srv;
     KlHttpServerConfig cfg = { .port = SMOKE_PROXY_PORT, .bind_addr = "127.0.0.1",
-                     .sockets = kl_socket_provider_pollcomp(),
+                     .sockets = kl_internal_socket_provider_pollcomp(),
                      .proxy_trusted_cidrs = "127.0.0.1/32" };
     if (kl_http_server_init(&srv, &cfg) != 0) return 0;   /* must NOT be rejected; now supported */
     kl_http_server_route(&srv, "GET", "/p", handle_proxy_probe, NULL, NULL);
@@ -598,7 +598,7 @@ static int read_until_body(int fd, char *buf, size_t cap) {   /* 1 if SMOKE_BODY
 static int backlog_exhaustion_queues_not_drops(void) {
     KlHttpServer srv;
     KlHttpServerConfig cfg = { .port = SMOKE_BACKLOG_PORT, .bind_addr = "127.0.0.1",
-                     .sockets = kl_socket_provider_pollcomp(),
+                     .sockets = kl_internal_socket_provider_pollcomp(),
                      .max_connections = 1,          /* exactly one connection slot */
                      .read_timeout_ms = 10000 };    /* generous, so A is not idle-swept mid-test */
     if (kl_http_server_init(&srv, &cfg) != 0) return 0;
@@ -661,7 +661,7 @@ int main(void) {
 
     static KlHttp2ServerConfig h2cfg = { .factory = echo_factory };
     KlHttpServerConfig cfg = { .port = SMOKE_PORT, .bind_addr = "127.0.0.1",
-                     .sockets = kl_socket_provider_pollcomp(), .h2 = &h2cfg,
+                     .sockets = kl_internal_socket_provider_pollcomp(), .h2 = &h2cfg,
                      .read_timeout_ms = 400 };   /* short, to exercise the idle sweep */
     if (kl_http_server_init(&g_srv, &cfg) < 0) {
         fprintf(stderr, "smoke-pollcomp: server init failed (err=%d)\n", g_srv.last_error);

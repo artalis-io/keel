@@ -20,7 +20,7 @@
 #       provider's socket op need not be close-on-exec at creation, so the caller must ask.)
 #   R4  Files too: open / openat pass O_CLOEXEC on the same line, the Windows CRT _open passes
 #       _O_NOINHERIT, and stdio's fopen is not used at all (its mode cannot portably ask for it); read a
-#       file through kl_dns_sys_fopen_read (or a helper like it), which opens it close-on-exec.
+#       file through kl_internal_dns_sys_fopen_read (or a helper like it), which opens it close-on-exec.
 #
 # Scope: src/ (library code). Comments are blanked first, with newlines kept so line numbers stay
 # exact, so prose naming an API ("self-pipe (hosted)", "pipe(2)") cannot trip the gate.
@@ -49,7 +49,7 @@ selftest() {
     chk "$CLOEXEC_RE" 'st->fd = epoll_create1(EPOLL_CLOEXEC);' 1
     chk "$BARE_RE" 'if (pipe(fds) < 0)' 1
     chk "$BARE_RE" '    st->fd = kqueue();' 1
-    chk "$BARE_RE" 'kl_plat_pipe_close(h); pipe_final(p);' 0
+    chk "$BARE_RE" 'kl_internal_plat_pipe_close(h); pipe_final(p);' 0
     chk "$BARE_RE" '    int a = accept(op->fd, sa, &sl);' 1
     chk "$BARE_RE" 'SOCKET s = socket(domain, type, protocol);' 1
     chk "$BARE_RE" 'return p->ops->socket(p->context, d, t, 0);' 0
@@ -65,7 +65,7 @@ selftest() {
     chk "$OPEN_RE" '    FILE *f = fdopen(fd, "r");' 0
     chk "$WOPEN_RE" '    int fd = _open(path, _O_RDONLY | _O_NOINHERIT);' 1
     chk "$FOPEN_RE" '    FILE *f = fopen(path, "r");' 1
-    chk "$FOPEN_RE" '    FILE *f = kl_dns_sys_fopen_read(path);' 0
+    chk "$FOPEN_RE" '    FILE *f = kl_internal_dns_sys_fopen_read(path);' 0
     # The stripper: a commented call must vanish; a real call after a comment must survive; and a
     # multi-line comment must keep its line count.
     t=$(printf '/* self-pipe (hosted)\n spans */ x = kqueue();\n// pipe(2) here\ny = 1;\n' | perl -0pe "$STRIP")

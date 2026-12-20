@@ -24,7 +24,7 @@
 #include "mock_tls.h"
 #include "http_conn_internal.h"   /* white-box: the server-side socket, to shrink its send buffer */
 #include "platform_thread.h"
-#include "event_caps.h"       /* kl_event_caps: which loop the server runs */
+#include "event_caps.h"       /* kl_internal_event_caps: which loop the server runs */
 #include "event_builtin.h"    /* the built-in backend, wrapped to shape one batch */
 #include "kl_atomic.h"
 #include <string.h>
@@ -691,14 +691,14 @@ static int server_start(size_t capacity, int tls) {
 #endif
     if (kl_test_stats_probe_init(&g_probe, &g_srv) != 0) return -1;
     g_probe.on_loop = pool_on_loop;
-    kl_plat_thread_create(&g_tid, server_thread_fn, &g_srv);
+    kl_internal_plat_thread_create(&g_tid, server_thread_fn, &g_srv);
     for (int i = 0; i < 200 && kl_http_server_bound_port(&g_srv) == 0; i++) kl_test_sleep_ms(10);
     return kl_http_server_bound_port(&g_srv);
 }
 
 static void server_stop_join(void) {
     kl_http_server_stop(&g_srv);
-    kl_plat_thread_join(&g_tid);
+    kl_internal_plat_thread_join(&g_tid);
 }
 static void server_stop(void) {
     server_stop_join();
@@ -940,7 +940,7 @@ UTEST(stream_termination, a_tls_request_already_in_the_engine_is_not_left_waitin
     mock_tls_sock_serve_max = sizeof GET_HELLO - 1;   /* one request per read, the rest pending */
     int port = server_start(0, 1);
     ASSERT_GT(port, 0);
-    int completion = (kl_event_caps(&g_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    int completion = (kl_internal_event_caps(&g_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
     Pair p;
     memset(&p, 0, sizeof p);
     p.wire = malloc(WIRE_CAP);
@@ -1020,7 +1020,7 @@ static void committed_case(int *utest_result, const char *path, int body_timeout
     g_cfg_body_to = 0;
     g_cfg_read_to = 0;
     ASSERT_GT(port, 0);
-    int completion = (kl_event_caps(&g_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    int completion = (kl_internal_event_caps(&g_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
     Pair p;
     memset(&p, 0, sizeof p);
     p.wire = malloc(WIRE_CAP);
@@ -1119,7 +1119,7 @@ UTEST(stream_termination, a_non_reading_client_of_a_committed_answer_ends_by_the
     int port = server_start(0, 0);
     g_cfg_read_to = 0;
     ASSERT_GT(port, 0);
-    int completion = (kl_event_caps(&g_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    int completion = (kl_internal_event_caps(&g_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
     int fd = connect_rcvbuf(port, 8192);
     ASSERT_TRUE(fd >= 0);
     const char *rq = "POST /await_buf HTTP/1.1\r\nHost: x\r\nContent-Length: 64\r\n\r\n";
@@ -1172,7 +1172,7 @@ UTEST(stream_termination, a_body_failing_after_a_completed_buffered_answer_just_
     g_committed_len = 16;
     int port = server_start(0, 0);
     ASSERT_GT(port, 0);
-    int completion = (kl_event_caps(&g_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    int completion = (kl_internal_event_caps(&g_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
     Pair p;
     memset(&p, 0, sizeof p);
     p.wire = malloc(WIRE_CAP);
@@ -1224,7 +1224,7 @@ static void layout_case(int *utest_result, int mode, int tls) {
     g_layout_mode = mode;
     int port = server_start(0, tls);
     ASSERT_GT(port, 0);
-    int completion = (kl_event_caps(&g_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    int completion = (kl_internal_event_caps(&g_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
     Pair p;
     memset(&p, 0, sizeof p);
     p.wire = malloc(WIRE_CAP);
@@ -1315,7 +1315,7 @@ UTEST(stream_termination, a_body_failing_after_a_cut_file_head_injects_nothing) 
     g_committed_rc = 0;
     int port = server_start(0, 0);
     ASSERT_GT(port, 0);
-    int completion = (kl_event_caps(&g_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    int completion = (kl_internal_event_caps(&g_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
     Pair p;
     memset(&p, 0, sizeof p);
     p.wire = malloc(WIRE_CAP);
@@ -1596,7 +1596,7 @@ static void fast_upload_slow_read_case(int *utest_result, int flood_ms, size_t b
         if (!flood_ms) kl_test_closesock(fd);
         else kl_test_sleep_ms(200);                /* the server takes what is in flight, to its cap */
     }
-    unsigned caps = kl_event_caps(&g_srv.ev.loop);
+    unsigned caps = kl_internal_event_caps(&g_srv.ev.loop);
     server_stop_join();
     uint64_t discarded = g_answer_conn ? g_answer_conn->drain_discarded : 0;
     int released = g_answer_conn && g_answer_conn->state == KL_HTTP_CONN_CLOSED;
@@ -1829,7 +1829,7 @@ static int built_in_is_completion(void) {
     KlEventLoop probe = { 0 };
     probe.alloc = &alloc;
     if (kl_event_init(&probe) != 0) return 1;
-    unsigned caps = kl_event_caps(&probe);
+    unsigned caps = kl_internal_event_caps(&probe);
     kl_event_close(&probe);
     return (caps & KL_EVENT_CAP_COMPLETION) != 0;
 }

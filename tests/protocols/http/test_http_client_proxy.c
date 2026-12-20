@@ -14,7 +14,7 @@
 #include "net_compat.h"
 #include "platform_socket.h"   /* PAL gate: this TU calls socket() directly */
 #include "platform_thread.h"   /* Keel PAL threads: portable to MSVC */
-#include "http_client_proxy.h" /* kl_proxy_connect_status: the shared CONNECT status check */
+#include "http_client_proxy.h" /* kl_internal_proxy_connect_status: the shared CONNECT status check */
 #include <errno.h>
 #include <stdio.h>
 
@@ -22,7 +22,7 @@
 
 static int make_listener(int *out_port)
 {
-    if (kl_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant: first native call */
+    if (kl_internal_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant: first native call */
     int fd = (int)socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
 
@@ -135,7 +135,7 @@ UTEST(proxy, absolute_url_http) {
                           .url = "http://example.com/hello", .method = "GET" };
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, proxy_request_thread, &rctx);
+    kl_internal_plat_thread_create(&tid, proxy_request_thread, &rctx);
 
     int client_fd = accept_with_timeout(listen_fd, 3000);
     ASSERT_GE(client_fd, 0);
@@ -152,7 +152,7 @@ UTEST(proxy, absolute_url_http) {
     kl_test_sockwrite(client_fd, resp, strlen(resp));
     kl_test_closesock(client_fd);
 
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     ASSERT_EQ(rctx.status, 200);
 
     kl_test_closesock(listen_fd);
@@ -181,7 +181,7 @@ UTEST(proxy, connect_request_format) {
                           .method = "GET" };
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, proxy_request_thread, &cctx);
+    kl_internal_plat_thread_create(&tid, proxy_request_thread, &cctx);
 
     int client_fd = accept_with_timeout(listen_fd, 3000);
     ASSERT_GE(client_fd, 0);
@@ -200,7 +200,7 @@ UTEST(proxy, connect_request_format) {
     kl_test_sockwrite(client_fd, reject, strlen(reject));
     kl_test_closesock(client_fd);
 
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_test_closesock(listen_fd);
 }
 
@@ -230,7 +230,7 @@ UTEST(proxy, connect_with_auth) {
                           .method = "GET" };
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, proxy_request_thread, &actx);
+    kl_internal_plat_thread_create(&tid, proxy_request_thread, &actx);
 
     int client_fd = accept_with_timeout(listen_fd, 3000);
     ASSERT_GE(client_fd, 0);
@@ -246,7 +246,7 @@ UTEST(proxy, connect_with_auth) {
     kl_test_sockwrite(client_fd, reject, strlen(reject));
     kl_test_closesock(client_fd);
 
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_test_closesock(listen_fd);
 }
 
@@ -273,7 +273,7 @@ UTEST(proxy, connect_success_transitions_to_tls) {
                           .method = "GET" };
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, proxy_request_thread, &tctx);
+    kl_internal_plat_thread_create(&tid, proxy_request_thread, &tctx);
 
     int client_fd = accept_with_timeout(listen_fd, 3000);
     ASSERT_GE(client_fd, 0);
@@ -286,7 +286,7 @@ UTEST(proxy, connect_success_transitions_to_tls) {
     kl_test_sockwrite(client_fd, ok, strlen(ok));
 
     /* Client will try TLS handshake with null factory → fail with TLS error */
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_test_closesock(client_fd);
     kl_test_closesock(listen_fd);
 
@@ -316,7 +316,7 @@ UTEST(proxy, connect_rejected) {
                           .method = "GET" };
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, proxy_request_thread, &rctx);
+    kl_internal_plat_thread_create(&tid, proxy_request_thread, &rctx);
 
     int client_fd = accept_with_timeout(listen_fd, 3000);
     ASSERT_GE(client_fd, 0);
@@ -329,7 +329,7 @@ UTEST(proxy, connect_rejected) {
     kl_test_sockwrite(client_fd, reject, strlen(reject));
     kl_test_closesock(client_fd);
 
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_test_closesock(listen_fd);
 
     ASSERT_EQ((int)rctx.err, (int)KL_ERR_PROXY);
@@ -357,7 +357,7 @@ UTEST(proxy, connect_buf_overflow) {
                           .method = "GET" };
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, proxy_request_thread, &octx);
+    kl_internal_plat_thread_create(&tid, proxy_request_thread, &octx);
 
     int client_fd = accept_with_timeout(listen_fd, 3000);
     ASSERT_GE(client_fd, 0);
@@ -380,7 +380,7 @@ UTEST(proxy, connect_buf_overflow) {
     kl_test_sleep_ms(50);
     kl_test_closesock(client_fd);
 
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_test_closesock(listen_fd);
 
     ASSERT_TRUE(octx.err == KL_ERR_PROXY || octx.err == KL_ERR_IO);
@@ -406,7 +406,7 @@ UTEST(proxy, dns_resolves_proxy_host) {
                           .method = "GET" };
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, proxy_request_thread, &dctx);
+    kl_internal_plat_thread_create(&tid, proxy_request_thread, &dctx);
 
     /* If we get a connection, DNS resolved the proxy (not the target) */
     int client_fd = accept_with_timeout(listen_fd, 3000);
@@ -421,7 +421,7 @@ UTEST(proxy, dns_resolves_proxy_host) {
     kl_test_sockwrite(client_fd, resp, strlen(resp));
     kl_test_closesock(client_fd);
 
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_test_closesock(listen_fd);
 }
 
@@ -445,7 +445,7 @@ UTEST(proxy, redirect_inherits) {
                           .method = "GET" };
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, proxy_request_thread, &rctx);
+    kl_internal_plat_thread_create(&tid, proxy_request_thread, &rctx);
 
     int client_fd = accept_with_timeout(listen_fd, 3000);
     ASSERT_GE(client_fd, 0);
@@ -459,7 +459,7 @@ UTEST(proxy, redirect_inherits) {
     kl_test_sockwrite(client_fd, resp, strlen(resp));
     kl_test_closesock(client_fd);
 
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     ASSERT_EQ(rctx.status, 200);
 
     kl_test_closesock(listen_fd);
@@ -576,7 +576,7 @@ UTEST(proxy, http_request_carries_proxy_authorization) {
     ProxyReqCtx rctx = { .alloc = &alloc, .cfg = &cfg, .done = 0, .status = 0,
                          .err = KL_ERR_NONE, .url = "http://example.com/hello", .method = "GET" };
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, proxy_request_thread, &rctx);
+    kl_internal_plat_thread_create(&tid, proxy_request_thread, &rctx);
     int client_fd = accept_with_timeout(listen_fd, 3000);
     static char buf[2048];
     buf[0] = '\0';
@@ -586,7 +586,7 @@ UTEST(proxy, http_request_carries_proxy_authorization) {
         kl_test_sockwrite(client_fd, resp, strlen(resp));
         kl_test_closesock(client_fd);
     }
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_test_closesock(listen_fd);
     ASSERT_GE(client_fd, 0);
     ASSERT_TRUE(strstr(buf, "Proxy-Authorization: Basic dXNlcjpwYXNz\r\n") != NULL);
@@ -595,7 +595,7 @@ UTEST(proxy, http_request_carries_proxy_authorization) {
 
 /* The CONNECT reply must open with a whole status line: "HTTP/1." digit, a space, a three-digit 2xx
  * code, then a space or the end of the line. Any 2xx establishes the tunnel (RFC 9110 9.3.6). */
-static int connect_status(const char *s) { return kl_proxy_connect_status(s, strlen(s)); }
+static int connect_status(const char *s) { return kl_internal_proxy_connect_status(s, strlen(s)); }
 
 UTEST(proxy, connect_status_needs_a_full_2xx_status_line) {
     ASSERT_EQ(connect_status("HTTP/1.1 200 Connection established\r\n\r\n"), 1);

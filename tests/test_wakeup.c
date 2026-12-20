@@ -69,9 +69,9 @@ UTEST(wakeup, signal_from_another_thread_runs_the_watcher) {
     ASSERT_EQ(kl_watcher_add(&ev, w.rd, KL_EVENT_READ, wakeup_cb, &ctx), 0);
 
     KlPlatThread th;
-    ASSERT_EQ(kl_plat_thread_create(&th, signal_thread, &w), 0);
+    ASSERT_EQ(kl_internal_plat_thread_create(&th, signal_thread, &w), 0);
     pump_until_called(&ev, &ctx);
-    kl_plat_thread_join(&th);
+    kl_internal_plat_thread_join(&th);
 
     ASSERT_EQ(ctx.called, 1);
 
@@ -160,12 +160,12 @@ UTEST(wakeup, signal_never_blocks_on_a_full_channel) {
 
     FloodCtx f = {.w = &w, .finished = 0};
     KlPlatThread t;
-    ASSERT_EQ(kl_plat_thread_create(&t, flood_thread, &f), 0);
+    ASSERT_EQ(kl_internal_plat_thread_create(&t, flood_thread, &f), 0);
     for (int i = 0; i < 600 && !f.finished; i++)   /* up to ~30 s, driving the loop meanwhile */
         (void)kl_event_ctx_run(&ev, 8, 50);
     int finished_undrained = f.finished;
     while (!f.finished) kl_wakeup_drain(&w);          /* unstick a blocked signaller before joining */
-    kl_plat_thread_join(&t);
+    kl_internal_plat_thread_join(&t);
     ASSERT_EQ(finished_undrained, 1);
 
     /* One drain empties the flooded channel: the burst costs a single wakeup. */

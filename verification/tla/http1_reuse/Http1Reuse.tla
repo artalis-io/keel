@@ -3,18 +3,18 @@
 \* terminal, and the single transition that makes the connection eligible for the next request.
 \*
 \* Models:
-\*   src/protocols/http/http_connection.c: kl_http_conn_release kl_http_conn_tls_failed kl_http_conn_res_tls_failed conn_dispatch_request_body conn_invoke_streaming_handler conn_process conn_run_post_middleware_and_handle conn_ingest_body kl_http_conn_resume_body kl_http_conn_parse_headers kl_http_conn_on_readable kl_http_conn_on_writable conn_send_complete conn_keepalive_reset conn_end_keepalive conn_note_overrun conn_body_framing_complete kl_http_conn_begin_drain kl_http_conn_reject_final kl_http_conn_tls_body_pending conn_stream_given_up conn_stream_handed_over kl_http_conn_stray_input request_body_complete request_body_received request_overrun body_kept dispatch_depth conn_body_feed_stop conn_keep_body conn_body_complete conn_deliver_owed kl_http_request_body_complete body_complete_owed conn_log_access conn_finished_outcome conn_response_transmitted kl_http_conn_log_ended conn_init_response access_logged
-\*   src/protocols/http/http_conn_internal.h: access_logged kl_http_conn_log_ended kl_http_conn_tls_failed tls_shutdown_sent tls_shutdown_abandoned kl_http_conn_body_done kl_http_conn_body_read_stopped kl_http_conn_in_driving_frame request_body_complete request_body_received request_overrun body_kept comp_recv_posted comp_ops comp_tlsq_resp_pending async_op async_gen dispatch_depth reject_discard comp_gen body_complete_owed
-\*   src/protocols/http/completion_http_server.c: comp_on_read comp_on_write comp_tls_on_write comp_after_state comp_after_send_complete comp_drive_reading comp_try_reading comp_drive_body comp_start_body_read comp_tls_drive comp_tls_drive_once comp_tls_send_stream kl_comp_post_recv kl_http_comp_resume kl_http_comp_post_read kl_http_comp_carry_drive kl_http_comp_quiesce_accepts comp_drain_receive comp_drive_head kl_http_comp_owns_output
-\*   src/protocols/http/async.c: kl_async_suspend kl_async_complete async_lookup async_retire async_cancel_close kl_async_cancel_all kl_async_sweep_deadlines kl_async_drive_readiness
-\*   src/protocols/http/http_server_core.c: request_handling_conn kl_http_request_await_body kl_http_request_send_response kl_http_request_pause_body kl_http_request_resume_body kl_http_server_sweep_conn_timeouts kl_http_server_free kl_http_server_conn_release kl_http_server_run_completion_loop kl_http_server_carry kl_http_conn_carry_mark kl_http_conn_carry_mark_held kl_http_conn_carry_drivable
-\*   src/protocols/http/http_server.c: server_run server_conn_transition server_carry_drive kl_http_conn_on_readable kl_http_conn_on_writable
-\*   src/protocols/http/http_response.c: kl_http_response_reset kl_http_response_begin_stream kl_http_response_end_stream kl_http_response_stream_open stream_ended kl_http_response_committed head_committed kl_http_response_build_iovec kl_http_response_send_driven kl_http_response_status kl_http_response_header kl_http_response_file kl_http_response_free kl_http_response_init kl_http_response_send res_has_wire headers_sent res_send_failed stream_error
+\*   src/protocols/http/http_connection.c: kl_internal_http_conn_release kl_internal_http_conn_tls_failed kl_internal_http_conn_res_tls_failed conn_dispatch_request_body conn_invoke_streaming_handler conn_process conn_run_post_middleware_and_handle conn_ingest_body kl_internal_http_conn_resume_body kl_internal_http_conn_parse_headers kl_internal_http_conn_on_readable kl_internal_http_conn_on_writable conn_send_complete conn_keepalive_reset conn_end_keepalive conn_note_overrun conn_body_framing_complete kl_internal_http_conn_begin_drain kl_internal_http_conn_reject_final kl_internal_http_conn_tls_body_pending conn_stream_given_up conn_stream_handed_over kl_internal_http_conn_stray_input request_body_complete request_body_received request_overrun body_kept dispatch_depth conn_body_feed_stop conn_keep_body conn_body_complete conn_deliver_owed kl_internal_http_request_body_complete body_complete_owed conn_log_access conn_finished_outcome conn_response_transmitted kl_internal_http_conn_log_ended conn_init_response access_logged
+\*   src/protocols/http/http_conn_internal.h: access_logged kl_internal_http_conn_log_ended kl_internal_http_conn_tls_failed tls_shutdown_sent tls_shutdown_abandoned kl_http_conn_body_done kl_http_conn_body_read_stopped kl_http_conn_in_driving_frame request_body_complete request_body_received request_overrun body_kept comp_recv_posted comp_ops comp_tlsq_resp_pending async_op async_gen dispatch_depth reject_discard comp_gen body_complete_owed
+\*   src/protocols/http/completion_http_server.c: comp_on_read comp_on_write comp_tls_on_write comp_after_state comp_after_send_complete comp_drive_reading comp_try_reading comp_drive_body comp_start_body_read comp_tls_drive comp_tls_drive_once comp_tls_send_stream kl_internal_comp_post_recv kl_internal_http_comp_resume kl_internal_http_comp_post_read kl_internal_http_comp_carry_drive kl_internal_http_comp_quiesce_accepts comp_drain_receive comp_drive_head kl_internal_http_comp_owns_output
+\*   src/protocols/http/async.c: kl_async_suspend kl_async_complete async_lookup async_retire async_cancel_close kl_internal_async_cancel_all kl_internal_async_sweep_deadlines kl_internal_async_drive_readiness
+\*   src/protocols/http/http_server_core.c: request_handling_conn kl_http_request_await_body kl_http_request_send_response kl_http_request_pause_body kl_http_request_resume_body kl_internal_http_server_sweep_conn_timeouts kl_http_server_free kl_internal_http_server_conn_release kl_internal_http_server_run_completion_loop kl_internal_http_server_carry kl_internal_http_conn_carry_mark kl_internal_http_conn_carry_mark_held kl_internal_http_conn_carry_drivable
+\*   src/protocols/http/http_server.c: server_run server_conn_transition server_carry_drive kl_internal_http_conn_on_readable kl_internal_http_conn_on_writable
+\*   src/protocols/http/http_response.c: kl_http_response_reset kl_http_response_begin_stream kl_http_response_end_stream kl_internal_http_response_stream_open stream_ended kl_http_response_committed head_committed kl_internal_http_response_build_iovec kl_internal_http_response_send_driven kl_http_response_status kl_http_response_header kl_http_response_file kl_http_response_free kl_http_response_init kl_http_response_send res_has_wire headers_sent res_send_failed stream_error
 \*   include/keel/http_response.h: kl_http_response_committed head_committed
-\*   src/protocols/http/http1_chunked.c: kl_http1_chunked_decode_used KL_HTTP1_CHUNK_DONE KL_HTTP1_CHUNKED_STOPPED
-\*   src/protocols/http/http1_parser_llhttp.c: on_headers_complete on_message_complete llhttp_parse kl_http_request_body_complete
+\*   src/protocols/http/http1_chunked.c: kl_internal_http1_chunked_decode_used KL_HTTP1_CHUNK_DONE KL_HTTP1_CHUNKED_STOPPED
+\*   src/protocols/http/http1_parser_llhttp.c: on_headers_complete on_message_complete llhttp_parse kl_internal_http_request_body_complete
 \*   include/keel/http_request.h: kl_http_request_conn _server_ctx keep_alive kl_http_request_end_keepalive
-\*   src/protocols/websocket/http_server_ws.c: kl_ws_server_upgrade keepalive_ended
+\*   src/protocols/websocket/http_server_ws.c: kl_internal_ws_server_upgrade keepalive_ended
 \* End of models.
 \*
 \* The input stream is fixed at the start: for each message a head unit, then its body units. The
@@ -32,19 +32,19 @@
 \*                          tokens still held for it), each carrying the gen it was made for.
 \*
 \* Action map (every action is one callback of the loop thread, so it is atomic):
-\*   ReadEvent = a readable event (kl_http_conn_on_readable; READ is armed only in READING and an
+\*   ReadEvent = a readable event (kl_internal_http_conn_on_readable; READ is armed only in READING and an
 \*     unpaused READING_BODY, http_server.c transition); RecvDone = comp_on_read; SendDoneC =
-\*     comp_on_write; SendProgress = kl_http_conn_on_writable (readiness); Redrive = the read of
+\*     comp_on_write; SendProgress = kl_internal_http_conn_on_writable (readiness); Redrive = the read of
 \*     input the TLS engine already holds within the drive that reached it (comp_tls_drive_once,
-\*     kl_http_conn_tls_body_pending), run before the frame returns, so nothing interleaves;
-\*     Carry = the carry pass's drive of a connection marked carry_due (kl_http_server_carry with
-\*     server_carry_drive / kl_http_comp_carry_drive): a frame of its own, from the server loop.
+\*     kl_internal_http_conn_tls_body_pending), run before the frame returns, so nothing interleaves;
+\*     Carry = the carry pass's drive of a connection marked carry_due (kl_internal_http_server_carry with
+\*     server_carry_drive / kl_internal_http_comp_carry_drive): a frame of its own, from the server loop.
 \*     With CarryPass a kept-alive TLS connection that may hold its next request, a resume into the
 \*     body with input held (kept bytes, the engine) and an out-of-frame body resume with input held
 \*     are marked (carry) instead of driven in the frame that answered or resumed; FALSE, for the
 \*     negative controls, reads them on in that frame (the nested drive);
 \*   HeadIn = conn_dispatch_request_body; BodyIn = conn_ingest_body; Finish = conn_send_complete;
-\*   Reuse = conn_keepalive_reset; EndConn = kl_http_conn_begin_drain;
+\*   Reuse = conn_keepalive_reset; EndConn = kl_internal_http_conn_begin_drain;
 \*   Resume = kl_async_complete with the token of one suspension; CancelOp = a deadline, a hang-up or
 \*     kl_async_cancel; ExtSend / ExtAwait / ExtSuspend / ExtResume / ExtStream = a timer, watcher or
 \*     worker callback of request g calling kl_http_request_send_response, _await_body,
@@ -54,12 +54,12 @@
 \*     any frame (a timer, watcher, done_fn, on_cancel, another connection's frame), through a request
 \*     pointer; Upgraded = the WebSocket or h2c upgrade taken at the dispatch (the connection leaves
 \*     HTTP/1.1 and lives on);
-\*   BodyTimeout = the sweep's reject (kl_http_server_sweep_conn_timeouts); BodyError = a framing or
-\*     reader error (kl_http_conn_reject_final, or the on_error chain's own answer or suspension);
+\*   BodyTimeout = the sweep's reject (kl_internal_http_server_sweep_conn_timeouts); BodyError = a framing or
+\*     reader error (kl_internal_http_conn_reject_final, or the on_error chain's own answer or suspension);
 \*   Die = peer end, idle timeout, write failure; StopRun = kl_http_server_run returned; FreeBegin ..
-\*     FreeEnd = kl_async_cancel_all, in which another op's on_cancel may call Resume, ExtSend, ExtResume.
+\*     FreeEnd = kl_internal_async_cancel_all, in which another op's on_cancel may call Resume, ExtSend, ExtResume.
 \*   Release / Accept = the slot returns to the pool once nothing is posted on it (comp_ops) and the
-\*     next connection is accepted into the same slot (kl_http_conn_acquire).
+\*     next connection is accepted into the same slot (kl_internal_http_conn_acquire).
 \*
 \* Identities. Request: gen (never reused). Connection: cid. Slot: the one KlHttpConn, whose req and
 \* res storage every request of every connection of the slot shares; the storage carries no request
@@ -99,7 +99,7 @@ CONSTANTS
   SuspendFrame,            \* kl_async_suspend is accepted only inside a frame of its connection, or in the free
   WriteFrame,    \* the request writers (send_response, await_body) likewise
   OffState,      \* plaintext: input landing outside READING / READING_BODY is "parse"d, "park"ed, "end"s it,
-                 \* or is "stray" input (kl_http_conn_stray_input: kept for an unfinished body, else an overrun)
+                 \* or is "stray" input (kl_internal_http_conn_stray_input: kept for an unfinished body, else an overrun)
   PastInput,     \* input after the body's end: "parse"d, or refused
                  \* ("ingest", "e2", "ingestf", "e2f", "e2d": see Refused)
   D,             \* no body receive is posted from inside a frame that drives the connection
@@ -142,7 +142,7 @@ LogVariants == {"logmain", "logdouble", "loguncommitted", "logokfail", "logfailf
                 "logskipend"}
 ASSUME Commit \in {"off", "main", "nogate", "release", "transfer", "unmark", "nomark",
                    "failmain", "failnosticky", "failnotify", "failnomark"} \cup LogVariants
-(* The terminal send failure (kl_http_response_send_driven: res_send_failed): "off" unless Commit
+(* The terminal send failure (kl_internal_http_response_send_driven: res_send_failed): "off" unless Commit
  * names one of the fail* variants, so every other config's state space is unchanged. *)
 SendFail == CASE Commit \in {"failmain"} \cup LogVariants -> "main" [] Commit = "failnosticky" -> "nosticky"
               [] Commit = "failnotify" -> "notify" [] Commit = "failnomark" -> "nomark"
@@ -209,8 +209,8 @@ Init ==
           os |-> <<0, 0, 0>>, rf |-> FALSE, pc |-> FALSE,
           \* The terminal send failure (constant unless SendFail # "off"): fe (ghost: a send of this
           \* response failed on its transport in this lifetime), tf (the response records it:
-          \* stream_error, and the connection's kl_http_conn_tls_failed mark), pf (ghost: the slot's
-          \* previous lifetime ended failed), ss (the connection's mark: kl_http_conn_tls_failed set
+          \* stream_error, and the connection's kl_internal_http_conn_tls_failed mark), pf (ghost: the slot's
+          \* previous lifetime ended failed), ss (the connection's mark: kl_internal_http_conn_tls_failed set
           \* tls_failed, tls_shutdown_sent and tls_shutdown_abandoned; per connection, cleared at the
           \* release).
           fe |-> FALSE, tf |-> FALSE, pf |-> FALSE, ss |-> FALSE,
@@ -244,7 +244,7 @@ GuardNever(x) == "never" \in Guard                   \* a design that never reus
 
 (* ---------------- the response commit ---------------- *)
 (* The head is handed to an output: the answer is driven (SENDING: the readiness send assembles the
- * head, kl_http_response_build_iovec / the file head of kl_http_response_send_driven, in the same
+ * head, kl_internal_http_response_build_iovec / the file head of kl_internal_http_response_send_driven, in the same
  * transition that leaves the frame; a completion loop posts what it assembled), a stream is begun
  * (Resp), or the application sends the response itself (AppSend: kl_http_response_send on readiness,
  * in a frame or not). kl_http_response_committed answers 1 from here on; the configuration and its
@@ -286,8 +286,8 @@ FinishLog(x) ==
       done == ~x.fe /\ (x.resp # "open" \/ head)
       o == IF Commit = "logfailfinish" \/ x.tf \/ (x.resp = "open" /\ ~head) THEN "fail" ELSE "ok"
   IN Log(x, o, done)
-(* kl_http_conn_log_ended: the connection ends under a committed response the driver did not finish
- * (kl_http_server_conn_release, the first call; kl_http_conn_pool_end_sessions in the free): FAILED.
+(* kl_internal_http_conn_log_ended: the connection ends under a committed response the driver did not finish
+ * (kl_internal_http_server_conn_release, the first call; kl_internal_http_conn_pool_end_sessions in the free): FAILED.
  * The model does not track whether a readiness direct send had put all of the response out before
  * that end (conn_response_transmitted's COMPLETED case): that refinement is left to the tests.
  * "logokfail" reports a failed response COMPLETED; "logskipend" writes nothing. *)
@@ -328,7 +328,7 @@ Reuse(x) ==
      ELSE [y EXCEPT !.fr = "none"]
 
 (* The connection ends. What is posted stays posted until it retires; the slot is released after.
- * The end is the release's first call (kl_http_server_conn_release), which writes the access log
+ * The end is the release's first call (kl_internal_http_server_conn_release), which writes the access log
  * entry of a committed response not yet logged (EndLog), before anything is freed. *)
 Closed(x) == [EndLog(x) EXCEPT !.st = "CLOSED", !.op = 0, !.keep = FALSE, !.fr = "none",
                        !.closing = x.rq # <<>> \/ x.sg # 0,
@@ -347,8 +347,8 @@ Finish(x) ==
   LET y == [FinishLog(TagIf(x, x.fe, "failed_delivered")) EXCEPT !.ans[x.gen] = @ + 1, !.sg = 0, !.sf = FALSE]
   IN IF y.keep /\ ~y.drn /\ (y.resp # "open" \/ (HeadReq /\ y.cm = 1)) /\ y.gen < 4 /\ GuardOK(y) /\ ~GuardNever(y) THEN Reuse(y) ELSE EndConn(y)
 
-(* A failed response's send: kl_http_response_send_driven refuses it (stream_error, -1), and the
- * driver closes the connection (kl_http_conn_on_writable: CLOSED); the release logs it FAILED. *)
+(* A failed response's send: kl_internal_http_response_send_driven refuses it (stream_error, -1), and the
+ * driver closes the connection (kl_internal_http_conn_on_writable: CLOSED); the release logs it FAILED. *)
 FailEnd(x) == [Closed(x) EXCEPT !.died = TRUE]
 
 (* The connection is SENDING and a frame drives it. *)
@@ -397,7 +397,7 @@ Wait(x0) ==
   ELSE {[x EXCEPT !.paused = TRUE]} \cup
        {[x EXCEPT !.paused = FALSE, !.rq = IF Model = "C" /\ @ = <<>> THEN <<x.gen>> ELSE @]}
 
-(* A resume that awaits the body (kl_async_complete; kl_http_comp_resume): with CarryPass, body
+(* A resume that awaits the body (kl_async_complete; kl_internal_http_comp_resume): with CarryPass, body
  * input it holds (the engine; on a completion loop over TLS, whatever the engine holds) is marked for
  * the carry pass, never read in the resume's frame. Otherwise as Wait. *)
 ResumeWait(x0) ==
@@ -443,7 +443,7 @@ Stops(x, n, acc, o) ==   \* x before the take; n units in hand; acc of them alre
                        n - k, o) : k \in 1..(Min(n, x.rem) - 1)}
 
 (* The on_data that carried a Content-Length body's last unit stopped delivery (suspended, answered,
- * paused): the parser reports the end to the connection (kl_http_request_body_complete), which owes
+ * paused): the parser reports the end to the connection (kl_internal_http_request_body_complete), which owes
  * on_complete (body_complete_owed, `ow`) instead of running it; the resume delivers it (Deliver). A
  * chunked body has no such case: its terminal chunk, read with that on_data, is kept (Stops). *)
 OwedStop(y, o) ==
@@ -534,7 +534,7 @@ HeadIn(x0, left) ==
 
 \* The head parser is given n units while the connection is not waiting for a head: comp_on_read's
 \* last branch, comp_drive_reading. The request parser continues wherever it stands, and when it
-\* reports the message complete the request is dispatched again: kl_http_conn_dispatch_request with
+\* reports the message complete the request is dispatched again: kl_internal_http_conn_dispatch_request with
 \* nothing left over, so a declared body is awaited again though the parser has had all of it.
 OffPhase(x, n) ==
   IF x.rem = 0 THEN {Tag([x EXCEPT !.cur = @ + n], "head_before_terminal")}
@@ -590,7 +590,7 @@ RecvDone ==
             [] OTHER -> IF Tls THEN Step({h})
                         ELSE IF OffState = "park" THEN Step({[x EXCEPT !.raw = @ + j]})
                         ELSE IF OffState = "end" THEN Step({EndConn([x EXCEPT !.raw = @ + j, !.op = 0])})
-                        \* kl_http_conn_stray_input: keep-alive ends; a suspended request whose body is
+                        \* kl_internal_http_conn_stray_input: keep-alive ends; a suspended request whose body is
                         \* not over keeps the bytes for the resume that awaits it (body_kept), anything
                         \* else is an overrun and read_buf starts over (the bytes are off the connection)
                         ELSE IF OffState = "stray" THEN
@@ -648,7 +648,7 @@ Carry ==
   /\ CarryPass /\ Running /\ c.carry
   /\ c.st = "READING" \/ (c.st = "BODY" /\ ~c.paused /\ (~NoRead(c) \/ c.kept > 0 \/ c.ow))
   /\ LET x == [NewFrame(c) EXCEPT !.carry = FALSE, !.cf = TRUE] IN
-     IF c.st = "BODY" /\ c.kept > 0   \* kl_http_conn_resume_body: the kept bytes, then an owed on_complete
+     IF c.st = "BODY" /\ c.kept > 0   \* kl_internal_http_conn_resume_body: the kept bytes, then an owed on_complete
        THEN LET k == c.kept IN
             Step(UNION {IF w.ow /\ ~w.paused /\ w.st = "BODY" /\ w.kept = 0 THEN Deliver(w) ELSE {w}
                         : w \in BodyIn([x EXCEPT !.kept = 0, !.rbr = @ - k], k)})
@@ -740,7 +740,7 @@ AppSet(k) ==
  * writes it at once, so the response is committed there, whatever the connection does next (the
  * frame may still suspend, park or begin nothing). Enabled while the response is bound to the
  * request's wire (res_has_wire: from the head's dispatch until conn_keepalive_reset or the release).
- * A completion loop refuses it (kl_http_comp_owns_output: one output driver per response), so its
+ * A completion loop refuses it (kl_internal_http_comp_owns_output: one output driver per response), so its
  * commit points are the drive and the begins only. An over-approximation in when it may run, which
  * only adds commit points. "nomark" writes the head uncommitted. *)
 AppSend ==
@@ -750,7 +750,7 @@ AppSend ==
   /\ UNCHANGED msg
 
 (* The release ends the session: close_notify (tls->shutdown) unless the connection is marked
- * (ss: kl_http_conn_tls_failed set tls_shutdown_sent; kl_http_conn_release and the pool's teardown
+ * (ss: kl_internal_http_conn_tls_failed set tls_shutdown_sent; kl_internal_http_conn_release and the pool's teardown
  * call it only if never sent or still pending). Sent on a session whose write failed (the ghost fe)
  * it is the violation. "failnotify" ignores the mark; "failnomark" never sets it. *)
 SendsNotify(x) == Tls /\ (~x.ss \/ SendFail = "notify")
@@ -759,7 +759,7 @@ Notify(x) == TagIf(x, SendsNotify(x) /\ x.fe, "notify_after_fail")
 (* The application's own kl_http_response_send of a buffered or file response fails on its
  * transport: over TLS the session failed (or a WANT_WRITE spin gave up), whatever it took; over
  * plaintext part way. The response is committed and failed (res_send_failed: headers_sent and
- * stream_error; on TLS the connection is marked, kl_http_conn_tls_failed), from a frame or from
+ * stream_error; on TLS the connection is marked, kl_internal_http_conn_tls_failed), from a frame or from
  * outside one, while the response is bound to the wire, as AppSend. Readiness only: a completion
  * loop refuses the direct send, and its own driver closes on a failed encryption (no later send).
  * A failure of the driver's own send is Die (the connection ends; the release logs it FAILED).
@@ -772,7 +772,7 @@ AppSendFail ==
                           !.ss = @ \/ (Tls /\ SendFail # "nomark")]
   /\ UNCHANGED msg
 
-(* The slot returns to the pool: kl_http_server_conn_release's last call (a completion loop's
+(* The slot returns to the pool: kl_internal_http_server_conn_release's last call (a completion loop's
  * deferred release, from the last completion; on readiness the same call as the end's). Its access
  * log attempt finds the entry written (access_logged), then the lifetime ends. *)
 Release ==
@@ -789,7 +789,7 @@ Release ==
 DrainBegin == Drain /\ Running /\ ~c.drn /\ Step({[c EXCEPT !.drn = TRUE]})
 StopRun   == Teardown /\ Running /\ Step({[c EXCEPT !.ph = "stopped"]})
 FreeBegin == c.ph = "stopped" /\ Callable /\ Step({[c EXCEPT !.ph = "cancel"]})
-(* The rest of kl_http_server_free: kl_http_conn_pool_end_sessions logs a committed response still in
+(* The rest of kl_http_server_free: kl_internal_http_conn_pool_end_sessions logs a committed response still in
  * flight (FAILED) while the request and the slot's buffers are allocated, before the event context
  * is freed; then the context free reclaims what is posted. A connection already ended was logged by
  * its release. *)

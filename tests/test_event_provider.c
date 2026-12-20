@@ -121,7 +121,7 @@ UTEST(event_provider, server_runs_on_injected_backend) {
     kl_http_server_route(&g_srv, "GET", "/", epp_handler, NULL, NULL);
 
     KlPlatThread tid;
-    ASSERT_EQ(0, kl_plat_thread_create(&tid, epp_thread, NULL));
+    ASSERT_EQ(0, kl_internal_plat_thread_create(&tid, epp_thread, NULL));
     for (int i = 0; i < 200 && kl_http_server_bound_port(&g_srv) == 0; i++) epp_nap(5);
     ASSERT_TRUE(kl_http_server_bound_port(&g_srv) > 0);
 
@@ -144,7 +144,7 @@ UTEST(event_provider, server_runs_on_injected_backend) {
     }
     kl_test_closesock(fd);
     kl_http_server_stop(&g_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&g_srv);
     /* The loop thread's counters, read after the join. */
     ASSERT_TRUE(strstr(buf, "200 OK") != NULL);

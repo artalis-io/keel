@@ -215,7 +215,7 @@ static int el_del(KlEventLoop *loop, KlSocketHandle fd) {
 }
 
 static int el_wait(KlEventLoop *loop, KlEvent *out, int max, int timeout_ms) {
-    /* Completion loops drive via kl_comp_run/drain, not this readiness wait. */
+    /* Completion loops drive via kl_internal_comp_run/drain, not this readiness wait. */
     (void)loop; (void)out; (void)max; (void)timeout_ms; return 0;
 }
 /* el_close: retire ALL outstanding records so nothing dangles after the
@@ -242,7 +242,7 @@ static void el_close(KlEventLoop *loop) {
                 ? KL_UEFI_UDP_OP_STALE_RETIRED             /* never posted → no firmware ref → release */
                 : kl_uefi_udp_op_state(op->fd, op->generation);
             if (st == KL_UEFI_UDP_OP_STALE_RETIRED || st == KL_UEFI_UDP_OP_RETIRED)
-                kl_comp_life_release(op->life);           /* confirmed retirement → release */
+                kl_internal_comp_life_release(op->life);           /* confirmed retirement → release */
             /* else QUARANTINED / INVALID / PENDING → retain (abandon the ref) */
             op->life = NULL;
         }
@@ -332,7 +332,7 @@ static int el_prime_accepts(struct KlEventCtx *ctx, KlSocketHandle listen_fd) {
     g_efi.accept_primed = 1;
     /* Capacity-gated arming (backpressure): arm at most as many EFI Accept tokens
      * as there are FREE Keel pool slots. Runs every completion tick (this is called from
-     * kl_http_comp_run), so a freed slot (active_count drops on conn release)
+     * kl_internal_http_comp_run), so a freed slot (active_count drops on conn release)
      * re-arms on the next tick; and a full pool arms nothing, so EFI stops accepting
      * into child handles Keel can't service (they wait in the TCP backlog). */
     if (kl_handle_valid(listen_fd)) {

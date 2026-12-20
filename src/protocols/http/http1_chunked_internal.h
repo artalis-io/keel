@@ -25,7 +25,7 @@ typedef int (*KlHttp1ChunkedStopFn)(void *ctx);
  * the decode (-1, the decoder in its error state, as when the reader refuses) before any of it is
  * delivered, so the reader never receives a byte beyond the limit. A body of exactly `max_body`
  * bytes passes. kl_http1_chunked_decode() passes 0. */
-int kl_http1_chunked_decode_used(KlHttp1ChunkedDecoder *dec, const char *data, size_t len,
+int kl_internal_http1_chunked_decode_used(KlHttp1ChunkedDecoder *dec, const char *data, size_t len,
                                  KlHttpBodyReader *reader, size_t *used,
                                  KlHttp1ChunkedStopFn stop, void *stop_ctx, size_t max_body);
 

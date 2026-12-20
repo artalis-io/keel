@@ -7,7 +7,7 @@
  * EARLY and CLEARLY at the provider seam, so a caller never silently hangs on an unsupported op:
  *
  *   K1  the SYNCHRONOUS socket-provider connect op -> -1 / ENOTSUP BY DESIGN. Outbound client
- *         connects ride the COMPLETION connect primitive (kl_comp_post_connect → tcp_connect),
+ *         connects ride the COMPLETION connect primitive (kl_internal_comp_post_connect → tcp_connect),
  *         NOT this blocking op, which is nonsensical on a NO_SYS=1 single-loop target. So this
  *         op staying ENOTSUP is correct even though the client is fully supported.
  *   K2  bind() with a non-IPv4 (IPv6) address -> -1 (the loopif is IPv4; IPv6 unsupported).

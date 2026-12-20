@@ -6,9 +6,9 @@
  * disarm / pull / cancel / retire / close_transport / deliver) by WRAPPING the existing backend seams;
  * NO per-backend code here. The mode is selected by the loop's capability; exactly two implementations:
  *
- *   completion (KL_EVENT_CAP_COMPLETION): submit → kl_comp_post_dgram_send; arm → kl_comp_post_dgram_recv;
- *       cancel → kl_comp_cancel_dgram; retire → kl_comp_retire_dgram; completions route back through the
- *       B.6 token's dispatch (kl_datagram_comp_dispatch, installed on the core's life at init).
+ *   completion (KL_EVENT_CAP_COMPLETION): submit → kl_internal_comp_post_dgram_send; arm → kl_internal_comp_post_dgram_recv;
+ *       cancel → kl_internal_comp_cancel_dgram; retire → kl_internal_comp_retire_dgram; completions route back through the
+ *       B.6 token's dispatch (kl_internal_datagram_comp_dispatch, installed on the core's life at init).
  *   readiness (KL_EVENT_CAP_READINESS + sockets->dgram): submit → sockets->dgram->send (synchronous);
  *       arm/disarm → READ watcher on the fd; pull → sockets->dgram->recv; cancel → drop interest;
  *       retire → always RETIRED; close_transport → provider close (both modes).
@@ -30,13 +30,13 @@
 
 #include "datagram_core.h"
 #include "datagram_batch.h"     /* KlDatagramBatch layout: send_batch drives the core send queue */
-#include "completion.h"         /* KlCompletionEvent + kl_comp_* + KL_COMP_DGRAM_* */
+#include "completion.h"         /* KlCompletionEvent + kl_internal_comp_* + KL_COMP_DGRAM_* */
 #include "completion_io.h"          /* KlDgramSendOp / KlDgramRecvOp descriptors */
 #include "socket.h"             /* KlSocketProvider, kl_sock_close, kl_sockdef_dgram, kl_sock_io_status */
 #include "allocator_validate.h" /* kl_allocator_ops_valid: valid-allocator gate */
-#include "event_caps.h"         /* kl_event_caps */
-#include "completion_life.h"      /* kl_comp_life_retain/_release */
-#include "datagram_open.h"      /* KlDatagramReclaimFn + kl_datagram_teardown */
+#include "event_caps.h"         /* kl_internal_event_caps */
+#include "completion_life.h"      /* kl_internal_comp_life_retain/_release */
+#include "datagram_open.h"      /* KlDatagramReclaimFn + kl_internal_datagram_teardown */
 
 #include <string.h>
 
@@ -83,16 +83,16 @@ static void dg_reconcile_write(KlDatagram *dg) {
 /* target = the live KlDgramCore (NULL once dead); ev->life is the transferred ref this handler releases
  * after dispatch. RECV fills the inbound slot's metadata from the event then retires+delivers; SEND
  * retires the single in-flight send. Never dereferences a dead/freed wrapper. */
-void kl_datagram_comp_dispatch(void *target, const KlCompletionEvent *ev) {
+void kl_internal_datagram_comp_dispatch(void *target, const KlCompletionEvent *ev) {
     KlCompLife *life = ev->life;
     KlDgramCore *core = (KlDgramCore *)target;
     switch (ev->kind) {
     case KL_COMP_DGRAM_RECV:
         if (!core) break;
         if (!ev->ok) {
-            (void)kl_dgram_core_recv_on_complete(core, 0, 0);   /* failed/cancelled: retire, no delivery */
+            (void)kl_internal_dgram_core_recv_on_complete(core, 0, 0);   /* failed/cancelled: retire, no delivery */
         } else {
-            KlDgramSlot *in = kl_dgram_core_inbound_slot(core);
+            KlDgramSlot *in = kl_internal_dgram_core_inbound_slot(core);
             if (in) {
                 if (ev->buf && ev->buf != in->data && ev->bytes) {
                     size_t n = ev->bytes <= in->cap ? ev->bytes : in->cap;
@@ -110,13 +110,13 @@ void kl_datagram_comp_dispatch(void *target, const KlCompletionEvent *ev) {
                  * leaves ev->tos == 0 (a VALID byte), so only trust it when TOS capture was enabled. */
                 in->tos = (kl_dgram_core_accepted_rx_caps(core) & KL_DGRAM_RX_TOS) ? ev->tos : -1;
             }
-            (void)kl_dgram_core_recv_on_complete(core, ev->bytes, 1);
+            (void)kl_internal_dgram_core_recv_on_complete(core, ev->bytes, 1);
         }
         break;
     case KL_COMP_DGRAM_SEND:
         /* A failed send the backend judged a refusal of that one datagram (no route, an ICMP report,
          * a full queue, ...) is dropped; any other failure ends the send side. */
-        if (core) (void)kl_dgram_core_send_on_complete(core, ev->ok ? KL_DGRAM_SEND_OK
+        if (core) (void)kl_internal_dgram_core_send_on_complete(core, ev->ok ? KL_DGRAM_SEND_OK
                                                        : ev->dropped ? KL_DGRAM_SEND_DROPPED
                                                                      : KL_DGRAM_SEND_FAILED);
         break;
@@ -126,7 +126,7 @@ void kl_datagram_comp_dispatch(void *target, const KlCompletionEvent *ev) {
      * backend op keeps it forever (fail-closed; the recv machine still retired above via ok=0). Honoured
      * uniformly, including the dead-owner (core==NULL) break above. */
     if (!ev->retain_life)
-        kl_comp_life_release(life);
+        kl_internal_comp_life_release(life);
 }
 
 /* ── completion-mode adapters ─────────────────────────────────────────────────────────────────── */
@@ -134,11 +134,11 @@ static KlDgramSubmitResult dg_comp_submit(void *ctx, const void *data, size_t le
                                           const KlSockAddr *peer, const KlSockAddr *local, int tos) {
     KlDatagram *dg = ctx;
     KlDgramSendOp op = { .fd = dg->fd, .data = data, .len = len, .dest = peer,
-                         .src = local, .tos = tos, .life = kl_dgram_core_life(dg->core) };
-    kl_comp_life_retain(op.life);   /* transferred into the op on success */
-    int rc = kl_comp_post_dgram_send(dg->ctx, &op);
+                         .src = local, .tos = tos, .life = kl_internal_dgram_core_life(dg->core) };
+    kl_internal_comp_life_retain(op.life);   /* transferred into the op on success */
+    int rc = kl_internal_comp_post_dgram_send(dg->ctx, &op);
     if (rc != 0) {
-        kl_comp_life_release(op.life);   /* failure → caller releases; backend took nothing */
+        kl_internal_comp_life_release(op.life);   /* failure → caller releases; backend took nothing */
         /* The backend refused this datagram at the post for a reason of its own (IOCP: a send that
          * failed at issue with no route, a refusal, ...): drop it, keep the send side. */
         return rc == KL_COMP_POST_DROPPED ? KL_DGRAM_SUBMIT_DROPPED : KL_DGRAM_SUBMIT_ERROR;
@@ -147,7 +147,7 @@ static KlDgramSubmitResult dg_comp_submit(void *ctx, const void *data, size_t le
 }
 static int dg_comp_arm(void *ctx) {
     KlDatagram *dg = ctx;
-    KlDgramSlot *in = kl_dgram_core_inbound_slot(dg->core);
+    KlDgramSlot *in = kl_internal_dgram_core_inbound_slot(dg->core);
     /* Capture the local (dest) address on the completion recv (consistent with the readiness recv,
      * which always parses the pktinfo cmsg), so a wildcard-bound source-pinned reply can learn its
      * local addr. Harmless when the socket has no IP_PKTINFO (no cmsg → no local). ALSO request
@@ -156,25 +156,25 @@ static int dg_comp_arm(void *ctx) {
     unsigned capture = KL_DGRAM_RX_PKTINFO;
     if (kl_dgram_core_accepted_rx_caps(dg->core) & KL_DGRAM_RX_TOS) capture |= KL_DGRAM_RX_TOS;
     KlDgramRecvOp op = { .fd = dg->fd, .buf = in ? in->data : NULL, .cap = in ? in->cap : 0,
-                         .capture = capture, .life = kl_dgram_core_life(dg->core) };
-    kl_comp_life_retain(op.life);
-    if (kl_comp_post_dgram_recv(dg->ctx, &op) < 0) {
-        kl_comp_life_release(op.life);
+                         .capture = capture, .life = kl_internal_dgram_core_life(dg->core) };
+    kl_internal_comp_life_retain(op.life);
+    if (kl_internal_comp_post_dgram_recv(dg->ctx, &op) < 0) {
+        kl_internal_comp_life_release(op.life);
         return -1;
     }
     return 0;
 }
 static void dg_comp_cancel_send(void *ctx) {
     KlDatagram *dg = ctx;
-    (void)kl_comp_cancel_dgram(dg->ctx, kl_dgram_core_life(dg->core), KL_DGRAM_OP_SEND);
+    (void)kl_internal_comp_cancel_dgram(dg->ctx, kl_internal_dgram_core_life(dg->core), KL_DGRAM_OP_SEND);
 }
 static void dg_comp_cancel_recv(void *ctx) {
     KlDatagram *dg = ctx;
-    (void)kl_comp_cancel_dgram(dg->ctx, kl_dgram_core_life(dg->core), KL_DGRAM_OP_RECV);
+    (void)kl_internal_comp_cancel_dgram(dg->ctx, kl_internal_dgram_core_life(dg->core), KL_DGRAM_OP_RECV);
 }
 static KlDgramRetireResult dg_comp_retire(void *ctx, KlDgramOpKind kind, int *transport_err) {
     KlDatagram *dg = ctx;
-    return kl_comp_retire_dgram(dg->ctx, kl_dgram_core_life(dg->core), kind, transport_err);
+    return kl_internal_comp_retire_dgram(dg->ctx, kl_internal_dgram_core_life(dg->core), kind, transport_err);
 }
 
 /* ── readiness-mode adapters ──────────────────────────────────────────────────────────────────── */
@@ -207,7 +207,7 @@ static void dg_rdy_disarm(void *ctx) {
 }
 static int dg_rdy_pull(void *ctx, size_t *out_len) {
     KlDatagram *dg = ctx;
-    KlDgramSlot *in = kl_dgram_core_inbound_slot(dg->core);
+    KlDgramSlot *in = kl_internal_dgram_core_inbound_slot(dg->core);
     KlSockAddr src;
     KlDgramRxMeta meta;
     kl_ssize_t n = dg_ops(dg)->recv(dg_sp_ctx(dg), dg->fd, in->data, in->cap, &src, &meta);
@@ -288,7 +288,7 @@ static int dg_rdy_pull_batch(void *ctx, KlDgramRxView *v, int allow_refill) {
     /* Keep kl_datagram_recv_tos correct in batch mode too; the accessor reads the inbound slot,
      * which the batch path does not otherwise fill, so mirror this datagram's TOS onto it. GATE on the
      * accepted RX_TOS mask (same as the single-recv + completion paths) so it is backend-independent. */
-    { KlDgramSlot *in = kl_dgram_core_inbound_slot(dg->core);
+    { KlDgramSlot *in = kl_internal_dgram_core_inbound_slot(dg->core);
       if (in) in->tos = (kl_dgram_core_accepted_rx_caps(dg->core) & KL_DGRAM_RX_TOS) ? slot->meta.tos : -1; }
 
     if (b->slot_split && avail > (size_t)b->slot_gro) {   /* split: yield one segment, stay on this slot */
@@ -349,19 +349,19 @@ static void dg_on_ready(KlSocketHandle fd, KlEventMask ready, void *user_data) {
     (void)fd;
     KlDatagram *dg = user_data;
     /* Hold a frame for the WHOLE dispatch: send_flush/recv_on_readable deliver callbacks (on_drain /
-     * on_writable / on_recv) from which the consumer may destroy the owner (kl_datagram_teardown). The
+     * on_writable / on_recv) from which the consumer may destroy the owner (kl_internal_datagram_teardown). The
      * bracket keeps busy > 0 so that teardown's terminal DEFERS to dispatch_end below (the last action)
      * instead of firing inside the inner op leave and freeing `dg`/`core` while we still touch them
      * (dg_reconcile_write). `core` is captured up front; the body cannot free it (deferred), and
      * dispatch_end may. */
     KlDgramCore *core = dg->core;
-    kl_dgram_core_dispatch_begin(core);
+    kl_internal_dgram_core_dispatch_begin(core);
     if ((ready & KL_EVENT_WRITE) && dg_send_queued(dg) > 0)
-        (void)kl_dgram_core_send_flush(core);
+        (void)kl_internal_dgram_core_send_flush(core);
     if (ready & KL_EVENT_READ)
-        (void)kl_dgram_core_recv_on_readable(core);
+        (void)kl_internal_dgram_core_recv_on_readable(core);
     dg_reconcile_write(dg);
-    kl_dgram_core_dispatch_end(core);   /* LAST touch of `dg`/`core`: may run the deferred terminal + free */
+    kl_internal_dgram_core_dispatch_end(core);   /* LAST touch of `dg`/`core`: may run the deferred terminal + free */
 }
 
 /* Final PRE-ADOPTION hook: register the fd with the loop as the LAST fallible init step (after all
@@ -394,14 +394,14 @@ int kl_datagram_init_ex(KlDatagram *dg, const KlDatagramConfig *cfg, size_t send
     memset(dg, 0, sizeof(*dg));
     dg->ctx = cfg->ctx; dg->sockets = cfg->sockets; dg->alloc = cfg->alloc; dg->fd = cfg->fd;
 
-    int completion = (kl_event_caps(&cfg->ctx->loop) & KL_EVENT_CAP_COMPLETION) ? 1 : 0;
+    int completion = (kl_internal_event_caps(&cfg->ctx->loop) & KL_EVENT_CAP_COMPLETION) ? 1 : 0;
     const KlDatagramOps *ops = cfg->sockets ? cfg->sockets->dgram : kl_sockdef_dgram();
     /* Neither a datagram-capable completion seam nor a readiness dgram provider → refuse pre-adoption. */
     if (!completion && (!ops || !ops->send || !ops->recv)) { dg->last_error = KL_ERR_INVALID_ARG; return -1; }
     /* A completion loop must carry the whole datagram seam: those KlCompletionOps slots are optional
      * (a stream-only provider leaves them NULL) and a datagram needs all four to receive, send, cancel
      * and retire. Refuse pre-adoption, so the caller keeps the fd. */
-    if (completion && !kl_comp_dgram_available(cfg->ctx)) { dg->last_error = KL_ERR_UNSUPPORTED; return -1; }
+    if (completion && !kl_internal_comp_dgram_available(cfg->ctx)) { dg->last_error = KL_ERR_UNSUPPORTED; return -1; }
     dg->completion = completion;
 
     /* Derive the provider's capabilities for THIS fd, then fail-loud gate want_caps. A NULL caps op
@@ -446,12 +446,12 @@ int kl_datagram_init_ex(KlDatagram *dg, const KlDatagramConfig *cfg, size_t send
     cc.retire = completion ? dg_comp_retire : dg_rdy_retire; cc.retire_ctx = dg;
     cc.close_transport = dg_close_transport; cc.transport_ctx = dg;
     cc.on_close = dg_on_close; cc.close_ctx = dg;
-    cc.dispatch = completion ? kl_datagram_comp_dispatch : NULL;
+    cc.dispatch = completion ? kl_internal_datagram_comp_dispatch : NULL;
     /* Registration is the core's final pre-adoption step (dg_prepare_register), so it runs ONLY
      * after every allocation has succeeded and never leaves the fd associated on a failed init. */
     cc.on_prepared = dg_prepare_register; cc.prepared_ctx = dg;
 
-    if (kl_dgram_core_init(core, &cc) != 0) {
+    if (kl_internal_dgram_core_init(core, &cc) != 0) {
         /* fd NOT adopted (caller keeps it). Registration was the last fallible step: it either did not
          * run (an earlier allocation failed) or failed itself; so the fd is NEVER left associated, and
          * dg->registered is 0. No kl_event_del is needed or correct here (IOCP cannot detach an ordinary
@@ -461,13 +461,13 @@ int kl_datagram_init_ex(KlDatagram *dg, const KlDatagramConfig *cfg, size_t send
         return -1;
     }
     dg->core = core;   /* fd ownership has transferred to the core */
-    kl_dgram_core_on_drop(core, dg_on_send_drop, dg);   /* surface recoverable batch drops */
-    kl_dgram_core_set_gso_cbs(core, dg_submit_gso, dg, dg_on_gso_done, dg);   /* GSO submit + done */
+    kl_internal_dgram_core_on_drop(core, dg_on_send_drop, dg);   /* surface recoverable batch drops */
+    kl_internal_dgram_core_set_gso_cbs(core, dg_submit_gso, dg, dg_on_gso_done, dg);   /* GSO submit + done */
     return 0;
 }
 
 /* ── public socket convenience (create + configure + bind + adopt) ────────────────────────────
- * Reuses the socket preparation (kl_datagram_open) internally, passing the socket config straight
+ * Reuses the socket preparation (kl_internal_datagram_open) internally, passing the socket config straight
  * through (the provider seam takes KlDatagramSocketConfig). */
 int kl_datagram_socket_init(KlDatagram *dg, const KlDatagramSocketConfig *cfg) {
     if (!dg) return -1;
@@ -479,14 +479,14 @@ int kl_datagram_socket_init(KlDatagram *dg, const KlDatagramSocketConfig *cfg) {
         cfg->queue_policy != KL_DATAGRAM_QUEUE_BOTH) {
         dg->last_error = KL_ERR_INVALID_ARG; return -1;
     }
-    int completion = (kl_event_caps(&cfg->ctx->loop) & KL_EVENT_CAP_COMPLETION) ? 1 : 0;
+    int completion = (kl_internal_event_caps(&cfg->ctx->loop) & KL_EVENT_CAP_COMPLETION) ? 1 : 0;
     KlAllocator *alloc = cfg->alloc ? cfg->alloc : cfg->ctx->alloc;
     /* Validate the RESOLVED allocator (cfg->alloc, or the event context's when NULL)
      * before creating any fd; a malformed non-NULL allocator is rejected, not replaced. */
     if (!kl_allocator_ops_valid(alloc)) { dg->last_error = KL_ERR_INVALID_ARG; return -1; }
     /* A completion loop without the datagram seam cannot carry a datagram (kl_datagram_init_ex
      * refuses it): refuse here too, before creating an fd only to close it again. */
-    if (completion && !kl_comp_dgram_available(cfg->ctx)) { dg->last_error = KL_ERR_UNSUPPORTED; return -1; }
+    if (completion && !kl_internal_comp_dgram_available(cfg->ctx)) { dg->last_error = KL_ERR_UNSUPPORTED; return -1; }
     /* Resolve ONE effective provider. "NULL = ctx default" means the EVENT CONTEXT's provider
      * (cfg->ctx->sockets), not the built-in POSIX default; else a custom lwIP/EFI event context would be
      * mixed with POSIX datagram ops. Use it consistently for open, adoption, and every pre-adoption close. */
@@ -504,7 +504,7 @@ int kl_datagram_socket_init(KlDatagram *dg, const KlDatagramSocketConfig *cfg) {
     oc.alloc = alloc;
 
     KlDatagramPrep prep;
-    if (kl_datagram_open(sockets, &oc, &prep) != 0) {
+    if (kl_internal_datagram_open(sockets, &oc, &prep) != 0) {
         dg->last_error = prep.err;   /* open closed its own fd on failure; nothing to reclaim */
         return -1;
     }
@@ -545,7 +545,7 @@ int kl_datagram_socket_init(KlDatagram *dg, const KlDatagramSocketConfig *cfg) {
     if (want_mcast &&
         kl_datagram_multicast_join(dg, cfg->multicast_group, cfg->multicast_iface) != 0) {
         KlError e = kl_datagram_last_error(dg);
-        kl_datagram_teardown(dg, NULL, NULL);   /* closes the fd exactly once; memsets dg */
+        kl_internal_datagram_teardown(dg, NULL, NULL);   /* closes the fd exactly once; memsets dg */
         dg->last_error = e;                     /* re-surface the cause on the reclaimed handle */
         return -1;
     }
@@ -562,10 +562,10 @@ int kl_datagram_connect(KlDatagram *dg, const KlSockAddr *peer) {
     }
     /* Only an OPEN datagram may connect. Once close has begun the core + fd are still live, so
      * without this a closing/closed datagram could issue a connect syscall; refuse without one. */
-    if (kl_dgram_core_close_state(dg->core) != KL_DGRAM_CLOSE_OPEN) {
+    if (kl_internal_dgram_core_close_state(dg->core) != KL_DGRAM_CLOSE_OPEN) {
         dg->last_error = KL_ERR_INVALID_ARG; return -1;
     }
-    if (kl_dgram_core_connected(dg->core)) {   /* reconnect is UNSUPPORTED; refuse without a syscall */
+    if (kl_internal_dgram_core_connected(dg->core)) {   /* reconnect is UNSUPPORTED; refuse without a syscall */
         dg->last_error = KL_ERR_INVALID_ARG; return -1;
     }
     if (!(kl_datagram_caps(dg) & KL_DGRAM_CAP_CONNECTED)) {   /* the GRANTED cap, consistent with the send gate */
@@ -575,7 +575,7 @@ int kl_datagram_connect(KlDatagram *dg, const KlSockAddr *peer) {
         dg->last_error = KL_ERR_CONNECT;   /* first-connect failure: stays unconnected + usable */
         return -1;
     }
-    kl_dgram_core_set_connected(dg->core, 1);   /* now peerless sends (single/batch/GSO) are admitted */
+    kl_internal_dgram_core_set_connected(dg->core, 1);   /* now peerless sends (single/batch/GSO) are admitted */
     return 0;
 }
 
@@ -589,8 +589,8 @@ KlDatagramSendStatus kl_datagram_send(KlDatagram *dg, const KlDatagramMessage *m
      * the send may fire on_drain, which may tear the datagram down, and the core's final release would
      * otherwise run that teardown (freeing dg->core) before dg_reconcile_write touches it. */
     KlDgramCore *core = dg->core;
-    kl_dgram_core_dispatch_begin(core);
-    KlDatagramSendStatus st = kl_dgram_core_send(core, m);
+    kl_internal_dgram_core_dispatch_begin(core);
+    KlDatagramSendStatus st = kl_internal_dgram_core_send(core, m);
     /* ERROR has three causes; last_error tells them apart: the send side failed for good (sticky),
      * this one datagram was refused (the next send is attempted), or a bad message. */
     if (st == KL_DATAGRAM_ERROR) {
@@ -599,7 +599,7 @@ KlDatagramSendStatus kl_datagram_send(KlDatagram *dg, const KlDatagramMessage *m
         else                                                 dg->last_error = KL_ERR_INVALID_ARG;
     }
     dg_reconcile_write(dg);   /* a queued (would-block) readiness send needs WRITE interest */
-    kl_dgram_core_dispatch_end(core);   /* LAST access to dg/core: may run the deferred teardown/free */
+    kl_internal_dgram_core_dispatch_end(core);   /* LAST access to dg/core: may run the deferred teardown/free */
     return st;                          /* a local: safe even if dg/core were just freed */
 }
 
@@ -666,7 +666,7 @@ int kl_datagram_send_batch(KlDatagram *dg, KlDatagramBatch *b, const KlDgramTxDe
     /* Hold ONE busy frame across the WHOLE operation. The drain's final activity release can otherwise
      * run a deferred teardown that frees dg/core; bracketing defers that terminal to dispatch_end, which
      * is the LAST access to dg/core here (only the local `accepted` is touched after). */
-    kl_dgram_core_dispatch_begin(core);
+    kl_internal_dgram_core_dispatch_begin(core);
 
     /* Admit an accepted prefix (enqueue-only: no per-datagram submit, no fast path). */
     KlDatagramSendStatus st = KL_DATAGRAM_ACCEPTED;
@@ -676,7 +676,7 @@ int kl_datagram_send_batch(KlDatagram *dg, KlDatagramBatch *b, const KlDgramTxDe
         m.data = descs[accepted].data; m.len = descs[accepted].len; m.tos = descs[accepted].tos;
         m.peer  = dg_addr_or_null(&descs[accepted].dest);
         m.local = dg_addr_or_null(&descs[accepted].src);
-        st = kl_dgram_send_enqueue(snd, &m);
+        st = kl_internal_dgram_send_enqueue(snd, &m);
         if (st != KL_DATAGRAM_ACCEPTED) break;
     }
     if (stop) *stop = st;   /* ACCEPTED iff all n taken, else the first refusal (descs[accepted]) */
@@ -687,14 +687,14 @@ int kl_datagram_send_batch(KlDatagram *dg, KlDatagramBatch *b, const KlDgramTxDe
      * recoverable provenance there (its slot flag), and dropped datagrams are reported via on_drop
      * (dg_on_send_drop) regardless of which path submits them. */
     if (dg->completion) {
-        (void)kl_dgram_send_flush(snd);
+        (void)kl_internal_dgram_send_flush(snd);
     } else {
         struct dg_batch_submit_ctx sctx = { dg, b };
-        (void)kl_dgram_send_flush_batch(snd, b->tx_descs, b->n_slots, dg_batch_submit, &sctx);
+        (void)kl_internal_dgram_send_flush_batch(snd, b->tx_descs, b->n_slots, dg_batch_submit, &sctx);
     }
     dg_reconcile_write(dg);   /* arm WRITE if anything is still queued (as the single send path does) */
 
-    kl_dgram_core_dispatch_end(core);   /* LAST access to dg/core: may run the deferred teardown/free */
+    kl_internal_dgram_core_dispatch_end(core);   /* LAST access to dg/core: may run the deferred teardown/free */
     return accepted;                    /* a local: safe even if dg/core were just freed */
 }
 
@@ -756,20 +756,20 @@ KlDatagramSendStatus kl_datagram_send_gso(KlDatagram *dg, KlDatagramBatch *b, co
     int fallback = dg->completion || core->gso_unsupported || !(dg->provider_caps & KL_DGRAM_CAP_GSO) ||
                    nseg > KL_DGRAM_GSO_MAX_SEGS || total_len > KL_DGRAM_GSO_MAX_BYTES;
 
-    kl_dgram_core_dispatch_begin(core);   /* bracket the drain (may run a deferred teardown) */
-    KlDatagramSendStatus st = kl_dgram_send_enqueue_gso(&core->send, b->gso_buf, total_len, segment_size,
+    kl_internal_dgram_core_dispatch_begin(core);   /* bracket the drain (may run a deferred teardown) */
+    KlDatagramSendStatus st = kl_internal_dgram_send_enqueue_gso(&core->send, b->gso_buf, total_len, segment_size,
                                                         nseg, dg_addr_or_null(peer), -1, fallback, b);
     if (st == KL_DATAGRAM_ACCEPTED) {
         b->gso_busy = 1;   /* the group references b->gso_buf until it retires (on_gso_done clears it) */
         if (dg->completion) {
-            (void)kl_dgram_send_flush(&core->send);
+            (void)kl_internal_dgram_send_flush(&core->send);
         } else {
             struct dg_batch_submit_ctx sctx = { dg, b };
-            (void)kl_dgram_send_flush_batch(&core->send, b->tx_descs, b->n_slots, dg_batch_submit, &sctx);
+            (void)kl_internal_dgram_send_flush_batch(&core->send, b->tx_descs, b->n_slots, dg_batch_submit, &sctx);
         }
         dg_reconcile_write(dg);
     }
-    kl_dgram_core_dispatch_end(core);   /* LAST access to dg/core */
+    kl_internal_dgram_core_dispatch_end(core);   /* LAST access to dg/core */
     return st;
 }
 
@@ -787,7 +787,7 @@ int kl_datagram_recv_attach_batch(KlDatagram *dg, KlDatagramBatch *b) {
     if (dg->completion) return -1;                       /* readiness-only */
     if (b->owner != dg || !(b->dir & KL_DGRAM_BATCH_RECV)) return -1;   /* wrong owner / not a recv batch */
     if (dg->core->ext || b->attached) return -1;         /* re-attach */
-    if (kl_dgram_core_recv_started(dg->core)) return -1; /* must attach BEFORE recv_start (explicit sentinel) */
+    if (kl_internal_dgram_core_recv_started(dg->core)) return -1; /* must attach BEFORE recv_start (explicit sentinel) */
     /* Consume b: the core now owns it (freed at the destructive tail). The readiness recv machine draws
      * logical datagrams from its cursor via dg_rdy_pull_batch. GRO split activates only under the
      * two-part gate: provider CAP_GRO AND the socket's accepted RX_GRO mask (from the socket prep). */
@@ -795,7 +795,7 @@ int kl_datagram_recv_attach_batch(KlDatagram *dg, KlDatagramBatch *b) {
     b->gro_active = (dg->provider_caps & KL_DGRAM_CAP_GRO) &&
                     (kl_dgram_core_accepted_rx_caps(dg->core) & KL_DGRAM_RX_GRO);
     dg->core->ext = b;
-    kl_dgram_core_set_view_pull(dg->core, dg_rdy_pull_batch, dg);
+    kl_internal_dgram_core_set_view_pull(dg->core, dg_rdy_pull_batch, dg);
     return 0;
 }
 
@@ -809,7 +809,7 @@ void kl_datagram_recv_segments(KlDatagram *dg, KlDatagramRecvSegmentsFn cb, void
  * present). Only meaningful inside the on_recv / on_recv_segments callback. */
 int kl_datagram_recv_tos(const KlDatagram *dg) {
     if (!dg || !dg->core) return -1;
-    KlDgramSlot *in = kl_dgram_core_inbound_slot(dg->core);
+    KlDgramSlot *in = kl_internal_dgram_core_inbound_slot(dg->core);
     return in ? in->tos : -1;
 }
 
@@ -825,25 +825,25 @@ int kl_datagram_recv_start(KlDatagram *dg, KlDatagramRecvFn on_recv, void *ud) {
         if (!b || !b->gro_active) { dg->last_error = KL_ERR_UNSUPPORTED; return -1; }
     }
     dg->on_recv = on_recv; dg->recv_ud = ud;
-    return kl_dgram_core_recv_start(dg->core);   /* the machine drives arm → dg_rdy_arm sets interest */
+    return kl_internal_dgram_core_recv_start(dg->core);   /* the machine drives arm → dg_rdy_arm sets interest */
 }
-void kl_datagram_pause(KlDatagram *dg)  { if (dg && dg->core) kl_dgram_core_pause(dg->core); }
-int  kl_datagram_resume(KlDatagram *dg) { return (dg && dg->core) ? kl_dgram_core_resume(dg->core) : -1; }
-void kl_datagram_recv_stop(KlDatagram *dg) { if (dg && dg->core) kl_dgram_core_recv_stop(dg->core); }
+void kl_datagram_pause(KlDatagram *dg)  { if (dg && dg->core) kl_internal_dgram_core_pause(dg->core); }
+int  kl_datagram_resume(KlDatagram *dg) { return (dg && dg->core) ? kl_internal_dgram_core_resume(dg->core) : -1; }
+void kl_datagram_recv_stop(KlDatagram *dg) { if (dg && dg->core) kl_internal_dgram_core_recv_stop(dg->core); }
 
-int kl_datagram_close_begin(KlDatagram *dg)  { return (dg && dg->core) ? kl_dgram_core_close_begin(dg->core)  : -1; }
-int kl_datagram_close_cancel(KlDatagram *dg) { return (dg && dg->core) ? kl_dgram_core_close_cancel(dg->core) : -1; }
+int kl_datagram_close_begin(KlDatagram *dg)  { return (dg && dg->core) ? kl_internal_dgram_core_close_begin(dg->core)  : -1; }
+int kl_datagram_close_cancel(KlDatagram *dg) { return (dg && dg->core) ? kl_internal_dgram_core_close_cancel(dg->core) : -1; }
 
 int kl_datagram_free(KlDatagram *dg) {
     if (!dg) return -1;
     if (!dg->core) return 0;   /* already reclaimed (e.g. after teardown) → idempotent no-op success */
-    if (kl_dgram_core_close_state(dg->core) != KL_DGRAM_CLOSE_CLOSED) { dg->last_error = KL_ERR_INVALID_ARG; return -1; }
+    if (kl_internal_dgram_core_close_state(dg->core) != KL_DGRAM_CLOSE_CLOSED) { dg->last_error = KL_ERR_INVALID_ARG; return -1; }
     KlAllocator *a = dg->alloc; KlDgramCore *core = dg->core;
-    /* Reclaim the core-adopted RECV batch (destructive tail) BEFORE kl_dgram_core_free (which
+    /* Reclaim the core-adopted RECV batch (destructive tail) BEFORE kl_internal_dgram_core_free (which
      * memsets the core, zeroing core->ext). State is CLOSED, so the recv machine no longer reads the
      * ext's rx storage. */
     if (core->ext) { KlDatagramBatch *xb = (KlDatagramBatch *)core->ext; core->ext = NULL; xb->reclaim(xb); }
-    if (kl_dgram_core_free(core) != 0) return -1;
+    if (kl_internal_dgram_core_free(core) != 0) return -1;
     kl_free(a, core, sizeof(*core));
     memset(dg, 0, sizeof(*dg));   /* fully-detached: reusable (invariant 8) */
     return 0;
@@ -862,7 +862,7 @@ static void dg_abandon_reclaim(void *ctx) {
     KlDatagramReclaimFn owner = (KlDatagramReclaimFn)core->abandon_owner;
     /* cppcheck-suppress variableScope */
     void               *owner_ctx = core->abandon_owner_ctx;
-    kl_dgram_core_free_object_owned(core);   /* close + send(abandon) + slots: NOT the rx holder */
+    kl_internal_dgram_core_free_object_owned(core);   /* close + send(abandon) + slots: NOT the rx holder */
     if (core->ext) { KlDatagramBatch *xb = (KlDatagramBatch *)core->ext; core->ext = NULL; xb->reclaim(xb); }
     kl_free(a, core, sizeof(*core));         /* free the heap core block */
     memset(dg, 0, sizeof(*dg));              /* fully-detached: reusable */
@@ -873,17 +873,17 @@ static void dg_abandon_reclaim(void *ctx) {
  * silent-abandon terminal on the core; the close coordinator's busy handshake runs it immediately (no
  * active frame) or DEFERS it to the outermost leave (invoked from within a delivery frame); so it is
  * reentrancy-safe. Idempotent. See datagram_open.h for the full contract. */
-int kl_datagram_teardown(KlDatagram *dg, KlDatagramReclaimFn reclaim, void *reclaim_ctx) {
+int kl_internal_datagram_teardown(KlDatagram *dg, KlDatagramReclaimFn reclaim, void *reclaim_ctx) {
     if (!dg) return -1;
     if (!dg->core) return 0;   /* already reclaimed → idempotent no-op; reclaim NOT invoked */
-    return kl_dgram_core_abandon(dg->core, dg_abandon_reclaim, dg, (void (*)(void *))reclaim, reclaim_ctx);
+    return kl_internal_dgram_core_abandon(dg->core, dg_abandon_reclaim, dg, (void (*)(void *))reclaim, reclaim_ctx);
 }
 
 void kl_datagram_on_writable(KlDatagram *dg, KlDatagramWritableFn cb, void *ud) {
-    if (dg && dg->core) kl_dgram_core_on_writable(dg->core, (KlDgramWritableFn)cb, ud);
+    if (dg && dg->core) kl_internal_dgram_core_on_writable(dg->core, (KlDgramWritableFn)cb, ud);
 }
 void kl_datagram_on_drain(KlDatagram *dg, KlDatagramDrainFn cb, void *ud) {
-    if (dg && dg->core) kl_dgram_core_on_drain(dg->core, (KlDgramDrainFn)cb, ud);
+    if (dg && dg->core) kl_internal_dgram_core_on_drain(dg->core, (KlDgramDrainFn)cb, ud);
 }
 void kl_datagram_on_close(KlDatagram *dg, KlDatagramCloseFn cb, void *ud) {
     if (dg) { dg->on_close_cb = cb; dg->close_ud = ud; }
@@ -960,10 +960,10 @@ int kl_datagram_multicast_leave(KlDatagram *dg, const char *group, unsigned ifac
     return dg_multicast(dg, group, iface_index, 0);
 }
 KlDgramCloseState kl_datagram_close_state(const KlDatagram *dg) {
-    return (dg && dg->core) ? kl_dgram_core_close_state(dg->core) : KL_DGRAM_CLOSE_CLOSED;
+    return (dg && dg->core) ? kl_internal_dgram_core_close_state(dg->core) : KL_DGRAM_CLOSE_CLOSED;
 }
 KlDatagramCloseResult kl_datagram_close_result(const KlDatagram *dg) {
-    return (dg && dg->core) ? kl_dgram_core_close_result(dg->core) : KL_DGRAM_CLOSE_NONE;
+    return (dg && dg->core) ? kl_internal_dgram_core_close_result(dg->core) : KL_DGRAM_CLOSE_NONE;
 }
 size_t kl_datagram_send_queued(const KlDatagram *dg)   { return (dg && dg->core) ? dg_send_queued(dg)   : 0; }
 size_t kl_datagram_send_inflight(const KlDatagram *dg) { return (dg && dg->core) ? dg_send_inflight(dg) : 0; }

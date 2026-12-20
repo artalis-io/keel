@@ -131,7 +131,7 @@ hold together, and each of its controls drops one of them.
 | kqueue | Detach (A-W1) | `kl_event_del_builtin` (event_kqueue.c:222-242): `EV_DELETE` of both filters with `EV_RECEIPT` | runtime: probe PASS (macOS); M1 FAIL |
 | poll | Detach (A-W1) | `kl_event_del_builtin` (event_poll.c:201-223): the entry leaves the arrays; each wait polls the arrays afresh | runtime: probe PASS (Linux, macOS); no mutant run |
 | Windows select() | Detach (A-W1) | `kl_event_del_builtin` (event_winselect.c:194-212): the entry leaves the arrays (`find_slot`) | runtime: probe PASS (sockets, Windows); M1 FAIL |
-| pollcomp (watches) | Detach (A-W1) | `kl_pollcomp_ev_del` (event_pollcomp.c:163-173) frees the watch; each drain builds its poll set from the watch list and surfaces `KL_COMP_WATCHER` from it (:819-847) | runtime: probe PASS (Linux, macOS); no mutant run |
+| pollcomp (watches) | Detach (A-W1) | `kl_internal_pollcomp_ev_del` (event_pollcomp.c:163-173) frees the watch; each drain builds its poll set from the watch list and surfaces `KL_COMP_WATCHER` from it (:819-847) | runtime: probe PASS (Linux, macOS); no mutant run |
 | io_uring | Suppress (A-W2) | `kl_event_del_builtin` (event_iouring.c:482-522) sets `removed`, queues a poll remove for an armed watch (or frees an unarmed one at once); the drain frees a removed watch's CQE unreported, whatever its result (:1650-1654) | runtime: probe PASS (Linux); M1 FAIL; M2 (`removed && res <= 0`: a removed watch's fired poll reported) FAIL in the cross-batch cases |
 | IOCP | Suppress (A-W2) | `kl_event_del_builtin` (event_iocp.c:658-681) frees a watch with no I/O in flight (`watch_rearm`) at once, else sets `watcher_removed` and calls `CancelIoEx`; the drain frees the aborted probe unreported (:1805) | runtime: probe PASS (sockets, Windows); M1 FAIL; M3 (the `watcher_removed` drop removed) FAIL in the cross-batch cases |
 | lwIP sockets | Detach (A-W1) | `lwev_del` (event_lwip.c:149-164): the entry leaves the poll arrays | source only: not probed (a qualification limitation) |
@@ -252,8 +252,8 @@ completion_retire's K18 remains the open item for io_uring.
 | `Del(s)` | `kl_watcher_del` (event_ctx.c:326-361): the connect cancel (:334-342, completion_retire), unlink (:343), `kl_event_del` whatever it returns (:344), quarantine on `ctx->retired` at `dispatch_depth > 0` (:346-353) else `kl_free` (:355) |
 | `BackendDel(l)` | per backend, the table above (`Detach`: the registration gone; `Suppress`: marked removed, or freed at once with nothing in flight) |
 | `Fire` | the kernel or provider notes readiness (not Keel code); in `Suppress`, also a late report of a removed registration |
-| `Begin` | `kl_event_ctx_dispatch_begin` (event_ctx.c:378-383), called by `kl_event_ctx_run` (:420), `kl_comp_run` (completion_core.c:41) and the server loop (http_server.c:755); nested: a callback that runs its own tick, once the outer batch is drained |
-| `Drain` | `kl_event_wait` (event_ctx.c:426; http_server.c:761) or `kl_comp_drain` (completion_core.c:43): any subset of the held reports; in `Suppress`, a removed registration's report is dropped and the registration retired (event_iouring.c:1698-1702, event_iocp.c:1805) |
+| `Begin` | `kl_event_ctx_dispatch_begin` (event_ctx.c:378-383), called by `kl_event_ctx_run` (:420), `kl_internal_comp_run` (completion_core.c:41) and the server loop (http_server.c:755); nested: a callback that runs its own tick, once the outer batch is drained |
+| `Drain` | `kl_event_wait` (event_ctx.c:426; http_server.c:761) or `kl_internal_comp_drain` (completion_core.c:43): any subset of the held reports; in `Suppress`, a removed registration's report is dropped and the registration retired (event_iouring.c:1698-1702, event_iocp.c:1805) |
 | `Dispatch(e)` | `kl_event_dispatch` (event_ctx.h:371-379) -> `keel__event_dispatch_watcher` -> `dispatch_watcher` (event_ctx.c:453-486): the membership scan by address, no dereference (:457-461), then `on_ready` (:470); called from event_ctx.c:429, completion_core.c:96 (`KL_COMP_WATCHER`), http_server.c:812 |
 | `End` | `kl_event_ctx_dispatch_end` (event_ctx.c:385-389): depth - 1, and at 0 `kl_ctx_reclaim_retired` (:367-373); at event_ctx.c:435, completion_core.c:101, http_server.c:1016 |
 
@@ -322,7 +322,7 @@ the CI per-config budget.
   it waits): a registration that is accepted and armed later, not a new lifetime or a removal.
 - Handle values and their reuse by the OS (the probe's `cross_batch_reuse_fd`): registrations are
   keyed by lifetime here; with A-W3 a reused handle value is a new registration.
-- The detached watcher of a completion connect (`kl_watcher_add_detached`) and the connect's cancel:
+- The detached watcher of a completion connect (`kl_internal_watcher_add_detached`) and the connect's cancel:
   `completion_retire`.
 - `kl_event_ctx_free` (refused at depth > 0, event_ctx.c:98-101) and the loop's close.
 - The overflow refusal of `kl_event_ctx_dispatch_begin` at `INT_MAX` (tests

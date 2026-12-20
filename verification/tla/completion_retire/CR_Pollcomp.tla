@@ -6,8 +6,8 @@
 \* storage between steps: nothing is ever provider-accessible, and the close frees every op at once.
 \*
 \* Models:
-\*   src/event_pollcomp.c: kl_pollcomp_ev_close pc_comp_cancel pc_comp_cancel_dgram pc_comp_drain pc_emit_abort pc_complete pc_shutdown_accepts pc_op_free aborted
-\*   src/completion_dispatch.c: kl_comp_drain kl_comp_cancel kl_comp_cancel_dgram kl_comp_shutdown_accepts_raw
+\*   src/event_pollcomp.c: kl_internal_pollcomp_ev_close pc_comp_cancel pc_comp_cancel_dgram pc_comp_drain pc_emit_abort pc_complete pc_shutdown_accepts pc_op_free aborted
+\*   src/completion_dispatch.c: kl_internal_comp_drain kl_internal_comp_cancel kl_internal_comp_cancel_dgram kl_internal_comp_shutdown_accepts_raw
 \* End of models.
 \*
 \* Action map (src/event_pollcomp.c at 26a31684, unchanged since 9f64a984; since 28591cc7 only
@@ -23,7 +23,7 @@
 \*               Cancel's effects (the connect freed) unless already cancelled, then the watcher
 \*               freed; DelNoCancel: the delete without the cancel
 \*   ShutdownAccepts pc_shutdown_accepts :870 marks every accept aborted
-\*   CloseBegin  kl_pollcomp_ev_close :183: every op (and its token reference) freed in one step
+\*   CloseBegin  kl_internal_pollcomp_ev_close :183: every op (and its token reference) freed in one step
 \*
 \* Core mapping: acc is FALSE throughout (the I/O runs inside the drain's step); exposed is FALSE;
 \* cack = the synchronous cancel returned; ocomp = pc_complete delivered its result. A cancelled op
@@ -139,7 +139,7 @@ QuiesceEnd ==
   /\ UNCHANGED <<kv, uv, lv>> /\ UNCHANGED <<prep, past, quiescing, squiesce, pool>>
   /\ UNCHANGED <<gv, tv, xv>>
 
-(* kl_pollcomp_ev_close frees its user-space ops in one step (no provider holds them). *)
+(* kl_internal_pollcomp_ev_close frees its user-space ops in one step (no provider holds them). *)
 CloseBegin ==
   /\ lp \in {"run", "prefree"} /\ tdown
   /\ Retire(Tracked, "free", "done", "freed", TRUE, 1)
@@ -215,7 +215,7 @@ CancelledRetires == \A o \in Ops : (Requested(o) /\ trk[o] = "yes") ~> (Retired(
 \* L3 (vacuous here: the close is one step; stated so the three backends say the same thing)
 CloseEnds == (lp = "closing") ~> (lp = "closed")
 
-\* pollcomp's close is one step (kl_pollcomp_ev_close frees every op at once): it never waits.
+\* pollcomp's close is one step (kl_internal_pollcomp_ev_close frees every op at once): it never waits.
 \* This invariant replaces a CloseEnds check, which would hold vacuously here.
 PcCloseOneStep == lp # "closing"
 

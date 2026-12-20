@@ -21,15 +21,15 @@ axes Model
 
 subset MC_A_Safety 5 ok: the autonomous completion accept (EFI, lwIP raw): no listener, a full pool drops the connection; every safety property that applies
 subset MC_Buggy_KeepAliveKeepsCtx 1 control: conn_keepalive_reset without its req clear (http_connection.c:1681): between two requests a _server_ctx-guarded call through a kept pointer is accepted
-subset MC_Buggy_NoCtxClear 1 control: kl_http_conn_release leaves req._server_ctx set (no http_connection.c:366): a free slot still names a request
+subset MC_Buggy_NoCtxClear 1 control: kl_internal_http_conn_release leaves req._server_ctx set (no http_connection.c:366): a free slot still names a request
 subset MC_Buggy_NoCtxClearUse 1 control: the same mutation with a pointer kept past its request: a _server_ctx-guarded call (kl_http_request_pause_body) acts on a free slot
 subset MC_Buggy_NoEventGen 1 control: the readiness dispatch without its event_gen check (http_server.c:891): with three slots, an event captured before its slot was released and taken again in the same batch is dispatched to the slot's next tenant
 subset MC_Buggy_NoFrameCheck 1 control: request_handling_conn without kl_http_conn_in_driving_frame (http_server_core.c:1410): a request writer acts through a pointer used from a timer
-subset MC_Buggy_ReleaseIgnoresOps 1 control: kl_http_server_conn_release without its comp_ops check (http_server_core.c:846): the slot returns to the pool with its tenant's receive posted, and that completion is dispatched to the released slot
+subset MC_Buggy_ReleaseIgnoresOps 1 control: kl_internal_http_server_conn_release without its comp_ops check (http_server_core.c:846): the slot returns to the pool with its tenant's receive posted, and that completion is dispatched to the released slot
 subset MC_Buggy_ReleaseNoNotify 1 control: the lease's release returns the credit without kl_listener_notify_slot_free (http_server.c:239): the listener stays paused with a credit free
 subset MC_Buggy_ReleaseNoNotifyAcq 4 control: the same mutation: a released slot is never offered to a client
 subset MC_Buggy_ReleaseNoNotifyLive 3 control: the same mutation against liveness: on readiness nothing else resumes the listener
-subset MC_Buggy_ReserveIgnoresCredit 1 control: kl_http_conn_pool_reserve ignores free_credits (http_connection.c:118): an accept is armed with the pool full, and its connection finds no free slot
+subset MC_Buggy_ReserveIgnoresCredit 1 control: kl_internal_http_conn_pool_reserve ignores free_credits (http_connection.c:118): an accept is armed with the pool full, and its connection finds no free slot
 subset MC_Buggy_RetryKeepsCredit 1 control: l_pump keeps the credit of a post that failed with ARM_RETRY (no l_release_credit, listener.c:157): a credit leaks and the pool's cap shrinks
 subset MC_Buggy_SweepDoubleTenant 1 control: the same mutation: the slot pushed twice is then handed to a second tenant while the first holds it
 subset MC_Buggy_SweepNoClosedSkip 1 control: the sweep without its CLOSED skip (http_server_core.c:925): a released slot is released again and pushed on the free list twice
@@ -63,7 +63,7 @@ subset MC_Witness_KeepAliveABA 1 witness: the ABA within one connection: a point
 subset MC_Witness_PausedAtCap 1 witness: every slot held, no credit: the listener paused
 subset MC_Witness_ResABA 1 witness: a response write through a kept pointer (no check at all) lands on a later request's response
 subset MC_Witness_ResIdleRefused 1 witness: readiness: a response sent through a pointer kept past its request, between two requests of its kept-alive connection, is refused (conn_keepalive_reset unbinds the response; res_has_wire): a lost write, nothing reaches the idle connection
-subset MC_Witness_ResOnFreed 1 witness: a response write through a pointer kept past its request reaches the slot's response after the release freed it (the production finding in README.md: once a double free on glibc and a hang on macOS; now refused by kl_http_response_released)
+subset MC_Witness_ResOnFreed 1 witness: a response write through a pointer kept past its request reaches the slot's response after the release freed it (the production finding in README.md: once a double free on glibc and a hang on macOS; now refused by kl_internal_http_response_released)
 subset MC_Witness_RetryPause 1 witness: completion: an accept post failed for the moment and the listener paused with a credit free (the sweep's notify resumes it)
 subset MC_Witness_SlotReused 1 witness: a released slot is taken again by a later tenant
 subset MC_Witness_StaleEventSkipped 1 witness: three slots: in one batch a connection's handler releases another connection (a failed write), the listen event takes that slot for a new client, and the released connection's captured event is skipped by its generation

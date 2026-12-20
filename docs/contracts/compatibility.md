@@ -35,6 +35,34 @@ consumer that relinks a newer Keel can verify it at runtime.
   sizes may grow) but no source edits.
 - **PATCH**: bug fixes, no API surface change.
 
+## What the public API is
+
+Every symbol `libkeel.a` exports falls in exactly one of three categories, and
+`make check-symbol-namespace` fails a build that exports a `kl_` symbol outside them:
+
+1. **Public application API.** The declarations in the supported public headers: `include/keel/*.h`
+   as installed (with the generated `<keel/alloc_config.h>` and the opt-in `*_detail.h` /
+   `*_native.h` headers), and the headers each first-party integration installs. These names use
+   the `kl_` prefix. Only these constitute the public API.
+2. **Supported porting interfaces.** A small, explicitly inventoried set of `kl_` hooks that a
+   freestanding or platform port defines (a freestanding archive, or an integration object built
+   against the seam headers, leaves them undefined) or replaces at link time. They are listed by
+   name, signature and role under [Stable within a major version](#stable-within-a-major-version),
+   and with their evidence in `tools/data/porting_interface.tsv`. They are stable within 4.x;
+   incompatible changes happen only in the next major release; additions are announced in the
+   CHANGELOG. Their declarations live in private headers under `src/` (the porting blocks are marked
+   there); they are not application API, and an application never calls them.
+3. **Private implementation.** Every other exported function or object is a cross-file internal
+   with the `kl_internal_` prefix. It is internal and may change or disappear in any release without
+   notice. A consumer must not declare, call or define a `kl_internal_` symbol. The rename that
+   introduced the prefix is recorded old to new in `tools/data/internal_symbols.tsv`.
+
+The private headers under `src/` (the integration seam headers included) are not public headers.
+The first-party integrations that drive Keel's completion machinery (the lwIP raw provider and the
+UEFI providers) call private `kl_internal_` symbols through those seam headers, so they must be built
+from the same Keel release as the library they link. A static consumer's own symbols must not use
+the `kl_` prefix. Functions local to one translation unit stay `static` and are not exported at all.
+
 ## Stable within a major version
 
 - Public function names, signatures, and documented semantics.
@@ -43,6 +71,41 @@ consumer that relinks a newer Keel can verify it at runtime.
 - The function-pointer order of published vtables (`KlTls`, `KlHttpBodyReader`,
   `KlHttp2ClientSession`, `KlHttp2ServerSession`, `KlResolver`, `KlCompress`, …).
   New ops are only appended at the end (see the append-only policy below).
+- The supported porting interfaces: their names, signatures and roles below. Incompatible changes
+  happen only in the next major release; additions are announced in the CHANGELOG. Role *define*: a
+  freestanding archive (or an integration object built against the seam headers) leaves the symbol
+  undefined and the port defines it. Role *override*: a platform integration replaces the hosted
+  definition at link time.
+
+  | Symbol and signature | Role | Declared in |
+  |---|---|---|
+  | `int kl_event_init_builtin(KlEventLoop *loop)` | define | `src/event_builtin.h` |
+  | `int kl_event_add_builtin(KlEventLoop *loop, KlSocketHandle fd, KlEventMask mask, void *udata)` | define | `src/event_builtin.h` |
+  | `int kl_event_mod_builtin(KlEventLoop *loop, KlSocketHandle fd, KlEventMask mask, void *udata)` | define | `src/event_builtin.h` |
+  | `int kl_event_del_builtin(KlEventLoop *loop, KlSocketHandle fd)` | define | `src/event_builtin.h` |
+  | `int kl_event_wait_builtin(KlEventLoop *loop, KlEvent *out, int max, int timeout_ms)` | define | `src/event_builtin.h` |
+  | `void kl_event_close_builtin(KlEventLoop *loop)` | define | `src/event_builtin.h` |
+  | `unsigned kl_event_caps_builtin(const KlEventLoop *loop)` | define | `src/event_builtin.h` |
+  | `const struct KlSocketProvider *kl_event_native_provider_builtin(const KlEventLoop *loop)` | define | `src/event_builtin.h` |
+  | `const KlCompletionOps *kl_comp_ops_builtin(void)` | define | `src/completion.h` |
+  | `int kl_plat_random(void *buf, size_t len)` | define | `src/platform.h` |
+  | `int kl_plat_file_pread(int fd, void *buf, size_t count, long long offset)` | define | `src/platform.h` |
+  | `void kl_plat_file_close(int fd)` | define | `src/platform.h` |
+  | `int kl_plat_wakeup_open(KlPlatWakeup *w)` | override | `src/platform.h` |
+  | `void kl_plat_wakeup_signal(const KlPlatWakeup *w)` | override | `src/platform.h` |
+  | `void kl_plat_wakeup_drain(KlSocketHandle rd)` | override | `src/platform.h` |
+  | `void kl_plat_wakeup_close(KlPlatWakeup *w)` | define, override | `src/platform.h` |
+  | `int kl_resolve_sync(const char *host, uint16_t port, int socktype, KlSockAddr *out, int max, int *n)` | define, override | `src/resolve_sync.h` |
+  | `int kl_sockdef_set_nonblocking(KlSocketHandle fd)`, `int kl_sockdef_set_blocking(KlSocketHandle fd)` | define | `src/socket.h` |
+  | `void kl_sockdef_set_cloexec(KlSocketHandle fd)`, `void kl_sockdef_set_nosigpipe(KlSocketHandle fd)` | define | `src/socket.h` |
+  | `int kl_sockdef_set_reuseaddr(KlSocketHandle fd, int on)`, `int kl_sockdef_set_reuseport(KlSocketHandle fd, int on)`, `int kl_sockdef_set_ipv6only(KlSocketHandle fd, int on)`, `int kl_sockdef_set_tcp_nodelay(KlSocketHandle fd, int on)`, `int kl_sockdef_set_cork(KlSocketHandle fd, int on)` | define | `src/socket.h` |
+  | `KlSocketHandle kl_sockdef_socket(int domain, int type, int protocol)` | define | `src/socket.h` |
+  | `int kl_sockdef_connect(KlSocketHandle fd, const KlSockAddr *addr)`, `int kl_sockdef_bind(KlSocketHandle fd, const KlSockAddr *addr)`, `int kl_sockdef_get_local_addr(KlSocketHandle fd, KlSockAddr *addr)` | define | `src/socket.h` |
+  | `int kl_sockdef_listen(KlSocketHandle fd, int backlog)`, `KlSocketHandle kl_sockdef_accept(KlSocketHandle fd, KlSockAddr *peer)` | define | `src/socket.h` |
+  | `int kl_sockdef_close(KlSocketHandle fd)`, `int kl_sockdef_shutdown(KlSocketHandle fd, KlShutdownHow how)`, `int kl_sockdef_get_so_error(KlSocketHandle fd, int *out_err)` | define | `src/socket.h` |
+  | `kl_ssize_t kl_sockdef_send(KlSocketHandle fd, const void *buf, size_t len)`, `kl_ssize_t kl_sockdef_recv(KlSocketHandle fd, void *buf, size_t len)`, `kl_ssize_t kl_sockdef_recv_peek(KlSocketHandle fd, void *buf, size_t len)` | define | `src/socket.h` |
+  | `kl_ssize_t kl_sockdef_writev(KlSocketHandle fd, const KlIoVec *iov, int iovcnt)`, `kl_ssize_t kl_sockdef_sendfile(KlSocketHandle out_fd, int in_fd, uint64_t *offset, size_t count)` | define | `src/socket.h` |
+  | `const struct KlDatagramOps *kl_sockdef_dgram(void)`, `KlIoStatus kl_sockdef_io_status(void)`, `int kl_sockdef_dgram_send_dropped(void)` | define | `src/socket.h` |
 
 ## May evolve without a major bump (minor)
 

@@ -36,7 +36,7 @@
  *
  * BYO integration: nothing under src/ or include/ or the root Makefile references it.
  * The native socket provider (kl_uefi_socket_provider) is created lazily and returned
- * from native_provider() so kl_event_ctx_sockets_compatible() passes.
+ * from native_provider() so kl_internal_event_ctx_sockets_compatible() passes.
  */
 #ifndef KEEL_UEFI_EVENT_EFI_H
 #define KEEL_UEFI_EVENT_EFI_H

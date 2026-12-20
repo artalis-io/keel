@@ -1,23 +1,23 @@
 /*
  * smoke_pollcomp_client.c: async KlHttpClient CONNECT over a completion loop.
  *
- * The proof for the completion CONNECT contract (KL_COMP_CONNECT / kl_comp_post_connect):
+ * The proof for the completion CONNECT contract (KL_COMP_CONNECT / kl_internal_comp_post_connect):
  * an async KlHttpClient does GET / to a KlHttpServer, BOTH on the pollcomp completion axis, and the
- * client's connect is driven over the completion loop (kl_comp_post_connect → real
+ * client's connect is driven over the completion loop (kl_internal_comp_post_connect → real
  * connect()+POLLOUT+SO_ERROR → KL_COMP_CONNECT → he_on_writable) rather than the readiness
  * WRITE-watcher shim. Driving connect over the completion loop makes it correct by design
  * (rather than "working by luck") and mirrors the io_uring / IOCP backends.
  *
  * Topology: the server runs its own completion loop on a background thread; the async client
  * runs on a SEPARATE pollcomp KlEventCtx on the main thread, driven by kl_event_ctx_run
- * (→ kl_comp_run). The client adopts the pollcomp overlapped socket provider automatically.
+ * (→ kl_internal_comp_run). The client adopts the pollcomp overlapped socket provider automatically.
  * Runs in CI and under ASan+UBSan+LSan.
  */
 #ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE   /* nanosleep (the Makefile may already pass -D_DEFAULT_SOURCE) */
 #endif
 #include <keel/keel.h>
-#include "../src/socket.h"     /* internal kl_socket_provider_pollcomp() */
+#include "../src/socket.h"     /* internal kl_internal_socket_provider_pollcomp() */
 
 #include <pthread.h>
 #include <string.h>
@@ -57,7 +57,7 @@ static void on_done(KlHttpClient *client, void *user_data) {
 
 int main(void) {
     KlHttpServerConfig cfg = { .port = PORT, .bind_addr = "127.0.0.1",
-                     .sockets = kl_socket_provider_pollcomp() };
+                     .sockets = kl_internal_socket_provider_pollcomp() };
     if (kl_http_server_init(&g_srv, &cfg) < 0) {
         fprintf(stderr, "smoke-pollcomp-client: server init failed (err=%d)\n", g_srv.last_error);
         return 1;

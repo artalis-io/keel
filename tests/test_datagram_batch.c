@@ -20,10 +20,10 @@
 #include <keel/allocator.h>
 
 #include "../src/socket.h"       /* kl_sock_* seam, kl_sockdef_io_status, kl_socket_provider_posix */
-#include "../src/event_caps.h"   /* kl_event_caps: the gating-provider drop test is readiness-only */
+#include "../src/event_caps.h"   /* kl_internal_event_caps: the gating-provider drop test is readiness-only */
 #include "../src/datagram_core.h"/* KlDgramCore: whitebox accepted_rx_caps */
 #include "../src/datagram_batch.h"/* struct KlDatagramBatch: whitebox blocks/owner/dir */
-#include "../src/datagram_open.h"/* kl_datagram_teardown: the teardown-reentrancy test */
+#include "../src/datagram_open.h"/* kl_internal_datagram_teardown: the teardown-reentrancy test */
 
 #include <errno.h>
 #include <string.h>
@@ -674,7 +674,7 @@ static const KlSocketProvider *gating_provider(void) {
 UTEST(dgram_batch, send_batch_recoverable_drop) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ctx; ASSERT_EQ(0, kl_event_ctx_init(&ctx, &a));
-    if (kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }  /* readiness only */
+    if (kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }  /* readiness only */
 
     const KlSocketProvider *sp = gating_provider();
     g_block = 0;
@@ -721,7 +721,7 @@ UTEST(dgram_batch, send_batch_recoverable_drop) {
 UTEST(dgram_batch, send_batch_backpressure_drains_on_writable) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ctx; ASSERT_EQ(0, kl_event_ctx_init(&ctx, &a));
-    if (kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
+    if (kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
 
     const KlSocketProvider *sp = gating_provider();
     int rxfd, port = mk_rx(&rxfd);
@@ -788,7 +788,7 @@ static int gate_datagram(KlEventCtx *ctx, KlAllocator *a, KlDatagram *tx, int *r
 UTEST(dgram_batch, send_unreachable_once_then_next_send_succeeds) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ctx; ASSERT_EQ(0, kl_event_ctx_init(&ctx, &a));
-    if (kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
+    if (kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
     KlDatagram tx; int rxfd = -1; KlSockAddr dest;
     ASSERT_EQ(0, gate_datagram(&ctx, &a, &tx, &rxfd, &dest));
 
@@ -819,7 +819,7 @@ static KlIoStatus  status_io(void *c) { (void)c; return g_status_next; }
 UTEST(dgram_batch, provider_status_resource_exhausted_is_per_datagram) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ctx; ASSERT_EQ(0, kl_event_ctx_init(&ctx, &a));
-    if (kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
+    if (kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
     KlDatagram tx; int rxfd = -1; KlSockAddr dest;
     ASSERT_EQ(0, gate_datagram(&ctx, &a, &tx, &rxfd, &dest));
     const KlSocketOps *saved_ops = g_gate_sp.ops;          /* tx holds &g_gate_sp: patch it in place */
@@ -847,7 +847,7 @@ UTEST(dgram_batch, provider_status_resource_exhausted_is_per_datagram) {
 UTEST(dgram_batch, send_bad_handle_error_stays_sticky) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ctx; ASSERT_EQ(0, kl_event_ctx_init(&ctx, &a));
-    if (kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
+    if (kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
     KlDatagram tx; int rxfd = -1; KlSockAddr dest;
     ASSERT_EQ(0, gate_datagram(&ctx, &a, &tx, &rxfd, &dest));
 
@@ -867,7 +867,7 @@ UTEST(dgram_batch, send_bad_handle_error_stays_sticky) {
 UTEST(dgram_batch, send_interrupted_is_retried) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ctx; ASSERT_EQ(0, kl_event_ctx_init(&ctx, &a));
-    if (kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
+    if (kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
     KlDatagram tx; int rxfd = -1; KlSockAddr dest;
     ASSERT_EQ(0, gate_datagram(&ctx, &a, &tx, &rxfd, &dest));
 
@@ -907,7 +907,7 @@ UTEST(dgram_batch, send_errno_classification) {
     const int wsa[] = { WSAEHOSTDOWN, WSAEAFNOSUPPORT, WSAEDESTADDRREQ, WSAENETUNREACH, WSAEACCES };
     for (size_t i = 0; i < sizeof(wsa) / sizeof(wsa[0]); i++) {
         WSASetLastError(wsa[i]);
-        kl_wsa_set_errno();
+        kl_internal_wsa_set_errno();
         EXPECT_EQ(1, kl_sockdef_dgram_send_dropped());
     }
 #endif
@@ -933,7 +933,7 @@ UTEST(dgram_batch, provider_own_refusal_is_not_per_datagram) {
 UTEST(dgram_batch, queued_send_unreachable_is_dropped_not_sticky) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ctx; ASSERT_EQ(0, kl_event_ctx_init(&ctx, &a));
-    if (kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
+    if (kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
     KlDatagram tx; int rxfd = -1; KlSockAddr dest;
     ASSERT_EQ(0, gate_datagram(&ctx, &a, &tx, &rxfd, &dest));
 
@@ -966,12 +966,12 @@ UTEST(dgram_batch, queued_send_unreachable_is_dropped_not_sticky) {
 static int g_torn;
 static void batch_teardown_reclaim(void *ctx) { (void)ctx; g_torn++; }
 static void batch_on_drain_teardown(void *ud) {
-    kl_datagram_teardown((KlDatagram *)ud, batch_teardown_reclaim, NULL);
+    kl_internal_datagram_teardown((KlDatagram *)ud, batch_teardown_reclaim, NULL);
 }
 UTEST(dgram_batch, send_batch_teardown_from_drain_no_uaf) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ctx; ASSERT_EQ(0, kl_event_ctx_init(&ctx, &a));
-    if (kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
+    if (kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
     const KlSocketProvider *sp = ctx.sockets;
 
     KlSocketHandle txfd = prep_fd(sp);
@@ -1007,7 +1007,7 @@ static KlDatagram g_ss_tx;
 UTEST(dgram_batch, single_send_teardown_from_drain_no_uaf) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ctx; ASSERT_EQ(0, kl_event_ctx_init(&ctx, &a));
-    if (kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
+    if (kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
 
     const KlSocketProvider *sp = gating_provider();
     g_block = 0;
@@ -1110,7 +1110,7 @@ UTEST(dgram_batch, gso_validation_and_bounds) {
 UTEST(dgram_batch, gso_busy_backpressure_and_free) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ctx; ASSERT_EQ(0, kl_event_ctx_init(&ctx, &a));
-    if (kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
+    if (kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
     const KlSocketProvider *sp = gating_provider();
     int rxfd, port = mk_rx(&rxfd);
     ASSERT_NE(0, port);
@@ -1144,7 +1144,7 @@ UTEST(dgram_batch, gso_busy_backpressure_and_free) {
 UTEST(dgram_batch, gso_close_clears_busy) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ctx; ASSERT_EQ(0, kl_event_ctx_init(&ctx, &a));
-    if (kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
+    if (kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
     const KlSocketProvider *sp = gating_provider();
     KlSocketHandle txfd = prep_fd(sp);
     KlDatagram tx; memset(&tx, 0, sizeof(tx));
@@ -1233,7 +1233,7 @@ UTEST(dgram_batch, gso_active_contract) {
 UTEST(dgram_batch, gso_completion_close_with_inflight_segment) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ctx; ASSERT_EQ(0, kl_event_ctx_init(&ctx, &a));
-    if (!(kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }  /* completion only */
+    if (!(kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) { kl_event_ctx_free(&ctx); return; }  /* completion only */
     const KlSocketProvider *sp = ctx.sockets;
     int rxfd, port = mk_rx(&rxfd);
     ASSERT_NE(0, port);
@@ -1314,7 +1314,7 @@ static void blast(int n, uint16_t port, const char *const *msgs) {
 UTEST(dgram_batch, recv_batch_delivers) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ctx; ASSERT_EQ(0, kl_event_ctx_init(&ctx, &a));
-    if (kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }  /* readiness only */
+    if (kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }  /* readiness only */
     const KlSocketProvider *sp = ctx.sockets;
 
     KlSocketHandle rxfd = prep_fd(sp);
@@ -1346,7 +1346,7 @@ UTEST(dgram_batch, recv_batch_delivers) {
 UTEST(dgram_batch, recv_gro_split_default) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ctx; ASSERT_EQ(0, kl_event_ctx_init(&ctx, &a));
-    if (kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
+    if (kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
     const KlSocketProvider *sp = mock_gro_provider();
     g_mock_gro = 2; g_mock_extra_caps = KL_DGRAM_CAP_GRO;   /* provider half of the §6.2 gate */
 
@@ -1388,7 +1388,7 @@ UTEST(dgram_batch, recv_gro_gate_accepted_half_missing_safe) {
     {
         KlAllocator a = kl_allocator_default();
         KlEventCtx ctx; ASSERT_EQ(0, kl_event_ctx_init(&ctx, &a));
-        if (kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
+        if (kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
         const KlSocketProvider *sp = mock_gro_provider();
         g_mock_gro = 2; g_mock_extra_caps = KL_DGRAM_CAP_GRO;   /* provider half present */
 
@@ -1423,7 +1423,7 @@ UTEST(dgram_batch, recv_gro_gate_accepted_half_missing_safe) {
 UTEST(dgram_batch, recv_gro_whole_via_segments) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ctx; ASSERT_EQ(0, kl_event_ctx_init(&ctx, &a));
-    if (kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
+    if (kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
     const KlSocketProvider *sp = mock_gro_provider();
     g_mock_gro = 2; g_mock_extra_caps = KL_DGRAM_CAP_GRO;
 
@@ -1457,7 +1457,7 @@ UTEST(dgram_batch, recv_gro_whole_via_segments) {
 UTEST(dgram_batch, recv_pause_resume_held_cursor) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ctx; ASSERT_EQ(0, kl_event_ctx_init(&ctx, &a));
-    if (kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
+    if (kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
     const KlSocketProvider *sp = mock_gro_provider();   /* recv_batch returns MANY slots per refill */
     g_mock_gro = 0;
 
@@ -1496,7 +1496,7 @@ UTEST(dgram_batch, recv_pause_resume_held_cursor) {
 UTEST(dgram_batch, recv_stop_from_delivery_stops_batch) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ctx; ASSERT_EQ(0, kl_event_ctx_init(&ctx, &a));
-    if (kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
+    if (kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
     const KlSocketProvider *sp = mock_gro_provider();
     g_mock_gro = 0;
     KlSocketHandle rxfd = prep_fd(sp);
@@ -1569,7 +1569,7 @@ UTEST(dgram_batch, recv_attach_validation) {
     kl_event_ctx_free(&ctx);
 }
 
-/* Reentrant teardown from delivery N: kl_datagram_teardown() from within on_recv (delivery 0): N+1 is
+/* Reentrant teardown from delivery N: kl_internal_datagram_teardown() from within on_recv (delivery 0): N+1 is
  * never delivered, and the adopted batch is reclaimed EXACTLY ONCE at the outer destructive tail (ASan/
  * LSan proves no leak / no double-free). */
 static int g_rx_torn;
@@ -1578,12 +1578,12 @@ static void rx_on_recv_teardown(void *ud, const void *data, size_t len, const Kl
                                 const KlSockAddr *local, unsigned flags) {
     (void)data; (void)len; (void)peer; (void)local; (void)flags;
     g_rx_calls++;
-    kl_datagram_teardown((KlDatagram *)ud, rx_reclaim, NULL);   /* destroy from within the delivery */
+    kl_internal_datagram_teardown((KlDatagram *)ud, rx_reclaim, NULL);   /* destroy from within the delivery */
 }
 UTEST(dgram_batch, recv_teardown_from_delivery) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ctx; ASSERT_EQ(0, kl_event_ctx_init(&ctx, &a));
-    if (kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
+    if (kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
     const KlSocketProvider *sp = mock_gro_provider();   /* one refill fills 3 slots */
     g_mock_gro = 0;
     KlSocketHandle rxfd = prep_fd(sp);
@@ -1612,7 +1612,7 @@ UTEST(dgram_batch, recv_teardown_from_delivery) {
 UTEST(dgram_batch, recv_attach_after_null_start_refused) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ctx; ASSERT_EQ(0, kl_event_ctx_init(&ctx, &a));
-    if (kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
+    if (kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
     const KlSocketProvider *sp = ctx.sockets;
     KlSocketHandle rxfd = prep_fd(sp);
     KlDatagram rx; memset(&rx, 0, sizeof(rx));
@@ -1640,7 +1640,7 @@ static void rx_on_recv_trunc(void *ud, const void *data, size_t len, const KlSoc
 UTEST(dgram_batch, recv_fallback_truncation_clamped) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ctx; ASSERT_EQ(0, kl_event_ctx_init(&ctx, &a));
-    if (kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
+    if (kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
     const KlSocketProvider *sp = ctx.sockets;   /* default provider: NO RX_BATCH on macOS → fallback recv */
     KlSocketHandle rxfd = prep_fd(sp);
     KlSockAddr la; ASSERT_EQ(0, kl_sock_get_local_addr(sp, rxfd, &la));
@@ -1674,7 +1674,7 @@ UTEST(dgram_batch, recv_fallback_truncation_clamped) {
 UTEST(dgram_batch, recv_null_data_rejected) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ctx; ASSERT_EQ(0, kl_event_ctx_init(&ctx, &a));
-    if (kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
+    if (kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
     const KlSocketProvider *sp = mock_recv_provider(mock_null_data_recv_batch);
     g_mock_gro = 0; g_mock_extra_caps = 0;
     KlSocketHandle rxfd = prep_fd(sp);
@@ -1702,7 +1702,7 @@ UTEST(dgram_batch, recv_null_data_rejected) {
 UTEST(dgram_batch, recv_native_overlen_sets_truncated) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ctx; ASSERT_EQ(0, kl_event_ctx_init(&ctx, &a));
-    if (kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
+    if (kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
     const KlSocketProvider *sp = mock_recv_provider(mock_overlen_recv_batch);
     g_mock_gro = 0; g_mock_extra_caps = 0; g_mock_over_len = 100;   /* claim 100 bytes */
     KlSocketHandle rxfd = prep_fd(sp);
@@ -1741,7 +1741,7 @@ static void latch_on_recv(void *ud, const void *data, size_t len, const KlSockAd
 UTEST(dgram_batch, recv_gro_mode_latched_per_slot) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ctx; ASSERT_EQ(0, kl_event_ctx_init(&ctx, &a));
-    if (kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
+    if (kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
     const KlSocketProvider *sp = mock_gro_provider();
     g_mock_gro = 2; g_mock_extra_caps = KL_DGRAM_CAP_GRO;
     KlSocketHandle rxfd = prep_fd(sp);
@@ -1777,7 +1777,7 @@ UTEST(dgram_batch, recv_tos_single_gate) {
     for (int k = 0; k < 2; k++) {
         KlAllocator a = kl_allocator_default();
         KlEventCtx ctx; ASSERT_EQ(0, kl_event_ctx_init(&ctx, &a));
-        if (kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }  /* readiness path */
+        if (kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }  /* readiness path */
         const KlSocketProvider *sp = mock_tos_single_provider();
         g_mock_tos = 0x28;
         KlSocketHandle rxfd = prep_fd(sp);
@@ -1809,7 +1809,7 @@ UTEST(dgram_batch, recv_tos_batch_gate) {
     for (int k = 0; k < 2; k++) {
         KlAllocator a = kl_allocator_default();
         KlEventCtx ctx; ASSERT_EQ(0, kl_event_ctx_init(&ctx, &a));
-        if (kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
+        if (kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
         const KlSocketProvider *sp = mock_recv_provider(mock_tos_recv_batch);   /* RX_BATCH + fabricated tos */
         g_mock_tos = 0x28;
         KlSocketHandle rxfd = prep_fd(sp);
@@ -1843,7 +1843,7 @@ UTEST(dgram_batch, recv_tos_batch_gate) {
 UTEST(dgram_batch, recv_start_refuses_gro_without_batch) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ctx; ASSERT_EQ(0, kl_event_ctx_init(&ctx, &a));
-    if (kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
+    if (kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
     const KlSocketProvider *sp = mock_gro_provider();
     g_mock_extra_caps = KL_DGRAM_CAP_GRO;
     KlSocketHandle rxfd = prep_fd(sp);
@@ -1864,7 +1864,7 @@ UTEST(dgram_batch, recv_start_refuses_gro_without_batch) {
 UTEST(dgram_batch, recv_start_refuses_gro_inactive_batch) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ctx; ASSERT_EQ(0, kl_event_ctx_init(&ctx, &a));
-    if (kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
+    if (kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
     const KlSocketProvider *sp = mock_gro_provider();
     g_mock_extra_caps = 0;   /* provider does NOT advertise CAP_GRO → gate half missing */
     KlSocketHandle rxfd = prep_fd(sp);
@@ -1887,7 +1887,7 @@ UTEST(dgram_batch, recv_start_refuses_gro_inactive_batch) {
 UTEST(dgram_batch, recv_start_allows_active_gro_splitter) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ctx; ASSERT_EQ(0, kl_event_ctx_init(&ctx, &a));
-    if (kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
+    if (kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }
     const KlSocketProvider *sp = mock_gro_provider();
     g_mock_extra_caps = KL_DGRAM_CAP_GRO;
     KlSocketHandle rxfd = prep_fd(sp);
@@ -1966,7 +1966,7 @@ static size_t kgso_send_group(KlEventCtx *ctx, KlDatagram *tx, KlDatagramBatch *
 UTEST(dgram_batch, gso_group_rejected_by_kernel_is_sent_per_segment) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ctx; ASSERT_EQ(0, kl_event_ctx_init(&ctx, &a));
-    if (kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }  /* readiness only */
+    if (kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) { kl_event_ctx_free(&ctx); return; }  /* readiness only */
 
     const KlSocketProvider *sp = kernel_gso_provider();
     KlSocketHandle txfd = prep_fd(sp);

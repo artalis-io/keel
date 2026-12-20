@@ -4,7 +4,7 @@
  * POSIX build is unchanged.
  */
 #include "platform_thread.h"
-#include "platform.h"   /* kl_plat_thread_tag */
+#include "platform.h"   /* kl_internal_plat_thread_tag */
 
 #include <limits.h>   /* PTHREAD_STACK_MIN, where the C library defines it there */
 #include <stdint.h>
@@ -14,7 +14,7 @@
 
 /* pthread entry points return void*; the seam's do not, because no caller uses the value. This
  * trampoline carries the real function and argument. Heap-allocated because it must outlive
- * kl_plat_thread_create's frame, and freed by the thread itself. */
+ * kl_internal_plat_thread_create's frame, and freed by the thread itself. */
 typedef struct { KlPlatThreadFn fn; void *arg; } PosixStart;
 
 static void *posix_trampoline(void *p) {
@@ -24,7 +24,7 @@ static void *posix_trampoline(void *p) {
     return NULL;
 }
 
-int kl_plat_thread_create(KlPlatThread *out, KlPlatThreadFn fn, void *arg) {
+int kl_internal_plat_thread_create(KlPlatThread *out, KlPlatThreadFn fn, void *arg) {
     if (!out || !fn) return -1;
     PosixStart *s = malloc(sizeof(*s));   /* not the KlAllocator: this is the thread's own trampoline
                                            * state, invisible to callers and freed by the thread */
@@ -69,9 +69,9 @@ static int posix_stack_round(size_t want, size_t *out) {
     return 0;
 }
 
-int kl_plat_thread_create_stack(KlPlatThread *out, KlPlatThreadFn fn, void *arg, size_t *stack_size) {
+int kl_internal_plat_thread_create_stack(KlPlatThread *out, KlPlatThreadFn fn, void *arg, size_t *stack_size) {
     if (!out || !fn || !stack_size || *stack_size == 0) return -1;
-    PosixStart *s = malloc(sizeof(*s));   /* as in kl_plat_thread_create */
+    PosixStart *s = malloc(sizeof(*s));   /* as in kl_internal_plat_thread_create */
     if (!s) return -1;
     s->fn = fn; s->arg = arg;
 
@@ -85,32 +85,32 @@ int kl_plat_thread_create_stack(KlPlatThread *out, KlPlatThreadFn fn, void *arg,
             if (rc == 0) { *stack_size = want; return 0; }
         }
     }
-    /* The size could not be applied: start the thread as kl_plat_thread_create does, and say so. */
+    /* The size could not be applied: start the thread as kl_internal_plat_thread_create does, and say so. */
     if (pthread_create(&out->t, NULL, posix_trampoline, s) != 0) { free(s); return -1; }
     *stack_size = 0;
     return 0;
 }
 
-void kl_plat_thread_join(KlPlatThread *t) { if (t) (void)pthread_join(t->t, NULL); }
+void kl_internal_plat_thread_join(KlPlatThread *t) { if (t) (void)pthread_join(t->t, NULL); }
 
-int  kl_plat_mutex_init(KlPlatMutex *m)    { return (m && pthread_mutex_init(&m->m, NULL) == 0) ? 0 : -1; }
-void kl_plat_mutex_lock(KlPlatMutex *m)    { if (m) (void)pthread_mutex_lock(&m->m); }
-void kl_plat_mutex_unlock(KlPlatMutex *m)  { if (m) (void)pthread_mutex_unlock(&m->m); }
-void kl_plat_mutex_destroy(KlPlatMutex *m) { if (m) (void)pthread_mutex_destroy(&m->m); }
+int  kl_internal_plat_mutex_init(KlPlatMutex *m)    { return (m && pthread_mutex_init(&m->m, NULL) == 0) ? 0 : -1; }
+void kl_internal_plat_mutex_lock(KlPlatMutex *m)    { if (m) (void)pthread_mutex_lock(&m->m); }
+void kl_internal_plat_mutex_unlock(KlPlatMutex *m)  { if (m) (void)pthread_mutex_unlock(&m->m); }
+void kl_internal_plat_mutex_destroy(KlPlatMutex *m) { if (m) (void)pthread_mutex_destroy(&m->m); }
 
-int  kl_plat_cond_init(KlPlatCond *c)      { return (c && pthread_cond_init(&c->c, NULL) == 0) ? 0 : -1; }
-void kl_plat_cond_signal(KlPlatCond *c)    { if (c) (void)pthread_cond_signal(&c->c); }
-void kl_plat_cond_broadcast(KlPlatCond *c) { if (c) (void)pthread_cond_broadcast(&c->c); }
-void kl_plat_cond_destroy(KlPlatCond *c)   { if (c) (void)pthread_cond_destroy(&c->c); }
+int  kl_internal_plat_cond_init(KlPlatCond *c)      { return (c && pthread_cond_init(&c->c, NULL) == 0) ? 0 : -1; }
+void kl_internal_plat_cond_signal(KlPlatCond *c)    { if (c) (void)pthread_cond_signal(&c->c); }
+void kl_internal_plat_cond_broadcast(KlPlatCond *c) { if (c) (void)pthread_cond_broadcast(&c->c); }
+void kl_internal_plat_cond_destroy(KlPlatCond *c)   { if (c) (void)pthread_cond_destroy(&c->c); }
 
-void kl_plat_cond_wait(KlPlatCond *c, KlPlatMutex *m) {
+void kl_internal_plat_cond_wait(KlPlatCond *c, KlPlatMutex *m) {
     if (c && m) (void)pthread_cond_wait(&c->c, &m->m);
 }
 
 /* platform.h: the calling thread's identity as an integer. pthread_t is opaque; on every supported
  * host it is an integer or a pointer no wider than 64 bits, copied as such (a wider one would be
  * truncated, which only weakens a debug check). */
-uint64_t kl_plat_thread_tag(void) {
+uint64_t kl_internal_plat_thread_tag(void) {
     pthread_t t = pthread_self();
     uint64_t v = 0;
     memcpy(&v, &t, sizeof t < sizeof v ? sizeof t : sizeof v);

@@ -3,7 +3,7 @@
  *
  * A response is committed (kl_http_response_committed) once its head has been handed to an output:
  * any part of it written (a begun stream's: written or queued, also by a begin that then failed),
- * its head assembled for a send (kl_http_response_build_iovec, the file head of a send), a stream
+ * its head assembled for a send (kl_internal_http_response_build_iovec, the file head of a send), a stream
  * begun (HTTP/1.x chunked head written or queued, an HTTP/2 stream's HEADERS
  * submitted), or an HTTP/2 stream's buffered answer submitted. From then on
  * kl_http_response_status, kl_http_response_header, every body setter
@@ -54,7 +54,7 @@
  *     blocks part way does not fail the response: a later send completes it.
  *
  * Not covered: a completion loop's committed buffered and file states are tested at unit level only
- * (a direct kl_http_response_build_iovec call), never at server level after the driver has posted
+ * (a direct kl_internal_http_response_build_iovec call), never at server level after the driver has posted
  * the send, because that would need a hook into the completion driver.
  */
 #include "utest.h"
@@ -361,7 +361,7 @@ static size_t rc_assemble(KlHttpResponse *r, char *out, size_t cap) {
     char cl[48];
     KlIoVec iov[7];
     size_t total = 0, n = 0;
-    int cnt = kl_http_response_build_iovec(r, iov, 7, cl, sizeof cl, &total);
+    int cnt = kl_internal_http_response_build_iovec(r, iov, 7, cl, sizeof cl, &total);
     if (cnt < 0) return 0;
     for (int i = 0; i < cnt; i++)
         for (size_t k = 0; k < iov[i].len && n < cap; k++) out[n++] = ((const char *)iov[i].base)[k];
@@ -462,7 +462,7 @@ static int rc_setup(Rc *t, int st) {
     case ST_SEND_FAILED:
     case ST_FILE_SEND_FAILED:
         /* A transport that fails the first send: a descriptor that is not a socket. The head was
-         * assembled for that send (a buffered one in kl_http_response_build_iovec, a file one in
+         * assembled for that send (a buffered one in kl_internal_http_response_build_iovec, a file one in
          * the send's file head), so the response is committed, and stays so. */
         t->aux_fd = RC_OPEN(g_rc_file);
         if (t->aux_fd < 0) return -1;
@@ -700,14 +700,14 @@ static int srv_start(void (*routes)(KlHttpServer *)) {
     T_STORE(g_log_n, 0);
     T_STORE(g_log_status, 0);
     T_STORE(g_log_outcome, -1);
-    kl_plat_thread_create(&g_tid, server_thread_fn, &g_srv);
+    kl_internal_plat_thread_create(&g_tid, server_thread_fn, &g_srv);
     for (int i = 0; i < 200 && kl_http_server_bound_port(&g_srv) == 0; i++) kl_test_sleep_ms(10);
     return kl_http_server_bound_port(&g_srv);
 }
 
 static void srv_stop(void) {
     kl_http_server_stop(&g_srv);
-    kl_plat_thread_join(&g_tid);
+    kl_internal_plat_thread_join(&g_tid);
     kl_http_server_free(&g_srv);
 }
 
@@ -1407,7 +1407,7 @@ static size_t sf_file_head_len(void) {           /* the head a file response's s
     char cl[48];
     KlIoVec iov[7];
     size_t total = 0;
-    if (kl_http_response_build_iovec(&r, iov, 7, cl, sizeof cl, &total) < 0) total = 0;
+    if (kl_internal_http_response_build_iovec(&r, iov, 7, cl, sizeof cl, &total) < 0) total = 0;
     kl_http_response_free(&r);
     return total;
 }
@@ -1601,7 +1601,7 @@ UTEST(send_fail, a_plaintext_sendfile_body_that_fails_is_failed) {
  * direct paths run only for a response with no outbound buffer. Here one is embedded in a
  * KlHttpConn, as a pooled connection's is (stream_inflight), with its allocator cleared so no
  * buffer is enabled: a begin whose head fails, a chunk that fails and an end that fails each fail
- * the response and mark the connection (kl_http_conn_res_tls_failed: tls_failed, close_notify
+ * the response and mark the connection (kl_internal_http_conn_res_tls_failed: tls_failed, close_notify
  * recorded as sent and abandoned). */
 enum { IM_BEGIN, IM_CHUNK, IM_END };
 static void im_case(int *utest_result, int which) {
@@ -1714,7 +1714,7 @@ UTEST(send_fail, tls_a_buffered_response_whose_session_blocks_part_way_resumes) 
     char cl[48];
     KlIoVec iov[7];
     size_t total = 0;
-    ASSERT_GT(kl_http_response_build_iovec(&r, iov, 7, cl, sizeof cl, &total), 0);
+    ASSERT_GT(kl_internal_http_response_build_iovec(&r, iov, 7, cl, sizeof cl, &total), 0);
     printf("  tls blocks part way: %d then %d (failed %d), then %d; on wire %zu of %zu\n", first,
            second, failed, rc, g_bf_wn, total);
     int whole = g_bf_wn == total && memcmp(g_bf_wire + g_bf_wn - (sizeof RC_BODY - 1), RC_BODY,
@@ -1926,7 +1926,7 @@ static int bf_srv_start(void) {
     T_STORE(g_log_outcome, -1);
     if (kl_http_server_init(&g_srv, &cfg) < 0) return -1;
     bf_routes(&g_srv);
-    kl_plat_thread_create(&g_tid, server_thread_fn, &g_srv);
+    kl_internal_plat_thread_create(&g_tid, server_thread_fn, &g_srv);
     for (int i = 0; i < 200 && kl_http_server_bound_port(&g_srv) == 0; i++) kl_test_sleep_ms(10);
     return kl_http_server_bound_port(&g_srv);
 }
@@ -2093,7 +2093,7 @@ static int nl_call(KlHttpResponse *res, int call) {
     case N_BEGIN_NO_OUTS:  rc = kl_http_response_begin_stream(res, 201, NULL, NULL); break;
     case N_BEGIN_NO_RES:   rc = kl_http_response_begin_stream(NULL, 201, &w, &wc); break;
     case N_END_NO_RES:     rc = kl_http_response_end_stream(NULL); break;
-    case N_WRITER_NO_CTX:  rc = kl_http_response_stream_write(NULL, "x", 1); break;
+    case N_WRITER_NO_CTX:  rc = kl_internal_http_response_stream_write(NULL, "x", 1); break;
     case N_TRY_WRITE_NO_RES:
         rc = kl_http_response_stream_try_write(NULL, "x", 1) == KL_HTTP_STREAM_ERROR ? -1 : 0;
         break;
@@ -2195,7 +2195,7 @@ UTEST(response_null, the_stream_family_refuses_null_before_any_change) {
                     ok = ok && kl_http_response_begin_stream(&t.res, 201, &w, &wc) == 0 && w && wc &&
                          (h2 ? g_sink_begins == 1 : rc_peer_read(&t, after, sizeof after) > 0);
                 } else {
-                    ok = ok && kl_http_response_stream_write(&t.res, "def", 3) == 0 &&
+                    ok = ok && kl_internal_http_response_stream_write(&t.res, "def", 3) == 0 &&
                          kl_http_response_end_stream(&t.res) == 0 &&
                          (h2 ? g_sink_ends == 1 : rc_peer_read(&t, after, sizeof after) > 0);
                 }

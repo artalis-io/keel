@@ -4,7 +4,7 @@
  * RUNTIME-INJECTED pollcomp COMPLETION backend.
  *
  * event_pollcomp.c is a PURE runtime provider (static KlEventOps + KlCompletionOps +
- * kl_event_provider_pollcomp(), no _builtin free functions), so it links as an extra
+ * kl_internal_event_provider_pollcomp(), no _builtin free functions), so it links as an extra
  * object next to a default libkeel.a and injects its completion axis at runtime via
  * KlHttpServerConfig.event_provider; with no duplicate-symbol clash against the default
  * backend's own compiled-in ops.
@@ -18,7 +18,7 @@
  * under ASan by `make smoke-completion-inject-asan`.
  */
 #include <keel/keel.h>
-#include "event_pollcomp_internal.h"   /* internal: kl_event_provider_pollcomp() */
+#include "event_pollcomp_internal.h"   /* internal: kl_internal_event_provider_pollcomp() */
 
 #include <pthread.h>
 #include <string.h>
@@ -55,7 +55,7 @@ int main(void) {
      * provider. No .sockets; the server auto-adopts the provider's overlapped native
      * provider since the injected loop advertises KL_EVENT_CAP_COMPLETION. */
     KlHttpServerConfig cfg = { .port = SMOKE_PORT, .bind_addr = "127.0.0.1",
-                     .event_provider = kl_event_provider_pollcomp() };
+                     .event_provider = kl_internal_event_provider_pollcomp() };
     if (kl_http_server_init(&g_srv, &cfg) < 0) {
         fprintf(stderr, "smoke-inject: server init failed (err=%d)\n", g_srv.last_error);
         return 1;

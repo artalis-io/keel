@@ -6,7 +6,7 @@
  * the Windows readiness backend (select()) can watch, so the channel is a connected loopback TCP pair.
  */
 #include "platform.h"
-#include "platform_socket.h"   /* kl_plat_socket_runtime_init: the PAL socket-runtime invariant */
+#include "platform_socket.h"   /* kl_internal_plat_socket_runtime_init: the PAL socket-runtime invariant */
 
 #include "sockcompat.h"   /* winsock2.h before windows.h */
 #include <windows.h>
@@ -81,7 +81,7 @@ fail:
 
 int kl_plat_wakeup_open(KlPlatWakeup *w)
 {
-    if (kl_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant: builds a loopback socket pair */
+    if (kl_internal_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant: builds a loopback socket pair */
     w->rd = w->wr = KL_INVALID_SOCKET;
 
     SOCKET sv[2];

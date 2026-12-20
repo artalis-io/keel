@@ -6,11 +6,11 @@
  * a handler that offloads blocking work to the pool and suspends the connection. The
  * worker finishes → writes the wakeup pipe → the completion loop's drain surfaces it as a
  * KL_COMP_WATCHER → the driver routes it to the pool's done_fn → kl_async_complete →
- * kl_http_comp_resume sends the response. Guards that the whole watcher-relay + resume
+ * kl_internal_http_comp_resume sends the response. Guards that the whole watcher-relay + resume
  * path fires on a completion loop. Runs in CI and under ASan.
  */
 #include <keel/keel.h>
-#include "../src/socket.h"     /* internal kl_socket_provider_pollcomp() */
+#include "../src/socket.h"     /* internal kl_internal_socket_provider_pollcomp() */
 #include "../src/protocols/http/http_conn_internal.h"  /* white-box: KlHttpConn layout + state enum */
 
 #include <pthread.h>
@@ -104,7 +104,7 @@ static int fetch_ok(KlAllocator *alloc, const KlHttpClientConfig *ccfg, const ch
 
 int main(void) {
     KlHttpServerConfig cfg = { .port = PORT, .bind_addr = "127.0.0.1",
-                     .sockets = kl_socket_provider_pollcomp() };
+                     .sockets = kl_internal_socket_provider_pollcomp() };
     if (kl_http_server_init(&g_srv, &cfg) < 0) {
         fprintf(stderr, "smoke-pollcomp-async: server init failed (err=%d)\n", g_srv.last_error);
         return 1;

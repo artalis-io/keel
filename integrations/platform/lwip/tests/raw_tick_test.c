@@ -19,7 +19,7 @@
  *              checksum + first/last byte match. This spans many tcp_sent rounds and hits
  *              tcp_sndbuf-full (ERR_MEM) backpressure, resumed on tcp_sent.
  *   (file)     GET /file → a temp file (64 KB, same pattern) served via kl_http_response_file
- *              (FILE mode → kl_comp_post_sendfile → the glue preads it into the send buffer +
+ *              (FILE mode → kl_internal_comp_post_sendfile → the glue preads it into the send buffer +
  *              reuses the send-pump). Client verifies the whole file body.
  *
  * SINGLE-THREADED lwIP discipline: NO_SYS=1 raw lwIP is not thread-safe and must run on ONE
@@ -39,7 +39,7 @@
 
 #include "keel_lwip_raw.h"
 #include "lwip_raw_testclient.h"   /* the raw-API test client (test-only TU, tick-thread calls) */
-#include "event_caps.h"           /* kl_event_ctx_sockets_compatible (internal negotiation) */
+#include "event_caps.h"           /* kl_internal_event_ctx_sockets_compatible (internal negotiation) */
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -64,8 +64,8 @@ static int run_p9_1(void) {
         return 1;
     }
     if (ctx.sockets == NULL)
-        ctx.sockets = kl_event_native_provider(&ctx.loop);
-    if (!kl_event_ctx_sockets_compatible(&ctx)) {
+        ctx.sockets = kl_internal_event_native_provider(&ctx.loop);
+    if (!kl_internal_event_ctx_sockets_compatible(&ctx)) {
         printf("P9-1 FAIL: lwip-raw completion loop + socket provider not compatible\n");
         kl_event_ctx_free(&ctx);
         return 1;
@@ -224,7 +224,7 @@ static void handle_file(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
     off_t sz = (off_t)P9_3_BODY_LEN;
     kl_http_response_status(res, 200);
     kl_http_response_header(res, "Content-Type", "application/octet-stream");
-    /* FILE mode → the completion driver posts kl_comp_post_sendfile. The response layer
+    /* FILE mode → the completion driver posts kl_internal_comp_post_sendfile. The response layer
      * OWNS closing fd (kl_http_response_reset/free); we do NOT close it here. */
     kl_http_response_file(res, fd, sz);
 }
@@ -412,7 +412,7 @@ static int run_p9_3(void) {
  *                          free-by-owner (pcb already dead) + exactly-one close, no UAF.
  *   C4 idle-timeout      - a raw client connects, sends a partial request (no CRLFCRLF) and
  *                          never completes it; the server's idle sweep (short read_timeout_ms)
- *                          calls kl_comp_cancel → tcp_abort → terminal completion → one release.
+ *                          calls kl_internal_comp_cancel → tcp_abort → terminal completion → one release.
  * Each case prints its PASS marker. The whole run is under ASan/UBSan/LSan in CI. */
 #define P9_4_PORT           7782
 #define P9_4_REQ_ROOT       "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
@@ -497,7 +497,7 @@ static void p4_poll_cb(void *ud) {
         }
     } else if (stage == P4_IDLE) {
         /* Send a partial (never-completed) request; the server's short read_timeout_ms drives
-         * the idle sweep → kl_comp_cancel → tcp_abort → terminal completion → one release. The
+         * the idle sweep → kl_internal_comp_cancel → tcp_abort → terminal completion → one release. The
          * client's lc_err resolves when the server RSTs it. */
         if (!g_p4_many_started) {
             g_p4_many_started = 1;
@@ -506,7 +506,7 @@ static void p4_poll_cb(void *ud) {
             kl_lwr_lc_start(g_lo4, P9_4_PORT, P9_4_REQ_PARTIAL, sizeof(P9_4_REQ_PARTIAL) - 1,
                             0, 0);
         } else if (kl_lwr_lc_done()) {
-            p4_pass(P4_IDLE, "idle-timeout/kl_comp_cancel");
+            p4_pass(P4_IDLE, "idle-timeout/kl_internal_comp_cancel");
             atomic_store(&g_p4_stage, P4_DONE);
             atomic_store(&g_p4_finished, 1);
             kl_http_server_stop(s);

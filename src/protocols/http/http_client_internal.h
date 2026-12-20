@@ -80,10 +80,10 @@ typedef struct {
     size_t              stash_len, stash_off, stash_cap;
     const char         *pend_in;        /* compressed body bytes not yet fed: borrowed from the
                                          * client's receive buffer, which it neither refills nor
-                                         * moves until kl_http_client_decomp_resume drained this */
+                                         * moves until kl_internal_http_client_decomp_resume drained this */
     size_t              pend_in_len;
     int                 complete_pending; /* message-complete happened while paused: user
-                                           * on_complete deferred to kl_http_client_decomp_resume */
+                                           * on_complete deferred to kl_internal_http_client_decomp_resume */
 } DecompStreamWrap;
 
 /* Compressed bytes per dfeed call on a pausable wrapper; bounds the output one call can produce. */
@@ -233,34 +233,34 @@ struct KlHttpClient {
  * ══════════════════════════════════════════════════════════════════════ */
 
 /* CRLF injection guard: 1 if s[0..len) contains CR or LF. */
-int kl_http_client_has_crlf(const char *s, size_t len);
+int kl_internal_http_client_has_crlf(const char *s, size_t len);
 
 /* Write url's authority as a Host header value or absolute-form needs it (RFC 9110 7.2): the host,
  * bracketed when it is an IPv6 literal, then ":port" unless the port is the scheme's default.
  * Returns the length written (NUL-terminated), or -1 if it does not fit. */
-int kl_http_client_authority(const KlUrl *url, char *out, size_t cap);
+int kl_internal_http_client_authority(const KlUrl *url, char *out, size_t cap);
 
 /* Plain-or-TLS I/O abstraction over the socket provider. Returns kl_ssize_t
  * (pointer-width, freestanding) so the async client's I/O locals stay errno-free. */
 /* Provider-aware pool access for the clients (http_client_pool.c). A pooled connection keeps the
  * provider it was made through: it is closed through it, and acquired only by a request on the same
  * provider. The public acquire/release/discard use the pool ctx's provider. */
-int  kl_http_client_pool_acquire_sp(KlHttpClientPool *pool, const KlSocketProvider *sp,
+int  kl_internal_http_client_pool_acquire_sp(KlHttpClientPool *pool, const KlSocketProvider *sp,
                                     const char *host, int port, const KlTlsConfig *tls,
                                     const char *proxy_host, int proxy_port,
                                     KlHttpClientPoolConn *conn);
-int  kl_http_client_pool_release_sp(KlHttpClientPool *pool, const KlSocketProvider *sp,
+int  kl_internal_http_client_pool_release_sp(KlHttpClientPool *pool, const KlSocketProvider *sp,
                                     KlHttpClientPoolConn *conn, const char *host, int port,
                                     const KlTlsConfig *tls, const char *proxy_host, int proxy_port);
-void kl_http_client_pool_discard_sp(const KlSocketProvider *sp, KlHttpClientPoolConn *conn);
+void kl_internal_http_client_pool_discard_sp(const KlSocketProvider *sp, KlHttpClientPoolConn *conn);
 
-kl_ssize_t kl_http_client_io_write(const KlSocketProvider *p, KlSocketHandle fd,
+kl_ssize_t kl_internal_http_client_io_write(const KlSocketProvider *p, KlSocketHandle fd,
                               KlTls *tls, const void *buf, size_t len);
-kl_ssize_t kl_http_client_io_read(const KlSocketProvider *p, KlSocketHandle fd,
+kl_ssize_t kl_internal_http_client_io_read(const KlSocketProvider *p, KlSocketHandle fd,
                              KlTls *tls, void *buf, size_t len);
 
 /* Heap request formatting (buffered + chunked-headers-only forms). */
-char *kl_http_client_build_request(KlAllocator *alloc,
+char *kl_internal_http_client_build_request(KlAllocator *alloc,
                               const char *method, const KlUrl *url,
                               const KlHttpClientHeader *headers, int num_headers,
                               const char *body, size_t body_len,
@@ -268,12 +268,12 @@ char *kl_http_client_build_request(KlAllocator *alloc,
                               const char *absolute_url);
 /* headers + "Proxy-Authorization: <auth>" for a plain-HTTP request through a proxy; see
  * http_client_common.c. */
-const KlHttpClientHeader *kl_http_client_with_proxy_auth(KlAllocator *alloc,
+const KlHttpClientHeader *kl_internal_http_client_with_proxy_auth(KlAllocator *alloc,
                                                          const KlHttpClientHeader *headers,
                                                          int num_headers, const char *auth,
                                                          KlHttpClientHeader **owned, int *out_n);
 
-char *kl_http_client_build_request_headers_only(KlAllocator *alloc,
+char *kl_internal_http_client_build_request_headers_only(KlAllocator *alloc,
                                            const char *method, const KlUrl *url,
                                            const KlHttpClientHeader *headers,
                                            int num_headers, size_t *out_len,
@@ -281,30 +281,30 @@ char *kl_http_client_build_request_headers_only(KlAllocator *alloc,
                                            const char *absolute_url);
 
 /* Response header helpers. */
-const char *kl_http_client_find_header_value(const KlHttpClientResponse *resp,
+const char *kl_internal_http_client_find_header_value(const KlHttpClientResponse *resp,
                                         const char *name);
-void kl_http_client_remove_header(KlHttpClientResponse *resp, const char *name);
+void kl_internal_http_client_remove_header(KlHttpClientResponse *resp, const char *name);
 
 /* 1 if the response's Connection header carries the "close" token. */
-int kl_http_client_server_wants_close(const KlHttpClientResponse *resp);
+int kl_internal_http_client_server_wants_close(const KlHttpClientResponse *resp);
 
 /* Post-process a buffered response: inflate the body if Content-Encoding matches the decompressor.
  * Returns 0 on success / no-op, -1 if decompression failed, -2 if the decompressed body exceeds
  * max (0 = no bound). */
-int kl_http_client_decompress_response_body(KlHttpClientResponse *resp,
+int kl_internal_http_client_decompress_response_body(KlHttpClientResponse *resp,
                                             KlDecompressConfig *dcfg, size_t max);
 
 /* Streaming decompression wrapper callbacks (installed on the response parser
  * so a matching Content-Encoding is inflated transparently). */
-int  kl_http_client_decomp_on_body(const char *data, size_t len, void *user_data);
-int  kl_http_client_decomp_on_headers(int status, const KlHttpClientHeader *headers,
+int  kl_internal_http_client_decomp_on_body(const char *data, size_t len, void *user_data);
+int  kl_internal_http_client_decomp_on_headers(int status, const KlHttpClientHeader *headers,
                                  int num_headers, void *user_data);
-void kl_http_client_decomp_on_complete(void *user_data);
+void kl_internal_http_client_decomp_on_complete(void *user_data);
 /* Continue a paused wrapper: deliver the stash, feed the pending compressed input, then run a
  * deferred user on_complete. Returns 0 when all of that is done, 1 if the user paused again, -1 on a
  * decode failure (w->failed set) or a user abort. */
-int  kl_http_client_decomp_resume(DecompStreamWrap *w);
+int  kl_internal_http_client_decomp_resume(DecompStreamWrap *w);
 /* Release what a wrapper owns (decoder session, stash); the struct itself stays. */
-void kl_http_client_decomp_release(DecompStreamWrap *w);
+void kl_internal_http_client_decomp_release(DecompStreamWrap *w);
 
 #endif /* KEEL_HTTP_CLIENT_INTERNAL_H */

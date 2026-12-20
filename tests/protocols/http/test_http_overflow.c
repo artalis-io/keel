@@ -23,7 +23,7 @@ UTEST(overflow, conn_pool_negative) {
     KlAllocator alloc = kl_allocator_default();
     KlHttpConnPool pool;
 
-    ASSERT_EQ(kl_http_conn_pool_init(&pool, -100, &alloc), -1);
+    ASSERT_EQ(kl_internal_http_conn_pool_init(&pool, -100, &alloc), -1);
 }
 
 UTEST(overflow, conn_pool_size_guard_exists) {
@@ -41,8 +41,8 @@ UTEST(overflow, conn_pool_zero) {
     /* http_connection.c:42: capacity <= 0 */
     KlAllocator alloc = kl_allocator_default();
     KlHttpConnPool pool;
-    ASSERT_EQ(kl_http_conn_pool_init(&pool, 0, &alloc), -1);
-    ASSERT_EQ(kl_http_conn_pool_init(&pool, -1, &alloc), -1);
+    ASSERT_EQ(kl_internal_http_conn_pool_init(&pool, 0, &alloc), -1);
+    ASSERT_EQ(kl_internal_http_conn_pool_init(&pool, -1, &alloc), -1);
 }
 
 /* ── Chunked hex overflow ────────────────────────────────────────── */

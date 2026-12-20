@@ -72,8 +72,8 @@ static void xt_writer(void *arg) {
 UTEST(atomic_lock_free, store_is_visible_across_threads) {
     KlPlatThread th;
     xt_flag = 0;
-    ASSERT_EQ(0, kl_plat_thread_create(&th, xt_writer, NULL));
-    kl_plat_thread_join(&th);
+    ASSERT_EQ(0, kl_internal_plat_thread_create(&th, xt_writer, NULL));
+    kl_internal_plat_thread_join(&th);
     ASSERT_EQ(99, kl_atomic_load_int(&xt_flag));
 }
 

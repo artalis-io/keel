@@ -372,7 +372,7 @@ UTEST(cross, tls_async_suspend_resume) {
     kl_http_server_route(&srv, "GET", "/tls-async", handle_tls_async, &srv, NULL);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &srv);
     wait_for_bind(&srv);
     ASSERT_TRUE(kl_http_server_bound_port(&srv) > 0);
 
@@ -391,7 +391,7 @@ UTEST(cross, tls_async_suspend_resume) {
 
     kl_test_closesock(fd);
     kl_http_server_stop(&srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&srv);
 }
 
@@ -480,7 +480,7 @@ UTEST(cross, middleware_body_async) {
                     kl_http_body_reader_buffer);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &srv);
     wait_for_bind(&srv);
 
     /* Test: missing auth header → 401 */
@@ -516,7 +516,7 @@ UTEST(cross, middleware_body_async) {
     }
 
     kl_http_server_stop(&srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&srv);
 }
 
@@ -619,7 +619,7 @@ UTEST(cross, tls_middleware_compress) {
     kl_http_server_route(&srv, "GET", "/compressed", handle_compressed, NULL, NULL);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &srv);
     wait_for_bind(&srv);
 
     /* Unauthenticated → 401 (middleware short-circuits before compression) */
@@ -656,7 +656,7 @@ UTEST(cross, tls_middleware_compress) {
     }
 
     kl_http_server_stop(&srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&srv);
 }
 
@@ -728,7 +728,7 @@ UTEST(cross, stats_during_async) {
     kl_http_server_route(&srv, "GET", "/hold", handle_hold, &srv, NULL);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &srv);
     wait_for_bind(&srv);
 
     int fd = connect_to(kl_http_server_bound_port(&srv));
@@ -747,7 +747,7 @@ UTEST(cross, stats_during_async) {
 
     kl_test_closesock(fd);
     kl_http_server_stop(&srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&srv);
 }
 

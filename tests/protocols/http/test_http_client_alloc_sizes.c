@@ -4,7 +4,7 @@
  *
  * KlAllocator.free takes a size, and a sized allocator (an arena, a pool, a size-class allocator)
  * relies on it. Two response paths broke it:
- *   - kl_http_client_remove_header dropped num_headers without resizing the header array, and
+ *   - kl_internal_http_client_remove_header dropped num_headers without resizing the header array, and
  *     kl_http_client_response_free then freed the array at the new, smaller size;
  *   - a decompressed body was adopted as is: the decompressor allocates out_len bytes (its contract
  *     is "free with out_len"), but a response body is freed at body_len + 1, and it was not
@@ -73,13 +73,13 @@ UTEST(alloc_sizes, remove_header_then_free_uses_the_allocated_sizes) {
     ASSERT_EQ(parse("HTTP/1.1 200 OK\r\nA: 1\r\nContent-Encoding: x\r\nB: 2\r\n"
                     "Content-Length: 2\r\n\r\nok", &r), 0);
     ASSERT_EQ(r.num_headers, 4);
-    kl_http_client_remove_header(&r, "Content-Encoding");
+    kl_internal_http_client_remove_header(&r, "Content-Encoding");
     ASSERT_EQ(r.num_headers, 3);
-    ASSERT_TRUE(kl_http_client_find_header_value(&r, "Content-Encoding") == NULL);
-    ASSERT_STREQ(kl_http_client_find_header_value(&r, "B"), "2");
-    kl_http_client_remove_header(&r, "A");
-    kl_http_client_remove_header(&r, "B");
-    kl_http_client_remove_header(&r, "Content-Length");      /* down to zero headers */
+    ASSERT_TRUE(kl_internal_http_client_find_header_value(&r, "Content-Encoding") == NULL);
+    ASSERT_STREQ(kl_internal_http_client_find_header_value(&r, "B"), "2");
+    kl_internal_http_client_remove_header(&r, "A");
+    kl_internal_http_client_remove_header(&r, "B");
+    kl_internal_http_client_remove_header(&r, "Content-Length");      /* down to zero headers */
     ASSERT_EQ(r.num_headers, 0);
     kl_http_client_response_free(&r);
     ASSERT_EQ(g_bad_frees, 0);                                 /* was: the array freed short */
@@ -119,11 +119,11 @@ UTEST(alloc_sizes, decompressed_body_is_freed_with_its_size_and_terminated) {
     KlDecompressConfig dc;
     memset(&dc, 0, sizeof dc);
     dc.factory = md_factory;
-    ASSERT_EQ(kl_http_client_decompress_response_body(&r, &dc, 0), 0);
+    ASSERT_EQ(kl_internal_http_client_decompress_response_body(&r, &dc, 0), 0);
     ASSERT_EQ(r.body_len, (size_t)6);
     ASSERT_EQ(memcmp(r.body, "aabbcc", 6), 0);
     ASSERT_EQ(r.body[6], '\0');                                /* terminated like every body */
-    ASSERT_TRUE(kl_http_client_find_header_value(&r, "Content-Encoding") == NULL);
+    ASSERT_TRUE(kl_internal_http_client_find_header_value(&r, "Content-Encoding") == NULL);
     kl_http_client_response_free(&r);
     ASSERT_EQ(g_bad_frees, 0);                                 /* was: freed at 7, allocated at 6 */
     ASSERT_EQ(g_unknown_frees, 0);

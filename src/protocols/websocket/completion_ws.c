@@ -1,45 +1,45 @@
 /*
  * completion_ws.c - the WebSocket-over-completion leg of the completion driver: the WS
  * connection drive. Reaches back into
- * the server TU for kl_comp_close / kl_comp_tls_flush (completion_internal.h); reuses the
+ * the server TU for kl_internal_comp_close / kl_internal_comp_tls_flush (completion_internal.h); reuses the
  * transport-agnostic WS frame core (kl_ws_server_*) verbatim; no WebSocket-protocol code
  * and no IOCP/pollcomp symbol appears here.
  */
 #include <keel/http_server.h>
 #include <keel/http_connection.h>
-#include <keel/websocket_server.h> /* kl_ws_server_on_readable_data: WS over completion */
+#include <keel/websocket_server.h> /* kl_internal_ws_server_on_readable_data: WS over completion */
 #include "websocket_server_internal.h"
-#include "completion_http.h"     /* kl_comp_post_recv (HTTP wrapper): pulls the neutral completion.h */
-#include "completion_internal.h" /* kl_comp_close / kl_comp_tls_flush */
+#include "completion_http.h"     /* kl_internal_comp_post_recv (HTTP wrapper): pulls the neutral completion.h */
+#include "completion_internal.h" /* kl_internal_comp_close / kl_internal_comp_tls_flush */
 #include "http_proto_hooks.h"         /* completion-drive seam registration */
 #include <stdint.h>
 #include <sys/types.h>           /* kl_ssize_t (TLS read return): previously pulled
                                     transitively via http_response.h before off_t neutralization */
 
 /* Drive an established WebSocket connection over the completion loop. Feed
- * received bytes to the transport-agnostic WS frame core (kl_ws_server_on_readable_data,
- * the analogue of kl_http2_server_feed); its callbacks emit frames through conn_write (the
+ * received bytes to the transport-agnostic WS frame core (kl_internal_ws_server_on_readable_data,
+ * the analogue of kl_internal_http2_server_feed); its callbacks emit frames through conn_write (the
  * memory-BIO out ring for TLS) which we flush (plus any drain-buffered output). Reuses
  * the WS core + KlTls vtable verbatim: no WebSocket-protocol code and no IOCP/pollcomp
  * symbol appears here, so the completion axis stays out of the WS layer entirely. */
-void kl_comp_ws_drive(struct KlHttpServer *s, KlHttpConn *c) {
+void kl_internal_comp_ws_drive(struct KlHttpServer *s, KlHttpConn *c) {
     if (c->tls) {
         for (;;) {
             kl_ssize_t p = c->tls->read(c->tls, c->stream.fd, c->stream.read_buf, c->stream.read_cap);
-            if (p < 0) { kl_comp_close(s, c); return; }
+            if (p < 0) { kl_internal_comp_close(s, c); return; }
             if (p == 0) {                              /* WANT_READ: need the network */
                 /* ...once the queued frames are out: a client that does not read its frames is not
                  * read either, so its output cannot pile up without bound. */
-                kl_comp_recv_after_output(s, c);
+                kl_internal_comp_recv_after_output(s, c);
                 return;
             }
-            KlHttpConnState st = (KlHttpConnState)kl_ws_server_on_readable_data(
+            KlHttpConnState st = (KlHttpConnState)kl_internal_ws_server_on_readable_data(
                                  c, (uint8_t *)c->stream.read_buf, (size_t)p);
-            if (st == KL_HTTP_CONN_WEBSOCKET && kl_ws_server_drain_pending(c))
-                st = (KlHttpConnState)kl_ws_server_on_writable(c);   /* flush buffered frames */
-            if (kl_comp_tls_flush(c) < 0) { kl_comp_close(s, c); return; }   /* ring → queue */
+            if (st == KL_HTTP_CONN_WEBSOCKET && kl_internal_ws_server_drain_pending(c))
+                st = (KlHttpConnState)kl_internal_ws_server_on_writable(c);   /* flush buffered frames */
+            if (kl_internal_comp_tls_flush(c) < 0) { kl_internal_comp_close(s, c); return; }   /* ring → queue */
             /* Closing (a Close frame answered or sent): close once the queued frames are out. */
-            if (st != KL_HTTP_CONN_WEBSOCKET) { kl_comp_close_after_output(s, c); return; }
+            if (st != KL_HTTP_CONN_WEBSOCKET) { kl_internal_comp_close_after_output(s, c); return; }
             /* Read again until WANT_READ (which posts the recv): pending() counts only the current
              * record's decrypted remainder, not whole records the engine holds as ciphertext. */
         }
@@ -47,22 +47,22 @@ void kl_comp_ws_drive(struct KlHttpServer *s, KlHttpConn *c) {
     /* Plaintext: the received frame bytes are already in read_buf; the callbacks emit through
      * conn_write, which on a completion loop puts the frames on the connection's output queue (one
      * ordered overlapped send at a time, never a send on the loop thread). */
-    KlHttpConnState st = (KlHttpConnState)kl_ws_server_on_readable_data(
+    KlHttpConnState st = (KlHttpConnState)kl_internal_ws_server_on_readable_data(
                          c, (uint8_t *)c->stream.read_buf, c->stream.read_len);
     c->stream.read_len = 0;
-    if (st == KL_HTTP_CONN_WEBSOCKET && kl_ws_server_drain_pending(c))
-        st = (KlHttpConnState)kl_ws_server_on_writable(c);
+    if (st == KL_HTTP_CONN_WEBSOCKET && kl_internal_ws_server_drain_pending(c))
+        st = (KlHttpConnState)kl_internal_ws_server_on_writable(c);
     /* Closing (a Close frame answered or sent): close once the queued frames are out. */
-    if (st != KL_HTTP_CONN_WEBSOCKET) { kl_comp_close_after_output(s, c); return; }
+    if (st != KL_HTTP_CONN_WEBSOCKET) { kl_internal_comp_close_after_output(s, c); return; }
     /* Read again once the frames are out: a client that does not read its frames is not read. */
-    kl_comp_recv_after_output(s, c);
+    kl_internal_comp_recv_after_output(s, c);
 }
 
 /* Completion-drive seam registration (http_proto_hooks.h): completion_http_server.c reaches
  * WebSocket-over-completion only through this table. The installer (called by
  * completion_http_server.c) registers it and pulls this object out of the archive. */
-static const KlWsCompHooks kl_ws_comp_hooks_table = { .drive = kl_comp_ws_drive };
+static const KlWsCompHooks kl_ws_comp_hooks_table = { .drive = kl_internal_comp_ws_drive };
 
-void kl_ws_comp_hooks_install(void) {
-    kl_ws_comp_hooks_set(&kl_ws_comp_hooks_table);
+void kl_internal_ws_comp_hooks_install(void) {
+    kl_internal_ws_comp_hooks_set(&kl_ws_comp_hooks_table);
 }

@@ -146,7 +146,7 @@ static KlAllocator g_alloc;   /* the outbound buffers' allocator: it outlives th
 static void srv_thread(void *arg) { kl_http_server_run((KlHttpServer *)arg); }
 
 static int completion_loop(void) {
-    return (kl_event_caps(&kl_http_server_event_ctx(&g_s)->loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    return (kl_internal_event_caps(&kl_http_server_event_ctx(&g_s)->loop) & KL_EVENT_CAP_COMPLETION) != 0;
 }
 
 /* Handlers. */
@@ -380,7 +380,7 @@ static int al_start(int read_timeout_ms, int drain_timeout_ms, size_t max_body, 
     routes(&g_s);
     kl_ws_server_config_init(&g_ws);
     (void)kl_http_server_ws_upgrade(&g_s, "/ws", &g_ws);
-    if (kl_plat_thread_create(&g_t, srv_thread, &g_s) != 0) return -1;
+    if (kl_internal_plat_thread_create(&g_t, srv_thread, &g_s) != 0) return -1;
     T_STORE(g_running, 1);
     for (int i = 0; i < 300 && kl_http_server_bound_port(&g_s) == 0; i++) kl_test_sleep_ms(10);
     return kl_http_server_bound_port(&g_s);
@@ -388,7 +388,7 @@ static int al_start(int read_timeout_ms, int drain_timeout_ms, size_t max_body, 
 static void al_join(void) {
     if (!T_LOAD(g_running)) return;
     kl_http_server_stop(&g_s);
-    kl_plat_thread_join(&g_t);
+    kl_internal_plat_thread_join(&g_t);
 }
 static void al_free(void) {
     if (!T_LOAD(g_running)) return;

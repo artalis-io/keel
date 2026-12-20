@@ -38,7 +38,7 @@
 #include <keel/socket.h>
 #include <keel/http_client.h>
 #include <keel/websocket_client.h>
-#include "event_caps.h"   /* kl_event_caps: the async probes need a readiness loop */
+#include "event_caps.h"   /* kl_internal_event_caps: the async probes need a readiness loop */
 #include <errno.h>
 #include <string.h>
 #include <stdio.h>
@@ -223,7 +223,7 @@ UTEST(cloexec, async_client_marks_its_socket) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ev;
     ASSERT_EQ(kl_event_ctx_init(&ev, &a), 0);
-    if (!(kl_event_caps(kl_event_ctx_loop(&ev)) & KL_EVENT_CAP_READINESS)) {
+    if (!(kl_internal_event_caps(kl_event_ctx_loop(&ev)) & KL_EVENT_CAP_READINESS)) {
         kl_event_ctx_free(&ev);   /* a native-fd probe cannot drive a completion loop */
         return;
     }
@@ -249,7 +249,7 @@ UTEST(cloexec, websocket_client_marks_its_socket) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ev;
     ASSERT_EQ(kl_event_ctx_init(&ev, &a), 0);
-    if (!(kl_event_caps(kl_event_ctx_loop(&ev)) & KL_EVENT_CAP_READINESS)) {
+    if (!(kl_internal_event_caps(kl_event_ctx_loop(&ev)) & KL_EVENT_CAP_READINESS)) {
         kl_event_ctx_free(&ev);
         return;
     }

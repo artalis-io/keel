@@ -13,7 +13,7 @@
  */
 
 #include "http_server_plat.h"
-#include "http_internal.h"        /* kl_http_server_log / kl_http_server_log_errno + KlHttpServer */
+#include "http_internal.h"        /* kl_internal_http_server_log / kl_internal_http_server_log_errno + KlHttpServer */
 #include "socket.h"
 #include "sockaddr_native.h" /* KlSockAddr <-> sockaddr (bind currency) */
 #include <keel/allocator.h>
@@ -116,12 +116,12 @@ void kl_http_server_test_signal_handler(int sig) { kl_signal_handler(sig); }
 #endif
 #endif
 
-void kl_http_server_plat_signals_install(KlHttpServer *s) {
+void kl_internal_http_server_plat_signals_install(KlHttpServer *s) {
 #if !defined(KL_NO_SIGNAL)
     signal(SIGPIPE, SIG_IGN);
     if (s->config.install_signal_handlers) {
         if (!atomic_is_lock_free(&kl_signal_server) || !atomic_is_lock_free(&kl_signal_inflight)) {
-            kl_http_server_log(s, KL_HTTP_SERVER_LOG_ERROR,
+            kl_internal_http_server_log(s, KL_HTTP_SERVER_LOG_ERROR,
                                "signal handlers not installed: atomics are not lock-free here");
             return;
         }
@@ -147,8 +147,8 @@ void kl_http_server_plat_signals_install(KlHttpServer *s) {
 #endif
 }
 
-/* cppcheck-suppress constParameterPointer ; symmetric with kl_http_server_plat_signals_install */
-void kl_http_server_plat_signals_restore(KlHttpServer *s) {
+/* cppcheck-suppress constParameterPointer ; symmetric with kl_internal_http_server_plat_signals_install */
+void kl_internal_http_server_plat_signals_restore(KlHttpServer *s) {
 #if !defined(KL_NO_SIGNAL)
     if (s->config.install_signal_handlers) {
         kl_signal_lock_take();
@@ -203,34 +203,34 @@ static void log_unix_node_failure(KlHttpServer *s, KlUnixNodeStatus st, int err,
                                   const KlUnixNodePolicy *policy) {
     switch (st) {
         case KL_UNIX_NODE_ERR_INVALID_PATH:
-            kl_http_server_log(s, KL_HTTP_SERVER_LOG_ERROR, "invalid unix socket path");
+            kl_internal_http_server_log(s, KL_HTTP_SERVER_LOG_ERROR, "invalid unix socket path");
             break;
         case KL_UNIX_NODE_ERR_UNKNOWN_OWNER:
-            kl_http_server_log(s, KL_HTTP_SERVER_LOG_ERROR,
+            kl_internal_http_server_log(s, KL_HTTP_SERVER_LOG_ERROR,
                    "unknown unix socket owner '%s' or group '%s'",
                    policy->owner ? policy->owner : "", policy->group ? policy->group : "");
             break;
         case KL_UNIX_NODE_ERR_UNTRUSTED_PARENT:
-            kl_http_server_log(s, KL_HTTP_SERVER_LOG_ERROR,
+            kl_internal_http_server_log(s, KL_HTTP_SERVER_LOG_ERROR,
                    "refusing unix socket cleanup: parent directory outside the trust boundary");
             break;
         case KL_UNIX_NODE_ERR_FOREIGN_NODE:
-            kl_http_server_log(s, KL_HTTP_SERVER_LOG_ERROR,
+            kl_internal_http_server_log(s, KL_HTTP_SERVER_LOG_ERROR,
                    "refusing unix socket cleanup: existing node is not a socket the server owns");
             break;
         case KL_UNIX_NODE_ERR_NOMEM:
-            kl_http_server_log(s, KL_HTTP_SERVER_LOG_ERROR,
+            kl_internal_http_server_log(s, KL_HTTP_SERVER_LOG_ERROR,
                    "out of memory resolving unix socket owner/group");
             break;
         case KL_UNIX_NODE_ERR_SOCKET:
         case KL_UNIX_NODE_ERR_BIND:
         default:
-            kl_http_server_log(s, KL_HTTP_SERVER_LOG_ERROR, "unix socket bind failed: %s", strerror(err));
+            kl_internal_http_server_log(s, KL_HTTP_SERVER_LOG_ERROR, "unix socket bind failed: %s", strerror(err));
             break;
     }
 }
 
-int kl_http_server_plat_bind_unix(KlHttpServer *s) {
+int kl_internal_http_server_plat_bind_unix(KlHttpServer *s) {
     KlUnixNodePolicy policy = {
         .path         = s->config.unix_socket_path,
         .unlink_stale = s->config.unix_socket_unlink,
@@ -240,7 +240,7 @@ int kl_http_server_plat_bind_unix(KlHttpServer *s) {
         .set_mode     = s->config.unix_socket_mode != 0,
     };
     int err = 0;
-    KlUnixNodeStatus st = kl_unix_socket_node_bind(&policy, s->ev.sockets, &s->alloc_storage,
+    KlUnixNodeStatus st = kl_internal_unix_socket_node_bind(&policy, s->ev.sockets, &s->alloc_storage,
                                                    &s->unix_node, &s->listen_fd, &err);
     if (st != KL_UNIX_NODE_OK) {
         log_unix_node_failure(s, st, err, &policy);
@@ -251,9 +251,9 @@ int kl_http_server_plat_bind_unix(KlHttpServer *s) {
     return 0;
 }
 
-void kl_http_server_plat_unlink_owned_unix(KlHttpServer *s) {
+void kl_internal_http_server_plat_unlink_owned_unix(KlHttpServer *s) {
     if (s->unix_socket_owned)
-        (void)kl_unix_socket_node_teardown(&s->unix_node, s->config.unix_socket_unlink);
+        (void)kl_internal_unix_socket_node_teardown(&s->unix_node, s->config.unix_socket_unlink);
     s->unix_socket_owned = 0;
 }
 
@@ -273,7 +273,7 @@ static int peer_is_unix(int fd) {
     return ss.ss_family == AF_UNIX;
 }
 
-int kl_http_server_plat_peer_cred_readable(const KlSocketProvider *p) {
+int kl_internal_http_server_plat_peer_cred_readable(const KlSocketProvider *p) {
     /* Identity of the ops table, not the NATIVE_FD capability: lwIP's BSD provider advertises
      * NATIVE_FD for its own (lwIP-numbered) sockets, and a decorator may route I/O elsewhere. */
     return !p || (p->ops == kl_socket_provider_posix()->ops &&
@@ -340,11 +340,11 @@ unsigned kl_platform_caps(void) {
     return caps;
 }
 
-void kl_http_server_plat_unsetenv(const char *name) {
+void kl_internal_http_server_plat_unsetenv(const char *name) {
     unsetenv(name);
 }
 
-int kl_http_server_plat_peer_label_fd(KlSocketHandle fd, char *buf, size_t buflen) {
+int kl_internal_http_server_plat_peer_label_fd(KlSocketHandle fd, char *buf, size_t buflen) {
 #if defined(__linux__) && defined(SO_PEERSEC)
     socklen_t len = (socklen_t)buflen;
     if (getsockopt((int)fd, SOL_SOCKET, SO_PEERSEC, buf, &len) != 0)

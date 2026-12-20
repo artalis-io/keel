@@ -2,7 +2,7 @@
 # tools/check_no_dgram_life.sh - stale-name gate for the completion-lifetime token.
 #
 # The token that pins completion-op storage past its owner (src/completion_life.{h,c}, KlCompLife,
-# kl_comp_life_*) was first written for datagrams and carried a datagram name. Windows Named Pipe
+# kl_internal_comp_life_*) was first written for datagrams and carried a datagram name. Windows Named Pipe
 # streams became its second owner, which made that name false, so it was renamed. This gate keeps the
 # old names from coming back in code or living docs, where they would again suggest the token is
 # datagram-specific.
@@ -25,8 +25,8 @@ selftest() {
     hit  '#include "datagram''_life.h"'
     hit  "tests/test_datagram""_life.c"
     hit  "IOURING_TEST_SUITES = datagram""_life datagram_live"
-    miss "KlCompLife *l = kl_comp_life_create(a, t, f, c, d);"
-    miss "datagram_live datagram_open KlDgramCore kl_dgram_core_init KlDgramOpKind"
+    miss "KlCompLife *l = kl_internal_comp_life_create(a, t, f, c, d);"
+    miss "datagram_live datagram_open KlDgramCore kl_internal_dgram_core_init KlDgramOpKind"
     [ $fail -eq 0 ] || exit 1
 }
 
@@ -41,7 +41,7 @@ hits=$(git ls-files -z | tr '\0' '\n' \
       done)
 if [ -n "$hits" ]; then
     printf '%s\n' "$hits"
-    echo "check-no-dgram-life: FAILED, a datagram-era name for the completion-lifetime token reappeared; use KlCompLife / kl_comp_life_* / completion_life.{h,c}"
+    echo "check-no-dgram-life: FAILED, a datagram-era name for the completion-lifetime token reappeared; use KlCompLife / kl_internal_comp_life_* / completion_life.{h,c}"
     exit 1
 fi
 echo "check-no-dgram-life: OK (no datagram-era token name in code or living docs; docs/archive excluded as history; self-canary green)"

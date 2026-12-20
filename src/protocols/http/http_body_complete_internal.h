@@ -12,6 +12,6 @@
  * delivery (it suspended the connection, selected an answer, or paused the read): then the
  * completion is owed and delivered once, after any kept body bytes, by the resume that awaits the
  * body or the un-pause. A request with no connection (a parser driven directly) gets it now. */
-void kl_http_request_body_complete(KlHttpRequest *req);
+void kl_internal_http_request_body_complete(KlHttpRequest *req);
 
 #endif /* KEEL_SRC_HTTP_BODY_COMPLETE_INTERNAL_H */

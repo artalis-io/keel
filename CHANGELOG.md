@@ -457,7 +457,7 @@ committed the response).
   so a registration that grew the table left that request reading freed memory, and one from
   another thread raced the loop. The check is made at registration only (one atomic load); matching,
   dispatch and the hosted run loops are unchanged. A freestanding server, which drives the
-  completion loop itself (`kl_http_server_run_completion_loop`), closes registration on its first
+  completion loop itself, closes registration on its first
   tick, before that tick accepts or matches anything.
   - The run also seals the server's router (`kl_http_router_seal`, see Added), so a direct
     `kl_http_router_add(&server->router, ...)` is refused too.
@@ -618,6 +618,26 @@ committed the response).
 
 ### Changed
 
+- **Internal symbols carry the `kl_internal_` prefix; the porting interfaces are inventoried.** Every
+  symbol `libkeel.a` exports is now public application API (declared in a supported public header,
+  `kl_` prefix), a supported porting interface, or private implementation. The private cross-file
+  functions and objects, which no public header declares, now have names that begin with
+  `kl_internal_` (the rest of each name is kept, for example `kl_internal_http_conn_tls_failed`; the
+  full old-to-new list is `tools/data/internal_symbols.tsv`); they may change without notice. The
+  porting interfaces keep their names: the hooks a freestanding or platform port defines or replaces
+  at link time (the compiled-in event and completion backend hooks, the entropy, file and wakeup
+  platform hooks, blocking name resolution and the whole family of default socket provider
+  operations), listed by name, signature and role in docs/contracts/compatibility.md and with their
+  evidence in `tools/data/porting_interface.tsv`. They are stable within 4.x: incompatible changes
+  happen only in the next major release, and additions are announced in the CHANGELOG. No behaviour
+  and no public declaration changes. Only the declarations in the supported public headers
+  constitute the public API (docs/contracts/compatibility.md, "What the public API is"). Code that
+  declared one of the renamed functions itself, outside the public headers, no longer links; the
+  first-party lwIP raw and UEFI integrations call private symbols and must be built from the same
+  Keel release. `make check-symbol-namespace` (with `-selftest`, and `-freestanding` for the
+  freestanding archives) fails a build that exports a `kl_` symbol outside the three categories, or
+  carries a stale or undocumented porting-interface entry.
+
 - **The CORS middleware propagates a refused field (4.0).** `kl_http_cors_middleware` used to
   ignore every `kl_http_response_header()` result. It now counts the fields it would add before it
   adds any: when they do not all fit under `KL_HTTP_RESPONSE_MAX_HEADERS` it adds none, answers 500
@@ -721,7 +741,7 @@ committed the response).
 
 - **`kl_watcher_del` cancels a completion connect posted on its handle.** On a completion event
   loop (io_uring, IOCP, pollcomp, lwIP raw, UEFI), a connect posted on a handle
-  (`kl_comp_post_connect`, reported to the watcher it was posted with) that has not reported yet is
+  (a completion connect, reported to the watcher it was posted with) that has not reported yet is
   now cancelled by `kl_watcher_del` itself, once, before the watcher is removed: it is never
   reported afterwards, to that watcher or to a later one that takes the removed watcher's storage,
   and the handle may be closed right after the delete. A delete after the connect has reported
@@ -875,7 +895,7 @@ committed the response).
 
 - **lwIP raw: a cancelled connect is not reported.** When an outbound connect on the raw provider
   had already finished (connected, or refused and its connection dead) on an lwIP tick whose drain
-  had not yet reported it, cancelling it (`kl_comp_cancel`) left that result owed, and a later drain
+  had not yet reported it, cancelling it left that result owed, and a later drain
   still reported it, as `KL_COMP_CONNECT`, to the watcher the connect was posted with. The provider's
   cancel now drops the owed result as well, so the raw provider meets the connect-cancel requirement
   of `KlCompletionOps.cancel` as the other completion backends do. In-tree, a connect is cancelled
@@ -1301,7 +1321,7 @@ committed the response).
   is not complete as a failed write instead of re-posting it.
 
 - **On io_uring, a cancelled operation that was never submitted no longer runs on a reused
-  descriptor.** `kl_comp_cancel` and the datagram cancel queued an `ASYNC_CANCEL` behind the op's
+  descriptor.** The completion cancel and the datagram cancel queued an `ASYNC_CANCEL` behind the op's
   own request, and both were submitted only at the next drain. A caller that closed the descriptor
   as soon as the cancel returned (the async HTTP client does, when it drops a connect attempt or is
   freed while connecting) left that request queued, so the drain, or during `kl_http_server_free`

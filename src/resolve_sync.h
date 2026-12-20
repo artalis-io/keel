@@ -10,7 +10,8 @@
  * struct sockaddr and pull no <netdb.h>;
  * they speak KlSockAddr only. Address plumbing above the seam is neutral.
  *
- * INTERNAL header: not installed, no ABI commitment.
+ * Supported porting interface for platform integrations; not part of the public application API.
+ * See compatibility.md for stability guarantees. Not installed.
  */
 
 #include <keel/sockaddr.h>

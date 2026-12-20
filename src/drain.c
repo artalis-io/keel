@@ -1,6 +1,6 @@
 #include <keel/drain.h>
 #include "drain_reserve.h"   /* internal reservation + low-water API */
-#include "drain_internal.h"  /* kl_drain_write_taken */
+#include "drain_internal.h"  /* kl_internal_drain_write_taken */
 #include <string.h>
 #include <stdint.h>
 
@@ -96,7 +96,7 @@ static int drain_push(KlDrain *d) {
     return 0;
 }
 
-int kl_drain_write_taken(KlDrain *d, const char *data, size_t len, size_t *taken) {
+int kl_internal_drain_write_taken(KlDrain *d, const char *data, size_t len, size_t *taken) {
     *taken = 0;
     if (!d) return -1;
     if (d->error) return -1;
@@ -144,7 +144,7 @@ int kl_drain_write_taken(KlDrain *d, const char *data, size_t len, size_t *taken
 
 int kl_drain_write(KlDrain *d, const char *data, size_t len) {
     size_t taken;
-    return kl_drain_write_taken(d, data, len, &taken);
+    return kl_internal_drain_write_taken(d, data, len, &taken);
 }
 
 /* Did buffered output cross from above the low-water mark to at or below it? */
@@ -215,18 +215,18 @@ void kl_drain_consume(KlDrain *d, size_t n) {
 
 /* ── reservation + low-water extension (drain_reserve.h): ─────────────── */
 
-void kl_drain_set_low_water(KlDrain *d, size_t low_water) {
+void kl_internal_drain_set_low_water(KlDrain *d, size_t low_water) {
     if (!d) return;
     d->low_water = low_water;
 }
 
-void kl_drain_on_writable(KlDrain *d, KlDrainCb cb, void *ctx) {
+void kl_internal_drain_on_writable(KlDrain *d, KlDrainCb cb, void *ctx) {
     if (!d) return;
     d->on_writable  = cb;
     d->writable_ctx = ctx;
 }
 
-int kl_drain_prealloc(KlDrain *d, size_t capacity) {
+int kl_internal_drain_prealloc(KlDrain *d, size_t capacity) {
     if (!d || !d->alloc || capacity == 0) return -1;
     /* Init-time only: a fresh, unused drain. No conversion/resize of an in-use drain; that
      * would make the logical capacity ambiguous; a later explicit resize op can add defined
@@ -241,7 +241,7 @@ int kl_drain_prealloc(KlDrain *d, size_t capacity) {
     return 0;
 }
 
-KlDrainWriteStatus kl_drain_reserve_write(KlDrain *d, const char *data, size_t len) {
+KlDrainWriteStatus kl_internal_drain_reserve_write(KlDrain *d, const char *data, size_t len) {
     if (!d || d->error) return KL_DRAIN_WERROR;
     if (len == 0) return KL_DRAIN_ACCEPTED;
     if (!data) return KL_DRAIN_WERROR;
@@ -274,12 +274,12 @@ KlDrainWriteStatus kl_drain_reserve_write(KlDrain *d, const char *data, size_t l
     return KL_DRAIN_ACCEPTED;
 }
 
-KlDrainWriteStatus kl_drain_reserve_buffer(KlDrain *d, const char *data, size_t len) {
+KlDrainWriteStatus kl_internal_drain_reserve_buffer(KlDrain *d, const char *data, size_t len) {
     if (!d || d->error) return KL_DRAIN_WERROR;
     if (len == 0) return KL_DRAIN_ACCEPTED;
     if (!data) return KL_DRAIN_WERROR;
 
-    /* Same full reservation invariant + capacity checks as kl_drain_reserve_write, but no
+    /* Same full reservation invariant + capacity checks as kl_internal_drain_reserve_write, but no
      * direct send: the whole write is copied into the reserved queue (completion path). */
     if (!d->prealloc || !d->buf || d->buf_cap == 0) return KL_DRAIN_WERROR;
     if (d->buf_len > d->buf_cap) { d->error = 1; return KL_DRAIN_WERROR; }

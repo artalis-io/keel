@@ -2,7 +2,7 @@
  * platform_pipe_win.c: the Windows implementation of the named-pipe PAL seam (platform_pipe.h).
  *
  * Opens the CLIENT end of a local named pipe, creates SERVER instances for the pipe listener, and
- * creates anonymous pairs (kl_plat_pipe_create_pair).
+ * creates anonymous pairs (kl_internal_plat_pipe_create_pair).
  * Everything Win32 about either stays in this TU: UTF-8 to UTF-16, CreateFileW / CreateNamedPipeW, the
  * security descriptor, the security-quality-of-service flags, the read mode, and CloseHandle.
  *
@@ -69,7 +69,7 @@ static int pipe_wpath(const char *path, wchar_t *wpath) {
     return wn > 0 ? 0 : -1;
 }
 
-KlPipeOpenStatus kl_plat_pipe_open_client(const char *path, KlPipeHandle **out) {
+KlPipeOpenStatus kl_internal_plat_pipe_open_client(const char *path, KlPipeHandle **out) {
     wchar_t wpath[KL_PIPE_WPATH_MAX];
     if (!out || pipe_wpath(path, wpath) != 0) return KL_PIPE_OPEN_INVALID;
 
@@ -128,7 +128,7 @@ static int pipe_server_sd(PSECURITY_DESCRIPTOR *out) {
     return r;
 }
 
-KlPipeOpenStatus kl_plat_pipe_create_instance(const char *path, int first, KlPipeHandle **out) {
+KlPipeOpenStatus kl_internal_plat_pipe_create_instance(const char *path, int first, KlPipeHandle **out) {
     wchar_t wpath[KL_PIPE_WPATH_MAX];
     if (!out || pipe_wpath(path, wpath) != 0) return KL_PIPE_OPEN_INVALID;
     PSECURITY_DESCRIPTOR sd = NULL;
@@ -175,7 +175,7 @@ KlPipeOpenStatus kl_plat_pipe_create_instance(const char *path, int first, KlPip
 
 static volatile LONG g_anon_seq;
 
-KlPipeOpenStatus kl_plat_pipe_create_pair(int parent_reads, KlPipeHandle **parent, KlPipeHandle **child) {
+KlPipeOpenStatus kl_internal_plat_pipe_create_pair(int parent_reads, KlPipeHandle **parent, KlPipeHandle **child) {
     if (!parent || !child) return KL_PIPE_OPEN_INVALID;
     unsigned char rnd[16];
     if (BCryptGenRandom(NULL, rnd, (ULONG)sizeof(rnd), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
@@ -229,26 +229,26 @@ fail:
     return KL_PIPE_OPEN_ERROR;
 }
 
-void kl_plat_pipe_close(KlPipeHandle *h) {
+void kl_internal_plat_pipe_close(KlPipeHandle *h) {
     if (h) CloseHandle((HANDLE)h);
 }
 
 /* ── Readiness I/O: not on Windows (pipes ride the completion engine) ─────────────────────── */
 
-int kl_plat_pipe_readiness(void) { return 0; }
+int kl_internal_plat_pipe_readiness(void) { return 0; }
 
-KlSocketHandle kl_plat_pipe_pollable(const KlPipeHandle *h) {
+KlSocketHandle kl_internal_plat_pipe_pollable(const KlPipeHandle *h) {
     (void)h;
     return KL_INVALID_SOCKET;
 }
 
-kl_ssize_t kl_plat_pipe_read(const KlPipeHandle *h, char *buf, size_t len, int *would_block) {
+kl_ssize_t kl_internal_plat_pipe_read(const KlPipeHandle *h, char *buf, size_t len, int *would_block) {
     (void)h; (void)buf; (void)len;
     *would_block = 0;
     return -1;
 }
 
-kl_ssize_t kl_plat_pipe_write(const KlPipeHandle *h, const char *data, size_t len, int *would_block) {
+kl_ssize_t kl_internal_plat_pipe_write(const KlPipeHandle *h, const char *data, size_t len, int *would_block) {
     (void)h; (void)data; (void)len;
     *would_block = 0;
     return -1;
@@ -256,12 +256,12 @@ kl_ssize_t kl_plat_pipe_write(const KlPipeHandle *h, const char *data, size_t le
 
 /* ── The child's end ───────────────────────────────────────────────────────────────────────── */
 
-void kl_plat_pipe_end_adopt(KlAnonPipeEnd *e, KlPipeHandle *child) {
+void kl_internal_plat_pipe_end_adopt(KlAnonPipeEnd *e, KlPipeHandle *child) {
     e->_handle = child;
     e->_fd1    = 0;
 }
 
-void kl_plat_pipe_end_release(KlAnonPipeEnd *e) {
+void kl_internal_plat_pipe_end_release(KlAnonPipeEnd *e) {
     if (e->_handle) CloseHandle((HANDLE)e->_handle);
     e->_handle = NULL;
     e->_fd1    = 0;

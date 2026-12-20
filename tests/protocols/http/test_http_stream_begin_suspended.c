@@ -112,14 +112,14 @@ static int srv_start(int tls, size_t cap, void (*routes)(KlHttpServer *)) {
     kl_http_server_route(&g_srv, "GET", "/hello", handle_hello, NULL, NULL);
     routes(&g_srv);
     if (kl_test_stats_probe_init(&g_probe, &g_srv) < 0) return -1;
-    kl_plat_thread_create(&g_tid, server_thread_fn, &g_srv);
+    kl_internal_plat_thread_create(&g_tid, server_thread_fn, &g_srv);
     for (int i = 0; i < 200 && kl_http_server_bound_port(&g_srv) == 0; i++) kl_test_sleep_ms(10);
     return kl_http_server_bound_port(&g_srv);
 }
 
 static void srv_stop(void) {
     kl_http_server_stop(&g_srv);
-    kl_plat_thread_join(&g_tid);
+    kl_internal_plat_thread_join(&g_tid);
     kl_test_stats_probe_free(&g_probe);
     kl_http_server_free(&g_srv);
 }

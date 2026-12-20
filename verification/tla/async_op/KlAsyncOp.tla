@@ -4,19 +4,19 @@
 \* connection death, server teardown, and the caller freeing the op.
 \*
 \* Models:
-\*   src/protocols/http/async.c: kl_async_suspend async_retire async_pending_on async_lookup kl_async_complete kl_async_cancel async_cancel_conn async_cancel_close kl_async_cancel_detached kl_async_cancel_all kl_async_sweep_deadlines async_on_hangup kl_async_hup_sweep_run kl_async_hup_on_report kl_async_hup_on_probe kl_async_hup_observation
+\*   src/protocols/http/async.c: kl_async_suspend async_retire async_pending_on async_lookup kl_async_complete kl_async_cancel async_cancel_conn async_cancel_close kl_internal_async_cancel_detached kl_internal_async_cancel_all kl_internal_async_sweep_deadlines async_on_hangup kl_internal_async_hup_sweep_run kl_internal_async_hup_on_report kl_internal_async_hup_on_probe kl_internal_async_hup_observation
 \*   include/keel/async.h: KlAsyncToken KlAsyncOp _gen kl_async_suspend kl_async_complete kl_async_cancel kl_async_conn
-\*   src/protocols/http/http_server_core.c: kl_http_server_conn_release kl_http_server_free kl_async_cancel_all request_handling_conn kl_http_request_await_body kl_http_request_send_response kl_http_request_resume_body
-\*   src/protocols/http/http_connection.c: kl_http_conn_release comp_gen pool_slot
+\*   src/protocols/http/http_server_core.c: kl_internal_http_server_conn_release kl_http_server_free kl_internal_async_cancel_all request_handling_conn kl_http_request_await_body kl_http_request_send_response kl_http_request_resume_body
+\*   src/protocols/http/http_connection.c: kl_internal_http_conn_release comp_gen pool_slot
 \*   src/protocols/http/http_conn_internal.h: async_op async_gen pool_slot
 \* End of models.
 \*
 \* Action map: Suspend = kl_async_suspend; DoneFn / ExtraTerminal = a worker's done_fn or another
 \* source calling kl_async_complete / kl_async_cancel with the token it captured; Deadline =
-\* kl_async_sweep_deadlines firing on_deadline and its post-callback check; HupFire =
-\* async_on_hangup / kl_async_hup_sweep_run; ConnDeath = kl_http_server_conn_release of a suspended
-\* connection (kl_async_cancel_detached); ServerFree = kl_http_server_free (kl_async_cancel_all, then
-\* the pool); FreeOp = the caller releasing the op storage; Accept = kl_http_conn_acquire;
+\* kl_internal_async_sweep_deadlines firing on_deadline and its post-callback check; HupFire =
+\* async_on_hangup / kl_internal_async_hup_sweep_run; ConnDeath = kl_internal_http_server_conn_release of a suspended
+\* connection (kl_internal_async_cancel_detached); ServerFree = kl_http_server_free (kl_internal_async_cancel_all, then
+\* the pool); FreeOp = the caller releasing the op storage; Accept = kl_internal_http_conn_acquire;
 \* ForeignAdvance = kl_http_request_await_body / kl_http_request_send_response on a suspended
 \* connection from a frame that is not the op's (a timer, a watcher), past request_handling_conn.
 \*
@@ -174,7 +174,7 @@ LoseExtra(k) ==
   /\ UNCHANGED <<slot, sgen, slotOp, opTerm, opConn, listCnt, opMem, cur, sSlot, sGen, resumed,
                  cancelled, deadlined, sent, swc, rearm, work, dead, dl, hup, watched, freed, err>>
 
-(* kl_async_sweep_deadlines: on_deadline fires once for the pending suspension k, then the sweep
+(* kl_internal_async_sweep_deadlines: on_deadline fires once for the pending suspension k, then the sweep
  * checks k. The callback completes, cancels, does nothing, re-arms, or completes with an on_resume
  * that suspends the same slot again at once (with this op: the handler awaits more work). *)
 DlChoices(k) ==

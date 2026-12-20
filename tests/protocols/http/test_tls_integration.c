@@ -6,7 +6,7 @@
 #include "mock_tls.h"   /* shared identity TLS mock: completion-capable (feed_input/drain_output) */
 #include <string.h>
 #include "platform_thread.h"   /* Keel PAL threads: portable to MSVC */
-#include "../../../src/event_caps.h"   /* kl_event_caps: is the server a completion loop? */
+#include "../../../src/event_caps.h"   /* kl_internal_event_caps: is the server a completion loop? */
 #include "../../../src/protocols/http/http_conn_internal.h"   /* white-box: the pool's free list */
 #include <errno.h>
 
@@ -118,7 +118,7 @@ UTEST(tls_integration, hello_request) {
     kl_http_server_route(&srv, "GET", "/hello", handle_hello, NULL, NULL);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &srv);
     wait_for_bind(&srv);
     ASSERT_TRUE(kl_http_server_bound_port(&srv) > 0);
     int port = kl_http_server_bound_port(&srv);
@@ -137,7 +137,7 @@ UTEST(tls_integration, hello_request) {
 
     kl_test_closesock(fd);
     kl_http_server_stop(&srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&srv);
 }
 
@@ -155,7 +155,7 @@ UTEST(tls_integration, keep_alive) {
     kl_http_server_route(&srv, "GET", "/hello", handle_hello, NULL, NULL);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &srv);
     wait_for_bind(&srv);
     int port = kl_http_server_bound_port(&srv);
 
@@ -181,7 +181,7 @@ UTEST(tls_integration, keep_alive) {
 
     kl_test_closesock(fd);
     kl_http_server_stop(&srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&srv);
 }
 
@@ -199,7 +199,7 @@ UTEST(tls_integration, concurrent) {
     kl_http_server_route(&srv, "GET", "/hello", handle_hello, NULL, NULL);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &srv);
     wait_for_bind(&srv);
     int port = kl_http_server_bound_port(&srv);
 
@@ -226,7 +226,7 @@ UTEST(tls_integration, concurrent) {
     }
 
     kl_http_server_stop(&srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&srv);
 }
 
@@ -266,7 +266,7 @@ UTEST(tls_integration, record_split_in_headers_waits_for_the_rest) {
     ASSERT_EQ(0, kl_http_server_init(&split_srv, &cfg));
     kl_http_server_route(&split_srv, "GET", "/hello", handle_hello, NULL, NULL);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &split_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &split_srv);
     wait_for_bind(&split_srv);
 
     static char buf[2048];
@@ -277,7 +277,7 @@ UTEST(tls_integration, record_split_in_headers_waits_for_the_rest) {
     kl_atomic_store_int(&mock_tls_split_record, (int)(0));
 
     kl_http_server_stop(&split_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&split_srv);
     ASSERT_TRUE(strstr(buf, "200 OK") != NULL);
 }
@@ -289,7 +289,7 @@ UTEST(tls_integration, record_split_in_body_waits_for_the_rest) {
     kl_http_server_route(&split_srv, "POST", "/echo", handle_echo_body,
                          (void *)(size_t)(64 * 1024), kl_http_body_reader_buffer);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &split_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &split_srv);
     wait_for_bind(&split_srv);
 
     static char buf[2048];
@@ -315,7 +315,7 @@ UTEST(tls_integration, record_split_in_body_waits_for_the_rest) {
     kl_atomic_store_int(&mock_tls_split_after, (int)(0));
 
     kl_http_server_stop(&split_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&split_srv);
     ASSERT_TRUE(strstr(buf, "200 OK") != NULL);
     ASSERT_TRUE(strstr(buf, "0123456789") != NULL);
@@ -362,7 +362,7 @@ UTEST(tls_integration, paused_body_stays_paused) {
     ASSERT_EQ(0, kl_http_server_init(&pause_tls_srv, &cfg));
     kl_http_server_route(&pause_tls_srv, "POST", "/pause", handle_never, NULL, tls_pause_factory);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &pause_tls_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &pause_tls_srv);
     wait_for_bind(&pause_tls_srv);
 
     g_tls_pause_calls = 0;
@@ -377,7 +377,7 @@ UTEST(tls_integration, paused_body_stays_paused) {
         kl_test_sleep_ms(300);                             /* time for any wrongly read chunk */
     }
     kl_http_server_stop(&pause_tls_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&pause_tls_srv);
     if (fd >= 0) kl_test_closesock(fd);
     ASSERT_EQ(g_tls_pause_calls, 1);                       /* was (completion): 3, the pause ignored */
@@ -410,7 +410,7 @@ UTEST(tls_integration, a_stalled_reader_does_not_block_other_connections) {
     kl_http_server_route(&tq_srv, "GET", "/big", handle_tq_bigstream, NULL, NULL);
     kl_http_server_route(&tq_srv, "GET", "/hello", handle_hello, NULL, NULL);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &tq_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &tq_srv);
     wait_for_bind(&tq_srv);
     int port = kl_http_server_bound_port(&tq_srv);
 
@@ -434,7 +434,7 @@ UTEST(tls_integration, a_stalled_reader_does_not_block_other_connections) {
     }
     if (a >= 0) kl_test_closesock(a);                      /* unblocks a loop stuck on A */
     kl_http_server_stop(&tq_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&tq_srv);
     ASSERT_TRUE(strstr(buf, "200 OK") != NULL);            /* was (completion): no answer in 2 s */
 }
@@ -451,7 +451,7 @@ UTEST(tls_integration, a_rejected_upload_gets_its_413) {
     kl_http_server_route(&tq_rej_srv, "POST", "/up", handle_hello,
                          (void *)(size_t)1024, kl_http_body_reader_buffer);   /* a 1 KiB reader */
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &tq_rej_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &tq_rej_srv);
     wait_for_bind(&tq_rej_srv);
 
     char buf[2048];
@@ -467,7 +467,7 @@ UTEST(tls_integration, a_rejected_upload_gets_its_413) {
         kl_test_closesock(fd);
     }
     kl_http_server_stop(&tq_rej_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&tq_rej_srv);
     ASSERT_TRUE(strstr(buf, "413") != NULL);               /* was (completion + TLS): FIN, no status */
 }
@@ -497,7 +497,7 @@ UTEST(tls_integration, a_client_that_never_reads_does_not_hold_its_slot) {
     kl_http_server_route(&tq_hold_srv, "GET", "/big", handle_tq_hugestream, NULL, NULL);
     kl_http_server_route(&tq_hold_srv, "GET", "/hello", handle_hello, NULL, NULL);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &tq_hold_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &tq_hold_srv);
     wait_for_bind(&tq_hold_srv);
     int port = kl_http_server_bound_port(&tq_hold_srv);
 
@@ -519,7 +519,7 @@ UTEST(tls_integration, a_client_that_never_reads_does_not_hold_its_slot) {
     }
     if (a >= 0) kl_test_closesock(a);
     kl_http_server_stop(&tq_hold_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&tq_hold_srv);
     ASSERT_TRUE(strstr(buf, "200 OK") != NULL);            /* was (completion + TLS): never served */
 }
@@ -539,7 +539,7 @@ UTEST(tls_integration, a_body_that_came_with_its_headers_is_not_left_in_the_engi
                          (void *)(size_t)4096, kl_http_body_reader_buffer);
     mock_tls_read_max = 48;
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &tq_rec_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &tq_rec_srv);
     wait_for_bind(&tq_rec_srv);
 
     char buf[4096];
@@ -556,7 +556,7 @@ UTEST(tls_integration, a_body_that_came_with_its_headers_is_not_left_in_the_engi
         kl_test_closesock(fd);
     }
     kl_http_server_stop(&tq_rec_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&tq_rec_srv);
     mock_tls_read_max = 0;
     ASSERT_TRUE(strstr(buf, "200 OK") != NULL);            /* was (completion + TLS): no answer */
@@ -584,7 +584,7 @@ UTEST(tls_integration, a_body_held_in_the_engine_after_the_header_read_is_read_o
     kl_http_server_route(&tq_hold_body_srv, "POST", "/echo", handle_echo_body,
                          (void *)(size_t)(64 * 1024), kl_http_body_reader_buffer);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &tq_hold_body_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &tq_hold_body_srv);
     wait_for_bind(&tq_hold_body_srv);
 
     static char rq[16384];
@@ -602,7 +602,7 @@ UTEST(tls_integration, a_body_held_in_the_engine_after_the_header_read_is_read_o
     }
     kl_atomic_store_int(&mock_tls_split_record, (int)(0));
     kl_http_server_stop(&tq_hold_body_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&tq_hold_body_srv);
     ASSERT_TRUE(strstr(buf, "200 OK") != NULL);            /* was (readiness): 408 */
     ASSERT_TRUE(strstr(buf, "Content-Length: 12000") != NULL);
@@ -675,7 +675,7 @@ UTEST(tls_integration, a_body_held_in_the_engine_is_read_on_after_an_async_resum
     kl_http_server_route_streaming_async(&tq_hold_async_srv, "POST", "/aw", handle_tq_hold, NULL,
                                          tq_hold_factory);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &tq_hold_async_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &tq_hold_async_srv);
     wait_for_bind(&tq_hold_async_srv);
 
     static char rq[16384];
@@ -693,7 +693,7 @@ UTEST(tls_integration, a_body_held_in_the_engine_is_read_on_after_an_async_resum
     }
     kl_atomic_store_int(&mock_tls_split_record, (int)(0));
     kl_http_server_stop(&tq_hold_async_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&tq_hold_async_srv);
     ASSERT_TRUE(strstr(buf, "200 OK") != NULL);            /* was (readiness): 408 */
     ASSERT_TRUE(strstr(buf, "got=12000") != NULL);
@@ -756,7 +756,7 @@ UTEST(tls_integration, a_body_paused_by_on_data_still_takes_the_record_held_in_t
     ASSERT_EQ(0, kl_http_server_init(&tq_pause_srv, &cfg));
     kl_http_server_route(&tq_pause_srv, "POST", "/p", handle_tq_pause, NULL, tq_pause_factory);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &tq_pause_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &tq_pause_srv);
     wait_for_bind(&tq_pause_srv);
 
     static char rq[16384];
@@ -774,7 +774,7 @@ UTEST(tls_integration, a_body_paused_by_on_data_still_takes_the_record_held_in_t
     }
     kl_atomic_store_int(&mock_tls_split_record, (int)(0));
     kl_http_server_stop(&tq_pause_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&tq_pause_srv);
     tq_pause_req = NULL;
     ASSERT_TRUE(strstr(buf, "200 OK") != NULL);            /* was (readiness): 408 */
@@ -791,7 +791,7 @@ UTEST(tls_integration, a_timed_out_request_gets_its_408) {
     ASSERT_EQ(0, kl_http_server_init(&tq_408_srv, &cfg));
     kl_http_server_route(&tq_408_srv, "GET", "/hello", handle_hello, NULL, NULL);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &tq_408_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &tq_408_srv);
     wait_for_bind(&tq_408_srv);
 
     char buf[1024];
@@ -804,7 +804,7 @@ UTEST(tls_integration, a_timed_out_request_gets_its_408) {
         kl_test_closesock(fd);
     }
     kl_http_server_stop(&tq_408_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&tq_408_srv);
     ASSERT_TRUE(strstr(buf, "408") != NULL);               /* was (completion + TLS): no status */
 }
@@ -821,7 +821,7 @@ UTEST(tls_integration, a_rejected_chunked_upload_gets_its_413) {
     kl_http_server_route(&tq_chk_srv, "POST", "/up", handle_hello,
                          (void *)(size_t)1024, kl_http_body_reader_buffer);   /* a 1 KiB reader */
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &tq_chk_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &tq_chk_srv);
     wait_for_bind(&tq_chk_srv);
 
     char buf[2048];
@@ -853,7 +853,7 @@ UTEST(tls_integration, a_rejected_chunked_upload_gets_its_413) {
         kl_test_closesock(fd);
     }
     kl_http_server_stop(&tq_chk_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&tq_chk_srv);
     (void)closed;                     /* the FIN of the drain's half-close: not evidence either way */
     ASSERT_TRUE(strstr(buf, "413") != NULL);               /* was (io_uring): no response at all */
@@ -874,11 +874,11 @@ UTEST(tls_integration, a_graceful_stop_lets_queued_output_finish) {
     ASSERT_EQ(0, kl_http_server_init(&tq_stop_srv, &cfg));
     kl_http_server_route(&tq_stop_srv, "GET", "/big", handle_tq_hugestream, NULL, NULL);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, stop_srv_thread, NULL);
+    kl_internal_plat_thread_create(&tid, stop_srv_thread, NULL);
     wait_for_bind(&tq_stop_srv);
-    if (!(kl_event_caps(&kl_http_server_event_ctx(&tq_stop_srv)->loop) & KL_EVENT_CAP_COMPLETION)) {
+    if (!(kl_internal_event_caps(&kl_http_server_event_ctx(&tq_stop_srv)->loop) & KL_EVENT_CAP_COMPLETION)) {
         kl_http_server_stop(&tq_stop_srv);
-        kl_plat_thread_join(&tid);
+        kl_internal_plat_thread_join(&tid);
         kl_http_server_free(&tq_stop_srv);
         UTEST_SKIP("readiness loop: the response buffer is capped there");
     }
@@ -899,7 +899,7 @@ UTEST(tls_integration, a_graceful_stop_lets_queued_output_finish) {
         }
         kl_test_closesock(a);
     }
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&tq_stop_srv);
     ASSERT_GT(total, (long)(16 * 1024 * 1024));            /* was (POSIX completion): cut short */
 }
@@ -921,7 +921,7 @@ UTEST(tls_integration, tls_100_continue_survives_a_refused_write) {
     ASSERT_EQ(0, kl_http_server_init(&cw_srv, &cfg));
     kl_http_server_route(&cw_srv, "POST", "/up", handle_up_ok, NULL, kl_http_body_reader_buffer);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &cw_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &cw_srv);
     wait_for_bind(&cw_srv);
 
     char interim[256];
@@ -943,7 +943,7 @@ UTEST(tls_integration, tls_100_continue_survives_a_refused_write) {
     }
     kl_atomic_store_int(&mock_tls_write_want, (int)(0));
     kl_http_server_stop(&cw_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&cw_srv);
     ASSERT_TRUE(strstr(interim, "100 Continue") != NULL);  /* was (readiness): dropped */
 }
@@ -988,7 +988,7 @@ UTEST(tls_integration, a_failed_100_continue_tells_the_body_reader) {
     ASSERT_EQ(0, kl_http_server_init(&ce_srv, &cfg));
     kl_http_server_route(&ce_srv, "POST", "/up", handle_up_ok, NULL, er_factory);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &ce_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &ce_srv);
     wait_for_bind(&ce_srv);
 
     g_er_errors = 0;
@@ -1012,7 +1012,7 @@ UTEST(tls_integration, a_failed_100_continue_tells_the_body_reader) {
     }
     kl_atomic_store_int(&mock_tls_write_want, (int)(0));
     kl_http_server_stop(&ce_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&ce_srv);
     int sent = strstr(interim, "100 Continue") != NULL;
     ASSERT_EQ(g_er_errors, sent ? 0 : 1);                  /* was (readiness): closed, reader not told */
@@ -1041,14 +1041,14 @@ static int hdl_start(int read_timeout_ms, KlPlatThread *tid) {
     KlHttpServerConfig cfg = { .port = 0, .tls = &tls_cfg, .read_timeout_ms = read_timeout_ms };
     if (kl_http_server_init(&hdl_srv, &cfg) != 0) return -1;
     kl_http_server_route(&hdl_srv, "GET", "/hello", handle_hello, NULL, NULL);
-    kl_plat_thread_create(tid, server_thread_fn, &hdl_srv);
+    kl_internal_plat_thread_create(tid, server_thread_fn, &hdl_srv);
     wait_for_bind(&hdl_srv);
     return kl_http_server_bound_port(&hdl_srv);
 }
 
 static void hdl_stop(KlPlatThread *tid) {
     kl_http_server_stop(&hdl_srv);
-    kl_plat_thread_join(tid);
+    kl_internal_plat_thread_join(tid);
     kl_http_server_free(&hdl_srv);
     hdl_reset_mock();
 }
@@ -1249,11 +1249,11 @@ UTEST(tls_integration, a_slow_handshake_within_the_deadline_is_served) {
 /* ── A body cut short ends its reader once, even when on_error resumes the body ─────────────
  * The client half-closes mid-body. The reader's on_error resumes the body (pause, then resume),
  * and by then the engine fails its next read (a record it cannot decrypt). On a completion loop the
- * resume would drive the engine at once (kl_http_comp_post_read -> comp_tls_drive), inside on_error,
+ * resume would drive the engine at once (kl_internal_http_comp_post_read -> comp_tls_drive), inside on_error,
  * outside any running drive: the failed read would cut the body a second time (a second on_error)
  * and release the slot, and the end of input that called on_error would then release it again.
- * The body is marked cut before on_error (kl_http_conn_body_cut) and a cut body takes no more
- * reads (kl_http_comp_post_read): one on_error, one destroy, the slot released once. */
+ * The body is marked cut before on_error (kl_internal_http_conn_body_cut) and a cut body takes no more
+ * reads (kl_internal_http_comp_post_read): one on_error, one destroy, the slot released once. */
 static int g_tc_fail_reads;   /* loop thread only: the engine fails every read from now on */
 static int g_tc_errors, g_tc_destroys, g_tc_completes, g_tc_after_destroy;
 static const KlHttpRequest *g_tc_req;
@@ -1309,7 +1309,7 @@ UTEST(tls_integration, a_cut_body_resumed_from_on_error_ends_once) {
     ASSERT_EQ(0, kl_http_server_init(&tc_srv, &cfg));
     kl_http_server_route(&tc_srv, "POST", "/up", handle_hello, NULL, tc_factory);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &tc_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &tc_srv);
     wait_for_bind(&tc_srv);
 
     int fd = connect_to(kl_http_server_bound_port(&tc_srv));
@@ -1328,7 +1328,7 @@ UTEST(tls_integration, a_cut_body_resumed_from_on_error_ends_once) {
     kl_test_sleep_ms(100);
 
     kl_http_server_stop(&tc_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     /* The pool, read after the loop thread is gone: no slot active, and the free list holds every
      * slot exactly once (a slot released twice is pushed twice: a cycle, or more than capacity). */
     int active = tc_srv.pool.active_count, cap = tc_srv.pool.capacity, listed = 0;
@@ -1401,7 +1401,7 @@ static void ts_on_error(KlHttpBodyReader *self) {
     if (g_ts_fail_feed == 2) {
         /* A handler resumed from here that asks for more body. resume_body acts only on a paused
          * body, hence the pause. Without the cut mark, the resume drives the engine on a
-         * completion loop (kl_http_comp_post_read -> comp_tls_drive), its read fails, and a nested
+         * completion loop (kl_internal_http_comp_post_read -> comp_tls_drive), its read fails, and a nested
          * cut delivers a second on_error and releases the slot under this one. */
         g_ts_await_rc = kl_http_request_await_body(g_ts_req);
         kl_http_request_pause_body(g_ts_req);
@@ -1435,7 +1435,7 @@ static void ts_case(int *utest_result, int fail_feed) {
     ASSERT_EQ(0, kl_http_server_init(&ts_srv, &cfg));
     kl_http_server_route_streaming_async(&ts_srv, "POST", "/up", ts_handle_await, NULL, ts_factory);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &ts_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &ts_srv);
     wait_for_bind(&ts_srv);
     int fd = connect_to(kl_http_server_bound_port(&ts_srv));
     ASSERT_GE(fd, 0);
@@ -1447,9 +1447,9 @@ static void ts_case(int *utest_result, int fail_feed) {
     (void)read_response(fd, buf, sizeof buf, 1000);   /* until the server closes */
     kl_test_closesock(fd);
     kl_test_sleep_ms(100);
-    int completion = (kl_event_caps(&kl_http_server_event_ctx(&ts_srv)->loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    int completion = (kl_internal_event_caps(&kl_http_server_event_ctx(&ts_srv)->loop) & KL_EVENT_CAP_COMPLETION) != 0;
     kl_http_server_stop(&ts_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     int active = ts_srv.pool.active_count;
     kl_http_server_free(&ts_srv);
     printf("  [%s, %s fails] errors %d destroys %d completes %d suspend %d on_cancel %d on_resume %d active %d\n",
@@ -1509,11 +1509,11 @@ UTEST(tls_integration, a_response_cut_off_by_a_session_failure_is_not_delivered)
     kl_atomic_store_int(&g_sf_failed_200, 0);
     g_sf_rc1 = g_sf_rc2 = -9;
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &sf_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &sf_srv);
     wait_for_bind(&sf_srv);
-    if (kl_event_caps(&kl_http_server_event_ctx(&sf_srv)->loop) & KL_EVENT_CAP_COMPLETION) {
+    if (kl_internal_event_caps(&kl_http_server_event_ctx(&sf_srv)->loop) & KL_EVENT_CAP_COMPLETION) {
         kl_http_server_stop(&sf_srv);
-        kl_plat_thread_join(&tid);
+        kl_internal_plat_thread_join(&tid);
         kl_http_server_free(&sf_srv);
         UTEST_SKIP("completion loop: the handler's direct send is refused (the driver owns output)");
     }
@@ -1529,7 +1529,7 @@ UTEST(tls_integration, a_response_cut_off_by_a_session_failure_is_not_delivered)
         kl_test_closesock(fd);
     }
     kl_http_server_stop(&sf_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&sf_srv);
     kl_atomic_store_int(&mock_tls_write_fail, 0);
     int logged = kl_atomic_load_int(&g_sf_logged_200);
@@ -1587,11 +1587,11 @@ UTEST(tls_integration, a_connection_whose_session_failed_ends_without_close_noti
     ASSERT_EQ(0, kl_http_server_init(&cn_srv, &cfg));
     kl_http_server_route(&cn_srv, "GET", "/cn", handle_cn, NULL, NULL);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &cn_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &cn_srv);
     wait_for_bind(&cn_srv);
-    if (kl_event_caps(&kl_http_server_event_ctx(&cn_srv)->loop) & KL_EVENT_CAP_COMPLETION) {
+    if (kl_internal_event_caps(&kl_http_server_event_ctx(&cn_srv)->loop) & KL_EVENT_CAP_COMPLETION) {
         kl_http_server_stop(&cn_srv);
-        kl_plat_thread_join(&tid);
+        kl_internal_plat_thread_join(&tid);
         kl_http_server_free(&cn_srv);
         UTEST_SKIP("completion loop: the mock's ring write cannot be failed (comp paths close on -1)");
     }
@@ -1631,7 +1631,7 @@ UTEST(tls_integration, a_connection_whose_session_failed_ends_without_close_noti
                "failure\n", name[mode], got[mode], shutdowns[mode], logged[mode], after[mode]);
     }
     kl_http_server_stop(&cn_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&cn_srv);
     int after_free = kl_atomic_load_int(&mock_tls_shutdowns);
     ASSERT_GT(got[0], (size_t)0);
@@ -1713,9 +1713,9 @@ UTEST(tls_integration, every_path_that_fails_a_session_marks_its_connection) {
     kl_http_server_route(&mp_srv, "GET", "/mp", handle_mp, NULL, NULL);
     kl_http_server_route(&mp_srv, "POST", "/mp", handle_mp, NULL, kl_http_body_reader_buffer);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &mp_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &mp_srv);
     wait_for_bind(&mp_srv);
-    int comp = (kl_event_caps(&kl_http_server_event_ctx(&mp_srv)->loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    int comp = (kl_internal_event_caps(&kl_http_server_event_ctx(&mp_srv)->loop) & KL_EVENT_CAP_COMPLETION) != 0;
     static const char *const name[MP_COUNT] = { "100 Continue", "413 then the drain", "stream chunk", "stream end",
                                                 "stream begin", "drain writer", "completion encryption" };
     int ran = 0;
@@ -1755,7 +1755,7 @@ UTEST(tls_integration, every_path_that_fails_a_session_marks_its_connection) {
         ran++;
     }
     kl_http_server_stop(&mp_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&mp_srv);
     ASSERT_GT(ran, 0);
 }
@@ -1790,11 +1790,11 @@ UTEST(tls_integration, a_stream_whose_write_was_deferred_is_not_failed) {
     ASSERT_EQ(0, kl_http_server_init(&ww_srv, &cfg));
     kl_http_server_route(&ww_srv, "GET", "/ww", handle_ww, NULL, NULL);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &ww_srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &ww_srv);
     wait_for_bind(&ww_srv);
-    if (kl_event_caps(&kl_http_server_event_ctx(&ww_srv)->loop) & KL_EVENT_CAP_COMPLETION) {
+    if (kl_internal_event_caps(&kl_http_server_event_ctx(&ww_srv)->loop) & KL_EVENT_CAP_COMPLETION) {
         kl_http_server_stop(&ww_srv);
-        kl_plat_thread_join(&tid);
+        kl_internal_plat_thread_join(&tid);
         kl_http_server_free(&ww_srv);
         UTEST_SKIP("completion loop: the mock's socket-mode WANT_WRITE is not used there");
     }
@@ -1816,7 +1816,7 @@ UTEST(tls_integration, a_stream_whose_write_was_deferred_is_not_failed) {
     kl_test_sleep_ms(50);
     int sd = kl_atomic_load_int(&mock_tls_shutdowns);
     kl_http_server_stop(&ww_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&ww_srv);
     kl_atomic_store_int(&mock_tls_write_want, 0);
     int whole = strstr(first, "deferred") != NULL && strstr(first, "0\r\n\r\n") != NULL;

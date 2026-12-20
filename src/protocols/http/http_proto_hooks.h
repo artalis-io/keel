@@ -15,11 +15,11 @@
  * linkable and named for what it is. A third protocol (HTTP/3 over QUIC) adds a
  * KlH3ServerHooks + kl_h3_server_hooks() the same way, touching no existing table.
  *
- * A hosted build calls the installers (kl_ws_server_hooks_install / _h2_) from
+ * A hosted build calls the installers (kl_internal_ws_server_hooks_install / _h2_) from
  * kl_http_server_init, an explicit reference that both registers the table AND pulls the
  * protocol object out of the static archive (a self-registering constructor alone
  * would be dropped by the linker now that the core no longer names its symbols). A
- * freestanding build never calls them, so kl_ws_server_hooks()/kl_http2_server_hooks()
+ * freestanding build never calls them, so kl_internal_ws_server_hooks()/kl_internal_http2_server_hooks()
  * return NULL and the core stays pure HTTP/1.1, with NO #ifdef in the shared code.
  */
 
@@ -48,9 +48,9 @@ typedef struct KlWsServerHooks {
     void (*drain_close)(KlHttpConn *c);                   /* graceful-drain nudge */
 } KlWsServerHooks;
 
-const KlWsServerHooks *kl_ws_server_hooks(void);      /* NULL if http_server_ws.c absent */
-void kl_ws_server_hooks_set(const KlWsServerHooks *hooks);
-void kl_ws_server_hooks_install(void);                /* defined in http_server_ws.c */
+const KlWsServerHooks *kl_internal_ws_server_hooks(void);      /* NULL if http_server_ws.c absent */
+void kl_internal_ws_server_hooks_set(const KlWsServerHooks *hooks);
+void kl_internal_ws_server_hooks_install(void);                /* defined in http_server_ws.c */
 
 /* ── HTTP/2 server upgrade seam ─────────────────────────────────────────────── */
 typedef struct KlHttp2ServerHooks {
@@ -71,7 +71,7 @@ typedef struct KlHttp2ServerHooks {
     int  (*idle)(KlHttpConn *c, uint64_t now, uint64_t timeout);
     int  (*done)(const KlHttpConn *c);                    /* session finished, or failed: close */
     /* End a connection gracefully (a done session; an idle or late-head one after its GOAWAY):
-     * DRAINING (the lingering half-close, kl_http_conn_begin_linger), or CLOSED for a failed
+     * DRAINING (the lingering half-close, kl_internal_http_conn_begin_linger), or CLOSED for a failed
      * session (the caller closes it). */
     KlHttpConnState (*finish)(KlHttpConn *c, int timed_out);   /* timed_out: a timeout's end */
     /* Once per loop iteration, before the wait: send output written outside the connection's
@@ -85,9 +85,9 @@ typedef struct KlHttp2ServerHooks {
     int  (*expire)(KlHttpConn *c, uint64_t now, uint64_t body_timeout, uint64_t header_timeout);
 } KlHttp2ServerHooks;
 
-const KlHttp2ServerHooks *kl_http2_server_hooks(void);      /* NULL if http2_server.c absent */
-void kl_http2_server_hooks_set(const KlHttp2ServerHooks *hooks);
-void kl_http2_server_hooks_install(void);                /* defined in http2_server.c */
+const KlHttp2ServerHooks *kl_internal_http2_server_hooks(void);      /* NULL if http2_server.c absent */
+void kl_internal_http2_server_hooks_set(const KlHttp2ServerHooks *hooks);
+void kl_internal_http2_server_hooks_install(void);                /* defined in http2_server.c */
 
 /* ── Completion-mode drive seam ─────────────────────────────────────────────
  * Once a connection has upgraded, the completion server driver (completion_http_server.c)
@@ -102,9 +102,9 @@ struct KlHttpServer;
 typedef struct KlWsCompHooks {
     void (*drive)(struct KlHttpServer *s, KlHttpConn *c);
 } KlWsCompHooks;
-const KlWsCompHooks *kl_ws_comp_hooks(void);
-void kl_ws_comp_hooks_set(const KlWsCompHooks *hooks);
-void kl_ws_comp_hooks_install(void);                  /* defined in completion_ws.c */
+const KlWsCompHooks *kl_internal_ws_comp_hooks(void);
+void kl_internal_ws_comp_hooks_set(const KlWsCompHooks *hooks);
+void kl_internal_ws_comp_hooks_install(void);                  /* defined in completion_ws.c */
 
 typedef struct KlHttp2CompHooks {
     void (*drive)(struct KlHttpServer *s, KlHttpConn *c);
@@ -112,9 +112,9 @@ typedef struct KlHttp2CompHooks {
      * KlHttpConnState (anything but HTTP2 closes the connection once its output is out). */
     KlHttpConnState (*sent)(KlHttpConn *c);
 } KlHttp2CompHooks;
-const KlHttp2CompHooks *kl_http2_comp_hooks(void);
-void kl_http2_comp_hooks_set(const KlHttp2CompHooks *hooks);
-void kl_http2_comp_hooks_install(void);                  /* defined in completion_http2.c */
+const KlHttp2CompHooks *kl_internal_http2_comp_hooks(void);
+void kl_internal_http2_comp_hooks_set(const KlHttp2CompHooks *hooks);
+void kl_internal_http2_comp_hooks_install(void);                  /* defined in completion_http2.c */
 
 /* ── PROXY-protocol seam ────────────────────────────────────────────────────
  * Recovering the real client address behind an L4 load balancer (proxy_protocol.c:
@@ -128,8 +128,8 @@ typedef struct KlProxyHooks {
                            KlSockAddr *peer);
     int (*cidr_match)(const KlCidr *list, int count, const KlSockAddr *sa);
 } KlProxyHooks;
-const KlProxyHooks *kl_proxy_hooks(void);
-void kl_proxy_hooks_set(const KlProxyHooks *hooks);
-void kl_proxy_hooks_install(void);                    /* defined in proxy_protocol.c */
+const KlProxyHooks *kl_internal_proxy_hooks(void);
+void kl_internal_proxy_hooks_set(const KlProxyHooks *hooks);
+void kl_internal_proxy_hooks_install(void);                    /* defined in proxy_protocol.c */
 
 #endif /* KEEL_HTTP_PROTO_HOOKS_H */

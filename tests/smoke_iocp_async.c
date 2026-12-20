@@ -11,7 +11,7 @@
  */
 #include <winsock2.h>
 #include <keel/keel.h>
-#include "../src/socket.h"     /* internal kl_socket_provider_iocp() */
+#include "../src/socket.h"     /* internal kl_internal_socket_provider_iocp() */
 #include "../src/protocols/http/http_conn_internal.h"  /* white-box: KlHttpConn layout + state enum */
 
 #include <pthread.h>
@@ -96,7 +96,7 @@ static int fetch_ok(KlAllocator *alloc, const KlHttpClientConfig *ccfg, const ch
 
 int main(void) {
     KlHttpServerConfig cfg = { .port = PORT, .bind_addr = "127.0.0.1",
-                     .sockets = kl_socket_provider_iocp() };
+                     .sockets = kl_internal_socket_provider_iocp() };
     if (kl_http_server_init(&g_srv, &cfg) < 0) {
         fprintf(stderr, "smoke-iocp-async: server init failed (err=%d)\n", g_srv.last_error);
         return 1;

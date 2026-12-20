@@ -126,6 +126,13 @@ freestanding header/DNS gates, all in the `Static Analysis` job. Actual firmware
 QEMU/OVMF is locally tested only (`integrations/platform/uefi/tests/run_dgram_dns.sh`,
 `integrations/platform/uefi/tests/run_dgram_public.sh`); it is not a standing CI job.
 
+Running a freestanding HTTP **server** has no supported entry point in 4.0. The freestanding server
+archive (`make freestanding-lib-server-selfcontained`) is built in CI and its undefined symbols are
+gated there, but it is not linked in CI, and executing it is a local self-test only
+(`integrations/platform/uefi/tests/run_s4.sh`, `run_s6.sh`, `run_s7.sh`), which drives the server
+through a private completion-loop function that may change in any release. A public execution API
+for a freestanding server is deferred.
+
 ## Protocol integrations: built-in contract vs bring-your-own
 
 Keel defines the protocol/transport contract in core (a vtable); concrete backends are bring-your-own

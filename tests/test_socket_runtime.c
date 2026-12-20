@@ -21,21 +21,21 @@
 /* ── the facility itself ───────────────────────────────────────────────── */
 
 UTEST(socket_runtime, init_succeeds) {
-    ASSERT_EQ(0, kl_plat_socket_runtime_init());
+    ASSERT_EQ(0, kl_internal_plat_socket_runtime_init());
 }
 
 UTEST(socket_runtime, init_is_idempotent_and_stays_successful) {
     /* Repeated calls are the normal case: every native boundary in the library opens with one, so this
      * runs on the order of once per socket operation. All of them must agree. */
     for (int i = 0; i < 10000; i++)
-        ASSERT_EQ(0, kl_plat_socket_runtime_init());
+        ASSERT_EQ(0, kl_internal_plat_socket_runtime_init());
 }
 
 UTEST(socket_runtime, status_reports_initialised_after_init) {
-    ASSERT_EQ(0, kl_plat_socket_runtime_init());
+    ASSERT_EQ(0, kl_internal_plat_socket_runtime_init());
     /* >0 means attempted and succeeded. Never 0 (not attempted) and never <0 (failed) on a host whose
      * socket runtime is working, which is every host that can run this suite at all. */
-    ASSERT_GT(kl_plat_socket_runtime_status(), 0);
+    ASSERT_GT(kl_internal_plat_socket_runtime_status(), 0);
 }
 
 /* ── concurrent initialisation ─────────────────────────────────────────── */
@@ -49,7 +49,7 @@ static void rt_worker(void *arg) {
      * and every caller must come out of it with the same answer. */
     int rc = 0;
     for (int i = 0; i < 256; i++)
-        if (kl_plat_socket_runtime_init() != 0) rc = -1;
+        if (kl_internal_plat_socket_runtime_init() != 0) rc = -1;
     rt_rc[slot] = rc;
 }
 
@@ -62,13 +62,13 @@ UTEST(socket_runtime, concurrent_init_is_safe) {
     for (int i = 0; i < RT_THREADS; i++) {
         slot[i] = i;
         rt_rc[i] = 1;   /* poisoned: a thread that never ran would fail below */
-        ASSERT_EQ(0, kl_plat_thread_create(&th[i], rt_worker, &slot[i]));
+        ASSERT_EQ(0, kl_internal_plat_thread_create(&th[i], rt_worker, &slot[i]));
     }
     for (int i = 0; i < RT_THREADS; i++)
-        kl_plat_thread_join(&th[i]);
+        kl_internal_plat_thread_join(&th[i]);
     for (int i = 0; i < RT_THREADS; i++)
         ASSERT_EQ(0, rt_rc[i]);
-    ASSERT_GT(kl_plat_socket_runtime_status(), 0);
+    ASSERT_GT(kl_internal_plat_socket_runtime_status(), 0);
 }
 
 /* ── mock/custom provider over a handle Keel never created ─────────────── */
@@ -130,12 +130,12 @@ UTEST(socket_runtime, adopted_descriptors_remain_valid) {
 }
 
 UTEST(socket_runtime, wakeup_and_single_fd_poll_paths_work) {
-    /* kl_plat_wakeup_open builds a loopback socket pair on Windows and kl_plat_poll1 is WSAPoll, so
+    /* kl_plat_wakeup_open builds a loopback socket pair on Windows and kl_internal_plat_poll1 is WSAPoll, so
      * both are native boundaries in their own right, reached with no socket provider in sight. */
     KlPlatWakeup w;
     ASSERT_EQ(0, kl_plat_wakeup_open(&w));
     kl_plat_wakeup_signal(&w);
-    ASSERT_GT(kl_plat_poll1(w.rd, KL_POLL_IN, 1000), 0);
+    ASSERT_GT(kl_internal_plat_poll1(w.rd, KL_POLL_IN, 1000), 0);
     kl_plat_wakeup_drain(w.rd);
     kl_plat_wakeup_close(&w);
 }

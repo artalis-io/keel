@@ -411,7 +411,7 @@ UTEST(sse, drain_path_coalesces_each_sse_chunk_into_one_send) {
     res.headers_sent = 1;                  /* refuses a response with no open stream */
 
     KlHttpSse sse = {
-        .write_fn = kl_http_response_stream_write,
+        .write_fn = kl_internal_http_response_stream_write,
         .write_ctx = &res,
         .res = &res,
     };

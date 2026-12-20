@@ -4,25 +4,25 @@
 (`Model = "R"`) and completion (`Model = "C"`). The spec's `Models:` block and action map tie each
 action to its source symbol. It covers:
 - `kl_http_server_stop`: a plain stop, and the drain's claim and publish
-  (`kl_http_server_stop_claim`, `kl_http_server_stop_publish`, `stop_requested`);
+  (`kl_internal_http_server_stop_claim`, `kl_internal_http_server_stop_publish`, `stop_requested`);
 - the run: its startup store and re-read of `stop_requested` (`server_run`), the loop, and
-  `kl_http_server_drain_progress` at the end of each tick;
+  `kl_internal_http_server_drain_progress` at the end of each tick;
 - with `Commit` other than `"off"`, each HTTP/2 stream's response commit over its response lifetimes
   (see [HTTP/2 stream response commit](#http2-stream-response-commit));
 - with `Alog` other than `"off"`, the access log of each HTTP/1.1 slot's committed response (see
   [HTTP/1.1 access log](#http11-access-log));
 - `kl_http_server_free`, step by step:
   1. `accept_alive = 0`;
-  2. `kl_async_cancel_all`, with one `on_cancel` per step, until the list is empty;
-  3. on a completion loop, the accept quiesce (`kl_http_comp_quiesce_accepts`), while an accept is
-     still posted: `kl_comp_drain` reaps raw completions, a `KL_COMP_ACCEPT` goes to the listener,
+  2. `kl_internal_async_cancel_all`, with one `on_cancel` per step, until the list is empty;
+  3. on a completion loop, the accept quiesce (`kl_internal_http_comp_quiesce_accepts`), while an accept is
+     still posted: `kl_internal_comp_drain` reaps raw completions, a `KL_COMP_ACCEPT` goes to the listener,
      and every other kind is dropped undispatched;
-  4. `kl_http_conn_pool_end_sessions`: every slot is marked `comp_closing` first, then per slot
-     `kl_ws_server_cleanup` and `kl_http2_server_cleanup` (`h2_streams_release_all` seals, notifies,
+  4. `kl_internal_http_conn_pool_end_sessions`: every slot is marked `comp_closing` first, then per slot
+     `kl_internal_ws_server_cleanup` and `kl_http2_server_cleanup` (`h2_streams_release_all` seals, notifies,
      destroys);
   5. the stop wakeup closes;
   6. `kl_event_ctx_free`;
-  7. `kl_http_conn_pool_free`, including its own `end_sessions` call.
+  7. `kl_internal_http_conn_pool_free`, including its own `end_sessions` call.
 
 Each terminal callback then takes one step (`CbBody`). It may do nothing, arm a timer or watcher, try
 `kl_async_suspend` on an HTTP/1.1 connection still reading a streamed body, or write to an HTTP/2
@@ -31,7 +31,7 @@ begins a stream; for a close notification and another stream of its connection t
 enforces, since the release seals every stream of the connection first ("Not modelled"). The two
 callback windows differ, as the `kl_http_server_free` header says:
 - **`on_cancel`** runs before any slot is marked closing. A suspend of another connection that is
-  handling a request is accepted, and the same `kl_async_cancel_all` cancels it. No frame of that
+  handling a request is accepted, and the same `kl_internal_async_cancel_all` cancels it. No frame of that
   connection is on the stack (`dispatch_depth` 0), which `kl_async_suspend` refuses everywhere else;
   the free sets `s->freeing` before its cancel pass, and while it is set that one check is waived
   (`Freeing`; every state refusal still applies). An `on_cancel` that completes another pending
@@ -57,7 +57,7 @@ deadline, and `MC_Witness_OpenAtReturn` shows the run returning with one still o
 | `TerminalsComplete` | invariant | once the free is done, every WebSocket heard `on_close`, every streamed response its close, every suspension its resume or cancel | `SkipClosing` |
 | `CallbacksWhileLoopAlive` | invariant | every terminal callback, anything it arms, and the quiesce run while the event context is alive | `SessionsAfterCtxFree` |
 | `NothingDeliveredInFree` | invariant | once the free began, no timer, watcher or connection completion is dispatched; the quiesce dispatches only accepts | `QuiesceLiveTick` |
-| `NoSuspensionOutlivesCancel` | invariant | after `kl_async_cancel_all`, no suspension is pending, including every one a callback started during the free (a later one would never hear `on_cancel`) | `CancelSinglePass`, `NoClosingMarkFirst` |
+| `NoSuspensionOutlivesCancel` | invariant | after `kl_internal_async_cancel_all`, no suspension is pending, including every one a callback started during the free (a later one would never hear `on_cancel`) | `CancelSinglePass`, `NoClosingMarkFirst` |
 | `NoBufferUnderPostedOp` | invariant | the pool's buffers are never freed while a completion loop still has an operation posted on them | `PoolBeforeCtx` |
 | `SiblingWriteRefused` | invariant | a producer told its stream closed finds every sibling stream of its connection sealed: a write there is refused, not queued | `NoSealFirst` |
 | `StopWakeupOpenInCallbacks` | invariant | while a terminal callback runs, the stop wakeup (which `kl_http_server_stop` signals) is still open | `WakeFirst` |
@@ -82,7 +82,7 @@ the request writers) except while `s->freeing` is set, which
 `kl_http_server_free` does before its cancel pass. So during the free a callback may start a
 suspension two ways: an `on_cancel` suspends another connection handling a request (`susp`), or it
 completes another pending suspension whose `on_resume` suspends its own connection again in its own
-frame (`resusp`). `kl_async_cancel_all` takes the head of the list until it is empty, and a new
+frame (`resusp`). `kl_internal_async_cancel_all` takes the head of the list until it is empty, and a new
 suspension is linked at the head, so whichever slot it is on, the same pass cancels it next. A slot
 the pass has cancelled stays suspended with no op: `kl_async_suspend` refuses it by state (`hph` is
 "susp"), so no suspension can target a visited slot. The pass is bounded: each iteration leaves one
@@ -107,12 +107,12 @@ it. The closing mark (`NoClosingMarkFirst`) keeps the session-end callbacks from
 
 | Spec guard | Code |
 | --- | --- |
-| `susp` arm: `Freeing(pc)` waives the frame check | `kl_async_suspend`: `if (!kl_http_conn_in_driving_frame(conn) && !s->freeing) return -1;` (async.c), the predicate (`dispatch_depth > 0`, http_conn_internal.h) the request writers' `request_handling_conn` reads too, which has no `freeing` exception; `s->freeing = 1` before `kl_async_cancel_all` (`kl_http_server_free`, http_server_core.c) |
+| `susp` arm: `Freeing(pc)` waives the frame check | `kl_async_suspend`: `if (!kl_http_conn_in_driving_frame(conn) && !s->freeing) return -1;` (async.c), the predicate (`dispatch_depth > 0`, http_conn_internal.h) the request writers' `request_handling_conn` reads too, which has no `freeing` exception; `s->freeing = 1` before `kl_internal_async_cancel_all` (`kl_http_server_free`, http_server_core.c) |
 | `susp` arm: `hph[j] = "body"`, `~opPend[j]`, `~closing[j]` | `kl_async_suspend`'s state check (PROCESSING, or READING_BODY on a streaming route), `conn->async_op`, `comp_closing` |
 | `susp` arm: a cancelled slot stays "susp" | `async_cancel_conn` leaves the connection SUSPENDED; that it cannot be moved back to READING_BODY is #566's request-writer refusal (`request_handling_conn`), an assumption here |
 | complete arm: `hph'` in {"idle", "body"} | `kl_async_complete` sets PROCESSING; `on_resume` may call `kl_http_request_await_body` (READING_BODY), otherwise PROCESSING becomes SENDING or CLOSED |
 | `resusp` arm: accepted whatever `Freeing` | `on_resume` runs with `dispatch_depth` 1 (`kl_async_complete`) |
-| `FCancel` enabled on any pending slot until none is left | `kl_async_cancel_all`: `while (s->async_ops)`, head first |
+| `FCancel` enabled on any pending slot until none is left | `kl_internal_async_cancel_all`: `while (s->async_ops)`, head first |
 
 **What a Buggy config shows.** The harness checks each Buggy config against its named property only,
 and requires a violation of exactly that one with the trace steps it names. Several regressions break
@@ -133,7 +133,7 @@ checked against every invariant of the spec (each control's constants, one TLC r
 | Config | Expect | What it selects |
 | --- | --- | --- |
 | `MC_R`, `MC_C` | ok, every invariant | a WebSocket, an HTTP/1.1 and an HTTP/2 connection with two streamed responses |
-| `MC_R_h1h1`, `MC_C_h1h1` | ok, every invariant | two HTTP/1.1 connections: an `on_cancel` suspends (admitted while `freeing` is set), completes (whose `on_resume` may suspend its own connection again), cancels or posts to the other one inside `kl_async_cancel_all` |
+| `MC_R_h1h1`, `MC_C_h1h1` | ok, every invariant | two HTTP/1.1 connections: an `on_cancel` suspends (admitted while `freeing` is set), completes (whose `on_resume` may suspend its own connection again), cancels or posts to the other one inside `kl_internal_async_cancel_all` |
 | `MC_Stop` | ok, every invariant | two stoppers racing the run's startup, the drain and its deadline |
 | `MC_Live_Drain`, `MC_Live_Plain`, `MC_Live_C` | ok, `StopEndsRun` | a drain, a plain stop (`drain_timeout_ms` 0), and a drain on a completion loop (a release in progress counts as active) |
 | `MC_Buggy_SessionsAfterCtxFree` | `CallbacksWhileLoopAlive` | the order before #557: the sessions end inside the pool free, after `kl_event_ctx_free` |
@@ -142,7 +142,7 @@ checked against every invariant of the spec (each control's constants, one TLC r
 | `MC_Buggy_SkipClosing` | `TerminalsComplete` | the session-end pass skips a completion slot whose release is in progress: its ops are reclaimed undispatched, so its `on_close` never fires |
 | `MC_Buggy_QuiesceLiveTick` | `NothingDeliveredInFree` | the accept quiesce dispatches every completion kind it reaps (and fires timers), not only `KL_COMP_ACCEPT` |
 | `MC_Buggy_NoClosingMarkFirst` | `NoSuspensionOutlivesCancel` | a slot is marked closing only as its own cleanup runs: an `on_close` suspends a later slot |
-| `MC_Buggy_CancelSinglePass` | `NoSuspensionOutlivesCancel` | `kl_async_cancel_all` walks the list once, as it was at the start: a suspension an `on_cancel` starts (`susp` or `resusp`) is never cancelled |
+| `MC_Buggy_CancelSinglePass` | `NoSuspensionOutlivesCancel` | `kl_internal_async_cancel_all` walks the list once, as it was at the start: a suspension an `on_cancel` starts (`susp` or `resusp`) is never cancelled |
 | `MC_Buggy_FreeingAfterCancel` | `TeardownSuspendAdmitted` | `freeing` is set only after the cancel pass: an `on_cancel` suspending another connection is refused |
 | `MC_Buggy_PoolBeforeCtx` | `NoBufferUnderPostedOp` | the pool is freed before the event context reclaims the posted ops |
 | `MC_Buggy_NoSealFirst` | `SiblingWriteRefused` | `h2_streams_release_all` seals each stream only as its own notification runs |
@@ -163,7 +163,7 @@ checked against every invariant of the spec (each control's constants, one TLC r
 | `MC_Alog_Mixed_R` | ok, every invariant | the access log beside a WebSocket and an HTTP/2 connection: the HTTP/1.1 entry among the other session-end callbacks, in pool order |
 | `MC_Buggy_AlogDouble` | `AccessLogOnce` | the release's deferred last call ignores `access_logged` and logs the response again |
 | `MC_Buggy_AlogSkipFree` | `AccessLogComplete` | the session-end pass writes no entry: a response in flight at the free is never logged |
-| `MC_Buggy_AlogLate` | `CallbacksWhileLoopAlive` | the entry is written by `kl_http_conn_pool_free`'s own `end_sessions` call, after `kl_event_ctx_free` |
+| `MC_Buggy_AlogLate` | `CallbacksWhileLoopAlive` | the entry is written by `kl_internal_http_conn_pool_free`'s own `end_sessions` call, after `kl_event_ctx_free` |
 | `MC_Buggy_AlogAfterPool` | `AccessLogRequestLive` | the entry is written after the pool free released the slot buffers the request points into |
 | `MC_Witness_*` | the named `W_*` | reachability of the situations below |
 
@@ -210,17 +210,17 @@ flight: a streaming handler's begun stream while the request body is read), chos
 | Step | Code |
 | --- | --- |
 | `H1Sent`: the entry (COMPLETED), `hres` "sent" | `conn_send_complete` -> `conn_log_access` |
-| `ConnEnd`: the entry of a committed response not yet logged (FAILED) | `kl_http_server_conn_release`, first call -> `kl_http_conn_log_ended` |
-| `OpsRetire`: no entry (`aflag` set) | the deferred release's last call (`comp_closing` cleared, `comp_ops` 0) -> `kl_http_conn_log_ended` returns on `access_logged` |
-| `SessLog`, per slot after `FMark` and before `SessWs`: the entry (FAILED), a terminal callback (`CbBody`) | `kl_http_conn_pool_end_sessions`: every slot `comp_closing`, then per slot `kl_http_conn_log_ended` before the WebSocket and HTTP/2 cleanup |
-| `FPool`: no entry | `kl_http_conn_pool_free`'s own `end_sessions` call finds every entry written (`access_logged`) |
+| `ConnEnd`: the entry of a committed response not yet logged (FAILED) | `kl_internal_http_server_conn_release`, first call -> `kl_internal_http_conn_log_ended` |
+| `OpsRetire`: no entry (`aflag` set) | the deferred release's last call (`comp_closing` cleared, `comp_ops` 0) -> `kl_internal_http_conn_log_ended` returns on `access_logged` |
+| `SessLog`, per slot after `FMark` and before `SessWs`: the entry (FAILED), a terminal callback (`CbBody`) | `kl_internal_http_conn_pool_end_sessions`: every slot `comp_closing`, then per slot `kl_internal_http_conn_log_ended` before the WebSocket and HTTP/2 cleanup |
+| `FPool`: no entry | `kl_internal_http_conn_pool_free`'s own `end_sessions` call finds every entry written (`access_logged`) |
 
 The free's cancel pass (`FCancel`) leaves a suspended slot open, as `async_cancel_conn` leaves it
 SUSPENDED, so its response is logged by `SessLog`, after its `on_cancel`. A suspended slot is never
 released during the run here (`ConnEnd` is not enabled on it: its ends are the async model's).
 The entry runs while the event context is alive (`LoopErr` on it: `CallbacksWhileLoopAlive`) and
 before the slot buffers are freed (`AccessLogRequestLive`): in the code `read_buf` and the request's
-head copy, which the request points into, are freed by `kl_http_conn_pool_free` after
+head copy, which the request points into, are freed by `kl_internal_http_conn_pool_free` after
 `kl_event_ctx_free`. Inside the entry the callback may do what the other session-end callbacks may
 (`Acts`): a posted send and a suspension are refused, every slot being closing.
 
@@ -251,7 +251,7 @@ readiness release's COMPLETED for a response a handler's own send had put out wh
   than the code, an over-approximation. Its identity guard (token, generation) is `async_op`'s model; here a terminal is just
   refused once the suspension is no longer pending.
 - **The stop's decision is one step.** `kl_http_server_stop` does a compare-and-swap
-  (`kl_http_server_stop_claim`) and, when that fails, a separate load of `stop_requested`.
+  (`kl_internal_http_server_stop_claim`) and, when that fails, a separate load of `stop_requested`.
   `StopCall` takes both as one step at the load. This is sound for two reasons:
   - `stop_requested` only moves forward (NONE, CLAIMED, ESTABLISHED), and a failed compare-and-swap
     writes nothing;
@@ -265,7 +265,7 @@ readiness release's COMPLETED for a response a handler's own send had put out wh
   during a tick). There is none for clients (a connection may never end), for new stop calls, or for
   the free.
 - **Liveness assumptions.** `StopEndsRun` assumes every loop wait returns. The wait is bounded by
-  `KL_POLL_TIMEOUT_MS` and by `kl_http_server_drain_wait`, which the model takes as given (`EndTick`
+  `KL_POLL_TIMEOUT_MS` and by `kl_internal_http_server_drain_wait`, which the model takes as given (`EndTick`
   is weakly fair). No property assumes that the embedder ever calls `kl_http_server_free`: the free
   has no fairness, and its guarantees are safety properties about the steps it takes when called.
 - **Readiness versus completion.** The free's order is the same on both. They differ in four places:
@@ -282,7 +282,7 @@ readiness release's COMPLETED for a response a handler's own send had put out wh
   against re-entry: a frame `on_close` tries to send on its own connection fails. The model has no
   such action, since a write to the connection's own WebSocket is not modeled.
 - **Stream close exactly-once is structural.** `h2_stream_closed` clears `streaming`, and
-  `kl_http_response_stream_closed` clears its fn, before the producer runs. A stream reset notifies
+  `kl_internal_http_response_stream_closed` clears its fn, before the producer runs. A stream reset notifies
   and destroys in one step, and nothing a producer can call re-enters the notification:
   `kl_http_response_stream_abort` only schedules a flush. The model keeps the once-guard (`stOwed`),
   but no single plausible regression breaks it, so `TerminalAtMostOnce`'s Buggy configs are the
@@ -341,7 +341,7 @@ the submit and the destroy, so `H2Answer` is one step; `h2_request_timeout` runs
 
 | Forbidden | Enforced by |
 | --- | --- |
-| a setter changes a committed response (`ConfigFrozen`), or moves a descriptor (`OwnershipKept`) | `kl_http_response_committed` at the top of `kl_http_response_status`, `_header`, `_body_borrow`, `_body_copy`, `_file`, `_json`, `_error`, `kl_http_response_body_compress` (`http_compress.c`), `_enable_drain` and `kl_http_response_stream_can_begin` (every begin), each before it changes anything |
+| a setter changes a committed response (`ConfigFrozen`), or moves a descriptor (`OwnershipKept`) | `kl_http_response_committed` at the top of `kl_http_response_status`, `_header`, `_body_borrow`, `_body_copy`, `_file`, `_json`, `_error`, `kl_http_response_body_compress` (`http_compress.c`), `_enable_drain` and `kl_internal_http_response_stream_can_begin` (every begin), each before it changes anything |
 | the commit is cleared within a lifetime (`CommitMonotone`) | nothing clears `headers_sent`, `send_offset` or `head_committed` but `kl_http_response_reset`, `kl_http_response_free` and `kl_http_response_init`; on a stream these run only at `h2_cb_on_request` (init) and `h2_stream_destroy` (free). The failure paths (`h2_stream_fail`, `h2_sink_fail`, `h2_sink_abort`, `kl_http_response_stream_fail` / `_error` / `_abort`, `h2_stream_closed`) set only `reset_due`, `stream_error` and `stream_ended` |
 | a head handed to the session uncommitted (`HandoffCommitted`) | `res->head_committed = 1` in `h2_submit_response` before any submit (the 500s included); `res->headers_sent = 1` in `kl_http_response_begin_stream` right after the sink's begin succeeds |
 | a failed lifetime reported delivered (`FailureFinal`) | `h2_cb_on_stream_reset` passes `completed` as `eof_sent && error_code == 0 && !res.stream_error && !reset_due` (`h2_stream_closed`; the release passes 0): a stream that failed, its reset still owed (`reset_due`, set by `h2_stream_fail`, `h2_sink_abort` and `h2_refuse_begun`) or submitted (`res.stream_error`, set by the flush that submits it and by the response layer for every failure it records), closes with `completed` 0 whatever error code the session reports, also when the failure came after `eof_sent` (`h2_refuse_begun`: a request body refused by its reader or `max_body_size` after the end was handed over). Before that, the response layer's failures are also bounded: `kl_http_response_stream_fail` and the stream writes refuse an ended stream (`stream_ended`), and `h2_sink_abort` refuses one whose end was handed over (`eof_sent`). Tests: `test_http2` `h2.abort_is_refused_once_the_ended_body_went_out`, `h2.a_body_*_after_the_end_went_out_*closes_not_completed`, `h2.head_refused_body_after_reset_went_out_closes_not_completed`, `h2.a_reset_after_the_end_went_out_closes_not_completed`, `h2.a_clean_close_after_the_end_went_out_still_reports_completed` |
@@ -352,7 +352,7 @@ stands for any setter on a stream's response and the configuration has no header
 to `tests/protocols/http2/test_http2_response_headers.c` and the HTTP/1.x suite
 `tests/protocols/http/test_http_response_headers.c`; the HTTP/2 answer is built from the same lines.
 
-A failure the response layer records without telling the sink (`kl_http_response_stream_error` on a
+A failure the response layer records without telling the sink (`kl_internal_http_response_stream_error` on a
 stream already ended: `stream_error` is set, the sink's fail op is not called, no reset is owed) is
 `H2Fail` too: the close's failure test reads `res.stream_error`, so such a stream also closes with
 `completed` 0.
@@ -417,7 +417,7 @@ descriptor counts are capped at 2.
 - A stream that begins during the release. `CbBody` has no begin step, and `SessSeal` seals the
   open streams that owe a notification. The code enforces the omission: the first loop of
   `h2_streams_release_all` sets `stream_ended` on every in-use stream, begun or not, and
-  `kl_http_response_stream_can_begin` refuses a sealed response, so a notification cannot begin a
+  `kl_internal_http_response_stream_can_begin` refuses a sealed response, so a notification cannot begin a
   sibling that `SessNotify` has already passed (in slot order) and `SessDestroy` would release
   without its notification. Test: `test_http2` `h2.release_refuses_a_begin_on_an_unbegun_sibling_*`.
 - The close notification's `completed` value outside the commit configs. With `Commit = "off"` (the
@@ -449,13 +449,13 @@ descriptor counts are capped at 2.
      and kept its `KlCompLife` reference, so a datagram receive buffer stays allocated too.
 
   A posted stream receive targets the caller's `read_buf`, which the backend cannot retain, so the
-  close does not return while one is unretired. Consequently `kl_http_conn_pool_free` never frees a
+  close does not return while one is unretired. Consequently `kl_internal_http_conn_pool_free` never frees a
   `read_buf` a request can still reach (`NoBufferUnderPostedOp` here). The cost is liveness: if the
   kernel drops a stream receive's terminal CQE (-EBADR), the close waits forever. Retaining backend
   records alone would not be enough for a caller-owned buffer.
 
   Teardown begins first: `kl_http_server_free` calls `kl_event_ctx_teardown_begin` before
-  `kl_async_cancel_all`, and `kl_event_ctx_free` calls it again. In the owner it only stops the
+  `kl_internal_async_cancel_all`, and `kl_event_ctx_free` calls it again. In the owner it only stops the
   teardown from flushing a full submission queue to make room, an SQE still queued at the close is
   rewritten as a NOP, and the accept shutdown neuters its queued accepts before it flushes. A
   cancel neuters its op's queued SQE the same way (#565), so an owner that closes a cancelled op's
@@ -478,12 +478,12 @@ descriptor counts are capped at 2.
     guarded paths are disabled steps), so it rests mainly on review of the guards and on the fork
     tests ([completion_retire/README.md](../completion_retire/README.md)). It does not show that
     the C code implements the mechanism.
-- The TLS shutdown `kl_http_conn_pool_free` sends after `kl_event_ctx_free`. `FPool` is one step and
+- The TLS shutdown `kl_internal_http_conn_pool_free` sends after `kl_event_ctx_free`. `FPool` is one step and
   does not model that I/O. It does not depend on the freed context (established by source review
   and a probe): the shutdown touches only the adapter's memory and, on readiness, a plain socket
   send through the stream's provider; the OpenSSL adapter (also built for BoringSSL and LibreSSL),
   the mbedTLS adapter and the test KlTls implementations reference no `kl_event_*`, `kl_timer_*`,
-  `kl_watcher_*`, `kl_comp_*` or `KlEventCtx`. Three residuals: a third-party socket provider whose send
+  `kl_watcher_*`, `kl_internal_comp_*` or `KlEventCtx`. Three residuals: a third-party socket provider whose send
   uses event-context state would be called after the free on readiness; a third-party `KlTls` whose
   shutdown uses the event loop (a timer, a watcher, a completion post) would use it after the free;
   and on a completion loop the close_notify it produces is never sent (behaviour, not memory).
@@ -496,7 +496,7 @@ descriptor counts are capped at 2.
   server's context. The header says the response is not guaranteed and the pool must be freed first.
 - Accepting new connections, the file I/O backend, the PROXY CIDRs, the router and the TLS and
   compression contexts. A completion released by a dropped quiesce completion's life reference
-  (`kl_comp_life_release`) is not modeled either.
+  (`kl_internal_comp_life_release`) is not modeled either.
 - The drain's per-connection work (GOAWAY, WebSocket close frames, keep-alive closes, lingering). A
   connection's end is one nondeterministic, unfair `ConnEnd`. The linger itself is `h2_linger`'s
   model.

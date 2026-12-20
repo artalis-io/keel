@@ -63,7 +63,7 @@ typedef struct KlEventCtx {
      * NULL = POSIX). Set by tests / future providers, not public API. */
     const struct KlSocketProvider *sockets;
     /* Internal completion-dispatch hook (opaque; set by the server when its features are used,
-     * NULL otherwise). kl_comp_run routes the non-generic connection completion kinds through it
+     * NULL otherwise). The completion loop routes the non-generic connection completion kinds through it
      * so a client-only build links neither the server nor the datagram stack. The event arg is a
      * const KlCompletionEvent* (opaque here, exactly as KlEventOps.completion). */
     void (*comp_conn_dispatch)(struct KlEventCtx *ctx, const void *ev);  /* ACCEPT/READ/WRITE → server */
@@ -317,7 +317,7 @@ int  kl_watcher_mod(KlEventCtx *ctx, KlSocketHandle fd, KlEventMask mask);
  *     at kl_event_del);
  *   - kl_watcher_del cancels a connect posted on the fd: on a completion engine, a connect posted on
  *     the FD (KlCompletionOps.post_connect, reported to a detached watcher) that has not reported
- *     yet is cancelled (kl_comp_cancel, src/completion_io.h), once, before the watcher is unlinked,
+ *     yet is cancelled by the completion engine, once, before the watcher is unlinked,
  *     so it is never reported afterwards, to this watcher or to a later one at its storage.
  * The first two hold even when the backend removal fails.
  *
@@ -373,11 +373,11 @@ int  kl_watcher_rearm(KlEventCtx *ctx, KlSocketHandle fd);
  * BATCH CONTRACT (watcher ABA safety). A single kl_event_dispatch call (one event, not part
  * of a drained batch) is always safe: a watcher deleted in its callback is freed immediately (no
  * sibling event can reference it). A caller that drains MULTIPLE events (kl_event_wait /
- * kl_comp_drain) and dispatches them one-by-one MUST bracket the dispatch loop with
+ * a completion drain) and dispatches them one-by-one MUST bracket the dispatch loop with
  * kl_event_ctx_dispatch_begin/end. The bracket defers freeing of watchers deleted mid-batch until
  * the batch ends, so a deleted node's address cannot be reused by a mid-batch kl_watcher_add and
  * then matched by a later stale event's pointer scan (which would misdeliver it to the new watcher).
- * Keel's own loops (kl_event_ctx_run, kl_comp_run, the server readiness loop) do this internally;
+ * Keel's own loops (kl_event_ctx_run, the completion loop, the server readiness loop) do this internally;
  * external custom batch dispatchers are responsible for the brackets.
  *
  * @return 1 if a watcher was dispatched, 0 otherwise.
@@ -449,7 +449,7 @@ int kl_event_ctx_run(KlEventCtx *ctx, int max_events, int timeout_ms);
  * @brief Borrowed accessor for the context's embedded event loop.
  *
  * Returns a pointer to the `KlEventLoop` owned by @p ctx, for the lower-level event API that
- * operates on a `KlEventLoop *` (for example `kl_event_caps()` and `kl_event_native_provider()`),
+ * operates on a `KlEventLoop *` (for example `kl_event_add()`, `kl_event_mod()` and `kl_event_wait()`),
  * which `kl_event_ctx_run()` does not replace. Prefer this accessor over reaching into `ctx->loop`,
  * whose name and placement are not a stable contract.
  *

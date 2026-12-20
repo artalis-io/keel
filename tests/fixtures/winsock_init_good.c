@@ -6,7 +6,7 @@
  * literal and one inside a comment, neither of which is a call.
  */
 int gated_entry(int fd) {
-    if (kl_plat_socket_runtime_init() != 0) return -1;
+    if (kl_internal_plat_socket_runtime_init() != 0) return -1;
     return listen(fd, 1);
 }
 
@@ -17,7 +17,7 @@ static int helper(int fd) {
 
 /* Its own gate, even though a dominator is declared: always acceptable. */
 int independent(int fd) {
-    if (kl_plat_socket_runtime_init() != 0) return -1;
+    if (kl_internal_plat_socket_runtime_init() != 0) return -1;
     return WSAPoll(fd, 1, 0);
 }
 

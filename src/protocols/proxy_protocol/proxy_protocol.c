@@ -270,6 +270,6 @@ static const KlProxyHooks kl_proxy_hooks_table = {
     .cidr_match = kl_cidr_match,
 };
 
-void kl_proxy_hooks_install(void) {
-    kl_proxy_hooks_set(&kl_proxy_hooks_table);
+void kl_internal_proxy_hooks_install(void) {
+    kl_internal_proxy_hooks_set(&kl_proxy_hooks_table);
 }

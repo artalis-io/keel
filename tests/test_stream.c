@@ -420,8 +420,8 @@ UTEST(stream_write, write_during_writable_callback) {
     kl_stream_set_writer(&s, rw_write, &w);
 
     WriteCbCtx cb = { .s = &s, .data = "more", .len = 4, .fired = 0 };
-    kl_drain_set_low_water(&s.wq, 2);
-    kl_drain_on_writable(&s.wq, write_on_writable, &cb);
+    kl_internal_drain_set_low_water(&s.wq, 2);
+    kl_internal_drain_on_writable(&s.wq, write_on_writable, &cb);
 
     ASSERT_EQ((int)kl_stream_write(&s, "0123456789", 10), (int)KL_STREAM_ACCEPTED);  /* buffered 10 */
 

@@ -149,8 +149,8 @@ consumer ── KlStream API (read_start / write / pause / resume / close_begin 
               │
    src/pipe_stream.c      generic substrate: the KlStream adapter (submit / arm / cancel hooks),
               │           completion routing, lifetime. Includes no platform header.
-              │   completion_pipe.h: kl_comp_pipe_available / _attach / _post / _cancel
-              │   platform_pipe.h:   kl_plat_pipe_open_client / _close on an opaque KlPipeHandle *
+              │   completion_pipe.h: kl_internal_comp_pipe_available / _attach / _post / _cancel
+              │   platform_pipe.h:   kl_internal_plat_pipe_open_client / _close on an opaque KlPipeHandle *
    ┌──────────┴────────────────┐
  src/event_iocp.c           src/platform_pipe_win.c            (all Win32 lives in these two TUs)
  ReadFile / WriteFile on    CreateFileW, SQOS, byte read mode,
@@ -194,7 +194,7 @@ slots. It is not a separate **completion model**. The review, point by point:
 | Concern | Pipe path | Relationship to the existing machinery |
 |---|---|---|
 | Op-ref ownership | `KlCompLife`: retain before post; transfer into the op on success; caller releases on a failed post; released after dispatch unless `retain_life` | identical to datagrams (the same token type and rule) |
-| Routing in `kl_comp_run` | the datagram `case` arm, by token | identical |
+| Routing in `kl_internal_comp_run` | the datagram `case` arm, by token | identical |
 | Outstanding-op tracking + loop-close quiesce | the shared IOCP `st->ops` registry | identical |
 | Partial write / zero-byte read | re-issued inside the backend; one completion per logical op | the socket WRITE / SENDFILE re-post pattern |
 | Retirement query | none: `KlStream` retires on delivery | datagrams need `retire_dgram` only for their close coordinator; nothing duplicated |

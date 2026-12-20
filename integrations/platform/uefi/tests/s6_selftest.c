@@ -4,11 +4,11 @@
  * The TLS mirror of the plaintext freestanding server: a STOCK freestanding KlHttpServer answers `GET / -> 200` over
  * HTTPS (EFI_TCP4 + freestanding mbedTLS) on bare UEFI firmware, driven by the EFI
  * completion backend. The completion-mode TLS server is entirely in the model-blind
- * core (completion_http_server.c: comp_tls_drive / kl_comp_tls_flush / comp_tls_send_response);
+ * core (completion_http_server.c: comp_tls_drive / kl_internal_comp_tls_flush / comp_tls_send_response);
  * the EFI backend supplies only the two documented obligations:
  *   1. post_recv does raw transport I/O into the caller-chosen buffer (event_efi.c): the HTTP
  *      completion adapter (comp_on_read) feeds received CIPHERTEXT to tls->feed_input,
- *   2. a synchronous send on the accepted socket for kl_comp_tls_flush (efi_sock_send).
+ *   2. a synchronous send on the accepted socket for kl_internal_comp_tls_flush (efi_sock_send).
  * The response ciphertext rides the same post_send as the plaintext server (content-agnostic).
  *
  * Flow (all through the PUBLIC KlHttpServer API: zero protocol edits):
@@ -51,7 +51,7 @@
 #define S6_BIND_PORT   443
 #define S6_BACKLOG     4
 
-extern int kl_http_server_run_completion_loop(KlHttpServer *s);
+extern int kl_internal_http_server_run_completion_loop(KlHttpServer *s);
 
 /* ── tiny ASCII console (no libc) ─────────────────────────────────────────────── */
 static EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *g_out;
@@ -168,7 +168,7 @@ int efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *st) {
      * feed_input while comp_tls_drive handshakes / decrypts / responds: all model-blind. The handler prints GO on the first served
      * request; the loop keeps serving (the harness times out QEMU after curl's 200). */
     for (long tick = 0; tick < 100000000L; tick++) {
-        if (kl_http_server_run_completion_loop(&s) < 0) {
+        if (kl_internal_http_server_run_completion_loop(&s) < 0) {
             print_line("S-6: completion loop reported fatal error");
             break;
         }

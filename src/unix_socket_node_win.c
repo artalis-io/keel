@@ -332,13 +332,13 @@ static int create_and_bind(const KlSocketProvider *sockets, const char *path, si
 
 /* ── public contract ───────────────────────────────────────────────────────────────────────── */
 
-void kl_unix_socket_node_init(void *state) {
+void kl_internal_unix_socket_node_init(void *state) {
     KlUnixNodeState *ns = state;
     memset(ns, 0, sizeof(*ns));
     ns->parent = INVALID_HANDLE_VALUE;
 }
 
-KlUnixNodeStatus kl_unix_socket_node_bind(const KlUnixNodePolicy *policy,
+KlUnixNodeStatus kl_internal_unix_socket_node_bind(const KlUnixNodePolicy *policy,
                                           const KlSocketProvider *sockets,
                                           KlAllocator *alloc, void *state,
                                           KlSocketHandle *out_fd, int *out_errno) {
@@ -429,7 +429,7 @@ KlUnixNodeStatus kl_unix_socket_node_bind(const KlUnixNodePolicy *policy,
     return KL_UNIX_NODE_OK;
 }
 
-KlUnixNodeStatus kl_unix_socket_node_teardown(void *state, int unlink_stale) {
+KlUnixNodeStatus kl_internal_unix_socket_node_teardown(void *state, int unlink_stale) {
     KlUnixNodeState *ns = state;
     KlUnixNodeStatus rc = KL_UNIX_NODE_OK;
     if (unlink_stale && ns->dir_open && ns->node_captured && ns->path[0]) {

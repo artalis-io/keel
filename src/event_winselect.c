@@ -32,7 +32,7 @@
 #include "event_turn.h"
 
 #include "sockcompat.h"
-#include "platform_socket.h"   /* kl_plat_socket_runtime_init: the PAL socket-runtime invariant */
+#include "platform_socket.h"   /* kl_internal_plat_socket_runtime_init: the PAL socket-runtime invariant */
 #include <limits.h>
 #include <stddef.h>
 #include <string.h>
@@ -121,7 +121,7 @@ static int resize(KlWinSelState *st, int cap) {
 }
 
 int kl_event_init_builtin(KlEventLoop *loop) {
-    if (kl_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant */
+    if (kl_internal_plat_socket_runtime_init() != 0) return -1;   /* PAL invariant */
     KlAllocator *alloc = loop->alloc;
     KlWinSelState *st = kl_malloc(alloc, sizeof(*st));
     if (!st)
@@ -306,7 +306,7 @@ int kl_event_wait_builtin(KlEventLoop *loop, KlEvent *out, int max, int timeout_
             if (attempt == 0 && WSAGetLastError() == WSAENOTSOCK && mark_dead(st) > 0)
                 continue;   /* rebuild the sets without the stale handles */
             /* Translate so the caller's post-`-1` errno check works (select leaves errno alone). */
-            kl_wsa_set_errno();
+            kl_internal_wsa_set_errno();
             return -1;
         }
         if (n == 0)

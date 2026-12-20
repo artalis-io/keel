@@ -174,7 +174,7 @@ static int on_message_complete(llhttp_t *p) {
     lp->complete = 1;
 
     if (req->body_reader)
-        kl_http_request_body_complete(req);   /* on_complete, now or once body delivery resumes */
+        kl_internal_http_request_body_complete(req);   /* on_complete, now or once body delivery resumes */
 
     return HPE_PAUSED;  /* pause to return control */
 }

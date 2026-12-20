@@ -45,9 +45,9 @@ What this means for an application:
 
 - **Iteration.** One pass of the server loop: the pre-wait block, the wait, the dispatch of the
   captured batch, then the timeout sweep, async deadlines, timers, the drain progress and the
-  `running` check (`server_run` in `http_server.c`, `kl_http_server_completion_tick` in
+  `running` check (`server_run` in `http_server.c`, `kl_internal_http_server_completion_tick` in
   `http_server_core.c`, which is also the freestanding EFI loop body: a freestanding server enters
-  it through `kl_http_server_run_completion_loop`, which adds the first-tick registration claim).
+  it through `kl_internal_http_server_run_completion_loop`, which adds the first-tick registration claim).
   The server numbers its iterations (`carry_iter`, advanced as each pre-wait block starts).
 - **Held input.** Bytes of a connection that no socket readiness and no posted receive will report
   again: what the TLS engine holds, decrypted or still encrypted, and body bytes read with a request
@@ -97,7 +97,7 @@ it stays due and is driven once it is drivable again.
 a loop-level drive of their own connection, never inside a callback frame. In particular:
 - `kl_async_complete` sends the answer of the request it resumes but never dispatches the next held
   head and never feeds a held body;
-- `kl_http_request_resume_body` (and the completion `kl_http_comp_post_read` it calls) called
+- `kl_http_request_resume_body` (and the completion `kl_internal_http_comp_post_read` it calls) called
   outside the connection's own callbacks (the innermost frame decides: a frame of another
   connection running on top of one of this connection's is outside) marks it due instead of
   driving the body.
@@ -146,12 +146,12 @@ Each of these leaves the connection marked; the carry pass drives it.
 - Per server, INTERNAL members appended at the end of `KlHttpServer`: `carry_due_count` (the number
   of connections with `carry_due` set), `carry_pass_running` and `carry_iter`. `KlHttpConnPool`,
   whose layout `KlHttpServer` embeds by value, is not changed.
-- One helper pair owns `carry_due` and the count: `kl_http_conn_carry_mark(c)` and
-  `kl_http_conn_carry_clear(s, c)`. Nothing else writes them. The mark reaches the server from the
+- One helper pair owns `carry_due` and the count: `kl_internal_http_conn_carry_mark(c)` and
+  `kl_internal_http_conn_carry_clear(s, c)`. Nothing else writes them. The mark reaches the server from the
   connection's event context (the server's embedded `ev`, `kl_http_server_of_conn`) and does
   nothing for a connection with no event context (bare pools in unit tests).
-- The clear runs at the entry of `kl_http_server_conn_release` (a direct release and the deferred
-  completion release), at the accept sites after `kl_http_conn_acquire`, at the start of a carry
+- The clear runs at the entry of `kl_internal_http_server_conn_release` (a direct release and the deferred
+  completion release), at the accept sites after `kl_internal_http_conn_acquire`, at the start of a carry
   drive, and on the sweep's 408 path; `kl_http_server_free` zeroes the count. A DRAINING or CLOSED
   connection keeps a mark only until its release; the drivable check excludes those states.
 
@@ -164,11 +164,11 @@ Each of these leaves the connection marked; the carry pass drives it.
 | readiness `kl_http_request_resume_body` | re-arm READ; the same exit rule |
 | readiness file-I/O completion to READING | the same exit rule |
 | completion answer kept alive over TLS (`comp_after_send_complete`) | always mark (a completion drive cannot see whole records held as ciphertext) |
-| completion `kl_http_comp_resume` | READING over TLS: mark; READING_BODY over TLS or with kept bytes: mark |
-| completion `kl_http_comp_post_read` outside a frame | over TLS or with kept bytes: mark |
+| completion `kl_internal_http_comp_resume` | READING over TLS: mark; READING_BODY over TLS or with kept bytes: mark |
+| completion `kl_internal_http_comp_post_read` outside a frame | over TLS or with kept bytes: mark |
 | completion TLS body drive stopping at a pause | mark (the pass skips it while paused) |
 | completion `comp_tls_drive` asked to drive again after this call dispatched a head | mark and stop |
-| completion receive for a connection resumed in this iteration (`kl_comp_post_recv`) | mark instead of posting (4.9) |
+| completion receive for a connection resumed in this iteration (`kl_internal_comp_post_recv`) | mark instead of posting (4.9) |
 | readiness read event of a connection resumed in this iteration | mark, set `carry_read` (4.9) |
 
 **The `pending()` contract.** Readiness relies on `KlTls.pending()` (`tls.h`), whose definition (the
@@ -179,22 +179,22 @@ family does not use `pending()`; its drive reads until the engine asks for the n
 
 ### 4.3 The pre-wait block, in order
 
-Readiness (`server_run`) and completion (`kl_http_server_completion_tick`; the freestanding entry
-`kl_http_server_run_completion_loop` adds the first-tick registration claim, then runs it) run,
+Readiness (`server_run`) and completion (`kl_internal_http_server_completion_tick`; the freestanding entry
+`kl_internal_http_server_run_completion_loop` adds the first-tick registration claim, then runs it) run,
 before the wait:
 
-1. `kl_http_server_carry(s, drive)`: the iteration number advances, then the carry pass (4.4),
+1. `kl_internal_http_server_carry(s, drive)`: the iteration number advances, then the carry pass (4.4),
    skipped when no connection is marked.
-2. `kl_http_server_settle_h2(s)`.
-3. Readiness: `kl_async_sync_stream_interest(s)`. Completion: `kl_http_comp_stream_edges(s)`.
-4. The due checks, last: `h2_due`, `edge_due` (completion) and `kl_http_server_carry_due(s)`.
+2. `kl_internal_http_server_settle_h2(s)`.
+3. Readiness: `kl_internal_async_sync_stream_interest(s)`. Completion: `kl_internal_http_comp_stream_edges(s)`.
+4. The due checks, last: `h2_due`, `edge_due` (completion) and `kl_internal_http_server_carry_due(s)`.
 
 Steps 2 and 3 run user callbacks that may resume a connection, which marks it; the carry due check
 comes after them, so such a mark forces the zero wait and is driven by the next iteration's pass.
 
 ### 4.4 The carry pass
 
-`kl_http_server_carry(s, drive)` lives in the freestanding-safe server core. It scans the pool in
+`kl_internal_http_server_carry(s, drive)` lives in the freestanding-safe server core. It scans the pool in
 slot order, and for each slot:
 
 1. skip unless `carry_due && !carry_fired`;
@@ -203,8 +203,8 @@ slot order, and for each slot:
 3. set `carry_fired`, clear the mark, and drive once with `dispatch_depth == 0` at entry:
    - readiness (`server_carry_drive`): the code the batch runs for a READ event in that state, then
      the same transition; a mark with nothing held and no `carry_read` drives nothing;
-   - completion (`kl_http_comp_carry_drive`): READING over TLS through `comp_tls_drive`; READING_BODY
-     feeds the kept bytes (`kl_http_conn_resume_body`) and then reads the engine or posts the
+   - completion (`kl_internal_http_comp_carry_drive`): READING over TLS through `comp_tls_drive`; READING_BODY
+     feeds the kept bytes (`kl_internal_http_conn_resume_body`) and then reads the engine or posts the
      receive (`comp_after_state`); WEBSOCKET and HTTP2 over TLS through the same drive.
 
 **A resume during the pass waits for the next pass.** While the pass runs, `kl_async_complete` and
@@ -212,7 +212,7 @@ slot order, and for each slot:
 marked and whether or not the resume marks it, so a connection resumed by a handler the pass runs
 is not carried in the same pass even when its slot comes later.
 
-`kl_http_server_carry_due(s)` returns 1 if a connection is marked and drivable. A connection carried
+`kl_internal_http_server_carry_due(s)` returns 1 if a connection is marked and drivable. A connection carried
 in this pass and marked again counts (its next drive needs the next pass); a marked connection that
 is not drivable does not.
 
@@ -233,32 +233,32 @@ nothing hosted. Freestanding has no async suspension: its resume sites do not ex
 ### 4.7 Kept body bytes
 
 Every READING_BODY drive feeds `body_kept` first: the READING_BODY branch of
-`kl_http_conn_on_readable` (the readiness event drive and carry drive) starts with
-`kl_http_conn_resume_body` when kept bytes are waiting and reads only after it returns READING_BODY;
+`kl_internal_http_conn_on_readable` (the readiness event drive and carry drive) starts with
+`kl_internal_http_conn_resume_body` when kept bytes are waiting and reads only after it returns READING_BODY;
 a paused body keeps them for its resume. The completion carry drive feeds them before
 `comp_after_state` posts or drives anything, and no receive is in flight while they wait (a plaintext
-receive lands after `read_len`, a TLS one in `comp_cipher`; `kl_http_comp_post_read` marks instead of
+receive lands after `read_len`, a TLS one in `comp_cipher`; `kl_internal_http_comp_post_read` marks instead of
 posting while they wait; a receive that completes during the suspension is appended and kept). A
 `KEEL_DEBUG` assertion checks at the completion body drives that no kept bytes are waiting.
 
 ### 4.8 Every site that dispatches a head or feeds a body
 
-A head is dispatched only through `conn_dispatch_request` (reached from `kl_http_conn_on_readable`
-READING and from `comp_try_reading`), and a body is fed only through `kl_http_conn_ingest_body`
-(from the READING_BODY branch of `kl_http_conn_on_readable`, `comp_drive_body`, the TLS body loop of
-`comp_tls_drive_once`, and `kl_http_conn_resume_body`). Each caller is an event drive, a carry drive
+A head is dispatched only through `conn_dispatch_request` (reached from `kl_internal_http_conn_on_readable`
+READING and from `comp_try_reading`), and a body is fed only through `kl_internal_http_conn_ingest_body`
+(from the READING_BODY branch of `kl_internal_http_conn_on_readable`, `comp_drive_body`, the TLS body loop of
+`comp_tls_drive_once`, and `kl_internal_http_conn_resume_body`). Each caller is an event drive, a carry drive
 or the head's own dispatch frame:
 
 | Site | Rule |
 | --- | --- |
-| `kl_http_conn_on_readable` READING | one head per drive; the exit marks what is held |
+| `kl_internal_http_conn_on_readable` READING | one head per drive; the exit marks what is held |
 | the bytes read with the head (`conn_dispatch_request_body`) | part of the head's own drive; kept bytes follow 4.7 |
-| `kl_http_conn_on_readable` READING_BODY | event or carry drive; kept bytes first; the cap marks |
+| `kl_internal_http_conn_on_readable` READING_BODY | event or carry drive; kept bytes first; the cap marks |
 | `comp_try_reading` | one head per `comp_tls_drive` call |
 | `comp_drive_body`, the TLS body loop | event drive; a pause marks |
 | `comp_after_send_complete` READING over TLS | mark |
-| `kl_http_comp_resume`, readiness `kl_async_complete` | answer, then mark |
-| `kl_http_comp_post_read`, readiness `kl_http_request_resume_body` | outside a frame: mark |
+| `kl_internal_http_comp_resume`, readiness `kl_async_complete` | answer, then mark |
+| `kl_internal_http_comp_post_read`, readiness `kl_http_request_resume_body` | outside a frame: mark |
 | readiness file-I/O completion to READING | mark |
 | WebSocket and HTTP/2 reads and upgrades | session feeds (not HTTP/1 heads), bounded by byte caps; a cap or an upgrade remainder marks |
 
@@ -274,7 +274,7 @@ meanwhile is left to the next iteration:
   current iteration is not acted on. The connection is marked and `carry_read` is set, so the next
   iteration's carry drive reads the socket. Edge-triggered loops report the bytes once; the carry
   drive reads them, and its transition re-arms the interest.
-- Completion: `kl_comp_post_recv` posts no receive for a READING or READING_BODY connection resumed
+- Completion: `kl_internal_comp_post_recv` posts no receive for a READING or READING_BODY connection resumed
   in the current iteration (such a receive could complete in the batch); it marks the connection,
   and the next iteration's carry drive posts it. This covers every path that would post one: the
   resume itself, an answer that completes, a body read restarted.
@@ -294,7 +294,7 @@ resume awaits it:
 - within one read, the chunked decoder's stop callback (`conn_body_feed_stop`) also stops the feed
   once the connection was resumed during it, so the later chunks of the same read are kept
   (`body_kept`); kept bytes and an owed `on_complete` are not fed or delivered in the iteration of
-  the resume (`kl_http_conn_resume_body`, `conn_deliver_owed`), and a body whose framing ends in
+  the resume (`kl_internal_http_conn_resume_body`, `conn_deliver_owed`), and a body whose framing ends in
   that iteration has its `on_complete` owed (`conn_body_complete`); the carry pass of a later
   iteration delivers them. The marks that schedule it are the drive's exit: readiness, the
   transition; completion, the body receive's exit (`comp_start_body_read`: kept bytes not paused,
@@ -304,7 +304,7 @@ resume awaits it:
   interest, becomes a mark like any other report of a connection resumed in the iteration; the
   transition re-arms the registration, the loop reports the reset again, and the next iteration's
   read sees it (the reader's `on_error`);
-- a receive such a drive would post is deferred by `kl_comp_post_recv`, as above.
+- a receive such a drive would post is deferred by `kl_internal_comp_post_recv`, as above.
 
 ## 5. Interactions
 
@@ -319,7 +319,7 @@ a handler run by a carry drive is one. The pass never drives a SUSPENDED connect
 never dispatches a head or feeds a body.
 
 **Timers, deadline sweep, stop, drain.**
-- By C2 the sweep, `kl_async_sweep_deadlines`, `kl_timer_fire`, `kl_http_server_drain_progress` and
+- By C2 the sweep, `kl_internal_async_sweep_deadlines`, `kl_timer_fire`, `kl_internal_http_server_drain_progress` and
   the `running` check are reached after a bounded number of head dispatches in every iteration.
 - Every drive refreshes `last_active_ms`, and the pass runs before every wait, so a due connection
   is driven long before an idle or head timeout could fire; the body deadline is absolute.
@@ -390,15 +390,15 @@ evaluated together, last.
 | --- | --- |
 | a second head dispatch in one drive | the mark sites of 4.2 (no loop dispatches a further head); `comp_tls_drive`'s head check |
 | a carry drive of SENDING / SUSPENDED / PROCESSING / closing / paused / parked | the drivable check of 4.4 |
-| a head dispatch or body continuation from a callback frame | the resume and body-resume sites mark instead of driving; only the batch and `kl_http_server_carry` call a drive; `dispatch_depth` refuses a drive inside the same connection's frame |
-| work a resume leaves to the loop done in the resume's iteration | `carry_fired` during the pass (4.4); the batch's read-event rule, `kl_comp_post_recv`'s rule and the own-frame stops of the dispatch and body drives (4.9) |
+| a head dispatch or body continuation from a callback frame | the resume and body-resume sites mark instead of driving; only the batch and `kl_internal_http_server_carry` call a drive; `dispatch_depth` refuses a drive inside the same connection's frame |
+| work a resume leaves to the loop done in the resume's iteration | `carry_fired` during the pass (4.4); the batch's read-event rule, `kl_internal_comp_post_recv`'s rule and the own-frame stops of the dispatch and body drives (4.9) |
 | held input with no mark and no posted receive | every drive exit and transition that can leave input held marks (4.2); assumption: the `pending()` contract on readiness |
 | a mark that survives the slot's release, or a count out of step | the mark / clear helpers are the only writers (4.1); a `KEEL_DEBUG` check of the count every iteration |
 | a mark set after the due check and before the wait | the order of 4.3 (the due check is last) |
 | a body read that lands before kept bytes are fed | every READING_BODY drive feeds `body_kept` first (4.7) |
 | a paused body fed by the carry pass | the drivable check |
 | a marked completion body released silently by the sweep | the sweep's release branch treats a mark like a posted receive |
-| a zero wait for a non-drivable due connection | `kl_http_server_carry_due` checks the drivable state |
+| a zero wait for a non-drivable due connection | `kl_internal_http_server_carry_due` checks the drivable state |
 
 ## 9. Model
 
@@ -520,23 +520,23 @@ upgrades with a TLS remainder.
 | --- | --- |
 | Per-connection state | `carry_due`, `carry_fired`, `carry_resume_iter`, `carry_read`, and `comp_drive_head` (the running `comp_tls_drive` call dispatched a head), in `KlHttpConn` (`http_conn_internal.h`) |
 | Per-server state | `carry_due_count`, `carry_pass_running`, `carry_iter`, INTERNAL members appended at the end of `KlHttpServer` (`include/keel/http_server.h`) |
-| Mark / clear, the only writers | `kl_http_conn_carry_mark`, `kl_http_conn_carry_clear` (`http_server_core.c`); the server is reached through `kl_http_server_of_conn` (`http_internal.h`), which returns NULL for a connection with no event context and, in a `KEEL_DEBUG` build, asserts that the connection is one of that server's slots |
-| Readiness predicate | `kl_http_conn_carry_mark_held`: kept body bytes or an owed `on_complete`, or `KlTls.pending() > 0` in READING, READING_BODY, WEBSOCKET or HTTP2; nothing for a completion-driven connection |
-| The resume rule | `kl_http_conn_carry_resumed`, called by `kl_async_complete` (right after the token is accepted) and `kl_http_request_resume_body` (when it lifts a pause from outside the connection's own callbacks; a call that finds the body not paused is a no-op and records nothing): records the iteration and, during the pass, sets `carry_fired`; `kl_http_conn_resumed_this_iteration` reads it |
-| Drivable | `kl_http_conn_carry_drivable`: READING, WEBSOCKET, HTTP2, a READING_BODY that is not paused and not over (or over with kept bytes or an owed `on_complete`); never a completion connection being released (`comp_closing`) |
-| The pass and the due check | `kl_http_server_carry(s, drive)` (advances `carry_iter` first), `kl_http_server_carry_due(s)` (`http_server_core.c`, freestanding-safe); the drive is the family's: `server_carry_drive` (`http_server.c`), `kl_http_comp_carry_drive` (`completion_http_server.c`, an abort stub in `completion_http_absent.c`) |
-| Pre-wait order | readiness `server_run`: `kl_http_server_carry`, `kl_http_server_settle_h2`, `kl_async_sync_stream_interest`, then `h2_due` and `carry_due`; completion `kl_http_server_completion_tick` (entered by a freestanding server through `kl_http_server_run_completion_loop`): the pass, the settle, the stream edges, then `edge_due`, `h2_due`, `carry_due` |
-| Readiness exit rule | `server_conn_transition` (`http_server.c`), the transition switch shared by the batch and the carry drive; it calls `kl_http_conn_carry_mark_held` first |
-| Same-iteration input (4.9) | readiness: the batch's READ arm in `server_run` (mark, `carry_read`), honoured by `server_carry_drive`; completion: `kl_comp_post_recv` |
-| Readiness resume | `kl_async_complete`: sends the answer the resume selected (`kl_http_conn_on_writable`), then `kl_http_conn_carry_mark_held`; it does not feed kept bytes, read the engine or drive again. The idle clock is refreshed there |
-| Completion marks | `comp_start_body_read` (kept bytes or an owed `on_complete`, not paused), `comp_after_send_complete` (READING over TLS: always), `kl_http_comp_resume` (READING over TLS; READING_BODY over TLS or with kept bytes), `kl_http_comp_post_read` (outside a frame, over TLS or with kept bytes), the TLS body loop of `comp_tls_drive_once` at a pause or an owed `on_complete`, `comp_tls_drive` when a further drive is asked for after its call dispatched a head |
-| Kept bytes first (4.7) | `kl_http_conn_on_readable`, top of its READING_BODY branch; `kl_http_comp_carry_drive` feeds them through `kl_http_conn_resume_body` before `comp_after_state`; `KEEL_DEBUG` assertions `body_kept == 0` at the top of `comp_drive_body` and before each feed of the TLS body loop |
-| Close, reuse, free | `kl_http_server_conn_release` clears at its entry; `server_accept_on_accept` and `comp_setup_accepted` clear after the acquire; `kl_http_conn_acquire` resets the per-connection fields; `kl_http_server_free` zeroes the count; the drain idle close skips a marked connection; the completion sweep treats a mark like a posted receive and clears it on the 408 path |
-| Count check | `kl_http_server_carry_check` (`KEEL_DEBUG`): the count equals the marks, at the start of every iteration, on both loops |
+| Mark / clear, the only writers | `kl_internal_http_conn_carry_mark`, `kl_internal_http_conn_carry_clear` (`http_server_core.c`); the server is reached through `kl_http_server_of_conn` (`http_internal.h`), which returns NULL for a connection with no event context and, in a `KEEL_DEBUG` build, asserts that the connection is one of that server's slots |
+| Readiness predicate | `kl_internal_http_conn_carry_mark_held`: kept body bytes or an owed `on_complete`, or `KlTls.pending() > 0` in READING, READING_BODY, WEBSOCKET or HTTP2; nothing for a completion-driven connection |
+| The resume rule | `kl_internal_http_conn_carry_resumed`, called by `kl_async_complete` (right after the token is accepted) and `kl_http_request_resume_body` (when it lifts a pause from outside the connection's own callbacks; a call that finds the body not paused is a no-op and records nothing): records the iteration and, during the pass, sets `carry_fired`; `kl_internal_http_conn_resumed_this_iteration` reads it |
+| Drivable | `kl_internal_http_conn_carry_drivable`: READING, WEBSOCKET, HTTP2, a READING_BODY that is not paused and not over (or over with kept bytes or an owed `on_complete`); never a completion connection being released (`comp_closing`) |
+| The pass and the due check | `kl_internal_http_server_carry(s, drive)` (advances `carry_iter` first), `kl_internal_http_server_carry_due(s)` (`http_server_core.c`, freestanding-safe); the drive is the family's: `server_carry_drive` (`http_server.c`), `kl_internal_http_comp_carry_drive` (`completion_http_server.c`, an abort stub in `completion_http_absent.c`) |
+| Pre-wait order | readiness `server_run`: `kl_internal_http_server_carry`, `kl_internal_http_server_settle_h2`, `kl_internal_async_sync_stream_interest`, then `h2_due` and `carry_due`; completion `kl_internal_http_server_completion_tick` (entered by a freestanding server through `kl_internal_http_server_run_completion_loop`): the pass, the settle, the stream edges, then `edge_due`, `h2_due`, `carry_due` |
+| Readiness exit rule | `server_conn_transition` (`http_server.c`), the transition switch shared by the batch and the carry drive; it calls `kl_internal_http_conn_carry_mark_held` first |
+| Same-iteration input (4.9) | readiness: the batch's READ arm in `server_run` (mark, `carry_read`), honoured by `server_carry_drive`; completion: `kl_internal_comp_post_recv` |
+| Readiness resume | `kl_async_complete`: sends the answer the resume selected (`kl_internal_http_conn_on_writable`), then `kl_internal_http_conn_carry_mark_held`; it does not feed kept bytes, read the engine or drive again. The idle clock is refreshed there |
+| Completion marks | `comp_start_body_read` (kept bytes or an owed `on_complete`, not paused), `comp_after_send_complete` (READING over TLS: always), `kl_internal_http_comp_resume` (READING over TLS; READING_BODY over TLS or with kept bytes), `kl_internal_http_comp_post_read` (outside a frame, over TLS or with kept bytes), the TLS body loop of `comp_tls_drive_once` at a pause or an owed `on_complete`, `comp_tls_drive` when a further drive is asked for after its call dispatched a head |
+| Kept bytes first (4.7) | `kl_internal_http_conn_on_readable`, top of its READING_BODY branch; `kl_internal_http_comp_carry_drive` feeds them through `kl_internal_http_conn_resume_body` before `comp_after_state`; `KEEL_DEBUG` assertions `body_kept == 0` at the top of `comp_drive_body` and before each feed of the TLS body loop |
+| Close, reuse, free | `kl_internal_http_server_conn_release` clears at its entry; `server_accept_on_accept` and `comp_setup_accepted` clear after the acquire; `kl_internal_http_conn_acquire` resets the per-connection fields; `kl_http_server_free` zeroes the count; the drain idle close skips a marked connection; the completion sweep treats a mark like a posted receive and clears it on the 408 path |
+| Count check | `kl_internal_http_server_carry_check` (`KEEL_DEBUG`): the count equals the marks, at the start of every iteration, on both loops |
 
 Details narrower than the text of 4.2, none running a callback:
-- `kl_http_comp_resume` into READING_BODY on a plaintext connection with no kept bytes asks for the
-  receive at once (`comp_after_state`); `kl_comp_post_recv` then marks instead of posting (4.9).
+- `kl_internal_http_comp_resume` into READING_BODY on a plaintext connection with no kept bytes asks for the
+  receive at once (`comp_after_state`); `kl_internal_comp_post_recv` then marks instead of posting (4.9).
 - The readiness carry drive checks the predicate again before it reads: a mark whose input an event
   drive of the same connection consumed in the meantime drives nothing, unless `carry_read` stands
   for a read event that was not acted on.
@@ -558,7 +558,7 @@ Choices:
 - **A suspension completed inside its own connection's frame** defers like any other (4.9). The
   stops reuse the existing machinery (kept bytes, the mark, the iteration stamp) at the points where
   a drive would feed or read on: `conn_dispatch_request_body`, the READING_BODY branch and the head
-  drive's continuation in `kl_http_conn_on_readable`, the TLS body loop of `comp_tls_drive_once`.
+  drive's continuation in `kl_internal_http_conn_on_readable`, the TLS body loop of `comp_tls_drive_once`.
 
 The models: `DispatchCarry`'s `Models:` block cites the implementation (the `Carry = TRUE` side);
 `ri` and `SubsequentIteration` model 4.9, the own-frame case included. `Http1Reuse` (9.1) carries

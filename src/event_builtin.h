@@ -8,7 +8,8 @@
  * event_dispatch.c, which calls these directly on the default path (loop->ops ==
  * NULL) or dispatches through loop->ops for a runtime-injected provider (lwIP).
  *
- * Internal: not part of the public API.
+ * Supported porting interface for platform integrations; not part of the public application API.
+ * See compatibility.md for stability guarantees.
  */
 #ifndef KEEL_EVENT_BUILTIN_H
 #define KEEL_EVENT_BUILTIN_H

@@ -1,5 +1,5 @@
 #include <keel/http_cors.h>
-#include "http_response_internal.h"   /* kl_http_response_app_fields, _stream_open */
+#include "http_response_internal.h"   /* kl_internal_http_response_app_fields, _stream_open */
 #include <string.h>
 #include <stdio.h>
 
@@ -126,10 +126,10 @@ int kl_http_cors_middleware(KlHttpRequest *req, KlHttpResponse *res, void *user_
      * reset) and the chain stops: a deterministic terminal failure. With nothing to add, the
      * response is left alone. */
     if (need > 0 && kl_http_response_committed(res)) {
-        if (kl_http_response_stream_open(res)) (void)kl_http_response_stream_fail(res);
+        if (kl_internal_http_response_stream_open(res)) (void)kl_http_response_stream_fail(res);
         return 1;
     }
-    if (need > 0 && kl_http_response_app_fields(res) > KL_HTTP_RESPONSE_MAX_HEADERS - need)
+    if (need > 0 && kl_internal_http_response_app_fields(res) > KL_HTTP_RESPONSE_MAX_HEADERS - need)
         return cors_fail(res);
 
     if (vary && kl_http_response_header(res, "Vary", "Origin") < 0)

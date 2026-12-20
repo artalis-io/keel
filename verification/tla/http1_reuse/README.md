@@ -84,8 +84,8 @@ to have ended, `kl_http_conn_body_done` in `conn_send_complete`), `Flags = TRUE`
 `conn_end_keepalive` calls stay), `PastInput = "e2d"` (input after the body's end is refused at the
 body core's entry and read nowhere: `conn_ingest_body`, `kl_http_conn_body_read_stopped`),
 `OffState = "stray"` (a plaintext completion receive outside READING / READING_BODY is never parsed:
-`kl_http_conn_stray_input` keeps it for a suspended body that is not over, else accounts it as an
-overrun; keep-alive ends either way), `D = TRUE` (`kl_http_comp_post_read` posts nothing inside a
+`kl_internal_http_conn_stray_input` keeps it for a suspended body that is not over, else accounts it as an
+overrun; keep-alive ends either way), `D = TRUE` (`kl_internal_http_comp_post_read` posts nothing inside a
 frame), `PostOnce = TRUE` (the reuse and the resume post no second receive), `Backstop = TRUE` (the
 sweep releases a timed-out completion connection with nothing posted), `WriteFrame = TRUE` and
 `LateAwait = TRUE` (both request writers need a frame, `request_handling_conn`), `PlainAwait = FALSE`
@@ -93,7 +93,7 @@ sweep releases a timed-out completion connection with nothing posted), `WriteFra
 a frame that drives the connection, or the free), and `CarryPass = TRUE` (the dispatch carry: a
 kept-alive TLS connection that may hold its next request, a resume into the body with input held and
 an out-of-frame body resume with input held are marked and driven by the server loop's carry pass,
-action `Carry`, never in the frame that answered or resumed; `kl_http_server_carry`).
+action `Carry`, never in the frame that answered or resumed; `kl_internal_http_server_carry`).
 
 ### Main after the frame rules
 
@@ -280,7 +280,7 @@ acquisition rule is in force):
 | `RecvDone`, `OffPhase` | `completion_http_server.c:1245-1384`, `894-900`, `823-835` |
 | `SendDoneC` | `completion_http_server.c:1504-1520`, `1390-1502` |
 | `Suspend`, `Resume`, `CancelOp` | `async.c:375-420`, `465-605`, `612-660` |
-| `Owed`, `OwedStop`, `Deliver` | `http_connection.c` (`conn_body_complete`, `kl_http_request_body_complete`, `conn_deliver_owed`, `kl_http_conn_resume_body`); `http1_parser_llhttp.c` (`on_message_complete`) |
+| `Owed`, `OwedStop`, `Deliver` | `http_connection.c` (`conn_body_complete`, `kl_internal_http_request_body_complete`, `conn_deliver_owed`, `kl_internal_http_conn_resume_body`); `http1_parser_llhttp.c` (`on_message_complete`) |
 | `ExtSend`, `ExtAwait`, `ExtResume` | `http_server_core.c:1201-1222`, `1099-1118`; kept bytes first: `http_server_core.c:1126-1146`, `async.c:565`, `completion_http_server.c:1590-1595`, `1666-1688` |
 | `BodyTimeout`, `BodyError`, `Die` | `http_server_core.c:900-985`; `http_connection.c:2000-2038`, `1346-1354` |
 | `Release` | `http_server_core.c:680-717`; `http_connection.c:165-206`, `300-357` |
@@ -297,15 +297,15 @@ Prohibited transitions, and what prohibits each:
 | suspends in SENDING, READING, DRAINING, CLOSED, or (plain route) while reading the body | `async.c:389-391` |
 | suspends outside a frame that drives the connection, unless the free runs (`ExtSuspend` under `SuspendFrame`) | `kl_async_suspend`: `kl_http_conn_in_driving_frame`, `s->freeing` (this tree) |
 | writes a request's state outside a frame that drives it (`ExtSend`, `ExtAwait` under `WriteFrame`) | `request_handling_conn` (28591cc7) |
-| parses a head from input outside READING (`OffState = "stray"`) | `kl_http_conn_parse_headers`, `kl_http_conn_stray_input` (28591cc7) |
+| parses a head from input outside READING (`OffState = "stray"`) | `kl_internal_http_conn_parse_headers`, `kl_internal_http_conn_stray_input` (28591cc7) |
 | suspends while an op is pending | `async.c:392` |
 | accepts a token that is not the pending suspension's | `async.c:319-326`, `471-474` |
 | accepts a state writer in READING, SUSPENDED, DRAINING, CLOSED | `http_server_core.c:1174-1194` |
 | posts a receive in the body phase while one is posted | `completion_http_server.c:168`, `1638` |
 | reads the next head in the same frame over an unfinished answer | `completion_http_server.c:996` (TLS: only in READING) |
-| delivers an I/O completion in the free | `kl_http_comp_quiesce_accepts` drops all but accepts (`:1716-1728`) |
+| delivers an I/O completion in the free | `kl_internal_http_comp_quiesce_accepts` drops all but accepts (`:1716-1728`) |
 | reuses the slot with something posted | `http_server_core.c:692-696` |
-| writes to the wire between requests through a response pointer kept past its request (a direct `kl_http_response_send` on the reset response) | `conn_keepalive_reset` unbinds the response until `conn_init_response` binds it again, and `kl_http_response_send_driven` refuses it (`res_has_wire`); on a completion loop `kl_http_response_send` already refused it (`kl_http_comp_owns_output`). `kl_http_response_end_stream` refuses a reset response anyway (its body is not a stream) |
+| writes to the wire between requests through a response pointer kept past its request (a direct `kl_http_response_send` on the reset response) | `conn_keepalive_reset` unbinds the response until `conn_init_response` binds it again, and `kl_internal_http_response_send_driven` refuses it (`res_has_wire`); on a completion loop `kl_http_response_send` already refused it (`kl_internal_http_comp_owns_output`). `kl_http_response_end_stream` refuses a reset response anyway (its body is not a stream) |
 | sends two response ends | one direct send, posted only on an idle queue (`:750-751`, then `:391-396`), or the end mark (`:1486`) |
 
 ## Completeness: every writer of the modelled state
@@ -325,7 +325,7 @@ Excluded, with the reason:
 | `http_connection.c` 638-677; `http_server.c` 283, 291, 726-728; `completion_http_server.c` 1064-1068, 1207-1230 | before the first request (handshake, PROXY header); they write READING or CLOSED only from those states |
 | 660, 852, 869, 1283; `completion_http_server.c` 759-780, 814-835; `websocket/`, `http2/` | an upgrade leaves HTTP/1.1 for good. A receive that lands in SENDING or SUSPENDED (`OffPhase`) can also reach the preface test at 819: the same defect, one more outcome |
 | 897-909 | 100 Continue failed: closes; its success is interim output ahead of the response, ordered by the queue (`completion_http_server.c:750`) |
-| `conn_dispatch_request_body`'s head-time 413 for a declared Content-Length over `max_body_size` (`kl_http_conn_reject_final`, 1071-1075 in this tree) | an unmodeled transition: the spec has no head-time reject step (`BodyError` needs `st = "BODY"`, `rem > 0`, `Avail > 0`, and this refusal is taken at the head, before the body phase). Assumption: it ends keep-alive before any reader, handler or frame callback exists, so the connection can only drain and close, never reach `Reuse` (as the reader factory's 415 and the head-time 500s) |
+| `conn_dispatch_request_body`'s head-time 413 for a declared Content-Length over `max_body_size` (`kl_internal_http_conn_reject_final`, 1071-1075 in this tree) | an unmodeled transition: the spec has no head-time reject step (`BodyError` needs `st = "BODY"`, `rem > 0`, `Avail > 0`, and this refusal is taken at the head, before the body phase). Assumption: it ends keep-alive before any reader, handler or frame callback exists, so the connection can only drain and close, never reach `Reuse` (as the reader factory's 415 and the head-time 500s) |
 | 1165-1166, 1241-1242; `completion_http_server.c` 888-889 | head buffer growth restarts the same head's parse. Reached off phase they also clear the request: the same defect as `OffPhase` |
 | 1455-1520 | the asynchronous file backend: no creator (`kl_file_io_create` returns NULL) |
 | 1551, 1627-1644, 1897-1976 | the drain's own accounting: keep-alive is off by then, no path back (`:1771`) |
@@ -413,7 +413,7 @@ the paused arm of `BodyIn`), and with no room left looks at the connection: a re
 registration with no interest still reports) then ends it at once; a FIN is left to the read deadline. That end is a `Die` step, which the model enables in any state; which reader
 notification follows (`on_error`) is not modelled.
 When the on_data that carried a Content-Length body's last unit stops delivery, the parser's end
-of message reaches the connection (`kl_http_request_body_complete`), which owes `on_complete` (`ow`,
+of message reaches the connection (`kl_internal_http_request_body_complete`), which owes `on_complete` (`ow`,
 the code's `body_complete_owed`) instead of running it (`Owed`); the resume that awaits the body or
 the un-pause delivers it once (`Deliver`), and a plain route's handler runs then. `Owe` is the design
 choice: main defers; `MC_Buggy_OweNow_NoCompleteWhileStopped` runs it at once and fails
@@ -450,8 +450,8 @@ this model; `Commit = "off"` (every other config) leaves it out, with every fiel
 setter step, so those configs' state spaces and verdicts are unchanged.
 
 - *The commit* (`Mark`): the answer is driven (`Drive`, entering SENDING: the readiness send
-  assembles the head, in `kl_http_response_build_iovec` or the file head of
-  `kl_http_response_send_driven`, and a completion loop posts what it assembled), a stream is begun
+  assembles the head, in `kl_internal_http_response_build_iovec` or the file head of
+  `kl_internal_http_response_send_driven`, and a completion loop posts what it assembled), a stream is begun
   (`Resp`: `kl_http_response_begin_stream` and the wrappers), `ExtSend`
   (`kl_http_request_send_response`) hands the answer over, or the application sends the response
   itself (`AppSend`: `kl_http_response_send` on readiness, from a frame or not). `com` is
@@ -493,9 +493,9 @@ code's commit points on HTTP/1.x (`docs/contracts/streaming.md`, "Committed when
 
 | Code | Model |
 | --- | --- |
-| the server's send after the frame that selected SENDING: on readiness the same transition calls `kl_http_conn_on_writable` (the batch's "immediate send", `kl_async_drive_readiness` after a resume), whose `kl_http_response_send` assembles the head (`kl_http_response_build_iovec`, or the file head of `kl_http_response_send_driven`: `head_committed`) before it writes; on a completion loop the driver assembles it for the posted send | `Mark` in `Drive`, in the step of the frame that answered (`Answer`), `FrameEnd`, or a timeout's drive |
+| the server's send after the frame that selected SENDING: on readiness the same transition calls `kl_internal_http_conn_on_writable` (the batch's "immediate send", `kl_internal_async_drive_readiness` after a resume), whose `kl_http_response_send` assembles the head (`kl_internal_http_response_build_iovec`, or the file head of `kl_internal_http_response_send_driven`: `head_committed`) before it writes; on a completion loop the driver assembles it for the posted send | `Mark` in `Drive`, in the step of the frame that answered (`Answer`), `FrameEnd`, or a timeout's drive |
 | a begin (`kl_http_response_begin_stream`, SSE, compressed streaming): `headers_sent` once the head is written or queued | `Mark` in `Resp` (a frame's answer, `ExtStream`) |
-| the application's own `kl_http_response_send`, readiness only (a completion loop refuses it: `kl_http_comp_owns_output`): from a handler, a reader callback or an `on_resume` before the frame returns (it may then still suspend or park), or from outside a frame through a kept pointer | `AppSend`: `Mark` with no other change, enabled from the head's dispatch until the response is reset or released (`res_has_wire`), in BODY, SENDING, SUSP or DRAIN |
+| the application's own `kl_http_response_send`, readiness only (a completion loop refuses it: `kl_internal_http_comp_owns_output`): from a handler, a reader callback or an `on_resume` before the frame returns (it may then still suspend or park), or from outside a frame through a kept pointer | `AppSend`: `Mark` with no other change, enabled from the head's dispatch until the response is reset or released (`res_has_wire`), in BODY, SENDING, SUSP or DRAIN |
 | `kl_http_request_send_response` outside a frame (a design that admits it, `WriteFrame = FALSE`; main refuses it) | `Mark` in `ExtSend` |
 
 Until this revision the model had only the first, second and fourth: a handler that sent its
@@ -512,7 +512,7 @@ The model does not commit earlier than the code anywhere it matters. `Drive` mar
 the frame's transition enters SENDING, and on readiness that transition's send assembles the head at
 once; on completion the driver assembles it for the post in the same transition. One corner differs:
 a file head that cannot be assembled (`res_file_size_ok` fails, before `head_committed` is set) is not
-committed in the code, and its connection is closed in the same transition (`kl_http_conn_on_writable`:
+committed in the code, and its connection is closed in the same transition (`kl_internal_http_conn_on_writable`:
 a send of -1 is CLOSED), so no setter can observe the difference; the model marks it and leaves the
 end to `Die`. An in-frame `kl_http_request_send_response` followed by a setter in the same frame is
 accepted in the code (the head is assembled only when the frame returns); in the model the frame is one
@@ -529,7 +529,7 @@ Enforcing code for each transition the spec forbids: a setter on a committed res
 `kl_http_response_committed` at the top of `kl_http_response_status`, `kl_http_response_header`,
 `kl_http_response_body_borrow`, `kl_http_response_body_copy`, `kl_http_response_file`,
 `kl_http_response_json`, `kl_http_response_error`, `kl_http_response_body_compress`
-(`http_compress.c`), `kl_http_response_enable_drain` and `kl_http_response_stream_can_begin` (every
+(`http_compress.c`), `kl_http_response_enable_drain` and `kl_internal_http_response_stream_can_begin` (every
 begin), each before it changes anything; nothing clears `headers_sent`, `send_offset` or
 `head_committed` but `kl_http_response_reset`, `kl_http_response_free` and `kl_http_response_init`.
 
@@ -546,24 +546,24 @@ constant, so no other config's state space changes).
   over plaintext part way), from a frame or not, while the response is bound to the wire (BODY,
   SENDING, SUSP, DRAIN; no stream begun), on readiness only. It commits (`Mark`) and records the
   failure (`tf`: `res_send_failed` in `http_response.c` sets `stream_error`, and on TLS
-  `kl_http_conn_res_tls_failed` marks the connection with `kl_http_conn_tls_failed`); `fe` is the
+  `kl_internal_http_conn_res_tls_failed` marks the connection with `kl_internal_http_conn_tls_failed`); `fe` is the
   ghost that the failure happened. Over TLS it also marks the connection (`ss`: the
-  `kl_http_conn_tls_failed` mark, `tls_failed` and `tls_shutdown_sent`, kept per connection until the
+  `kl_internal_http_conn_tls_failed` mark, `tls_failed` and `tls_shutdown_sent`, kept per connection until the
   release). A completion loop refuses the application's send, and its own
   driver closes the connection on a failed encryption, so it has no later send to guard; a failure of
   the server driver's own send is `Die` (the connection ends; with the access log modelled, the
   release logs it FAILED: below).
 - *The driver after it*: a send of a failed response returns -1 (`stream_error` checked first in
-  every branch of `kl_http_response_send_driven`) and the connection closes
-  (`kl_http_conn_on_writable`: CLOSED): `FailEnd` in `Drive` and `SendProgress`, never `Finish`
+  every branch of `kl_internal_http_response_send_driven`) and the connection closes
+  (`kl_internal_http_conn_on_writable`: CLOSED): `FailEnd` in `Drive` and `SendProgress`, never `Finish`
   (`conn_send_complete`, which logs the response and decides reuse). No begin is taken on a failed
-  response (`Answers`, `ExtStream`: it is committed, so `kl_http_response_stream_can_begin` refuses).
+  response (`Answers`, `ExtStream`: it is committed, so `kl_internal_http_response_stream_can_begin` refuses).
 - *Close_notify*: a release (`Release`, `FreeEnd`) sends it when the connection is not marked
-  (`SendsNotify`: `~ss`, as `kl_http_conn_release` and `kl_http_conn_pool_free` call `tls->shutdown`
+  (`SendsNotify`: `~ss`, as `kl_internal_http_conn_release` and `kl_internal_http_conn_pool_free` call `tls->shutdown`
   only if `tls_shutdown_sent` is clear or the alert is pending); `Notify` tags it when the session's
   write failed (`fe`). So the property depends on the failure marking the connection: the
   `"failnomark"` regression (the mark dropped, as a path that fails the session without
-  `kl_http_conn_tls_failed`) and `"failnotify"` (the release ignoring the mark) both reach it.
+  `kl_internal_http_conn_tls_failed`) and `"failnotify"` (the release ignoring the mark) both reach it.
 - *The lifetime boundaries* (`Reuse`, `Release`) clear `fe` and `tf`; `Release` records `pf`.
 
 | Property | Invariant | Holds in | Non-vacuity (expected violated) |
@@ -613,18 +613,18 @@ other config's state space changes).
   drain at the finish, is defensive and not modelled (the model has no drain): no driver is known to
   reach the finish with output pending, and no test reaches it either (a mutant that drops it
   survives); it only keeps an unknown from reading as delivered.
-- *The connection's end* (`EndLog` in `Closed`: the release's first call, `kl_http_server_conn_release`
-  -> `kl_http_conn_log_ended`): FAILED for a committed response not yet logged. `Closed` is every
+- *The connection's end* (`EndLog` in `Closed`: the release's first call, `kl_internal_http_server_conn_release`
+  -> `kl_internal_http_conn_log_ended`): FAILED for a committed response not yet logged. `Closed` is every
   end of the connection: `Die` (peer, timeout, the driver's failed send), `CancelOp`, `FailEnd`,
   `EndConn` after a finish (logged already, so nothing). An upgrade (`Upgraded`, `Closed0`) writes
-  nothing, as `kl_http_conn_log_ended` skips WEBSOCKET and HTTP2 states; it happens at the dispatch,
+  nothing, as `kl_internal_http_conn_log_ended` skips WEBSOCKET and HTTP2 states; it happens at the dispatch,
   before any commit.
 - *The release's last call* (`AgainLog` in `Release`): finds the entry written. On a completion loop
   this is the deferred release from the last completion (the code's second call); on readiness it is
   the same call as the end, an over-approximation that adds one more log attempt.
-- *The free* (`FreeLog` in `FreeEnd`: `kl_http_conn_pool_end_sessions`): FAILED for a committed
+- *The free* (`FreeLog` in `FreeEnd`: `kl_internal_http_conn_pool_end_sessions`): FAILED for a committed
   response still in flight. The model's free cancel pass (`CancelOp` while `ph = "cancel"`) closes a
-  suspended connection, so its entry is written there; in the code `kl_async_cancel_all` leaves the
+  suspended connection, so its entry is written there; in the code `kl_internal_async_cancel_all` leaves the
   slot SUSPENDED and the entry is written by the session-end pass after it. Both are inside the free,
   before the event context is freed; the order against the other teardown steps is
   `server_teardown`'s (its access log section).
@@ -655,7 +655,7 @@ depend on the body's framing; the body paths are the other configs'), `SlotReuse
 **What the other models cover.** None of them models the response's configuration:
 
 - `server_teardown` models an HTTP/2 stream's close notification (`streaming`, `stream_ended`,
-  `kl_http_response_stream_closed`) and, with `Commit` other than `"off"`, each stream response's
+  `kl_internal_http_response_stream_closed`) and, with `Commit` other than `"off"`, each stream response's
   commit over its lifetimes: (a) to (c), the hand-off committed, and a failure final, with delivery
   and terminal failure kept apart from the commit (its
   [HTTP/2 stream response commit](../server_teardown/README.md#http2-stream-response-commit));
@@ -688,7 +688,7 @@ depend on the body's framing; the body paths are the other configs'), `SlotReuse
   inspection) and
   `tests/protocols/http2/test_http2_response_headers.c` (the HTTP/2 submission, the h2c carry).
 - *A completion loop's committed buffered and file states* are tested at unit level only (a direct
-  `kl_http_response_build_iovec` call), never at server level after the driver has posted the send:
+  `kl_internal_http_response_build_iovec` call), never at server level after the driver has posted the send:
   that would need a hook into the completion driver.
 - The narrower duplicate `conn_head_committed` (`http_connection.c`, headers_sent and send_offset
   only, for keep-alive decisions) is not modelled as a commit; unifying it with the predicate is

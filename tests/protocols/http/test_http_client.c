@@ -244,7 +244,7 @@ UTEST(client, configured_provider_is_per_client_and_leaves_ctx_unchanged) {
     KlHttpServerConfig scfg = { .port = 0, .bind_addr = "127.0.0.1", .max_connections = 4 };
     ASSERT_EQ(0, kl_http_server_init(&g_prov_srv, &scfg));
     kl_http_server_route(&g_prov_srv, "GET", "/", prov_hello, NULL, NULL);
-    ASSERT_EQ(0, kl_plat_thread_create(&g_prov_tid, prov_server_thread, &g_prov_srv));
+    ASSERT_EQ(0, kl_internal_plat_thread_create(&g_prov_tid, prov_server_thread, &g_prov_srv));
     for (int i = 0; i < 200 && kl_http_server_bound_port(&g_prov_srv) == 0; i++) kl_test_sleep_ms(10);
     int port = kl_http_server_bound_port(&g_prov_srv);
     char url[64];
@@ -280,7 +280,7 @@ UTEST(client, configured_provider_is_per_client_and_leaves_ctx_unchanged) {
     kl_http_client_free(clb);
     if (ev_ok) kl_event_ctx_free(&ev);
     kl_http_server_stop(&g_prov_srv);
-    kl_plat_thread_join(&g_prov_tid);
+    kl_internal_plat_thread_join(&g_prov_tid);
     kl_http_server_free(&g_prov_srv);
 
     ASSERT_TRUE(ev_ok);
@@ -339,7 +339,7 @@ UTEST(client, default_resolver_uses_the_client_provider) {
     KlHttpServerConfig scfg = { .port = 0, .bind_addr = "127.0.0.1", .max_connections = 4 };
     ASSERT_EQ(0, kl_http_server_init(&g_prov_srv, &scfg));
     kl_http_server_route(&g_prov_srv, "GET", "/", prov_hello, NULL, NULL);
-    ASSERT_EQ(0, kl_plat_thread_create(&g_prov_tid, prov_server_thread, &g_prov_srv));
+    ASSERT_EQ(0, kl_internal_plat_thread_create(&g_prov_tid, prov_server_thread, &g_prov_srv));
     for (int i = 0; i < 200 && kl_http_server_bound_port(&g_prov_srv) == 0; i++) kl_test_sleep_ms(10);
     int port = kl_http_server_bound_port(&g_prov_srv);
     char url[64];
@@ -368,7 +368,7 @@ UTEST(client, default_resolver_uses_the_client_provider) {
     if (ev_ok) kl_event_ctx_free(&ev);
     g_cnt_prov[0].dgram = NULL;
     kl_http_server_stop(&g_prov_srv);
-    kl_plat_thread_join(&g_prov_tid);
+    kl_internal_plat_thread_join(&g_prov_tid);
     kl_http_server_free(&g_prov_srv);
 
     ASSERT_TRUE(ev_ok);
@@ -606,7 +606,7 @@ UTEST(client, async_default_resolver_localhost) {
     ASSERT_EQ(0, kl_http_server_init(&srv, &scfg));
     kl_http_server_route(&srv, "GET", "/", wire_hello, NULL, NULL);
     KlPlatThread t;
-    ASSERT_EQ(0, kl_plat_thread_create(&t, wire_server_thread, &srv));
+    ASSERT_EQ(0, kl_internal_plat_thread_create(&t, wire_server_thread, &srv));
     for (int i = 0; i < 200 && kl_http_server_bound_port(&srv) == 0; i++) kl_test_sleep_ms(10);
     ASSERT_TRUE(kl_http_server_bound_port(&srv) > 0);
 
@@ -627,7 +627,7 @@ UTEST(client, async_default_resolver_localhost) {
     kl_event_ctx_free(&ev);
 
     kl_http_server_stop(&srv);
-    kl_plat_thread_join(&t);
+    kl_internal_plat_thread_join(&t);
     kl_http_server_free(&srv);
 }
 
@@ -638,7 +638,7 @@ UTEST(client, async_system_dns) {
     ASSERT_EQ(0, kl_http_server_init(&srv, &scfg));
     kl_http_server_route(&srv, "GET", "/", wire_hello, NULL, NULL);
     KlPlatThread t;
-    ASSERT_EQ(0, kl_plat_thread_create(&t, wire_server_thread, &srv));
+    ASSERT_EQ(0, kl_internal_plat_thread_create(&t, wire_server_thread, &srv));
     for (int i = 0; i < 200 && kl_http_server_bound_port(&srv) == 0; i++) kl_test_sleep_ms(10);
     ASSERT_TRUE(kl_http_server_bound_port(&srv) > 0);
 
@@ -662,7 +662,7 @@ UTEST(client, async_system_dns) {
     kl_event_ctx_free(&ev);
 
     kl_http_server_stop(&srv);
-    kl_plat_thread_join(&t);
+    kl_internal_plat_thread_join(&t);
     kl_http_server_free(&srv);
 }
 

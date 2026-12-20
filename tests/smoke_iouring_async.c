@@ -6,8 +6,8 @@
  * completion loop (BACKEND=iouring), a KlThreadPool whose wakeup pipe is a kl_watcher
  * on the server ctx, and a handler that offloads blocking work and suspends the connection.
  * The worker finishes → writes the wakeup pipe → the single-shot IORING_OP_POLL_ADD armed
- * for that watch completes → kl_comp_drain surfaces a KL_COMP_WATCHER → the driver routes
- * it to the pool's done_fn → kl_async_complete → kl_http_comp_resume sends the
+ * for that watch completes → kl_internal_comp_drain surfaces a KL_COMP_WATCHER → the driver routes
+ * it to the pool's done_fn → kl_async_complete → kl_internal_http_comp_resume sends the
  * response. Proves POLL_ADD satisfies the same abstract watcher contract pollcomp meets
  * with a poll set and IOCP with an overlapped WSARecv. Linux-only; the Completion CI job
  * runs it. Sibling of smoke_pollcomp_async.c.
@@ -108,7 +108,7 @@ static int fetch_ok(KlAllocator *alloc, const KlHttpClientConfig *ccfg, const ch
 int main(void) {
     /* No .sockets set on purpose: a completion loop rejects the default provider,
      * so kl_http_server_init must adopt the backend's native overlapped provider automatically
-     * (kl_event_native_provider). This proves the completion backend is a source-compatible
+     * (kl_internal_event_native_provider). This proves the completion backend is a source-compatible
      * drop-in: the whole async/thread-pool/watcher-relay surface then runs over the
      * auto-wired provider, no explicit provider anywhere. */
     KlHttpServerConfig cfg = { .port = PORT, .bind_addr = "127.0.0.1" };

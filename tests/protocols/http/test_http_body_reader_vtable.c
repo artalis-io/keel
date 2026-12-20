@@ -111,11 +111,11 @@ static int run_one(int mode) {
     if (kl_http_server_init(&srv, &cfg) != 0) return -2;
     kl_http_server_route(&srv, "POST", "/upload", handle_upload, NULL, reader_factory);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, server_thread_fn, &srv);
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &srv);
     wait_for_bind(&srv);
     int status = post_upload_status(kl_http_server_bound_port(&srv));
     kl_http_server_stop(&srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&srv);
     return status;
 }

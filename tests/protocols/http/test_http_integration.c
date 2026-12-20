@@ -231,7 +231,7 @@ static void handle_no_reader(KlHttpRequest *req, KlHttpResponse *res, void *ctx)
  * e.g. cap-exceeded). The handler stashes conn+res at dispatch time;
  * on_data writes the response, sets state = SENDING, then returns
  * -1 to simulate the reader rejecting the body bytes. The new branch
- * in kl_http_conn_on_readable's rc<0 / pr==KL_HTTP1_PARSE_ERROR paths must see
+ * in kl_internal_http_conn_on_readable's rc<0 / pr==KL_HTTP1_PARSE_ERROR paths must see
  * the SENDING state and honor it instead of overwriting with the
  * hardcoded 413 + CLOSED. */
 static int eer_err_handler_called = 0;   /* set on the loop, polled by the test: atomic */
@@ -381,7 +381,7 @@ static void handle_async_sync_reject(KlHttpRequest *req, KlHttpResponse *res,
  * the response, and signal completion via kl_http_request_send_response(req)
  * (the public send-side partner to await_body). This is the exact
  * out-of-tree pattern: neither the park nor the send touches the now-opaque
- * KlHttpConn. Without the early-exit branch in kl_http_conn_on_readable's
+ * KlHttpConn. Without the early-exit branch in kl_internal_http_conn_on_readable's
  * READING_BODY mid-stream return, Keel would override that SENDING with
  * READING_BODY and the response would never be sent.
  */
@@ -552,7 +552,7 @@ static void start_server(void) {
                     NULL, NULL);
     kl_http_server_route(&test_server, "POST", "/no-reader", handle_no_reader,
                     NULL, NULL);
-    kl_plat_thread_create(&server_tid, server_thread, NULL);
+    kl_internal_plat_thread_create(&server_tid, server_thread, NULL);
     server_tid_live = 1;
     wait_for_bind(&test_server);
     test_port = kl_http_server_bound_port(&test_server);
@@ -562,7 +562,7 @@ static void stop_server(void) {
     if (!server_tid_live)
         return;              /* already reclaimed; keep this idempotent */
     kl_http_server_stop(&test_server);
-    kl_plat_thread_join(&server_tid);
+    kl_internal_plat_thread_join(&server_tid);
     server_tid_live = 0;
     kl_http_server_free(&test_server);
 }
@@ -867,7 +867,7 @@ UTEST(integration, access_log) {
     kl_http_server_route(&log_server, "GET", "/hello", handle_hello, NULL, NULL);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, log_server_thread, NULL);
+    kl_internal_plat_thread_create(&tid, log_server_thread, NULL);
     wait_for_bind(&log_server);
     int log_port = kl_http_server_bound_port(&log_server);
 
@@ -888,7 +888,7 @@ UTEST(integration, access_log) {
     kl_test_sleep_ms(50);
 
     kl_http_server_stop(&log_server);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&log_server);
 
     ASSERT_EQ(1, log_capture.call_count);
@@ -1040,7 +1040,7 @@ UTEST(integration, streaming_mid_stream_early_exit_on_error) {
      * structured handler response (413 + "cap exceeded: handler
      * caught"), sets state = SENDING, and returns -1 to simulate a
      * cap-exceeded rejection. The new early-exit branch in
-     * kl_http_conn_on_readable's rc<0 / pr==KL_HTTP1_PARSE_ERROR clauses must
+     * kl_internal_http_conn_on_readable's rc<0 / pr==KL_HTTP1_PARSE_ERROR clauses must
      * see SENDING and return it without overwriting state with
      * KL_HTTP_CONN_CLOSED + the hardcoded kl_413_response. The test
      * asserts on the handler-supplied body, not the hardcoded one. */
@@ -1581,7 +1581,7 @@ UTEST(integration, signal_stop) {
     kl_http_server_route(&signal_server, "GET", "/hello", handle_hello, NULL, NULL);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, signal_server_thread, NULL);
+    kl_internal_plat_thread_create(&tid, signal_server_thread, NULL);
     wait_for_bind(&signal_server);
     int sig_port = kl_http_server_bound_port(&signal_server);
 
@@ -1600,7 +1600,7 @@ UTEST(integration, signal_stop) {
 
     /* Send SIGTERM to ourselves; handler should stop the server */
     kill(getpid(), SIGTERM);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&signal_server);
 
     /* If we get here, the server exited cleanly */
@@ -1669,14 +1669,14 @@ static void start_mw_server(void) {
     kl_http_server_route(&mw_server, "POST", "/api/echo", handle_mw_echo,
                     (void *)(size_t)(64 * 1024), kl_http_body_reader_buffer);
 
-    kl_plat_thread_create(&mw_server_tid, mw_server_thread, NULL);
+    kl_internal_plat_thread_create(&mw_server_tid, mw_server_thread, NULL);
     wait_for_bind(&mw_server);
     mw_port = kl_http_server_bound_port(&mw_server);
 }
 
 static void stop_mw_server(void) {
     kl_http_server_stop(&mw_server);
-    kl_plat_thread_join(&mw_server_tid);
+    kl_internal_plat_thread_join(&mw_server_tid);
     kl_http_server_free(&mw_server);
 }
 
@@ -1778,7 +1778,7 @@ UTEST(integration, middleware_chain_order) {
     kl_http_server_route(&chain_server, "GET", "/hello", handle_mw_hello, NULL, NULL);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, chain_server_thread, NULL);
+    kl_internal_plat_thread_create(&tid, chain_server_thread, NULL);
     wait_for_bind(&chain_server);
 
     int fd = connect_to(kl_http_server_bound_port(&chain_server));
@@ -1806,7 +1806,7 @@ UTEST(integration, middleware_chain_order) {
     ASSERT_TRUE(p1 < p2);
 
     kl_http_server_stop(&chain_server);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&chain_server);
 }
 
@@ -1831,7 +1831,7 @@ UTEST(integration, middleware_short_circuit_body) {
                     (void *)(size_t)(64 * 1024), kl_http_body_reader_buffer);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, sc_body_server_thread, NULL);
+    kl_internal_plat_thread_create(&tid, sc_body_server_thread, NULL);
     wait_for_bind(&sc_body_server);
 
     int fd = connect_to(kl_http_server_bound_port(&sc_body_server));
@@ -1853,7 +1853,7 @@ UTEST(integration, middleware_short_circuit_body) {
     ASSERT_TRUE(strstr(buf, "403") != NULL);
 
     kl_http_server_stop(&sc_body_server);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&sc_body_server);
 }
 
@@ -1910,7 +1910,7 @@ UTEST(integration, empty_header_value_keeps_the_next_header) {
     kl_http_server_route(&empty_hdr_server, "GET", "/h", handle_empty_hdr, NULL, NULL);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, empty_hdr_server_thread, NULL);
+    kl_internal_plat_thread_create(&tid, empty_hdr_server_thread, NULL);
     wait_for_bind(&empty_hdr_server);
 
     static char buf[2][4096];
@@ -1928,7 +1928,7 @@ UTEST(integration, empty_header_value_keeps_the_next_header) {
     }
 
     kl_http_server_stop(&empty_hdr_server);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&empty_hdr_server);
 
     ASSERT_TRUE(strstr(buf[0], "empty=blank after=yes") != NULL);   /* no whitespace */
@@ -2001,7 +2001,7 @@ UTEST(integration, paused_body_client_gone_frees_a_clean_slot) {
     static KlTestStatsProbe probe;
     ASSERT_EQ(0, kl_test_stats_probe_init(&probe, &pause_slot_server));
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, pause_slot_server_thread, NULL);
+    kl_internal_plat_thread_create(&tid, pause_slot_server_thread, NULL);
     wait_for_bind(&pause_slot_server);
     int port = kl_http_server_bound_port(&pause_slot_server);
 
@@ -2041,7 +2041,7 @@ UTEST(integration, paused_body_client_gone_frees_a_clean_slot) {
     }
 
     kl_http_server_stop(&pause_slot_server);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_test_stats_probe_free(&probe);
     kl_http_server_free(&pause_slot_server);
     ASSERT_EQ(probe_failed, 0);                    /* the loop answered every probe */
@@ -2066,7 +2066,7 @@ UTEST(integration, a_slow_but_steady_upload_is_not_timed_out) {
     kl_http_server_route(&slow_up_server, "POST", "/echo", handle_post_mw_echo,
                     (void *)(size_t)(64 * 1024), kl_http_body_reader_buffer);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, slow_up_thread, NULL);
+    kl_internal_plat_thread_create(&tid, slow_up_thread, NULL);
     wait_for_bind(&slow_up_server);
 
     static char buf[4096];
@@ -2086,7 +2086,7 @@ UTEST(integration, a_slow_but_steady_upload_is_not_timed_out) {
     }
 
     kl_http_server_stop(&slow_up_server);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&slow_up_server);
 
     ASSERT_TRUE(strstr(buf, "200 OK") != NULL);            /* was (completion): closed at 500 ms */
@@ -2142,7 +2142,7 @@ UTEST(integration, pause_and_resume_in_on_data_keeps_the_body_intact) {
     kl_http_server_init(&bounce_server, &cfg);
     kl_http_server_route(&bounce_server, "POST", "/bounce", handle_bounce, NULL, bounce_factory);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, bounce_thread, NULL);
+    kl_internal_plat_thread_create(&tid, bounce_thread, NULL);
     wait_for_bind(&bounce_server);
 
     static char sent[3000];
@@ -2164,7 +2164,7 @@ UTEST(integration, pause_and_resume_in_on_data_keeps_the_body_intact) {
     }
 
     kl_http_server_stop(&bounce_server);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&bounce_server);
 
     ASSERT_TRUE(strstr(buf, "200 OK") != NULL);
@@ -2214,7 +2214,7 @@ UTEST(integration, post_middleware_body_access) {
     kl_http_server_route(&post_mw_server, "GET", "/hello", handle_hello, NULL, NULL);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, post_mw_server_thread, NULL);
+    kl_internal_plat_thread_create(&tid, post_mw_server_thread, NULL);
     wait_for_bind(&post_mw_server);
     int pmw_port = kl_http_server_bound_port(&post_mw_server);
 
@@ -2261,7 +2261,7 @@ UTEST(integration, post_middleware_body_access) {
     ASSERT_TRUE(strstr(buf, "200 OK") != NULL);
 
     kl_http_server_stop(&post_mw_server);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&post_mw_server);
 }
 
@@ -2284,7 +2284,7 @@ UTEST(integration, post_middleware_runs_when_body_arrives_later) {
                     (void *)(size_t)(64 * 1024), kl_http_body_reader_buffer);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, post_mw_split_server_thread, NULL);
+    kl_internal_plat_thread_create(&tid, post_mw_split_server_thread, NULL);
     wait_for_bind(&post_mw_split_server);
 
     int fd = connect_to(kl_http_server_bound_port(&post_mw_split_server));
@@ -2302,7 +2302,7 @@ UTEST(integration, post_middleware_runs_when_body_arrives_later) {
     kl_test_closesock(fd);
 
     kl_http_server_stop(&post_mw_split_server);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&post_mw_split_server);
 
     ASSERT_TRUE(strstr(buf, "403") != NULL);
@@ -2331,7 +2331,7 @@ UTEST(integration, post_middleware_sees_the_request_headers_after_a_later_body) 
     kl_http_server_route(&post_mw_hdr_server, "POST", "/submit", handle_post_mw_echo,
                     (void *)(size_t)(64 * 1024), kl_http_body_reader_buffer);
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, post_mw_hdr_server_thread, NULL);
+    kl_internal_plat_thread_create(&tid, post_mw_hdr_server_thread, NULL);
     wait_for_bind(&post_mw_hdr_server);
 
     g_seen_token[0] = g_seen_path[0] = g_seen_method[0] = '\0';
@@ -2348,7 +2348,7 @@ UTEST(integration, post_middleware_sees_the_request_headers_after_a_later_body) 
         kl_test_closesock(fd);
     }
     kl_http_server_stop(&post_mw_hdr_server);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&post_mw_hdr_server);
 
     ASSERT_TRUE(strstr(buf, "200 OK") != NULL);
@@ -2373,7 +2373,7 @@ UTEST(integration, post_middleware_keepalive_preserved) {
     kl_http_server_route(&post_mw_ka_server, "GET", "/hello", handle_hello, NULL, NULL);
 
     KlPlatThread tid;
-    kl_plat_thread_create(&tid, post_mw_ka_server_thread, NULL);
+    kl_internal_plat_thread_create(&tid, post_mw_ka_server_thread, NULL);
     wait_for_bind(&post_mw_ka_server);
 
     /* Post-middleware rejection should preserve keep-alive */
@@ -2422,7 +2422,7 @@ UTEST(integration, post_middleware_keepalive_preserved) {
     ASSERT_TRUE(strstr(buf2, "{\"msg\":\"hello\"}") != NULL);
 
     kl_http_server_stop(&post_mw_ka_server);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&post_mw_ka_server);
 }
 

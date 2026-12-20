@@ -14,7 +14,7 @@
 #include <keel/datagram.h>
 #include <keel/datagram_detail.h>
 #include "datagram_test_util.h"   /* kl_dg_close_free: public lifecycle */
-#include "../src/socket.h"   /* internal kl_socket_provider_iocp() */
+#include "../src/socket.h"   /* internal kl_internal_socket_provider_iocp() */
 
 #include <pthread.h>
 #include <string.h>
@@ -202,7 +202,7 @@ static KlHttpServer g_proxy_srv;
 static void *proxy_server_thread(void *arg) { (void)arg; kl_http_server_run(&g_proxy_srv); return NULL; }
 static int proxy_over_completion_ok(void) {
     KlHttpServerConfig cfg = { .port = SMOKE_PROXY_PORT, .bind_addr = "127.0.0.1",
-                     .sockets = kl_socket_provider_iocp(),
+                     .sockets = kl_internal_socket_provider_iocp(),
                      .proxy_trusted_cidrs = "127.0.0.1/32" };
     if (kl_http_server_init(&g_proxy_srv, &cfg) != 0) return 0;   /* now supported, not rejected */
     kl_http_server_route(&g_proxy_srv, "GET", "/p", handle_proxy_probe, NULL, NULL);
@@ -337,7 +337,7 @@ int main(void) {
 
     /* Pin the server to the IOCP completion loop + overlapped provider. */
     KlHttpServerConfig cfg = { .port = SMOKE_PORT, .bind_addr = "127.0.0.1",
-                     .sockets = kl_socket_provider_iocp() };
+                     .sockets = kl_internal_socket_provider_iocp() };
     if (kl_http_server_init(&g_srv, &cfg) < 0) {
         fprintf(stderr, "smoke-iocp: server init failed (err=%d)\n", g_srv.last_error);
         return 1;

@@ -1000,7 +1000,7 @@ UTEST(hdr_name, empty_or_colon_names_refused_others_kept) {
     kl_http_response_free(&r);
 }
 
-/* Which lines kl_http_response_line_derived classifies as derived: an application Vary: Origin
+/* Which lines kl_internal_http_response_line_derived classifies as derived: an application Vary: Origin
  * beside the derived Accept-Encoding member is not, nor an application Content-Type; the lines
  * compression derived are. */
 UTEST(hdr_prov, line_derived_classification) {
@@ -1012,22 +1012,22 @@ UTEST(hdr_prov, line_derived_classification) {
     ASSERT_EQ(kl_http_response_header(&r, "Content-Type", "text/x"), 0);
     size_t l1 = r.hdr_len;
     ASSERT_EQ(kl_http_response_body_compress(&r, &g_ccfg, "hello world", 11), 0);
-    EXPECT_EQ(kl_http_response_line_derived(&r, 0, l0), 0);
-    EXPECT_EQ(kl_http_response_line_derived(&r, l0, l1 - l0), 0);
+    EXPECT_EQ(kl_internal_http_response_line_derived(&r, 0, l0), 0);
+    EXPECT_EQ(kl_internal_http_response_line_derived(&r, l0, l1 - l0), 0);
     size_t i = l1, n = 0;
     while (i < r.hdr_len) {
         size_t e = i;
         while (e < r.hdr_len && r.hdr_buf[e] != '\n') e++;
         e++;
-        EXPECT_EQ(kl_http_response_line_derived(&r, i, e - i), 1);
+        EXPECT_EQ(kl_internal_http_response_line_derived(&r, i, e - i), 1);
         n++;
         i = e;
     }
     EXPECT_EQ(n, (size_t)2);
-    EXPECT_EQ(kl_http_response_line_derived(&r, r.hdr_len + 1, 0), 0);
+    EXPECT_EQ(kl_internal_http_response_line_derived(&r, r.hdr_len + 1, 0), 0);
     kl_http_response_free(&r);
-    EXPECT_EQ(kl_http_response_derive(&r, NULL), -1);                 /* released */
-    EXPECT_EQ(kl_http_response_header_framework(&r, "a", "b"), -1);
+    EXPECT_EQ(kl_internal_http_response_derive(&r, NULL), -1);                 /* released */
+    EXPECT_EQ(kl_internal_http_response_header_framework(&r, "a", "b"), -1);
 }
 
 /* keep-alive reuse clears the marks with the lines. */
@@ -1140,7 +1140,7 @@ UTEST(hdr_router, dispatch_shows_the_configured_lines) {
 
 /* ── NULL: every header-ownership entry point refuses a NULL response ─────────────── */
 
-/* The merged NULL contract (kl_http_response_released answers 1 for NULL): each public entry point
+/* The merged NULL contract (kl_internal_http_response_released answers 1 for NULL): each public entry point
  * this contract touches refuses a NULL response without touching it, and so do the internal helpers
  * it added, which are otherwise reached only after that test. */
 UTEST(hdr_null, every_entry_point_refuses_a_null_response) {
@@ -1159,11 +1159,11 @@ UTEST(hdr_null, every_entry_point_refuses_a_null_response) {
     KlHttpSse sse;
     EXPECT_EQ(kl_http_sse_begin(NULL, &sse), -1);
     const KlHttpDerived d = { .content_type = "text/plain" };
-    EXPECT_EQ(kl_http_response_derive(NULL, &d), -1);
-    EXPECT_EQ(kl_http_response_derive(NULL, NULL), -1);
-    EXPECT_EQ(kl_http_response_app_holds(NULL, KL_HDR_DRV_CT), 0);
-    EXPECT_EQ(kl_http_response_line_derived(NULL, 0, 4), 0);
-    EXPECT_EQ(kl_http_response_header_framework(NULL, "Transfer-Encoding", "chunked"), -1);
+    EXPECT_EQ(kl_internal_http_response_derive(NULL, &d), -1);
+    EXPECT_EQ(kl_internal_http_response_derive(NULL, NULL), -1);
+    EXPECT_EQ(kl_internal_http_response_app_holds(NULL, KL_HDR_DRV_CT), 0);
+    EXPECT_EQ(kl_internal_http_response_line_derived(NULL, 0, 4), 0);
+    EXPECT_EQ(kl_internal_http_response_header_framework(NULL, "Transfer-Encoding", "chunked"), -1);
 }
 
 /* On a live response the new refusals change nothing, a NULL name or value included. */
@@ -1174,8 +1174,8 @@ UTEST(hdr_null, null_name_or_value_and_framing_change_nothing) {
     int marks = p.res.hdr_derived;
     EXPECT_EQ(kl_http_response_header(&p.res, NULL, "x"), -1);
     EXPECT_EQ(kl_http_response_header(&p.res, "Content-Type", NULL), -1);
-    EXPECT_EQ(kl_http_response_header_framework(&p.res, NULL, "x"), -1);
-    EXPECT_EQ(kl_http_response_header_framework(&p.res, "X", NULL), -1);
+    EXPECT_EQ(kl_internal_http_response_header_framework(&p.res, NULL, "x"), -1);
+    EXPECT_EQ(kl_internal_http_response_header_framework(&p.res, "X", NULL), -1);
     EXPECT_EQ(p.res.hdr_len, hl);
     EXPECT_EQ(p.res.hdr_derived, marks);
     probe_free(&p);
@@ -1210,9 +1210,9 @@ UTEST(hdr_limit, boundary_64_accepted_65_refused) {
     ASSERT_EQ(kl_http_response_init(&r, &a), 0);
     ASSERT_EQ(kl_http_response_status(&r, 201), 0);
     EXPECT_EQ(add_app(&r, 0, 63), 63);
-    EXPECT_EQ(kl_http_response_app_fields(&r), 63);
+    EXPECT_EQ(kl_internal_http_response_app_fields(&r), 63);
     EXPECT_EQ(kl_http_response_header(&r, "X-App-63", "v"), 0);        /* the 64th */
-    EXPECT_EQ(kl_http_response_app_fields(&r), 64);
+    EXPECT_EQ(kl_internal_http_response_app_fields(&r), 64);
     Snap before;
     snap(&r, &before);
     size_t cap = r.hdr_cap;
@@ -1221,8 +1221,8 @@ UTEST(hdr_limit, boundary_64_accepted_65_refused) {
     EXPECT_TRUE(same(&r, &before));
     EXPECT_EQ(r.hdr_cap, cap);
     EXPECT_TRUE(r.hdr_buf == buf);
-    EXPECT_EQ(kl_http_response_app_fields(&r), 64);
-    EXPECT_EQ(kl_http_response_hdr_lines(&r), 64);
+    EXPECT_EQ(kl_internal_http_response_app_fields(&r), 64);
+    EXPECT_EQ(kl_internal_http_response_hdr_lines(&r), 64);
     EXPECT_EQ(hdr_count(&r, "X-App-63"), 1);
     EXPECT_EQ(hdr_count(&r, "X-App-64"), 0);
     kl_http_response_free(&r);
@@ -1263,8 +1263,8 @@ UTEST(hdr_limit, derived_lines_fit_beside_a_full_response) {
     kl_http_response_body_borrow(&r, "plain", 5);
     EXPECT_EQ(hdr_count(&r, "Content-Encoding"), 0);
     ASSERT_EQ(kl_http_response_json(&r, 200, "{}", 2), 0);
-    EXPECT_EQ(kl_http_response_app_fields(&r), 64);
-    EXPECT_EQ(kl_http_response_hdr_lines(&r), 65);
+    EXPECT_EQ(kl_internal_http_response_app_fields(&r), 64);
+    EXPECT_EQ(kl_internal_http_response_hdr_lines(&r), 65);
     EXPECT_EQ(add_app(&r, 64, 1), 0);
     kl_http_response_free(&r);
 
@@ -1276,7 +1276,7 @@ UTEST(hdr_limit, derived_lines_fit_beside_a_full_response) {
         ASSERT_EQ(kl_http_response_body_compress(&r, &g_ccfg, "hello world", 11), 0);
         ASSERT_EQ(kl_http_response_error(&r, 404, "x"), 0);
     }
-    EXPECT_EQ(kl_http_response_app_fields(&r), 63);
+    EXPECT_EQ(kl_internal_http_response_app_fields(&r), 63);
     EXPECT_EQ(add_app(&r, 63, 2), 1);
     kl_http_response_free(&r);
 }
@@ -1291,8 +1291,8 @@ UTEST(hdr_limit, begins_beside_a_full_response) {
         KlHttpCompressStream cs;
         if (which == 0) ASSERT_EQ(kl_http_sse_begin(&p.res, &sse), 0);
         else ASSERT_EQ(kl_http_compress_stream_begin(&p.res, &g_ccfg, 200, &cs), 0);
-        EXPECT_EQ(kl_http_response_app_fields(&p.res), 64);
-        EXPECT_EQ(kl_http_response_hdr_lines(&p.res), 64 + 2 + 1);
+        EXPECT_EQ(kl_internal_http_response_app_fields(&p.res), 64);
+        EXPECT_EQ(kl_internal_http_response_hdr_lines(&p.res), 64 + 2 + 1);
         if (which == 1) (void)kl_http_compress_stream_end(&cs);
         probe_finish(&p, which == 0 ? "limit_sse_begin" : "limit_compress_stream_begin");
         int apps = 0;
@@ -1322,17 +1322,17 @@ UTEST(hdr_limit, reserve_covers_the_largest_block) {
     ASSERT_EQ(add_app(&p.res, 0, 64), 64);
     const KlHttpDerived d = { .content_type = "text/x", .content_encoding = "x-probe",
                               .vary_accept_encoding = 1, .cache_control = "no-store" };
-    ASSERT_EQ(kl_http_response_derive(&p.res, &d), 0);
+    ASSERT_EQ(kl_internal_http_response_derive(&p.res, &d), 0);
     EXPECT_EQ(p.res.hdr_derived, KL_HDR_DRV_ALL);
     KlHttpResponseWriteFn w;
     void *wc;
     ASSERT_EQ(kl_http_response_begin_stream(&p.res, 200, &w, &wc), 0);
-    EXPECT_EQ(kl_http_response_hdr_lines(&p.res), KL_HDR_MAX_LINES);
-    EXPECT_EQ(kl_http_response_app_fields(&p.res), KL_HTTP_RESPONSE_MAX_HEADERS);
+    EXPECT_EQ(kl_internal_http_response_hdr_lines(&p.res), KL_HDR_MAX_LINES);
+    EXPECT_EQ(kl_internal_http_response_app_fields(&p.res), KL_HTTP_RESPONSE_MAX_HEADERS);
     /* a framing field is written once at most, and only a framing field */
-    EXPECT_EQ(kl_http_response_header_framework(&p.res, "Transfer-Encoding", "chunked"), -1);
-    EXPECT_EQ(kl_http_response_header_framework(&p.res, "X-Other", "1"), -1);
-    EXPECT_EQ(kl_http_response_hdr_lines(&p.res), KL_HDR_MAX_LINES);
+    EXPECT_EQ(kl_internal_http_response_header_framework(&p.res, "Transfer-Encoding", "chunked"), -1);
+    EXPECT_EQ(kl_internal_http_response_header_framework(&p.res, "X-Other", "1"), -1);
+    EXPECT_EQ(kl_internal_http_response_hdr_lines(&p.res), KL_HDR_MAX_LINES);
     probe_finish(&p, "limit_largest_block");
     EXPECT_EQ(COUNT(&p, "Transfer-Encoding"), 1);
     EXPECT_EQ(COUNT(&p, "Cache-Control"), 1);
@@ -1352,7 +1352,7 @@ UTEST(hdr_limit, supersede_at_and_below_the_limit) {
         const KlHttpDerived dcc = { .cache_control = "no-cache" };
         if (which == 0) ASSERT_EQ(kl_http_response_json(&r, 200, "{}", 2), 0);
         else if (which == 1) ASSERT_EQ(kl_http_response_body_compress(&r, &g_ccfg, "hello world", 11), 0);
-        else ASSERT_EQ(kl_http_response_derive(&r, &dcc), 0);
+        else ASSERT_EQ(kl_internal_http_response_derive(&r, &dcc), 0);
         Snap before;
         snap(&r, &before);
         int rc = which == 0 ? kl_http_response_header(&r, "Content-Type", "text/x")
@@ -1371,12 +1371,12 @@ UTEST(hdr_limit, supersede_at_and_below_the_limit) {
     EXPECT_EQ((r.hdr_derived & KL_HDR_DRV_CT), 0);
     EXPECT_EQ(hdr_count(&r, "Content-Type"), 1);
     EXPECT_TRUE(hdr_has(&r, "Content-Type: text/x\r\n"));
-    EXPECT_EQ(kl_http_response_app_fields(&r), 64);
-    EXPECT_EQ(kl_http_response_hdr_lines(&r), 64);
+    EXPECT_EQ(kl_internal_http_response_app_fields(&r), 64);
+    EXPECT_EQ(kl_internal_http_response_hdr_lines(&r), 64);
     EXPECT_EQ(add_app(&r, 63, 1), 0);
     /* a later derived setter defers to it and adds nothing */
     ASSERT_EQ(kl_http_response_error(&r, 500, "x"), 0);
-    EXPECT_EQ(kl_http_response_hdr_lines(&r), 64);
+    EXPECT_EQ(kl_internal_http_response_hdr_lines(&r), 64);
     kl_http_response_free(&r);
 }
 
@@ -1407,18 +1407,18 @@ UTEST(hdr_limit, allocation_failure_refused_unchanged) {
     ASSERT_EQ(kl_http_response_init(&r, a), 0);
     ASSERT_EQ(add_app(&r, 0, 10), 10);
     ASSERT_EQ(fill_to(&r, 0), 0);                     /* exactly full: the next line must grow it */
-    int apps = kl_http_response_app_fields(&r);
+    int apps = kl_internal_http_response_app_fields(&r);
     Snap before;
     snap(&r, &before);
     ca.left = 0;
     EXPECT_EQ(kl_http_response_header(&r, "X-More", "v"), -1);
     EXPECT_TRUE(same(&r, &before));
-    EXPECT_EQ(kl_http_response_app_fields(&r), apps);
+    EXPECT_EQ(kl_internal_http_response_app_fields(&r), apps);
     ca.left = -1;
     EXPECT_EQ(kl_http_response_header(&r, "X-More", "v"), 0);
-    EXPECT_EQ(kl_http_response_app_fields(&r), apps + 1);
+    EXPECT_EQ(kl_internal_http_response_app_fields(&r), apps + 1);
     ASSERT_EQ(add_app(&r, 100, 64 - apps - 1), 64 - apps - 1);
-    EXPECT_EQ(kl_http_response_app_fields(&r), 64);
+    EXPECT_EQ(kl_internal_http_response_app_fields(&r), 64);
     ca.left = 0;                                       /* any allocation would fail */
     snap(&r, &before);
     EXPECT_EQ(kl_http_response_header(&r, "X-Over", "v"), -1);
@@ -1436,11 +1436,11 @@ UTEST(hdr_limit, reset_clears_the_count) {
     ASSERT_EQ(kl_http_response_json(&r, 200, "{}", 2), 0);
     EXPECT_EQ(add_app(&r, 64, 1), 0);
     kl_http_response_reset(&r);
-    EXPECT_EQ(kl_http_response_app_fields(&r), 0);
+    EXPECT_EQ(kl_internal_http_response_app_fields(&r), 0);
     EXPECT_EQ(add_app(&r, 0, 64), 64);
     EXPECT_EQ(add_app(&r, 64, 1), 0);
     kl_http_response_free(&r);
-    EXPECT_EQ(kl_http_response_app_fields(&r), 0);     /* released */
+    EXPECT_EQ(kl_internal_http_response_app_fields(&r), 0);     /* released */
     kl_http_response_reset(&r);                       /* allocated again */
     EXPECT_EQ(add_app(&r, 0, 65), 64);
     kl_http_response_free(&r);

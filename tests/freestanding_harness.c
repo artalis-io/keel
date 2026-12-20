@@ -13,7 +13,7 @@
  * The async KlHttpClient on a completion loop (KL_EVENT_CAP_COMPLETION) uses an
  * EMULATED-READINESS shape identical to the shipped pollcomp/lwip-raw backends:
  *
- *   - CONNECT rides the completion axis: the client posts kl_comp_post_connect
+ *   - CONNECT rides the completion axis: the client posts kl_internal_comp_post_connect
  *     against a DETACHED tagged watcher; the backend's drain surfaces a
  *     KL_COMP_CONNECT (mask KL_EVENT_WRITE = connected) which completion_core.c
  *     routes to the client's connect watcher (he_on_connect_result).
@@ -33,7 +33,7 @@
  *      KL_EVENT_CAP_COMPLETION), an in-memory loop: post_connect queues a
  *      connect completion, drain emits KL_COMP_CONNECT + KL_COMP_WATCHER for
  *      armed watches, cancel drops queued connect ops. native_provider returns
- *      the mock socket provider so kl_event_ctx_sockets_compatible passes.
+ *      the mock socket provider so kl_internal_event_ctx_sockets_compatible passes.
  *
  * Every scenario is DETERMINISTIC (the mock clock is advanced, never slept on)
  * and asserts BOTH the observable result AND that every allocation is freed
@@ -265,7 +265,7 @@ static const KlSocketOps MOCK_SOCK_OPS = {
     .name = "mock-freestanding-sock",
 };
 
-/* KL_SOCK_CAP_OVERLAPPED: a completion loop requires it (kl_caps_compatible). */
+/* KL_SOCK_CAP_OVERLAPPED: a completion loop requires it (kl_internal_caps_compatible). */
 static KlSocketProvider g_sock_provider = {
     &MOCK_SOCK_OPS, &g_sock, KL_SOCK_CAP_OVERLAPPED, NULL,
 };
@@ -339,7 +339,7 @@ static int mloop_del(KlEventLoop *loop, KlSocketHandle fd) {
     return 0;
 }
 static int mloop_wait(KlEventLoop *loop, KlEvent *out, int max, int timeout_ms) {
-    /* Completion loops drive via kl_comp_run/drain, not this readiness wait. */
+    /* Completion loops drive via kl_internal_comp_run/drain, not this readiness wait. */
     (void)loop; (void)out; (void)max; (void)timeout_ms; return 0;
 }
 static void mloop_close(KlEventLoop *loop) { (void)loop; }
@@ -781,7 +781,7 @@ static void scenario_10_stale_completion(void) {
     KlHttpClient *c = start_client(&ev, &a.base, &d, 5000);
     CHECK(c != NULL, "client start");
     /* Do NOT pump first: leave the connect op queued in the mock loop. Cancel now
-     * (client_cancel calls kl_comp_cancel → mloop_cancel drops the queued op), so
+     * (client_cancel calls kl_internal_comp_cancel → mloop_cancel drops the queued op), so
      * a subsequent drain must surface NO stale KL_COMP_CONNECT against the freed
      * detached watcher. Then also directly re-inject a stale completion targeting
      * a now-freed watcher to exercise the driver's liveness guard. */

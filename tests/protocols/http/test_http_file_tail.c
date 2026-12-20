@@ -28,7 +28,7 @@
 #if !defined(_WIN32)
 #include <keel/keel.h>
 #include <keel/clock.h>
-#include "event_caps.h"        /* internal: kl_event_caps (a completion loop never corks) */
+#include "event_caps.h"        /* internal: kl_internal_event_caps (a completion loop never corks) */
 #include "platform_thread.h"   /* Keel PAL threads */
 #include "net_compat.h"
 
@@ -250,12 +250,12 @@ static int srv_start(int *port) {
         KlAllocator a = kl_allocator_default();
         int completion = 0;
         if (kl_event_ctx_init(&probe, &a) == 0) {
-            completion = (kl_event_caps(&probe.loop) & KL_EVENT_CAP_COMPLETION) != 0;
+            completion = (kl_internal_event_caps(&probe.loop) & KL_EVENT_CAP_COMPLETION) != 0;
             kl_event_ctx_free(&probe);
         }
         return completion ? 1 : -1;
     }
-    if (kl_event_caps(&g_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) {
+    if (kl_internal_event_caps(&g_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) {
         kl_http_server_free(&g_srv);
         return 1;
     }
@@ -263,17 +263,17 @@ static int srv_start(int *port) {
     kl_http_server_route(&g_srv, "GET", "/f1", handle_file, (void *)(intptr_t)1, NULL);
     kl_http_server_route(&g_srv, "GET", "/f2", handle_file, (void *)(intptr_t)2, NULL);
     kl_http_server_route(&g_srv, "GET", "/warm", handle_buf, NULL, NULL);
-    kl_plat_thread_create(&g_tid, server_thread_fn, &g_srv);
+    kl_internal_plat_thread_create(&g_tid, server_thread_fn, &g_srv);
     for (int i = 0; i < 200 && kl_http_server_bound_port(&g_srv) == 0; i++) kl_test_sleep_ms(10);
     *port = kl_http_server_bound_port(&g_srv);
-    if (*port <= 0) { kl_http_server_stop(&g_srv); kl_plat_thread_join(&g_tid);
+    if (*port <= 0) { kl_http_server_stop(&g_srv); kl_internal_plat_thread_join(&g_tid);
                       kl_http_server_free(&g_srv); return -1; }
     return 0;
 }
 
 static void srv_stop(void) {
     kl_http_server_stop(&g_srv);
-    kl_plat_thread_join(&g_tid);
+    kl_internal_plat_thread_join(&g_tid);
     kl_http_server_free(&g_srv);
 }
 

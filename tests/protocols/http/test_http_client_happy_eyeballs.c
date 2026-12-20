@@ -97,7 +97,7 @@ static int start_server(KlHttpServer *srv, KlPlatThread *tid) {
     if (kl_http_server_init(srv, &cfg) != 0)
         return -1;
     kl_http_server_route(srv, "GET", "/ok", handle_ok, NULL, NULL);
-    if (kl_plat_thread_create(tid, server_thread_fn, srv) != 0)
+    if (kl_internal_plat_thread_create(tid, server_thread_fn, srv) != 0)
         return -1;
     for (int i = 0; i < 200 && kl_http_server_bound_port(srv) == 0; i++)
         kl_test_sleep_ms(10);
@@ -106,7 +106,7 @@ static int start_server(KlHttpServer *srv, KlPlatThread *tid) {
 
 static void stop_server(KlHttpServer *srv, KlPlatThread tid) {
     kl_http_server_stop(srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(srv);
 }
 

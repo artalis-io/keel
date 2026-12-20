@@ -57,7 +57,7 @@ typedef enum {
  * duplex byte I/O, WITHOUT waiting: an absent or busy pipe fails at once (WaitNamedPipe blocks and is
  * never used). On KL_PIPE_OPEN_OK, *out is the handle; otherwise *out is untouched. A remote server
  * name (\\host\pipe\...) is rejected as INVALID: this is local IPC. */
-KlPipeOpenStatus kl_plat_pipe_open_client(const char *path, KlPipeHandle **out);
+KlPipeOpenStatus kl_internal_plat_pipe_open_client(const char *path, KlPipeHandle **out);
 
 /* Create one SERVER instance of the local named pipe `path` for overlapped duplex byte I/O, ready for
  * an overlapped ConnectNamedPipe, the completion_pipe.h KL_PIPE_OP_ACCEPT op. `first` = 1 for a listener's
@@ -65,7 +65,7 @@ KlPipeOpenStatus kl_plat_pipe_open_client(const char *path, KlPipeHandle **out);
  * already created (a squatter) fails with KL_PIPE_OPEN_IN_USE instead of being shared. Security is
  * fixed, not configurable: remote clients are rejected, and the DACL grants the current user and
  * LocalSystem only (the default pipe DACL would also grant Everyone read). */
-KlPipeOpenStatus kl_plat_pipe_create_instance(const char *path, int first, KlPipeHandle **out);
+KlPipeOpenStatus kl_internal_plat_pipe_create_instance(const char *path, int first, KlPipeHandle **out);
 
 /* Create an anonymous, one-directional pipe pair. `*parent` is asynchronous (Windows: overlapped, for
  * the completion engine; POSIX: O_NONBLOCK, for readiness) and `*child` blocking (for a child process's
@@ -76,36 +76,36 @@ KlPipeOpenStatus kl_plat_pipe_create_instance(const char *path, int first, KlPip
  * current-user + LocalSystem DACL, remote clients rejected, and the connected client verified to be
  * this process. POSIX builds it with pipe2(O_CLOEXEC) (pipe + FD_CLOEXEC where pipe2 is missing), and
  * a parent WRITE end gets F_SETNOSIGPIPE where the platform has it. */
-KlPipeOpenStatus kl_plat_pipe_create_pair(int parent_reads, KlPipeHandle **parent, KlPipeHandle **child);
+KlPipeOpenStatus kl_internal_plat_pipe_create_pair(int parent_reads, KlPipeHandle **parent, KlPipeHandle **child);
 
 /* ── Readiness pipes (POSIX) ─────────────────────────────────────────────────────────────────── */
 
 /* 1 if this platform's pipe ends are pollable descriptors driven by readiness (POSIX), 0 otherwise
  * (Windows, where pipes ride the completion engine). */
-int kl_plat_pipe_readiness(void);
+int kl_internal_plat_pipe_readiness(void);
 
 /* The value to register with kl_watcher_add / _mod / _del for a readiness pipe end. The watcher API's
  * parameter is typed KlSocketHandle, but it means "a pollable descriptor" there; this is the one
  * sanctioned place a pipe end passes through that type, and it is registration only, never a socket
- * op. KL_INVALID_SOCKET where kl_plat_pipe_readiness() is 0. */
-KlSocketHandle kl_plat_pipe_pollable(const KlPipeHandle *h);
+ * op. KL_INVALID_SOCKET where kl_internal_plat_pipe_readiness() is 0. */
+KlSocketHandle kl_internal_plat_pipe_pollable(const KlPipeHandle *h);
 
 /* One non-blocking read / write on a readiness pipe end, EINTR-retried. Returns the bytes moved
  * (read: 0 is end of stream), or -1 with *would_block set to 1 (EAGAIN: nothing now, not an error) or
  * 0 (a terminal error, e.g. EPIPE on write). A write never delivers SIGPIPE to the process and never
- * changes the process's signal disposition. -1 / *would_block 0 where kl_plat_pipe_readiness() is 0. */
-kl_ssize_t kl_plat_pipe_read(const KlPipeHandle *h, char *buf, size_t len, int *would_block);
-kl_ssize_t kl_plat_pipe_write(const KlPipeHandle *h, const char *data, size_t len, int *would_block);
+ * changes the process's signal disposition. -1 / *would_block 0 where kl_internal_plat_pipe_readiness() is 0. */
+kl_ssize_t kl_internal_plat_pipe_read(const KlPipeHandle *h, char *buf, size_t len, int *would_block);
+kl_ssize_t kl_internal_plat_pipe_write(const KlPipeHandle *h, const char *data, size_t len, int *would_block);
 
 /* ── The child's end of an anonymous pair ───────────────────────────────────────────────────── */
 
 /* Store a pair's child end in `e` (Windows: its HANDLE; POSIX: its descriptor + 1). */
-void kl_plat_pipe_end_adopt(KlAnonPipeEnd *e, KlPipeHandle *child);
+void kl_internal_plat_pipe_end_adopt(KlAnonPipeEnd *e, KlPipeHandle *child);
 /* Close the child end held by `e`, if any, and leave `e` empty. */
-void kl_plat_pipe_end_release(KlAnonPipeEnd *e);
+void kl_internal_plat_pipe_end_release(KlAnonPipeEnd *e);
 
-/* Close a handle from kl_plat_pipe_open_client, kl_plat_pipe_create_instance or kl_plat_pipe_create_pair. Precondition: no overlapped op on it is outstanding
+/* Close a handle from kl_internal_plat_pipe_open_client, kl_internal_plat_pipe_create_instance or kl_internal_plat_pipe_create_pair. Precondition: no overlapped op on it is outstanding
  * (every op physically retired), so no completion can target it after this returns. NULL-safe. */
-void kl_plat_pipe_close(KlPipeHandle *h);
+void kl_internal_plat_pipe_close(KlPipeHandle *h);
 
 #endif /* KEEL_SRC_PLATFORM_PIPE_H */

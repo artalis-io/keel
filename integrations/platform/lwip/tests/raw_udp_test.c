@@ -6,8 +6,8 @@
  * KEEL's public KlDatagram machine (src/datagram.c) over the raw datagram data-plane:
  *
  *   - kl_datagram_socket_init creates a udp_pcb for SOCK_DGRAM (via lwr_sock_socket),
- *   - kl_datagram_recv_start posts an overlapped recv (kl_comp_post_dgram_recv → udp_recv arm),
- *   - kl_datagram_send posts a send (kl_comp_post_dgram_send → udp_sendto),
+ *   - kl_datagram_recv_start posts an overlapped recv (kl_internal_comp_post_dgram_recv → udp_recv arm),
+ *   - kl_datagram_send posts a send (kl_internal_comp_post_dgram_send → udp_sendto),
  *   - the mainloop tick (kl_event_ctx_run → lwr_comp_drain) delivers the datagram back as a
  *     KL_COMP_DGRAM_RECV, which the driver turns into the on_recv callback.
  *
@@ -64,9 +64,9 @@
 typedef struct KlCompLife KlCompLife;
 struct KlCompletionEvent;
 typedef void (*KlCompLifeDispatchFn)(void *target, const struct KlCompletionEvent *ev);
-KlCompLife *kl_comp_life_create(KlAllocator *alloc, void *target, void (*on_final)(void *), void *final_ctx,
+KlCompLife *kl_internal_comp_life_create(KlAllocator *alloc, void *target, void (*on_final)(void *), void *final_ctx,
                                   KlCompLifeDispatchFn dispatch);
-void         kl_comp_life_release(KlCompLife *l);
+void         kl_internal_comp_life_release(KlCompLife *l);
 static void  t7_noop_final(void *ctx) { (void)ctx; }
 
 static int fail(const char *msg) { printf("LC-3a FAIL: %s\n", msg); return 1; }
@@ -359,10 +359,10 @@ static int t6_glue_one_held(void) {
     if (!rx || !tx || kl_lwr_udp_bind(rx, lo, 0) != 0) { kl_lwr_ctx_destroy(lwrctx); return fail("T6: rx bind"); }
     uint16_t port = kl_lwr_udp_local_port(rx);
 
-    KlCompLife *lrx = kl_comp_life_create(&alloc, NULL, t7_noop_final, NULL, (KlCompLifeDispatchFn)0);
-    KlCompLife *ltx = kl_comp_life_create(&alloc, NULL, t7_noop_final, NULL, (KlCompLifeDispatchFn)0);
+    KlCompLife *lrx = kl_internal_comp_life_create(&alloc, NULL, t7_noop_final, NULL, (KlCompLifeDispatchFn)0);
+    KlCompLife *ltx = kl_internal_comp_life_create(&alloc, NULL, t7_noop_final, NULL, (KlCompLifeDispatchFn)0);
     if (!lrx || !ltx) {
-        kl_comp_life_release(lrx); kl_comp_life_release(ltx);
+        kl_internal_comp_life_release(lrx); kl_internal_comp_life_release(ltx);
         kl_lwr_ctx_destroy(lwrctx); return fail("T6: token create");
     }
 
@@ -381,7 +381,7 @@ static int t6_glue_one_held(void) {
                 delivered++;
                 if (recs[i].len != 3 || memcmp(recs[i].data, "one", 3) != 0) held_ok = 0;
             }
-            kl_comp_life_release((KlCompLife *)recs[i].life);
+            kl_internal_comp_life_release((KlCompLife *)recs[i].life);
         }
         /* Re-arm + tick + drain: the dropped "two" was never held, so NOTHING stale surfaces. */
         if (kl_lwr_udp_post_recv(lwrctx, rx, lrx) != 0) rc = fail("T6: re-arm post_recv");
@@ -390,15 +390,15 @@ static int t6_glue_one_held(void) {
             int n2 = kl_lwr_udp_drain(lwrctx, recs, 8);
             for (int i = 0; i < n2; i++) {
                 if (recs[i].kind == KL_LWR_DGRAM_RECV && !recs[i].terminal) stale++;
-                kl_comp_life_release((KlCompLife *)recs[i].life);
+                kl_internal_comp_life_release((KlCompLife *)recs[i].life);
             }
         }
     }
 
     kl_lwr_udp_close(lwrctx, rx);       /* releases any un-drained arm ref */
     kl_lwr_udp_close(lwrctx, tx);       /* releases any un-drained pending-send refs */
-    kl_comp_life_release(lrx);
-    kl_comp_life_release(ltx);
+    kl_internal_comp_life_release(lrx);
+    kl_internal_comp_life_release(ltx);
     kl_lwr_ctx_destroy(lwrctx);
 
     if (rc != 0)        return rc;
@@ -432,11 +432,11 @@ static int t7_glue_unarmed_drop(void) {
     if (!rx || !tx || kl_lwr_udp_bind(rx, lo, 0) != 0) { kl_lwr_ctx_destroy(lwrctx); return fail("T7: rx bind"); }
     uint16_t port = kl_lwr_udp_local_port(rx);
 
-    KlCompLife *lrx = kl_comp_life_create(&alloc, NULL, t7_noop_final, NULL, (KlCompLifeDispatchFn)0);   /* owner ref each */
-    KlCompLife *ltx = kl_comp_life_create(&alloc, NULL, t7_noop_final, NULL, (KlCompLifeDispatchFn)0);
+    KlCompLife *lrx = kl_internal_comp_life_create(&alloc, NULL, t7_noop_final, NULL, (KlCompLifeDispatchFn)0);   /* owner ref each */
+    KlCompLife *ltx = kl_internal_comp_life_create(&alloc, NULL, t7_noop_final, NULL, (KlCompLifeDispatchFn)0);
     if (!lrx || !ltx) {                 /* release whichever succeeded (NULL-safe) before teardown */
-        kl_comp_life_release(lrx);
-        kl_comp_life_release(ltx);
+        kl_internal_comp_life_release(lrx);
+        kl_internal_comp_life_release(ltx);
         kl_lwr_ctx_destroy(lwrctx);
         return fail("T7: token create");
     }
@@ -454,7 +454,7 @@ static int t7_glue_unarmed_drop(void) {
         int n1 = kl_lwr_udp_drain(lwrctx, recs, 8);
         for (int i = 0; i < n1; i++) {
             if (recs[i].kind == KL_LWR_DGRAM_RECV) got_recv1++;
-            kl_comp_life_release((KlCompLife *)recs[i].life);   /* release each transferred ref */
+            kl_internal_comp_life_release((KlCompLife *)recs[i].life);   /* release each transferred ref */
         }
 
         /* (2) UNARMED: "b" MUST actually send: its SEND completion proves the datagram traversed the
@@ -467,7 +467,7 @@ static int t7_glue_unarmed_drop(void) {
             for (int i = 0; i < n2; i++) {
                 if (recs[i].kind == KL_LWR_DGRAM_RECV)      recv2++;
                 else if (recs[i].kind == KL_LWR_DGRAM_SEND) send2++;
-                kl_comp_life_release((KlCompLife *)recs[i].life);
+                kl_internal_comp_life_release((KlCompLife *)recs[i].life);
             }
 
             /* (3) RE-ARM + drain: the re-post MUST succeed (else the drain trivially yields no RECV and
@@ -478,7 +478,7 @@ static int t7_glue_unarmed_drop(void) {
                 int n3 = kl_lwr_udp_drain(lwrctx, recs, 8);
                 for (int i = 0; i < n3; i++) {
                     if (recs[i].kind == KL_LWR_DGRAM_RECV) stale++;
-                    kl_comp_life_release((KlCompLife *)recs[i].life);
+                    kl_internal_comp_life_release((KlCompLife *)recs[i].life);
                 }
             }
         }
@@ -486,8 +486,8 @@ static int t7_glue_unarmed_drop(void) {
 
     kl_lwr_udp_close(lwrctx, rx);       /* releases any un-drained arm ref */
     kl_lwr_udp_close(lwrctx, tx);       /* releases any un-drained pending-send refs */
-    kl_comp_life_release(lrx);         /* owner refs → final release runs t7_noop_final */
-    kl_comp_life_release(ltx);
+    kl_internal_comp_life_release(lrx);         /* owner refs → final release runs t7_noop_final */
+    kl_internal_comp_life_release(ltx);
     kl_lwr_ctx_destroy(lwrctx);
 
     if (rc != 0)        return rc;

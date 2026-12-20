@@ -12,6 +12,6 @@
  * scheme's default. An AF_UNIX URL names no TCP port, so it gets the host alone (the clients set the
  * host to "localhost" for a socket path). Returns the length written (NUL-terminated), or -1 if it
  * does not fit. */
-int kl_url_authority(const KlUrl *url, char *out, size_t cap);
+int kl_internal_url_authority(const KlUrl *url, char *out, size_t cap);
 
 #endif /* KEEL_SRC_URL_INTERNAL_H */

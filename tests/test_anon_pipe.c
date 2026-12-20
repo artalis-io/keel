@@ -23,7 +23,7 @@
 #include <keel/pipe.h>
 #include <keel/anon_pipe.h>
 #include <keel/anon_pipe_native.h>
-#include "../src/event_caps.h"   /* kl_event_caps: what can this loop drive? */
+#include "../src/event_caps.h"   /* kl_internal_event_caps: what can this loop drive? */
 #include <string.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -133,7 +133,7 @@ UTEST(anon_pipe, empty_end_is_safe) {
 /* Pairs are supported where the platform's pipes can be driven by this loop: Windows on the
  * completion engine (IOCP), POSIX on any engine that watches native descriptors. */
 static int pairs_expected(KlEventCtx *ev) {
-    unsigned caps = kl_event_caps(&ev->loop);
+    unsigned caps = kl_internal_event_caps(&ev->loop);
 #if defined(_WIN32)
     return (caps & KL_EVENT_CAP_COMPLETION) != 0;
 #else
@@ -210,7 +210,7 @@ UTEST(anon_pipe, runtime_loop_is_refused_even_with_native_fd) {
 #include "../src/platform_thread.h"   /* the PAL thread seam, for the child-side helper */
 
 static int loop_is_completion(KlEventCtx *ev) {
-    return (kl_event_caps(&ev->loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    return (kl_internal_event_caps(&ev->loop) & KL_EVENT_CAP_COMPLETION) != 0;
 }
 
 static void rec_free(Rec *r) { free(r->buf); memset(r, 0, sizeof(*r)); }
@@ -279,7 +279,7 @@ static void child_main(void *arg) {
     }
 }
 static void child_start(Child *c) {
-    if (kl_plat_thread_create(&c->t, child_main, c) != 0) { fprintf(stderr, "harness: thread\n"); abort(); }
+    if (kl_internal_plat_thread_create(&c->t, child_main, c) != 0) { fprintf(stderr, "harness: thread\n"); abort(); }
 }
 
 /* ── Fixture ────────────────────────────────────────────────────────────────────────────────── */
@@ -426,7 +426,7 @@ UTEST_F(anon_iocp, reads_large_transfer_then_eof) {
     child_start(&c);
     LenWant w = { &r, total };
     ASSERT_TRUE(pump_until(&utest_fixture->ev, cond_len, &w, 30000));
-    kl_plat_thread_join(&c.t);
+    kl_internal_plat_thread_join(&c.t);
     ASSERT_EQ((int)c.err, 0);
     ASSERT_EQ(r.terminals, 0);                                /* B still open: no EOF yet */
     kl_anon_pipe_end_close(&e);                               /* the child exits */
@@ -488,7 +488,7 @@ UTEST_F(anon_iocp, writes_edge_driven_transfer_then_child_sees_eof) {
     ASSERT_EQ(r.terminals + r.data_calls, 0);                 /* no read facet: nothing delivered */
     kl_pipe_free(p);
     pump_for(&utest_fixture->ev, 20);
-    kl_plat_thread_join(&c.t);
+    kl_internal_plat_thread_join(&c.t);
     ASSERT_EQ(c.done, total);
     ASSERT_EQ(c.bad, 0);
     ASSERT_EQ(c.eof, 1);
@@ -750,7 +750,7 @@ static void child_main(void *arg) {
     }
 }
 static void child_start(Child *c) {
-    if (kl_plat_thread_create(&c->t, child_main, c) != 0) { fprintf(stderr, "harness: thread\n"); abort(); }
+    if (kl_internal_plat_thread_create(&c->t, child_main, c) != 0) { fprintf(stderr, "harness: thread\n"); abort(); }
 }
 
 typedef struct { int ready; int edges; } Edge;
@@ -827,7 +827,7 @@ UTEST_F(anon_px, reads_large_transfer_then_eof) {
     child_start(&c);
     LenWant w = { &r, total };
     ASSERT_TRUE(pump_until(&utest_fixture->ev, cond_len, &w, 30000));
-    kl_plat_thread_join(&c.t);
+    kl_internal_plat_thread_join(&c.t);
     ASSERT_EQ(c.err, 0);
     ASSERT_EQ(r.terminals, 0);                                /* B still open: no EOF yet */
     kl_anon_pipe_end_close(&e);                               /* the child exits */
@@ -882,7 +882,7 @@ UTEST_F(anon_px, writes_edge_driven_transfer_then_child_sees_eof) {
     ASSERT_TRUE(pump_until(&utest_fixture->ev, cond_closed, &r, 10000));
     ASSERT_EQ(r.closes, 1);
     kl_pipe_free(p);                                          /* closes A: the child reads EOF */
-    kl_plat_thread_join(&c.t);
+    kl_internal_plat_thread_join(&c.t);
     ASSERT_EQ(c.done, total);
     ASSERT_EQ(c.bad, 0);
     ASSERT_EQ(c.eof, 1);

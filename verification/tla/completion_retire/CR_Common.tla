@@ -7,12 +7,12 @@
 \* this one with its own transitions; their Models: blocks and action maps cite the code.
 \*
 \* Models:
-\*   src/completion_life.c: kl_comp_life_create kl_comp_life_retain kl_comp_life_release kl_comp_life_mark_dead refs on_final
-\*   src/completion_core.c: kl_comp_run kl_comp_drain comp_conn_dispatch kl_comp_life_dispatch kl_comp_life_release retain_life KL_COMP_CONNECT keel__event_dispatch_connect
-\*   src/event_ctx.c: kl_event_ctx_teardown_begin kl_event_ctx_free kl_event_del kl_event_close dispatch_depth kl_watcher_del connect_posted kl_comp_cancel keel__event_dispatch_connect keel__watcher_connect_posted
-\*   src/completion_dispatch.c: kl_comp_post_connect keel__watcher_connect_posted
-\*   src/protocols/http/http_server_core.c: kl_event_ctx_teardown_begin kl_http_server_free kl_http_comp_quiesce_accepts kl_event_ctx_free listen_fd kl_http_server_sweep_conn_timeouts comp_ops kl_http_server_conn_release carry_due kl_http_conn_carry_clear
-\*   src/protocols/http/completion_http_server.c: kl_http_comp_quiesce_accepts kl_comp_shutdown_accepts KL_COMP_ACCEPT kl_comp_life_release kl_comp_post_recv comp_recv_posted comp_on_read comp_on_write comp_closing kl_http_conn_carry_mark kl_http_conn_resumed_this_iteration
+\*   src/completion_life.c: kl_internal_comp_life_create kl_internal_comp_life_retain kl_internal_comp_life_release kl_internal_comp_life_mark_dead refs on_final
+\*   src/completion_core.c: kl_internal_comp_run kl_internal_comp_drain comp_conn_dispatch kl_internal_comp_life_dispatch kl_internal_comp_life_release retain_life KL_COMP_CONNECT keel__event_dispatch_connect
+\*   src/event_ctx.c: kl_event_ctx_teardown_begin kl_event_ctx_free kl_event_del kl_event_close dispatch_depth kl_watcher_del connect_posted kl_internal_comp_cancel keel__event_dispatch_connect keel__watcher_connect_posted
+\*   src/completion_dispatch.c: kl_internal_comp_post_connect keel__watcher_connect_posted
+\*   src/protocols/http/http_server_core.c: kl_event_ctx_teardown_begin kl_http_server_free kl_internal_http_comp_quiesce_accepts kl_event_ctx_free listen_fd kl_internal_http_server_sweep_conn_timeouts comp_ops kl_internal_http_server_conn_release carry_due kl_internal_http_conn_carry_clear
+\*   src/protocols/http/completion_http_server.c: kl_internal_http_comp_quiesce_accepts kl_internal_comp_shutdown_accepts KL_COMP_ACCEPT kl_internal_comp_life_release kl_internal_comp_post_recv comp_recv_posted comp_on_read comp_on_write comp_closing kl_internal_http_conn_carry_mark kl_internal_http_conn_resumed_this_iteration
 \*   include/keel/http_server.h: kl_http_server_free
 \* End of models.
 EXTENDS Integers, Sequences, FiniteSets
@@ -145,7 +145,7 @@ FreeAddrs(S) == [a \in DOMAIN rocc |-> IF \E o \in S : raddr[o] = a /\ rocc[a] =
 \* The reference an op holds names the token now at the address.
 TID(o) == ~holds[o] \/ otok[o] = tgen
 
-(* Release n references through the token address (kl_comp_life_release): whatever token is there
+(* Release n references through the token address (kl_internal_comp_life_release): whatever token is there
    now. The final one runs on_final, which frees the buffers that token pins and the token itself. *)
 LifeRel(n) ==
   /\ lref' = lref - n
@@ -219,13 +219,13 @@ PoolFree ==
   /\ UNCHANGED <<lp, prep, past, quiescing, squiesce>> /\ UNCHANGED <<gv, tv, xv>>
 
 (* The HTTP sweep's release of a timed-out connection without a cancel
-   (kl_http_server_sweep_conn_timeouts, http_server_core.c:1090-1094 at 1ea68028): a body read with
+   (kl_internal_http_server_sweep_conn_timeouts, http_server_core.c:1090-1094 at 1ea68028): a body read with
    no receive posted, not marked for the carry pass and not owed a 408, goes to
-   kl_http_server_conn_release (:831), which returns the slot to the pool only with comp_ops == 0
+   kl_internal_http_server_conn_release (:831), which returns the slot to the pool only with comp_ops == 0
    (:846-850; otherwise it cancels and the last completion releases). The slot, and the read_buf its
    stream receive lands in, go to the next tenant. comp_ops counts every op the tenant posted
    (comp_conn's OpsAccounted: an input), so the guard is "no op of the tenant is tracked".
-   A receive the carry deferred (kl_comp_post_recv returning 0 without posting,
+   A receive the carry deferred (kl_internal_comp_post_recv returning 0 without posting,
    completion_http_server.c:102-109) is no op: nothing tracked, nothing to retire.
    SweepReleasePosted: the release ignores the count. *)
 SweepRelease ==
@@ -252,7 +252,7 @@ FreeBegin ==
   /\ tdown' = IF Bug = "HookAfterCallbacks" THEN tdown ELSE TRUE
   /\ UNCHANGED <<kv, uv, lv, pv, gv, cqd, ctd, ccl, cans, crel, xv>>
 
-(* A teardown callback the free runs (on_cancel from kl_async_cancel_all, a session end): only its
+(* A teardown callback the free runs (on_cancel from kl_internal_async_cancel_all, a session end): only its
    order against the hook (checked in the one-op layouts). *)
 FreeCallback ==
   /\ lp = "run" /\ freeing /\ ~squiesce /\ ev \cap {"cbAfterHook", "cbBeforeHook"} = {}

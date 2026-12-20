@@ -206,7 +206,7 @@ Below the axes, orthogonal modules, each independently testable:
 - C11, compiled with `-Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Werror`
 - `-fstack-protector-strong` for buffer overflow detection
 - No direct malloc/free; all allocation through `KlAllocator` interface
-- All public functions prefixed with `kl_` (e.g. `kl_http_router_init`, `kl_http_response_json`)
+- Public API symbols use the `kl_` prefix and are declared in supported public headers. Private cross-translation-unit implementation symbols use `kl_internal_`. Supported porting-interface exceptions are explicitly inventoried. Translation-unit-local functions should remain static where appropriate. (Public examples: `kl_http_router_init`, `kl_http_response_json`; the porting interfaces are listed in `tools/data/porting_interface.tsv`; `make check-symbol-namespace` enforces the rule.)
 - Header-only code in `http_request.h` uses `static inline`
 - Vendor code compiled with `-w` (relaxed warnings, no `-Werror`)
 - Integer overflow guards: check against `SIZE_MAX/2` or `INT_MAX/2` before arithmetic
@@ -542,6 +542,7 @@ make check-cloexec                 # every descriptor Keel creates is close-on-e
 make check-no-dgram-life           # the completion-lifetime token (KlCompLife) keeps its transport-neutral name
 make check-pipe-seam               # pipe I/O in its mechanics TUs, off the socket axis; POSIX pipe creation in its PAL; no SIGPIPE disposition change; no process management (+ -selftest)
 make check-readiness-identity      # readiness registrations use &conn->stream (+ -selftest)
+make check-symbol-namespace        # every exported kl_ symbol is public, kl_internal_, or an inventoried porting interface (+ -selftest; -freestanding gates the freestanding archives with llvm-nm)
 # Stale-name + docs + W^X
 make check-no-kludp        # the deleted KlUdp/kl_udp_* object API cannot reappear
 make check-no-httplegacy   # the renamed HTTP taxonomy keeps no pre-rename object-type, constant, or function names

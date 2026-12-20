@@ -6,8 +6,8 @@
 \*
 \* Models:
 \*   src/event_iouring.c: kl_event_close_builtin iou_retire_quiet iou_retire_all iou_neuter_unconsumed neutered iou_teardown_begin teardown forked cq_dropped iou_retire_mark_all iou_retire_queue_cancels iou_retire_cancel_flags iou_retire_record iou_retire_reap iou_has_caller_storage_op iou_retained_push iou_release_copies iou_forked_copy owner_pid retire_cancel KL_IOU_RETIRE_BOUND_MS KL_IOU_RETIRE_REPOST_MS IOSQE_CQE_SKIP_SUCCESS io_uring_wait_cqe_timeout ETIME KL_IOU_RETIRE_SLICE_MS iou_comp_cancel iou_comp_cancel_dgram iou_shutdown_accepts iou_comp_drain iou_complete iou_op_free iou_post_unsent_cancels cancel_unsent aborted iou_comp_post_recv iou_comp_post_send iou_prep_send_tail iou_comp_post_dgram_recv iou_comp_post_accept iou_comp_post_connect iou_arm_watch iou_sqe kl_event_add_builtin kl_event_mod_builtin kl_event_del_builtin iou_comp_retire_dgram
-\*   src/completion_dispatch.c: kl_comp_teardown_begin_raw kl_comp_drain kl_comp_cancel kl_comp_cancel_dgram kl_comp_retire_dgram kl_comp_shutdown_accepts_raw
-\*   src/completion.h: teardown_begin kl_comp_teardown_begin_raw
+\*   src/completion_dispatch.c: kl_internal_comp_teardown_begin_raw kl_internal_comp_drain kl_internal_comp_cancel kl_internal_comp_cancel_dgram kl_internal_comp_retire_dgram kl_internal_comp_shutdown_accepts_raw
+\*   src/completion.h: teardown_begin kl_internal_comp_teardown_begin_raw
 \*   src/protocols/http/http_client_async.c: kl_watcher_del kl_sock_close client_release_transport client_drop_connect_fd
 \* End of models.
 \*
@@ -24,7 +24,7 @@
 \*                   queued; KCancel / LoseCancel / ReapCancelCqe: the ASYNC_CANCEL answered (0,
 \*                   -EALREADY, -ENOENT), lost, its CQE skipped (:1644)
 \*   WatcherDel      kl_watcher_del (event_ctx.c) on a connect's watcher while the connect is
-\*                   posted (its connect_posted mark, set by kl_comp_post_connect, cleared by the
+\*                   posted (its connect_posted mark, set by kl_internal_comp_post_connect, cleared by the
 \*                   connect's dispatch, keel__event_dispatch_connect): the cancel (Cancel's
 \*                   effects, unless already cancelled) before the watcher is unlinked; DelNoCancel:
 \*                   the delete without it
@@ -34,7 +34,7 @@
 \*                   client_release_transport and client_drop_connect_fd each call kl_watcher_del
 \*                   before kl_sock_close, and the delete has cancelled, and so neutered, the
 \*                   connect's queued SQE; CloseUncancelledConnect: the close with no delete)
-\*   ShutdownAccepts iou_shutdown_accepts :1726; QuiesceEnd kl_http_comp_quiesce_accepts returning
+\*   ShutdownAccepts iou_shutdown_accepts :1726; QuiesceEnd kl_internal_http_comp_quiesce_accepts returning
 \*   CloseBegin      kl_event_ctx_free -> kl_event_close_builtin -> iou_retire_quiet / iou_retire_all :789
 \*   Prep            the unarmed watches freed + iou_neuter_unconsumed(st, NULL, 0) :790-797
 \*   CloseMark       iou_retire_mark_all :732 + iou_retire_queue_cancels :710 (each repost period)
@@ -122,7 +122,7 @@ Drop(o) ==
   /\ kst' = [kst EXCEPT ![o] = "lost"]
   /\ UNCHANGED <<neut, inval, abort, kill, csq, ccq>> /\ UNCHANGED <<uv, lv, pv, gv, tv, xv>>
 
-(* kl_comp_run reaping one completion while the loop runs (also the server's accept quiesce, which
+(* kl_internal_comp_run reaping one completion while the loop runs (also the server's accept quiesce, which
    dispatches only accepts and drops the rest, releasing their token references). *)
 ReapRun(o) ==
   /\ lp = "run" \/ (Bug = "DrainInClose" /\ lp = "closing")
@@ -173,7 +173,7 @@ StaleReap(o) ==
   /\ UNCHANGED <<neut, inval, abort, kill, csq, ccq>> /\ UNCHANGED <<uv, lv, pv>>
   /\ UNCHANGED <<child, intf, stale, ev>> /\ UNCHANGED tv /\ UNCHANGED xv
 
-(* kl_comp_cancel's effects on one op (Cancel's, and WatcherDel's when it cancels); the guard is
+(* kl_internal_comp_cancel's effects on one op (Cancel's, and WatcherDel's when it cancels); the guard is
    the caller's. It no longer frees a connect's watcher: that is WatcherDel's. *)
 CancelEffects(o) ==
   /\ abort' = [abort EXCEPT ![o] = TRUE]
@@ -200,7 +200,7 @@ Cancel(o) ==
 
 (* kl_watcher_del on the watcher a connect was posted with, while the connect is posted: tracked and
    not yet reaped, which is when its watcher carries the connect_posted mark (set by a successful
-   kl_comp_post_connect, cleared by the connect's dispatch before its callback runs). The delete
+   kl_internal_comp_post_connect, cleared by the connect's dispatch before its callback runs). The delete
    cancels the connect first, unless it was already cancelled (Cancel's effects: on io_uring the
    neuter of its queued SQE and an ASYNC_CANCEL), then frees the watcher (wdead). A delete after
    the dispatch finds no mark and cancels nothing; there is no op left to model then.
@@ -525,7 +525,7 @@ CloseFair ==
   /\ \A o \in Ops : WF_vars(CloseReap(o)) /\ WF_vars(ReapCancelCqe(o))
   /\ WF_vars(Prep) /\ WF_vars(CloseMark) /\ WF_vars(Tick)
   /\ WF_vars(CloseRelease) /\ WF_vars(CloseRetain)
-\* The run's drain (kl_comp_run is called while the loop runs).
+\* The run's drain (kl_internal_comp_run is called while the loop runs).
 RunFair == \A o \in Ops : WF_vars(ReapRun(o)) /\ WF_vars(ReapCancelCqe(o))
 
 FairSpec       == Spec /\ RingFair /\ EndFair /\ CloseFair            \* L3

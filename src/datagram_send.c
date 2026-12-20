@@ -3,7 +3,7 @@
  *
  * See datagram_send.h. Single-flight (Tier-1): the oldest queued datagram is the only one
  * submitted; the next is pumped when it retires. The submit hook is armed BEFORE it is called so an
- * inline kl_dgram_send_on_complete retires correctly. All state is updated before callbacks, which
+ * inline kl_internal_dgram_send_on_complete retires correctly. All state is updated before callbacks, which
  * are deferred to the outermost public call; on_writable is reentrant/non-destructive, on_drain is
  * the destructive tail (re-checked, then no self-access).
  */
@@ -16,7 +16,7 @@ static const KlSockAddr *addr_or_null(const KlSockAddr *a) {
     return (a && kl_sockaddr_family(a) != KL_AF_UNSPEC) ? a : NULL;
 }
 
-int kl_dgram_send_init(KlDgramSend *s, KlDgramSlots *slots, KlAllocator *ring_alloc,
+int kl_internal_dgram_send_init(KlDgramSend *s, KlDgramSlots *slots, KlAllocator *ring_alloc,
                        int completion, unsigned caps, size_t byte_budget,
                        KlDgramSubmitFn submit, void *submit_ctx) {
     if (!s)
@@ -47,31 +47,31 @@ int kl_dgram_send_init(KlDgramSend *s, KlDgramSlots *slots, KlAllocator *ring_al
     return 0;
 }
 
-void kl_dgram_send_set_writable_cb(KlDgramSend *s, KlDgramWritableFn cb, void *ctx) {
+void kl_internal_dgram_send_set_writable_cb(KlDgramSend *s, KlDgramWritableFn cb, void *ctx) {
     if (!s) return;
     s->on_writable = cb; s->writable_ctx = ctx;
 }
-void kl_dgram_send_set_drain_cb(KlDgramSend *s, KlDgramDrainFn cb, void *ctx) {
+void kl_internal_dgram_send_set_drain_cb(KlDgramSend *s, KlDgramDrainFn cb, void *ctx) {
     if (!s) return;
     s->on_drain = cb; s->drain_ctx = ctx;
 }
-void kl_dgram_send_set_drop_cb(KlDgramSend *s, KlDgramDropFn cb, void *ctx) {
+void kl_internal_dgram_send_set_drop_cb(KlDgramSend *s, KlDgramDropFn cb, void *ctx) {
     if (!s) return;
     s->on_drop = cb; s->drop_ctx = ctx;
 }
-void kl_dgram_send_set_gso_cbs(KlDgramSend *s, KlDgramSubmitGsoFn submit_gso, void *submit_ctx,
+void kl_internal_dgram_send_set_gso_cbs(KlDgramSend *s, KlDgramSubmitGsoFn submit_gso, void *submit_ctx,
                                KlDgramGsoDoneFn on_gso_done, void *done_ctx) {
     if (!s) return;
     s->submit_gso = submit_gso; s->submit_gso_ctx = submit_ctx;
     s->on_gso_done = on_gso_done; s->gso_done_ctx = done_ctx;
 }
-void kl_dgram_send_set_closing(KlDgramSend *s, int closing) {
+void kl_internal_dgram_send_set_closing(KlDgramSend *s, int closing) {
     if (s) s->closing = closing ? 1 : 0;
 }
-void kl_dgram_send_set_connected(KlDgramSend *s, int on) {   /* set after a successful connect */
+void kl_internal_dgram_send_set_connected(KlDgramSend *s, int on) {   /* set after a successful connect */
     if (s) s->connected = on ? 1 : 0;
 }
-void kl_dgram_send_set_activity_cb(KlDgramSend *s, void (*cb)(void *ctx, int delta), void *ctx) {
+void kl_internal_dgram_send_set_activity_cb(KlDgramSend *s, void (*cb)(void *ctx, int delta), void *ctx) {
     if (!s) return;
     s->on_activity = cb; s->activity_ctx = ctx;
 }
@@ -79,7 +79,7 @@ static void send_enter(KlDgramSend *s) { if (s->on_activity) s->on_activity(s->a
 /* send_leave is the LAST action of a public op; it may detach + free the object via the coordinator. */
 static void send_leave(KlDgramSend *s) { if (s->on_activity) s->on_activity(s->activity_ctx, -1); }
 
-void kl_dgram_send_discard_queued(KlDgramSend *s) {
+void kl_internal_dgram_send_discard_queued(KlDgramSend *s) {
     if (!s) return;
     /* Release every queued-but-unsubmitted slot (from the tail), keeping the in-flight head prefix. */
     while (s->count > s->inflight_n) {
@@ -90,7 +90,7 @@ void kl_dgram_send_discard_queued(KlDgramSend *s) {
         else                            s->bytes_used = 0;
         int   gso_last  = slot->gso_last;    /* discarding a group's last segment frees its buffer */
         void *gso_owner = slot->gso_owner;
-        kl_dgram_slots_release(s->slots, slot);
+        kl_internal_dgram_slots_release(s->slots, slot);
         s->count--;
         if (gso_last && s->on_gso_done) s->on_gso_done(s->gso_done_ctx, gso_owner);   /* clears gso_busy */
     }
@@ -137,7 +137,7 @@ static void send_retire_head(KlDgramSend *s, int was_inflight) {
         s->inflight_n--;
     if (s->bytes_used >= slot->len) s->bytes_used -= slot->len;   /* byte-gate release (both retire paths) */
     else                            s->bytes_used = 0;            /* defensive; invariant keeps ≥ */
-    kl_dgram_slots_release(s->slots, slot);   /* a free slot appears */
+    kl_internal_dgram_slots_release(s->slots, slot);   /* a free slot appears */
     if (s->full) { s->full = 0; s->pend_writable = 1; }   /* full → non-full */
     if (s->count == 0) s->pend_drain = 1;                 /* non-empty → empty (re-checked at leave) */
     if (gso_last && s->on_gso_done)                       /* the GSO group's last segment retired */
@@ -242,7 +242,7 @@ static int send_pump(KlDgramSend *s) {
     return 0;
 }
 
-/* Up-front validation shared by kl_dgram_send + kl_dgram_send_enqueue. Returns KL_DATAGRAM_ACCEPTED if
+/* Up-front validation shared by kl_internal_dgram_send + kl_internal_dgram_send_enqueue. Returns KL_DATAGRAM_ACCEPTED if
  * the datagram may proceed to admission, else the refusal status (UNSUPPORTED / TOO_LARGE / ...). */
 static KlDatagramSendStatus send_validate(const KlDgramSend *s, const KlDatagramMessage *m) {
     if (!s || !m || !s->submit)
@@ -259,7 +259,7 @@ static KlDatagramSendStatus send_validate(const KlDgramSend *s, const KlDatagram
     if (m->tos >= 0 && !(s->caps & KL_DGRAM_CAP_TOS))
         return KL_DATAGRAM_UNSUPPORTED;
     /* Peerless (connected-mode) send: needs BOTH the granted CAP_CONNECTED AND an ACTUAL successful
-     * connect. Shared by kl_dgram_send AND kl_dgram_send_enqueue (batch), so a peerless send can
+     * connect. Shared by kl_internal_dgram_send AND kl_internal_dgram_send_enqueue (batch), so a peerless send can
      * never reach the provider before kl_datagram_connect. */
     if (!addr_or_null(m->peer) && !((s->caps & KL_DGRAM_CAP_CONNECTED) && s->connected))
         return KL_DATAGRAM_UNSUPPORTED;            /* connected-mode send unsupported / not yet connected */
@@ -286,7 +286,7 @@ static KlDatagramSendStatus send_admit(KlDgramSend *s, const KlDatagramMessage *
     }
     /* Acquire a slot only once acceptance is certain; every refusal takes no ownership and mutates no
      * queue state. */
-    KlDgramSlot *slot = kl_dgram_slots_acquire(s->slots);
+    KlDgramSlot *slot = kl_internal_dgram_slots_acquire(s->slots);
     if (!slot) {
         s->full = 1;                               /* full: arm full→non-full */
         return KL_DATAGRAM_WOULD_BLOCK;            /* transient; nothing taken */
@@ -308,7 +308,7 @@ static KlDatagramSendStatus send_admit(KlDgramSend *s, const KlDatagramMessage *
     return KL_DATAGRAM_ACCEPTED;
 }
 
-KlDatagramSendStatus kl_dgram_send(KlDgramSend *s, const KlDatagramMessage *m) {
+KlDatagramSendStatus kl_internal_dgram_send(KlDgramSend *s, const KlDatagramMessage *m) {
     if (s) s->direct_dropped = 0;
     KlDatagramSendStatus v = send_validate(s, m);
     if (v != KL_DATAGRAM_ACCEPTED)
@@ -351,7 +351,7 @@ leave:
 }
 
 /* Enqueue-only: validate + admit, NO fast path, NO pump, NO callbacks. */
-KlDatagramSendStatus kl_dgram_send_enqueue(KlDgramSend *s, const KlDatagramMessage *m) {
+KlDatagramSendStatus kl_internal_dgram_send_enqueue(KlDgramSend *s, const KlDatagramMessage *m) {
     KlDatagramSendStatus v = send_validate(s, m);
     if (v != KL_DATAGRAM_ACCEPTED)
         return v;
@@ -360,7 +360,7 @@ KlDatagramSendStatus kl_dgram_send_enqueue(KlDgramSend *s, const KlDatagramMessa
 
 /* Atomically admit a GSO group of `nseg` contiguous segment slots (all referencing `buf`). No
  * fast path, no submit, no callbacks. */
-KlDatagramSendStatus kl_dgram_send_enqueue_gso(KlDgramSend *s, const void *buf, size_t total,
+KlDatagramSendStatus kl_internal_dgram_send_enqueue_gso(KlDgramSend *s, const void *buf, size_t total,
                                                size_t seg, size_t nseg, const KlSockAddr *peer, int tos,
                                                int mode, void *owner) {
     if (!s || !s->submit || nseg == 0 || seg == 0)
@@ -383,7 +383,7 @@ KlDatagramSendStatus kl_dgram_send_enqueue_gso(KlDgramSend *s, const void *buf, 
     }
     /* Acquire + enqueue nseg segment slots; each references `buf` at its offset (nothing copied). */
     for (size_t i = 0; i < nseg; i++) {
-        KlDgramSlot *slot = kl_dgram_slots_acquire(s->slots);   /* guaranteed: free_n >= nseg checked */
+        KlDgramSlot *slot = kl_internal_dgram_slots_acquire(s->slots);   /* guaranteed: free_n >= nseg checked */
         size_t off  = i * seg;
         size_t slen = (total > off) ? (total - off) : 0;
         if (slen > seg) slen = seg;
@@ -408,7 +408,7 @@ KlDatagramSendStatus kl_dgram_send_enqueue_gso(KlDgramSend *s, const void *buf, 
     return KL_DATAGRAM_ACCEPTED;
 }
 
-int kl_dgram_send_flush_batch(KlDgramSend *s, KlDgramTxDesc *descs, int descs_cap,
+int kl_internal_dgram_send_flush_batch(KlDgramSend *s, KlDgramTxDesc *descs, int descs_cap,
                               KlDgramSubmitBatchFn submit_batch, void *submit_ctx) {
     if (!s || !descs || descs_cap <= 0 || !submit_batch)
         return -1;
@@ -477,7 +477,7 @@ int kl_dgram_send_flush_batch(KlDgramSend *s, KlDgramTxDesc *descs, int descs_ca
     return ret;
 }
 
-int kl_dgram_send_on_complete(KlDgramSend *s, int ok) {
+int kl_internal_dgram_send_on_complete(KlDgramSend *s, int ok) {
     if (!s)
         return -1;
     if (s->inflight_n == 0)
@@ -502,7 +502,7 @@ int kl_dgram_send_on_complete(KlDgramSend *s, int ok) {
     return ret;
 }
 
-int kl_dgram_send_flush(KlDgramSend *s) {
+int kl_internal_dgram_send_flush(KlDgramSend *s) {
     if (!s)
         return -1;
     send_enter(s);
@@ -514,12 +514,12 @@ int kl_dgram_send_flush(KlDgramSend *s) {
     return ret;
 }
 
-int kl_dgram_send_free(KlDgramSend *s) {
+int kl_internal_dgram_send_free(KlDgramSend *s) {
     if (!s)
         return 0;
     if (s->inflight_n > 0)
         return -1;   /* provider-referenced send outstanding; slot storage must not be freed */
-    kl_dgram_send_discard_queued(s);   /* release queued-but-unsubmitted slots back to the borrowed
+    kl_internal_dgram_send_discard_queued(s);   /* release queued-but-unsubmitted slots back to the borrowed
                                           pool (symmetric teardown; else reuse sees missing capacity) */
     if (s->ring && s->alloc)
         kl_free(s->alloc, s->ring, s->ring_cap * sizeof(KlDgramSlot *));
@@ -527,7 +527,7 @@ int kl_dgram_send_free(KlDgramSend *s) {
     return 0;
 }
 
-void kl_dgram_send_abandon(KlDgramSend *s) {
+void kl_internal_dgram_send_abandon(KlDgramSend *s) {
     if (!s)
         return;
     /* Any GSO group in flight references a caller batch buffer: clear its gso_busy (on owner
@@ -541,7 +541,7 @@ void kl_dgram_send_abandon(KlDgramSend *s) {
     /* Free ONLY the FIFO ring (the object-owned storage that leaks otherwise), regardless of inflight_n.
      * No inflight_n guard: the caller has marked the life token dead (no late send completion re-enters
      * this machine) and the backend copied every submitted payload (no slot is referenced).
-     * Do NOT release slots back to the pool; the caller frees the whole pool (kl_dgram_slots_free) next,
+     * Do NOT release slots back to the pool; the caller frees the whole pool (kl_internal_dgram_slots_free) next,
      * which reclaims any still-occupied slot; touching per-slot free-lists here would be wasted work. */
     if (s->ring && s->alloc)
         kl_free(s->alloc, s->ring, s->ring_cap * sizeof(KlDgramSlot *));

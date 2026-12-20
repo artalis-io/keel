@@ -14,7 +14,7 @@
 #include <keel/http_connection.h>  /* kl_monotonic_ms */
 #include <keel/timer.h>
 #include "socket.h"
-#include "kl_cstr.h"   /* kl_streq: locale-free exact host-key compare */
+#include "kl_cstr.h"   /* kl_internal_streq: locale-free exact host-key compare */
 
 #include <string.h>
 
@@ -42,7 +42,7 @@ static int entry_matches(const KlHttpClientPoolEntry *e,
                           const char *proxy_host, int proxy_port)
 {
     if (!kl_handle_valid(e->fd) || e->port != port || e->is_tls != is_tls ||
-        !kl_streq(e->host, host))
+        !kl_internal_streq(e->host, host))
         return 0;
     if (e->tls_ctx != tk.ctx || e->tls_factory != tk.factory)
         return 0;                       /* made under another TLS config */
@@ -50,7 +50,7 @@ static int entry_matches(const KlHttpClientPoolEntry *e,
     /* Proxy key comparison (host keys are exact/case-sensitive) */
     if (proxy_host)
         return e->proxy_port == proxy_port &&
-               kl_streq(e->proxy_host, proxy_host);
+               kl_internal_streq(e->proxy_host, proxy_host);
 
     /* Direct: match only direct entries */
     return e->proxy_host[0] == '\0';
@@ -243,7 +243,7 @@ int kl_http_client_pool_acquire_tls(KlHttpClientPool *pool, const char *host, in
                         proxy_port, conn);
 }
 
-int kl_http_client_pool_acquire_sp(KlHttpClientPool *pool, const KlSocketProvider *sp,
+int kl_internal_http_client_pool_acquire_sp(KlHttpClientPool *pool, const KlSocketProvider *sp,
                                    const char *host, int port, const KlTlsConfig *tls,
                                    const char *proxy_host, int proxy_port,
                                    KlHttpClientPoolConn *conn)
@@ -265,13 +265,13 @@ static int pool_release(KlHttpClientPool *pool, const KlSocketProvider *sp,
     size_t hlen = strlen(host);
     if (hlen >= KL_HTTP_CLIENT_HOSTNAME_MAX) {
         pool->last_error = KL_ERR_INVALID_ARG;
-        kl_http_client_pool_discard_sp(sp, conn);
+        kl_internal_http_client_pool_discard_sp(sp, conn);
         return -1;
     }
 
     if (proxy_host && strlen(proxy_host) >= KL_HTTP_CLIENT_HOSTNAME_MAX) {
         pool->last_error = KL_ERR_INVALID_ARG;
-        kl_http_client_pool_discard_sp(sp, conn);
+        kl_internal_http_client_pool_discard_sp(sp, conn);
         return -1;
     }
 
@@ -336,7 +336,7 @@ static int pool_release(KlHttpClientPool *pool, const KlSocketProvider *sp,
 
     if (slot < 0) {
         /* Should not happen: pool is fully occupied with no evictable entry */
-        kl_http_client_pool_discard_sp(sp, conn);
+        kl_internal_http_client_pool_discard_sp(sp, conn);
         return -1;
     }
 
@@ -395,7 +395,7 @@ int kl_http_client_pool_release_tls(KlHttpClientPool *pool, KlHttpClientPoolConn
                         proxy_host, proxy_port);
 }
 
-int kl_http_client_pool_release_sp(KlHttpClientPool *pool, const KlSocketProvider *sp,
+int kl_internal_http_client_pool_release_sp(KlHttpClientPool *pool, const KlSocketProvider *sp,
                                    KlHttpClientPoolConn *conn, const char *host, int port,
                                    const KlTlsConfig *tls, const char *proxy_host, int proxy_port)
 {
@@ -405,7 +405,7 @@ int kl_http_client_pool_release_sp(KlHttpClientPool *pool, const KlSocketProvide
 
 /* ── Discard ─────────────────────────────────────────────────────── */
 
-void kl_http_client_pool_discard_sp(const KlSocketProvider *sp, KlHttpClientPoolConn *conn)
+void kl_internal_http_client_pool_discard_sp(const KlSocketProvider *sp, KlHttpClientPoolConn *conn)
 {
     if (!conn)
         return;
@@ -428,7 +428,7 @@ void kl_http_client_pool_discard_sp(const KlSocketProvider *sp, KlHttpClientPool
    with the rest of the kl_http_client_pool_* family (which do mutate pool) */
 void kl_http_client_pool_discard(KlHttpClientPool *pool, KlHttpClientPoolConn *conn)
 {
-    kl_http_client_pool_discard_sp(cpool_sp(pool), conn);
+    kl_internal_http_client_pool_discard_sp(cpool_sp(pool), conn);
 }
 
 /* ── Maintenance ─────────────────────────────────────────────────── */

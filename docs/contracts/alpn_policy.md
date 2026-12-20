@@ -19,7 +19,7 @@ TCP → TLS handshake → ALPN result
 
 Protocol selection happens **after** the TLS handshake completes and **before**
 any HTTP parser or protocol engine sees application bytes
-(`kl_http_conn_on_handshake`, `src/protocols/http/http_connection.c`). The selected protocol is immutable
+(`kl_internal_http_conn_on_handshake`, `src/protocols/http/http_connection.c`). The selected protocol is immutable
 for the life of the connection; there is no post-negotiation protocol switch.
 
 ## Server policy
@@ -27,7 +27,7 @@ for the life of the connection; there is no post-negotiation protocol switch.
 - **Advertise, in preference order: `h2`, then `http/1.1`.** Configure the TLS
   context with `kl_tls_mbedtls_ctx_set_alpn(ctx, (const char*[]){"h2","http/1.1",NULL})`.
   mbedTLS selects `h2` when the peer offers it, else `http/1.1`.
-- After the handshake, `kl_http_conn_on_handshake` reads the negotiated protocol
+- After the handshake, `kl_internal_http_conn_on_handshake` reads the negotiated protocol
   (`KlTls::alpn_protocol`):
   - `h2` **and** the server has an HTTP/2 config (`KlHttpServerConfig.h2`) → the HTTP/2
     adapter owns the connection (`KL_HTTP_CONN_HTTP2`).
@@ -79,7 +79,7 @@ authority identically over both protocols (HTTP/1.1 `Host` and HTTP/2
 ## Tests (regression guards)
 
 - **`tests/protocols/http/test_alpn.c`** (core `make test`, deterministic, no crypto): drives
-  `kl_http_conn_on_handshake` with a mock TLS whose negotiated ALPN is configurable and
+  `kl_internal_http_conn_on_handshake` with a mock TLS whose negotiated ALPN is configurable and
   asserts the connection enters exactly the right adapter for `h2` / `http/1.1` /
   no-ALPN / unsupported / `h2`-without-h2-config; and drives an HTTP/2 request
   through the real h2 path to assert it uses the **same** router + middleware +

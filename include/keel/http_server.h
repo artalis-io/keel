@@ -495,7 +495,7 @@ typedef struct KlHttpServer {
      * consistent) are read and written atomically so that an off-context caller's diagnostic read
      * is not itself a data race. They are diagnostic metadata only: they do
      * NOT establish execution ownership or any happens-before; the embedder's synchronization does. */
-    uint64_t exec_owner_tag;       /**< kl_plat_thread_tag() of the thread holding the context */
+    uint64_t exec_owner_tag;       /**< identity tag of the thread holding the context (internal) */
     int      exec_bound;           /**< 1 while kl_http_server_run is in progress (atomic) */
     int      exec_depth;           /**< hand-offs in effect (0 = the run's own thread holds it) */
     /* Appended in 4.0. INTERNAL: set by kl_http_server_free before it cancels the suspended ops and

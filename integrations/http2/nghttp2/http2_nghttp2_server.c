@@ -374,7 +374,7 @@ static kl_ssize_t ng_server_recv(KlHttp2ServerSession *self, const void *data, s
      * frames in the same batch (an illegal trailing DATA/HEADERS would be missed).
      * Deferring the flush (see ng_server_flush) lets nghttp2 finish the whole
      * batch, generating the correct STREAM_CLOSED/PROTOCOL_ERROR, before KEEL's
-     * post-recv flush (kl_http2_server_feed) sends everything in order. */
+     * post-recv flush (kl_internal_http2_server_feed) sends everything in order. */
     s->in_recv = 1;
     ssize_t r = nghttp2_session_mem_recv(s->ng, (const uint8_t *)data, len);
     s->in_recv = 0;

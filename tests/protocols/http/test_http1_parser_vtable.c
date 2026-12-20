@@ -6,7 +6,7 @@
  * Failure semantics (distinct from the TLS validator's KL_ERR_TLS_VTABLE):
  *   - NULL factory return  -> KL_ERR_ALLOC (an allocation failure; pre-existing behavior).
  *   - malformed vtable      -> KL_ERR_INVALID_ARG (a bad caller-supplied table).
- * Each rejection must return -1 and free cleanly (kl_http_conn_pool_free must not call a NULL
+ * Each rejection must return -1 and free cleanly (kl_internal_http_conn_pool_free must not call a NULL
  * destroy); a fully-valid vtable must still init + free.
  */
 #include "utest.h"

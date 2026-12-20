@@ -31,7 +31,7 @@ static int sz_align_up(size_t x, size_t align, size_t *out) {
     return 1;
 }
 
-int kl_dgram_slots_init(KlDgramSlots *s, KlAllocator *a,
+int kl_internal_dgram_slots_init(KlDgramSlots *s, KlAllocator *a,
                         size_t slot_count, size_t out_cap) {
     if (!s || !a)
         return -1;
@@ -78,7 +78,7 @@ int kl_dgram_slots_init(KlDgramSlots *s, KlAllocator *a,
     return 0;
 }
 
-void kl_dgram_slots_free(KlDgramSlots *s) {
+void kl_internal_dgram_slots_free(KlDgramSlots *s) {
     if (!s)
         return;
     if (s->block && s->alloc)
@@ -88,7 +88,7 @@ void kl_dgram_slots_free(KlDgramSlots *s) {
 
 /* ── Inbound slot (its own allocation; life-token-ownable) ─────────────────────────────────── */
 
-int kl_dgram_inbound_init(KlDgramInbound *in, KlAllocator *a, size_t cap) {
+int kl_internal_dgram_inbound_init(KlDgramInbound *in, KlAllocator *a, size_t cap) {
     if (!in || !a)
         return -1;
     memset(in, 0, sizeof(*in));   /* zeroed + reusable on every failure path */
@@ -109,7 +109,7 @@ int kl_dgram_inbound_init(KlDgramInbound *in, KlAllocator *a, size_t cap) {
     return 0;
 }
 
-void kl_dgram_inbound_free(KlDgramInbound *in) {
+void kl_internal_dgram_inbound_free(KlDgramInbound *in) {
     if (!in)
         return;
     if (in->block && in->alloc)
@@ -117,7 +117,7 @@ void kl_dgram_inbound_free(KlDgramInbound *in) {
     memset(in, 0, sizeof(*in));   /* reusable */
 }
 
-KlDgramSlot *kl_dgram_slots_acquire(KlDgramSlots *s) {
+KlDgramSlot *kl_internal_dgram_slots_acquire(KlDgramSlots *s) {
     if (!s || s->free_n == 0)
         return NULL;
     size_t idx = s->freelist[--s->free_n];
@@ -135,7 +135,7 @@ KlDgramSlot *kl_dgram_slots_acquire(KlDgramSlots *s) {
     return slot;
 }
 
-void kl_dgram_slots_release(KlDgramSlots *s, KlDgramSlot *slot) {
+void kl_internal_dgram_slots_release(KlDgramSlots *s, KlDgramSlot *slot) {
     if (!s || !slot)
         return;
     /* Must be one of THIS pool's outbound slots. Establish membership by pointer EQUALITY (which is

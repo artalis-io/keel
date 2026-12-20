@@ -119,7 +119,7 @@ static int rd_data(KlHttpBodyReader *r, const char *d, size_t n) {
     if (g_mode == IN_DATA) call();
     if (g_mode == IN_HANDOFF) {
         KlPlatThread t;
-        if (kl_plat_thread_create(&t, handoff_thread, NULL) == 0) kl_plat_thread_join(&t);
+        if (kl_internal_plat_thread_create(&t, handoff_thread, NULL) == 0) kl_internal_plat_thread_join(&t);
     }
     return g_mode == IN_ERROR ? -1 : 0;
 }
@@ -194,7 +194,7 @@ static int run(int mode, int legacy, int tls) {
     KlThreadPoolConfig pc = { .num_workers = 1, .queue_capacity = 4 };
     g_pool = kl_thread_pool_create(kl_http_server_event_ctx(&g_srv), &pc);
     KlPlatThread tid;
-    if (!g_pool || kl_plat_thread_create(&tid, server_thread, NULL) != 0) {
+    if (!g_pool || kl_internal_plat_thread_create(&tid, server_thread, NULL) != 0) {
         kl_thread_pool_free(g_pool);
         kl_http_server_free(&g_srv);
         return -1;
@@ -223,7 +223,7 @@ static int run(int mode, int legacy, int tls) {
     }
     in[got] = 0;
     kl_http_server_stop(&g_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_thread_pool_free(g_pool);
     kl_http_server_free(&g_srv);
     g_answers = count_of(in, "HTTP/1.1 ");
@@ -393,7 +393,7 @@ static int x_run(int free_mode, int *answersA, int *answersB) {
     (void)kl_http_server_route_streaming_async(&x_srv, "POST", "/p", x_handler_a, NULL, x_factory);
     (void)kl_http_server_route(&x_srv, "GET", "/x", x_handler_b, NULL, NULL);
     KlPlatThread tid;
-    if (kl_plat_thread_create(&tid, x_thread, NULL) != 0) { kl_http_server_free(&x_srv); return -1; }
+    if (kl_internal_plat_thread_create(&tid, x_thread, NULL) != 0) { kl_http_server_free(&x_srv); return -1; }
     for (int i = 0; i < 400 && kl_http_server_bound_port(&x_srv) <= 0; i++) kl_test_sleep_ms(5);
     KlSocketHandle fa = dial(&x_srv), fb = dial(&x_srv);
     if (kl_handle_valid(fa) && kl_handle_valid(fb)) {
@@ -410,7 +410,7 @@ static int x_run(int free_mode, int *answersA, int *answersB) {
         }
     }
     kl_http_server_stop(&x_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&x_srv);               /* in free_mode: B's on_cancel calls the writers on A */
     if (kl_handle_valid(fa)) kl_test_closesock(fa);
     if (kl_handle_valid(fb)) kl_test_closesock(fb);
@@ -513,10 +513,10 @@ static size_t s_run(int mode, int tls, int *answers, int *intact) {
     KlHttpServerConfig cfg = { .port = 0, .bind_addr = "127.0.0.1", .max_connections = 4,
                                .read_timeout_ms = 5000, .tls = tls ? &tc : NULL };
     if (kl_http_server_init(&s_srv, &cfg) != 0) return 0;
-    s_completion = (kl_event_caps(&s_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    s_completion = (kl_internal_event_caps(&s_srv.ev.loop) & KL_EVENT_CAP_COMPLETION) != 0;
     (void)kl_http_server_route_streaming_async(&s_srv, "GET", "/r", s_handler, NULL, s_factory);
     KlPlatThread tid;
-    if (kl_plat_thread_create(&tid, s_thread, NULL) != 0) { kl_http_server_free(&s_srv); return 0; }
+    if (kl_internal_plat_thread_create(&tid, s_thread, NULL) != 0) { kl_http_server_free(&s_srv); return 0; }
     for (int i = 0; i < 400 && kl_http_server_bound_port(&s_srv) <= 0; i++) kl_test_sleep_ms(5);
     /* A small receive buffer: the answer cannot all be taken by the client's kernel. */
     KlSocketHandle fd = dial_rcvbuf(&s_srv, mode == S_SENDING ? 4096 : 0);
@@ -540,7 +540,7 @@ static size_t s_run(int mode, int tls, int *answers, int *intact) {
     }
     in[got] = 0;
     kl_http_server_stop(&s_srv);
-    kl_plat_thread_join(&tid);
+    kl_internal_plat_thread_join(&tid);
     kl_http_server_free(&s_srv);
     *answers = count_of(in, "HTTP/1.1 ");
     const char *b = strstr(in, "\r\n\r\n");

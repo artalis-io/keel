@@ -12,7 +12,7 @@
 #ifndef KL_DNS_SYS_H
 #define KL_DNS_SYS_H
 
-#include <stdio.h>    /* FILE: kl_dns_sys_fopen_read */
+#include <stdio.h>    /* FILE: kl_internal_dns_sys_fopen_read */
 #include <keel/allocator.h>
 
 /* Max nameserver token, "IP" or "IP#port" (matches dns_resolver.c's nsbuf). */
@@ -26,7 +26,7 @@
  * nameservers come from iphlpapi. @p alloc backs any transient OS-query buffer
  * (the Windows GetAdaptersAddresses list); the POSIX impl ignores it. Returns
  * the count (0 if none found). */
-int kl_dns_sys_nameservers(KlAllocator *alloc, const char *resolv_conf_path,
+int kl_internal_dns_sys_nameservers(KlAllocator *alloc, const char *resolv_conf_path,
                            char out[][KL_DNS_SYS_NS_STRMAX], int max);
 
 /* Fill the search-domain list + ndots for name expansion. POSIX parses
@@ -34,7 +34,7 @@ int kl_dns_sys_nameservers(KlAllocator *alloc, const char *resolv_conf_path,
  * suffix list. @p resolv_conf_path / @p alloc are as above. @p search is a
  * caller array of @p max_s strings, each KL_DNS_SYS_NAME_MAX wide. On return
  * *nsearch is the number filled and *ndots the threshold (default 1). */
-void kl_dns_sys_resolv_options(KlAllocator *alloc, const char *resolv_conf_path,
+void kl_internal_dns_sys_resolv_options(KlAllocator *alloc, const char *resolv_conf_path,
                                char search[][KL_DNS_SYS_NAME_MAX], int max_s,
                                int *nsearch, int *ndots);
 
@@ -42,11 +42,11 @@ void kl_dns_sys_resolv_options(KlAllocator *alloc, const char *resolv_conf_path,
  * %SystemRoot%\System32\drivers\etc\hosts path) into `out` (NUL-terminated, truncated to
  * `cap`). Built per call: resolvers may be created on different threads (one loop per thread),
  * and a shared static filled on first use was a data race. */
-void kl_dns_sys_default_hosts_path(char *out, size_t cap);
+void kl_internal_dns_sys_default_hosts_path(char *out, size_t cap);
 
 /* fopen(path, "r"), but the descriptor is close-on-exec (POSIX O_CLOEXEC, Windows _O_NOINHERIT),
  * so a child the embedder spawns does not inherit it. stdio's fopen cannot portably ask for that;
  * check-cloexec (R4) keeps fopen out of src/. NULL if the file cannot be opened. */
-FILE *kl_dns_sys_fopen_read(const char *path);
+FILE *kl_internal_dns_sys_fopen_read(const char *path);
 
 #endif /* KL_DNS_SYS_H */

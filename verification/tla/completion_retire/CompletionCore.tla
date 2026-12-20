@@ -5,12 +5,12 @@
 \* (this module's Spec under the mapping), and the safety properties below through the same mapping.
 \*
 \* Models:
-\*   src/completion.h: KlCompletionOps KlCompletionEvent kl_comp_drain kl_comp_post_recv kl_comp_cancel_dgram
+\*   src/completion.h: KlCompletionOps KlCompletionEvent kl_internal_comp_drain kl_internal_comp_post_recv kl_internal_comp_cancel_dgram
 \*   include/keel/event_ctx.h: kl_event_ctx_free kl_event_ctx_teardown_begin
 \* End of models.
 \*
 \* Per op, five lifecycle facts, kept apart:
-\*   creq   cancellation requested: a cancel the backend issued for it (kl_comp_cancel, the accept
+\*   creq   cancellation requested: a cancel the backend issued for it (kl_internal_comp_cancel, the accept
 \*          shutdown, the close's cancel or neuter pass);
 \*   cack   cancellation acknowledged: the provider answered that cancel (an io_uring ASYNC_CANCEL's
 \*          CQE, IOCP's CancelIoEx return, pollcomp's synchronous cancel). An answer, never an end;

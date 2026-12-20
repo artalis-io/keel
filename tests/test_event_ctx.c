@@ -196,7 +196,7 @@ UTEST(event_ctx, run_interrupted_by_signal_is_an_empty_tick) {
  * to report a refusal after removing. Readiness only: a completion backend's built-in table carries
  * the completion driver too and cannot be wrapped this way (and its del never refuses). */
 #include "../src/event_builtin.h"        /* the built-in backend, wrapped below */
-#include "../src/event_caps.h"           /* kl_event_caps: readiness or completion */
+#include "../src/event_caps.h"           /* kl_internal_event_caps: readiness or completion */
 #include "../src/event_ctx_internal.h"   /* keel__watcher_del_failures */
 
 static int g_del_refuse, g_del_last;
@@ -218,7 +218,7 @@ static int readiness_build(void) {
     KlEventLoop probe = { 0 };
     probe.alloc = &alloc;
     if (kl_event_init(&probe) != 0) return 0;
-    const unsigned caps = kl_event_caps(&probe);
+    const unsigned caps = kl_internal_event_caps(&probe);
     kl_event_close(&probe);
     return !(caps & KL_EVENT_CAP_COMPLETION);
 }

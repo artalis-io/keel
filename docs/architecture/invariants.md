@@ -58,10 +58,10 @@ model, not that no adapter may ever bridge them for testing.
   (shipping epoll-as-completion, or IOCP-as-readiness, in production) is both slower and a source of
   lifetime bugs. pollcomp is confined to CI precisely so production never pays that cost.
 - **Anchor:** readiness interest is [event.h](../../include/keel/event.h) `kl_event_add`/`_mod`/`_del`;
-  completion submission is [completion.h](../../src/completion.h) `kl_comp_post_*` with by-value op
+  completion submission is [completion.h](../../src/completion.h) `kl_internal_comp_post_*` with by-value op
   descriptors. Selection is [event_caps.h](../../src/event_caps.h) (`KL_EVENT_CAP_COMPLETION`).
 - **Enforced by:** [event_provider_design.md](../archive/designs/event_provider_design.md); the capability negotiation
-  `kl_event_ctx_sockets_compatible()`.
+  `kl_internal_event_ctx_sockets_compatible()`.
 
 ### I3: Logical close is distinct from physical retirement
 
@@ -156,10 +156,10 @@ The contract text is on `kl_watcher_del` in [event_ctx.h](../../include/keel/eve
   instead). A backend that cannot remove synchronously neutralises the registration and
   retires it itself (io_uring: poll remove, the removed watch's completion freed unreported; IOCP:
   `CancelIoEx`, the aborted probe freed unreported).
-- **A posted connect is the substrate's to cancel.** `kl_comp_post_connect` marks the watcher its
+- **A posted connect is the substrate's to cancel.** `kl_internal_comp_post_connect` marks the watcher its
   tag names (`connect_posted`, only when the backend accepted the post); the completion tick clears
   the mark when the connect reports, before the watcher's callback runs; `kl_watcher_del` that finds
-  the mark cancels the connect (`kl_comp_cancel`), once, before it unlinks the watcher. After the
+  the mark cancels the connect (`kl_internal_comp_cancel`), once, before it unlinks the watcher. After the
   cancel no `KL_COMP_CONNECT` for it is surfaced, so it never reaches a later watcher at the freed
   node's address, and the descriptor may be closed right after the delete. No caller cancels a
   connect itself; the async client does not. On lwIP raw the cancel also clears a connect result the
@@ -233,7 +233,7 @@ when an add is refused (A-W7; carried by `verification/tla/watcher_lifecycle`).
 | A-d1-1 | `KlCompletionOps.cancel` invokes no callback and does not re-enter the event context | `kl_watcher_del` calls it with the watcher still linked and goes on unlinking it | pollcomp frees or marks ops; io_uring marks, neuters and queues a cancel SQE; IOCP marks and calls `CancelIoEx`; lwIP raw aborts the connection with its callbacks detached first; EFI drops the queued op: none calls back |
 | A-d1-2 | While a connect is posted on a handle, it is the only op posted on that handle | the cancel ends every op on the handle, so nothing else is cancelled with the connect | the async client posts nothing else on a connecting socket and arms its readiness watch only after the connect has reported |
 | A-d1-3 | The connect cancel is strict: once it returns, no `KL_COMP_CONNECT` for the connect is surfaced by a later drain, a queued completion included | the guarantee below | pollcomp frees the op; io_uring and IOCP mark it aborted and drop its completion; lwIP raw aborts and clears an owed result; EFI drops the queued op |
-| A-d1-4 | `KlCompletionOps.cancel` is idempotent: a second cancel of the same handle changes nothing the first did not | `kl_comp_cancel` does not clear the watcher's mark, so a delete after an explicit cancel cancels again | io_uring skips an op already aborted; pollcomp has nothing left (the connect was freed by the first); IOCP sets the same mark again and a second `CancelIoEx` finds nothing or the same op; lwIP raw: the abort is a no-op on a dead slot and the drop of the owed result is idempotent; EFI: the queued op is already dropped |
+| A-d1-4 | `KlCompletionOps.cancel` is idempotent: a second cancel of the same handle changes nothing the first did not | `kl_internal_comp_cancel` does not clear the watcher's mark, so a delete after an explicit cancel cancels again | io_uring skips an op already aborted; pollcomp has nothing left (the connect was freed by the first); IOCP sets the same mark again and a second `CancelIoEx` finds nothing or the same op; lwIP raw: the abort is a no-op on a dead slot and the drop of the owed result is idempotent; EFI: the queued op is already dropped |
 | A-W7 | A refused `kl_event_add` leaves no registration that can report (the provider requirement on `kl_event_add`, event.h) | `kl_watcher_add` frees the node of a refused add at once, also inside a dispatch bracket, without the quarantine | epoll: one syscall; kqueue: `EV_RECEIPT` and the created filters deleted again; poll, Windows select(), lwIP sockets: arrays grown first; pollcomp, EFI: one record, allocated or refused first; io_uring: a new watch with no SQE freed before anything is queued; IOCP: a probe already posted is cancelled with `watcher_removed` and retired unreported; lwIP raw: never refuses. TLA+: `watcher_lifecycle` (`AddFail`, control `MC_Buggy_AddFailLeak`) |
 
 Guarantee: under these, once `kl_watcher_del` returns, no `KL_COMP_CONNECT` for a connect posted on
@@ -370,7 +370,7 @@ seam only when a missing semantic is documented and reviewed.
   appear only in explanatory comments (`http_connection.c`/`http_response.c`/`http_client_sync.c`).
 - **`TIER1_INFRA` allowlist (with reason):** the bridge layer legitimately includes these headers.
   Notably `http_server.c` and `http_client_async.c` sit there because they drive the run loop / async connect
-  via the Keel completion **tick** (`completion_io.h`: `kl_comp_run` / `kl_comp_post_connect`); a Keel
+  via the Keel completion **tick** (`completion_io.h`: `kl_internal_comp_run` / `kl_internal_comp_post_connect`); a Keel
   orchestration seam, not a backend internal. A new infrastructure TU that needs the headers is added
   to `TIER1_INFRA` with a reason; nothing else may include them.
 - **Address exceptions (separate, I6):** `dns_resolver.c` (the freestanding DNS-over-TCP fallback)

@@ -349,7 +349,7 @@ typedef enum {
    the interval. See Deadlines for what then bounds the connection.
 4. **Resume** (`kl_async_complete`): re-arm from a registered fd (the existing `async_rearm` already
    falls back from add to modify). On io_uring, remove the posted poll before
-   `kl_http_comp_resume`, with the existing `comp_ops` / `comp_closing` accounting so the slot is
+   `kl_internal_http_comp_resume`, with the existing `comp_ops` / `comp_closing` accounting so the slot is
    released only after its last completion.
 5. **Timeouts:** unchanged. A suspended connection stays exempt from the idle sweep; only a hang-up,
    an error or the op's own deadline ends it.

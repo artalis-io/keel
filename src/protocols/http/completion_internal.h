@@ -7,7 +7,7 @@
  * The completion driver is split so that referencing the generic tick does not pull the
  * whole server + UDP stack. The split separates:
  *
- *   completion_core.c:   the generic tick (kl_comp_run). Routes ACCEPT/READ/WRITE and
+ *   completion_core.c:   the generic tick (kl_internal_comp_run). Routes ACCEPT/READ/WRITE and
  *                         UDP kinds through the two opaque KlEventCtx hooks
  *                         (comp_conn_dispatch / comp_udp_dispatch) so a client-only
  *                         build (CONNECT/WATCHER + timers only) links neither the
@@ -36,31 +36,31 @@ struct KlHttpServer;
 /* ── server-side helpers the h2/ws drive TUs call back into ──────────────── */
 
 /* Release the connection (close the socket + return the pool slot). */
-void kl_comp_close(struct KlHttpServer *s, KlHttpConn *c);
+void kl_internal_comp_close(struct KlHttpServer *s, KlHttpConn *c);
 
 /* Queue the TLS engine's pending outgoing ciphertext on the connection's output queue and start
  * sending it (one overlapped send at a time, in order). Never blocks. 0, or -1 on error. */
-int  kl_comp_tls_flush(KlHttpConn *c);
+int  kl_internal_comp_tls_flush(KlHttpConn *c);
 
 /* Close once the connection's queued TLS output is out (or now, when nothing is queued). */
-void kl_comp_close_after_output(struct KlHttpServer *s, KlHttpConn *c);
+void kl_internal_comp_close_after_output(struct KlHttpServer *s, KlHttpConn *c);
 
 /* A TLS read failed: the client's close_notify (at_eof) gets the server's after everything queued,
  * then the close once it is out; any other failure closes now. */
-void kl_comp_tls_read_failed(struct KlHttpServer *s, KlHttpConn *c);
+void kl_internal_comp_tls_read_failed(struct KlHttpServer *s, KlHttpConn *c);
 
 /* Post the next recv once the queued TLS output is out (or now, when nothing is queued). */
-void kl_comp_recv_after_output(struct KlHttpServer *s, KlHttpConn *c);
+void kl_internal_comp_recv_after_output(struct KlHttpServer *s, KlHttpConn *c);
 
 /* HTTP/2: keep one receive posted whether or not output is queued (none when one already is). */
-void kl_comp_recv_alongside_output(struct KlHttpServer *s, KlHttpConn *c);
+void kl_internal_comp_recv_alongside_output(struct KlHttpServer *s, KlHttpConn *c);
 
 /* ── the h2/ws drive functions the server dispatch calls ─────────────────── */
 
 /* Drive an established HTTP/2 connection over the completion loop. */
-void kl_comp_http2_drive(struct KlHttpServer *s, KlHttpConn *c);
+void kl_internal_comp_http2_drive(struct KlHttpServer *s, KlHttpConn *c);
 
 /* Drive an established WebSocket connection over the completion loop. */
-void kl_comp_ws_drive(struct KlHttpServer *s, KlHttpConn *c);
+void kl_internal_comp_ws_drive(struct KlHttpServer *s, KlHttpConn *c);
 
 #endif /* KEEL_SRC_COMPLETION_INTERNAL_H */

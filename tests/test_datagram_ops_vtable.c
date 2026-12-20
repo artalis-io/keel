@@ -4,8 +4,8 @@
  * requires only the ops it actually calls:
  *   - adopt (kl_datagram_init) on a readiness loop calls send + recv, never configure -> requires
  *     send + recv only; a provider without configure still adopts.
- *   - open (kl_datagram_socket_init -> kl_datagram_open) calls configure -> requires configure.
- *   - completion mode uses the completion seam (kl_comp_post_dgram_*), not the readiness send/recv, so
+ *   - open (kl_datagram_socket_init -> kl_internal_datagram_open) calls configure -> requires configure.
+ *   - completion mode uses the completion seam (kl_internal_comp_post_dgram_*), not the readiness send/recv, so
  *     a provider missing send/recv still initializes.
  * This test proves those four distinct requirements through the public boundary. The validation itself
  * already exists (datagram.c / datagram_open.c); this locks the behavior in.
@@ -69,7 +69,7 @@ static const KlSocketProvider *mock_provider(int omit) {
 }
 
 /* ── hand-built completion loop (caps advertise COMPLETION) ──
- * Completion-only: the KEEL_NO_COMPLETION build stubs the completion axis (kl_comp_post_dgram_*) to
+ * Completion-only: the KEEL_NO_COMPLETION build stubs the completion axis (kl_internal_comp_post_dgram_*) to
  * abort() (completion_absent.c), so the completion case below cannot run there. It is compiled out
  * under KEEL_NO_COMPLETION; the readiness/path-specific cases above still run. */
 #ifndef KEEL_NO_COMPLETION

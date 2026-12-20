@@ -2,13 +2,13 @@
  * completion_io.h: INTERNAL. The NEUTRAL, consumer-facing completion seam. Substrate.
  *
  * Declares only the protocol-neutral completion surface a caller reaches without pulling the whole
- * backend contract (completion.h): the generic completion tick (kl_comp_run), the datagram post
+ * backend contract (completion.h): the generic completion tick (kl_internal_comp_run), the datagram post
  * descriptors + ops, neutral cancellation, and outbound connect. It names KlEventCtx / KlStream /
  * KlSocketHandle / KlCompLife only; never an HTTP type. (completion.h is the backend CONTRACT:
- * KlCompletionEvent / KlCompletionOps + the neutral kl_comp_*_raw dispatch decls; this is the neutral
+ * KlCompletionEvent / KlCompletionOps + the neutral kl_internal_comp_*_raw dispatch decls; this is the neutral
  * CONSUMER seam over it.)
  *
- * The HTTP run-loop orchestration (kl_http_comp_*) lives in
+ * The HTTP run-loop orchestration (kl_internal_http_comp_*) lives in
  * src/protocols/http/completion_http.h (docs/archive/freezes/protocols_restructure_freeze.md §4.8). Each
  * neutral op below is defined per-backend, selected by the Makefile (no #ifdef in shared code): a
  * readiness build links the completion_readiness_stub.c stub (never called: the server enters the
@@ -18,9 +18,9 @@
 #ifndef KEEL_SRC_COMPLETION_IO_H
 #define KEEL_SRC_COMPLETION_IO_H
 
-#include <stddef.h>   /* size_t (kl_comp_post_dgram_send) */
-#include <keel/handle.h>   /* KlSocketHandle (kl_comp_cancel) */
-#include <keel/sockaddr.h> /* KlSockAddr (kl_comp_post_dgram_send) */
+#include <stddef.h>   /* size_t (kl_internal_comp_post_dgram_send) */
+#include <keel/handle.h>   /* KlSocketHandle (kl_internal_comp_cancel) */
+#include <keel/sockaddr.h> /* KlSockAddr (kl_internal_comp_post_dgram_send) */
 #include "completion_life.h" /* KlCompLife: the completion-lifetime token the datagram ops carry */
 
 struct KlEventCtx;
@@ -75,16 +75,16 @@ typedef struct {
  * (present) → 1; completion_absent.c → 0. The capability negotiation (async.c) consults
  * it to reject a KL_EVENT_CAP_COMPLETION provider fail-loud when the axis is absent,
  * keeping that #ifdef out of the shared negotiation code (no-#ifdef-in-shared). */
-int kl_completion_axis_available(void);
+int kl_internal_completion_axis_available(void);
 
 /* The generic completion tick: drain the ctx's completion loop and route each op to
  * its consumer (connections; datagrams). Shared by the server run loop (via the HTTP
- * orchestration kl_http_comp_run, completion_http.h) and the standalone kl_event_ctx_run, so
+ * orchestration kl_internal_http_comp_run, completion_http.h) and the standalone kl_event_ctx_run, so
  * standalone consumers (UDP/DNS) run on a completion loop. Defined per-backend, selected by the
  * Makefile (no #ifdef in shared code): the completion driver (completion_core.c) provides the real
  * tick; the completion_readiness_stub.c stub is linked on readiness builds and never called (no
  * readiness backend advertises COMPLETION). Returns events processed (>= 0), or -1. */
-int kl_comp_run(struct KlEventCtx *ctx, int max, int timeout_ms);
+int kl_internal_comp_run(struct KlEventCtx *ctx, int max, int timeout_ms);
 
 /* Cancel any pending completion ops on `fd` (PAL hardening: completion-path idle
  * timeout). On a completion loop a conn waiting on an overlapped read holds that op
@@ -100,24 +100,24 @@ int kl_comp_run(struct KlEventCtx *ctx, int max, int timeout_ms);
  * aborted; event_iouring.c marks them and submits a cancel; event_iocp.c marks its sends and
  * CancelIoEx's every op on the socket); stubbed in completion_readiness_stub.c on readiness
  * builds, where it is never called. */
-void kl_comp_cancel(struct KlEventCtx *ctx, KlSocketHandle fd);
+void kl_internal_comp_cancel(struct KlEventCtx *ctx, KlSocketHandle fd);
 
 /* 1 when the loop's completion provider implements what a completion-driven server needs:
  * prime_accepts, post_accept, post_recv, post_send and cancel (the idle sweep and release abort a
  * posted receive through cancel; without it the connection could never be released). Those slots
  * are optional (a client-only or datagram-only provider leaves them NULL), so the HTTP server
  * checks this before it runs on a completion loop. Returns 0 on non-completion builds. */
-int kl_comp_stream_server_available(const struct KlEventCtx *ctx);
+int kl_internal_comp_stream_server_available(const struct KlEventCtx *ctx);
 
 /* 1 when the loop's completion provider implements the whole datagram seam (post_dgram_recv,
  * post_dgram_send, cancel_dgram and retire_dgram), else 0. Those slots are optional (a stream-only
  * provider leaves them NULL), so a datagram must check this before it binds to a completion loop.
  * Returns 0 on non-completion builds. */
-int kl_comp_dgram_available(const struct KlEventCtx *ctx);
+int kl_internal_comp_dgram_available(const struct KlEventCtx *ctx);
 
 /* Post one overlapped datagram receive on a completion loop from a neutral descriptor. The
  * completion surfaces a KL_COMP_DGRAM_RECV. Stubbed in completion_absent.c on non-completion builds. */
-int kl_comp_post_dgram_recv(struct KlEventCtx *ctx, const KlDgramRecvOp *op);
+int kl_internal_comp_post_dgram_recv(struct KlEventCtx *ctx, const KlDgramRecvOp *op);
 
 /* Post one overlapped datagram send on a completion loop from a neutral descriptor. The
  * backend COPIES the payload + dest/src/tos before a successful return; the completion surfaces a
@@ -126,25 +126,25 @@ int kl_comp_post_dgram_recv(struct KlEventCtx *ctx, const KlDgramRecvOp *op);
  * route, a refusal, a full queue, ...; the backend classifies its own error), nothing was taken and
  * no completion follows, and the socket is fine. Stubbed in completion_absent.c on non-completion builds. */
 #define KL_COMP_POST_DROPPED 1
-int kl_comp_post_dgram_send(struct KlEventCtx *ctx, const KlDgramSendOp *op);
+int kl_internal_comp_post_dgram_send(struct KlEventCtx *ctx, const KlDgramSendOp *op);
 
 /* Request cancellation of the outstanding datagram op(s) of `kind` belonging to `life`. The
  * completion adapter binds a KlDgramClose cancel hook to this. Idempotent; does NOT release the
  * token ref; the op's terminal completion (even when cancelled) releases it. Stubbed on non-completion
  * builds. */
-int kl_comp_cancel_dgram(struct KlEventCtx *ctx, struct KlCompLife *life, KlDgramOpKind kind);
+int kl_internal_comp_cancel_dgram(struct KlEventCtx *ctx, struct KlCompLife *life, KlDgramOpKind kind);
 
 /* Classify the retirement of `life`'s datagram op(s) of `kind` for the close coordinator (§4.3).
  * Pure query (no ownership effect): PENDING while a cancelled completion op has not yet drained; RETIRED
  * once physically done; QUARANTINED when a backend cannot confirm retirement (EFI unconfirmed op).
  * `*transport_err` is set to 1 iff a terminal transport error occurred. Stubbed on non-completion
  * builds. */
-KlDgramRetireResult kl_comp_retire_dgram(struct KlEventCtx *ctx, struct KlCompLife *life,
+KlDgramRetireResult kl_internal_comp_retire_dgram(struct KlEventCtx *ctx, struct KlCompLife *life,
                                          KlDgramOpKind kind, int *transport_err);
 
 /* Post one outbound connect on a completion loop. `fd` is a nonblocking socket the
  * async KlHttpClient created and owns; `addr` is the destination; `watcher_udata` is the tagged
- * KlWatcher the client already registered on `fd` (kl_watcher_add_detached). The backend performs the
+ * KlWatcher the client already registered on `fd` (kl_internal_watcher_add_detached). The backend performs the
  * native connect (pollcomp: connect()+POLLOUT+SO_ERROR; io_uring: IORING_OP_CONNECT; IOCP:
  * ConnectEx) and, on completion, surfaces a KL_COMP_CONNECT event targeting `watcher_udata`
  * (bytes = KL_EVENT_WRITE, ok = success), which the driver routes to the client's connect
@@ -155,9 +155,9 @@ KlDgramRetireResult kl_comp_retire_dgram(struct KlEventCtx *ctx, struct KlCompLi
  * completion_absent.c under KEEL_NO_COMPLETION, where it is never reached. Returns 0 on
  * posted, -1 on a hard local failure (caller closes the fd + tries the next address). On 0 the
  * watcher `watcher_udata` names is marked as having the connect posted, until the connect reports
- * (the mark is cleared before its callback runs) or kl_watcher_del cancels it (kl_comp_cancel)
+ * (the mark is cleared before its callback runs) or kl_watcher_del cancels it (kl_internal_comp_cancel)
  * before unlinking the watcher: a caller never cancels a connect itself. */
-int kl_comp_post_connect(struct KlEventCtx *ctx, KlSocketHandle fd,
+int kl_internal_comp_post_connect(struct KlEventCtx *ctx, KlSocketHandle fd,
                          const KlSockAddr *addr, void *watcher_udata);
 
 #endif /* KEEL_SRC_COMPLETION_IO_H */

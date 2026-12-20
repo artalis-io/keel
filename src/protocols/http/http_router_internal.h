@@ -29,11 +29,11 @@ struct KlHttpMiddlewareEntry {
 };
 
 /* Bit i set = post-body middleware i matches req's method and path. Call while those are valid. */
-uint64_t kl_http_router_post_match(const KlHttpRouter *r, const KlHttpRequest *req);
+uint64_t kl_internal_http_router_post_match(const KlHttpRouter *r, const KlHttpRequest *req);
 
-/* Run the post-body middleware recorded in `matched` (from kl_http_router_post_match), in
+/* Run the post-body middleware recorded in `matched` (from kl_internal_http_router_post_match), in
  * registration order, without looking at req->method or req->path again. */
-int kl_http_router_run_post_matched(KlHttpRouter *r, KlHttpRequest *req, KlHttpResponse *res,
+int kl_internal_http_router_run_post_matched(KlHttpRouter *r, KlHttpRequest *req, KlHttpResponse *res,
                                     uint64_t matched);
 
 #endif /* KEEL_SRC_HTTP_ROUTER_INTERNAL_H */

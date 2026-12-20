@@ -49,7 +49,7 @@
 #define S7_BACKLOG     4
 #define S7_DRAIN_TICKS 3000            /* grace ticks after serving: flush the 200, let curl close */
 
-extern int kl_http_server_run_completion_loop(KlHttpServer *s);
+extern int kl_internal_http_server_run_completion_loop(KlHttpServer *s);
 
 /* ── tiny ASCII console (no libc) ─────────────────────────────────────────────── */
 static EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *g_out;
@@ -138,7 +138,7 @@ int efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *st) {
      * fully flushed and curl can close, and break to the clean-teardown path. */
     int drain = 0;
     for (long tick = 0; tick < 100000000L; tick++) {
-        if (kl_http_server_run_completion_loop(&s) < 0) {
+        if (kl_internal_http_server_run_completion_loop(&s) < 0) {
             print_line("S-7: completion loop reported fatal error"); break;
         }
         kl_timer_fire(&s.ev);

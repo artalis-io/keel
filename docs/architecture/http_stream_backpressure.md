@@ -66,7 +66,7 @@ against the source.
   progress point (`kl_stream_flush`, `kl_stream_on_write_complete`), never from inside a write, never
   once a close has begun; **a retry that returns `WOULD_BLOCK` re-arms it**, so a large admissible
   write is retried at each progress point until it fits and is never stranded.
-* It is built on `src/drain_reserve.h` (`kl_drain_reserve_write` / `_buffer`: atomic admission over a
+* It is built on `src/drain_reserve.h` (`kl_internal_drain_reserve_write` / `_buffer`: atomic admission over a
   `KlDrain`), and used today only by `pipe_stream.c`.
 
 **HTTP does not use it.** A `KlHttpConn` embeds a `KlStream` but uses only its base fields (fd, read
@@ -88,7 +88,7 @@ ciphertext, WebSocket and HTTP/2 output.
 2. **Mechanism: do not move HTTP output onto `KlStream`'s queue in this work.** HTTP already owns a
    single output pipeline per connection (drain, then `comp_tlsq`), shared with TLS, WebSocket and
    HTTP/2. Replacing it with `KlStream`'s preallocated queue is the broad refactor the review rules
-   out, and `KlStream`'s write facet preallocates its full capacity per stream (`kl_drain_prealloc`),
+   out, and `KlStream`'s write facet preallocates its full capacity per stream (`kl_internal_drain_prealloc`),
    which for HTTP would reserve 1 MiB per streamed response up front instead of growing on demand.
    P0-4b adds **admission and notification on top of the existing pipeline** (no new queue), reusing
    the `drain_reserve.h` substrate where it fits.
@@ -96,7 +96,7 @@ ciphertext, WebSocket and HTTP/2 output.
    three pieces (hex header, payload, CRLF); `drain_writev_coalesced` (`http_response.c:723-749`)
    writes them as separate drain writes, so one piece can be taken and a later one refused. The
    generic layer gets an internal `kl_drain_reserve_writev` (and its buffer-only twin) beside
-   `kl_drain_reserve_write`: check the total against free capacity, then commit every piece, or
+   `kl_internal_drain_reserve_write`: check the total against free capacity, then commit every piece, or
    nothing. HTTP framing stays in HTTP. No HTTP semantics enter `KlDrain`, `KlStream`, providers or
    backends.
 
@@ -112,7 +112,7 @@ ciphertext, WebSocket and HTTP/2 output.
   independent 1 MiB limits**, which is why a producer sees its first fatal -1 at about 2 MiB, not
   1 MiB.
 * **Completion bypass (defect):** inside the handler (`PROCESSING`) and while the driver flushes
-  (`comp_stream_flushing`), `kl_http_comp_stream_write` takes everything (`:466`). `comp_tls_on_write`
+  (`comp_stream_flushing`), `kl_internal_http_comp_stream_write` takes everything (`:466`). `comp_tls_on_write`
   sets `comp_stream_flushing = 1` around `kl_drain_flush` (`:1229-1232`), and `kl_drain_flush` fires
   the legacy `on_drain` from inside that flush (`drain.c:158-160`), so a producer that refills from
   `on_drain` is never bounded (measured: 8 MiB accepted, RSS +15 MiB on pollcomp; on kqueue the same
@@ -242,7 +242,7 @@ int final)`: the most one `feed` with `KL_COMPRESS_FLUSH_SYNC` (or the finish, w
 emit given the session's state, including a header not yet sent and output an earlier unflushed
 `feed` still owes; it never modifies the session and answers `SIZE_MAX` on overflow. Supplying it
 declares support for the sync flush. It knows nothing of HTTP. `kl_http_compress_stream_try_write`
-asks the response, through the internal `kl_http_response_stream_admit` (the same checks
+asks the response, through the internal `kl_internal_http_response_stream_admit` (the same checks
 `try_writev` makes, nothing written), whether a chunk of that bound fits; only then does it feed the
 codec, into a per-stream staging buffer (grown to the largest admitted bound, freed at the end), and
 submit the output as one chunk, which is then necessarily admitted. Output past the bound is a codec

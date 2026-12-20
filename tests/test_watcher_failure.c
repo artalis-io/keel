@@ -102,7 +102,7 @@ static int ctx_open(KlEventCtx *ctx, int shim) {
     if (!shim) return kl_event_ctx_init(ctx, &g_alloc);
     KlEventCtx probe;
     if (kl_event_ctx_init(&probe, &g_alloc) != 0) return -1;
-    const unsigned caps = kl_event_caps(&probe.loop);
+    const unsigned caps = kl_internal_event_caps(&probe.loop);
     kl_event_ctx_free(&probe);
     memset(&g_shim_ops, 0, sizeof(g_shim_ops));
     g_shim_ops.init = kl_event_init_builtin;
@@ -273,7 +273,7 @@ UTEST(watcher_failure, mod_with_a_backend_allocation_failure) {
     const int injected = g_fa.injected;
     fa_disarm();
 #if defined(_WIN32)
-    if (kl_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) {      /* IOCP: the refusal must happen */
+    if (kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION) {      /* IOCP: the refusal must happen */
         EXPECT_EQ(rc, -1);
         EXPECT_EQ(injected, 1);
     }

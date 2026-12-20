@@ -87,7 +87,7 @@ static kl_ssize_t ws_drain_writer(const char *data, size_t len, void *ctx) {
     KlHttpConn *c = ws->conn;
     /* The connection's output path may take a large drain only in pieces (a completion queue has a
      * bounded admission allowance the whole backlog could stay larger than). */
-    len = kl_http_conn_write_window(c, len);
+    len = kl_internal_http_conn_write_window(c, len);
     kl_ssize_t nw = conn_write(c, data, len);
     /* Only a plaintext socket write can be "would block" here: a TLS -1 is a real error (TLS
      * reports a full buffer as 0), and errno after it is whatever an earlier call left. */
@@ -103,7 +103,7 @@ static kl_ssize_t ws_drain_writer(const char *data, size_t len, void *ctx) {
 int kl_ws_server_peer_cred(const KlWsServerConn *ws, KlPeerCred *out) {
     if (!ws || !ws->conn)
         return -1;
-    return kl_http_conn_peer_cred(ws->conn, out);   /* fails closed off the built-in provider */
+    return kl_internal_http_conn_peer_cred(ws->conn, out);   /* fails closed off the built-in provider */
 }
 
 int kl_ws_server_enable_drain(KlWsServerConn *ws, size_t max_size) {
@@ -199,7 +199,7 @@ static int ws_send_frame(KlWsServerConn *ws, int opcode, const char *data,
          * event of this connection is behind the send (a frame from another connection's
          * on_message, a timer, a thread-pool done_fn). */
         if (!was_pending && kl_drain_pending(&ws->drain))
-            kl_http_conn_request_write(ws->conn);
+            kl_internal_http_conn_request_write(ws->conn);
         return 0;
     }
 
@@ -291,7 +291,7 @@ static const char ws_400_response[] =
     "Connection: close\r\n"
     "\r\n";
 
-int kl_ws_server_upgrade(KlHttpConn *c, const char *leftover,
+int kl_internal_ws_server_upgrade(KlHttpConn *c, const char *leftover,
                           size_t leftover_len) {
     KlWsServerConfig *cfg = c->route->ws_config;
 
@@ -412,7 +412,7 @@ int kl_ws_server_upgrade(KlHttpConn *c, const char *leftover,
     /* Feed any leftover bytes after HTTP headers into the frame parser */
     if (leftover_len > 0) {
         /* Process leftover data as WebSocket frames */
-        return kl_ws_server_on_readable_data(c, (uint8_t *)leftover,
+        return kl_internal_ws_server_on_readable_data(c, (uint8_t *)leftover,
                                               leftover_len);
     }
 
@@ -530,7 +530,7 @@ static int ws_handle_ping(KlWsServerConn *ws, const uint8_t *payload,
 
 /* ── Frame dispatch ──────────────────────────────────────────────── */
 
-int kl_ws_server_on_readable_data(KlHttpConn *c, uint8_t *data, size_t len) {
+int kl_internal_ws_server_on_readable_data(KlHttpConn *c, uint8_t *data, size_t len) {
     KlWsServerConn *ws = c->ws;
     size_t pos = 0;
 
@@ -696,7 +696,7 @@ int kl_ws_server_on_readable_data(KlHttpConn *c, uint8_t *data, size_t len) {
 
 /* ── Readable event ──────────────────────────────────────────────── */
 
-int kl_ws_server_on_readable(KlHttpConn *c) {
+int kl_internal_ws_server_on_readable(KlHttpConn *c) {
     c->last_active_ms = kl_monotonic_ms();
 
     uint8_t buf[KL_HTTP_CONN_READ_BUF_SIZE];
@@ -710,7 +710,7 @@ read_more: ;
         return KL_HTTP_CONN_CLOSED;
     }
 
-    int st = kl_ws_server_on_readable_data(c, buf, (size_t)nr);
+    int st = kl_internal_ws_server_on_readable_data(c, buf, (size_t)nr);
     /* The socket will not signal readable again for plaintext the TLS engine already holds (a
      * record larger than this buffer, or several records in one read): drain it now, bounded. */
     if (st == KL_HTTP_CONN_WEBSOCKET && c->tls && c->tls->pending(c->tls) > 0 && ++drains < 256)
@@ -720,21 +720,21 @@ read_more: ;
 
 /* ── Write-readiness (drain flush) ────────────────────────────────── */
 
-int kl_ws_server_on_writable(KlHttpConn *c) {
+int kl_internal_ws_server_on_writable(KlHttpConn *c) {
     if (!c->ws || !c->ws->drain_enabled)
         return KL_HTTP_CONN_WEBSOCKET;
     if (ws_drain_backlog(c->ws) < 0) return KL_HTTP_CONN_CLOSED;
     return KL_HTTP_CONN_WEBSOCKET;
 }
 
-int kl_ws_server_drain_pending(const KlHttpConn *c) {
+int kl_internal_ws_server_drain_pending(const KlHttpConn *c) {
     if (!c->ws || !c->ws->drain_enabled) return 0;
     return kl_drain_pending(&c->ws->drain);
 }
 
 /* ── Cleanup ─────────────────────────────────────────────────────── */
 
-void kl_ws_server_cleanup(KlHttpConn *c) {
+void kl_internal_ws_server_cleanup(KlHttpConn *c) {
     if (!c->ws) return;
     KlWsServerConn *ws = c->ws;
 
@@ -758,14 +758,14 @@ void kl_ws_server_cleanup(KlHttpConn *c) {
 
 /* ── Drain close ─────────────────────────────────────────────────── */
 
-void kl_ws_server_drain_close(KlHttpConn *c) {
+void kl_internal_ws_server_drain_close(KlHttpConn *c) {
     if (!c->ws || c->ws->close_sent) return;
     kl_ws_server_close(c->ws, KL_WS_GOING_AWAY, "Server shutting down", 20);
 }
 
 /* ── Close timeout check ─────────────────────────────────────────── */
 
-int kl_ws_server_check_close_timeout(const KlHttpConn *c, uint64_t now) {
+int kl_internal_ws_server_check_close_timeout(const KlHttpConn *c, uint64_t now) {
     if (!c->ws) return 0;
     if (c->ws->close_sent && !c->ws->close_received &&
         now >= c->ws->close_deadline_ms) {
@@ -785,11 +785,11 @@ static uint64_t ws_out_progress(const KlHttpConn *c) {
 /* Output still waiting to leave: on the completion output queue (posted or not yet), or held in
  * the drain. A ping written now goes out behind it. */
 static int ws_out_pending(const KlHttpConn *c) {
-    return kl_http_conn_out_pending(c) ||
+    return kl_internal_http_conn_out_pending(c) ||
            (c->ws->drain_enabled && kl_drain_pending(&c->ws->drain));
 }
 
-int kl_ws_server_auto_ping(KlHttpConn *c, uint64_t now, uint64_t stall_ms) {
+int kl_internal_ws_server_auto_ping(KlHttpConn *c, uint64_t now, uint64_t stall_ms) {
     KlWsServerConn *ws = c->ws;
     if (!ws || ws->next_ping_ms == 0) return 0;
     if (ws->close_sent || ws->close_received) return 0;
@@ -839,22 +839,22 @@ int kl_ws_server_auto_ping(KlHttpConn *c, uint64_t now, uint64_t stall_ms) {
  * The shared server core reaches WebSocket only through this table; installing it
  * both wires the core and forces server_ws.o out of the static archive. */
 static const KlWsServerHooks kl_ws_server_hooks_table = {
-    .upgrade             = kl_ws_server_upgrade,
-    .on_readable         = kl_ws_server_on_readable,
-    .on_writable         = kl_ws_server_on_writable,
-    .drain_pending       = kl_ws_server_drain_pending,
-    .cleanup             = kl_ws_server_cleanup,
-    .auto_ping           = kl_ws_server_auto_ping,
-    .check_close_timeout = kl_ws_server_check_close_timeout,
-    .drain_close         = kl_ws_server_drain_close,
+    .upgrade             = kl_internal_ws_server_upgrade,
+    .on_readable         = kl_internal_ws_server_on_readable,
+    .on_writable         = kl_internal_ws_server_on_writable,
+    .drain_pending       = kl_internal_ws_server_drain_pending,
+    .cleanup             = kl_internal_ws_server_cleanup,
+    .auto_ping           = kl_internal_ws_server_auto_ping,
+    .check_close_timeout = kl_internal_ws_server_check_close_timeout,
+    .drain_close         = kl_internal_ws_server_drain_close,
 };
 
 /* No GCC constructor auto-installing this. kl_http_server_init() calls every installer
  * explicitly and is the documented mechanism, so the constructor was a second lifecycle
- * mechanism for the same thing: redundant on GCC and unavailable under MSVC. kl_proxy_hooks_install
+ * mechanism for the same thing: redundant on GCC and unavailable under MSVC. kl_internal_proxy_hooks_install
  * never had one and works the same way, which is what confirmed the explicit path is sufficient. */
-void kl_ws_server_hooks_install(void) {
-    kl_ws_server_hooks_set(&kl_ws_server_hooks_table);
+void kl_internal_ws_server_hooks_install(void) {
+    kl_internal_ws_server_hooks_set(&kl_ws_server_hooks_table);
 }
 
 /* Public WebSocket route-registration API. Lives in the ws module so the readiness http_server.c owns no WebSocket type; a
@@ -870,7 +870,7 @@ static void ws_route_not_upgraded(KlHttpRequest *req, KlHttpResponse *res, void 
 
 int kl_http_server_ws_upgrade(KlHttpServer *s, const char *pattern, KlWsServerConfig *config) {
     if (!s || !pattern || !config) return -1;
-    if (kl_http_server_registration_closed(s, "kl_http_server_ws_upgrade")) return -1;
+    if (kl_internal_http_server_registration_closed(s, "kl_http_server_ws_upgrade")) return -1;
     /* Register as a GET route; ws_config triggers the upgrade. The slot is written at setup only:
      * once the run starts, the check above (and the router's seal) refuse before the add. */
     if (kl_http_router_add(&s->router, "GET", pattern, ws_route_not_upgraded, NULL, NULL) < 0)

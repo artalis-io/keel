@@ -43,7 +43,7 @@ typedef struct {
 } Peer;
 
 static int peer_listen(Peer *p) {
-    if (kl_plat_socket_runtime_init() != 0) return -1;
+    if (kl_internal_plat_socket_runtime_init() != 0) return -1;
     p->lfd = (KlSocketHandle)socket(AF_INET, SOCK_STREAM, 0);
     if (!kl_handle_valid(p->lfd)) return -1;
     struct sockaddr_in a;
@@ -121,8 +121,8 @@ static void peer_thread(void *arg) {
     kl_test_closesock(fd);
 }
 
-static void peer_start(Peer *p) { (void)kl_plat_thread_create(&p->t, peer_thread, p); }
-static void peer_join(Peer *p) { kl_plat_thread_join(&p->t); kl_test_closesock((int)p->lfd); }
+static void peer_start(Peer *p) { (void)kl_internal_plat_thread_create(&p->t, peer_thread, p); }
+static void peer_join(Peer *p) { kl_internal_plat_thread_join(&p->t); kl_test_closesock((int)p->lfd); }
 static void step(Peer *p, int kind, const char *data, size_t len, int ms) {
     p->steps[p->nsteps++] = (Step){ kind, data, len, ms };
 }

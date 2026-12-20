@@ -9,16 +9,16 @@
 
 #include "utest.h"
 #include "../../../src/protocols/http/http_conn_internal.h"
-#include "../../../src/protocols/http/http_internal.h"   /* kl_async_sweep_deadlines */
+#include "../../../src/protocols/http/http_internal.h"   /* kl_internal_async_sweep_deadlines */
 #include <keel/clock.h>
 #include <keel/keel.h>
 #include <keel/async.h>
 #include "net_compat.h"
 #include "server_stats_probe.h"   /* kl_http_server_stats of a running server, from this thread */
-#include "event_caps.h"          /* kl_event_caps: the close-after-output case is completion-only */
+#include "event_caps.h"          /* kl_internal_event_caps: the close-after-output case is completion-only */
 #include <string.h>
 #include "platform_thread.h"   /* Keel PAL threads: portable to MSVC */
-#include "platform.h"          /* kl_plat_thread_tag: the KEEL_DEBUG loop-thread check */
+#include "platform.h"          /* kl_internal_plat_thread_tag: the KEEL_DEBUG loop-thread check */
 #include "kl_atomic.h"
 #include <keel/timer.h>
 #include <stdlib.h>
@@ -46,7 +46,7 @@ static void cleanup_test_server(KlHttpServer *s) {
         s->async_ops = op->next;
         if (op->conn) op->conn->async_op = NULL;
     }
-    kl_http_conn_pool_free(&s->pool);
+    kl_internal_http_conn_pool_free(&s->pool);
 }
 
 /* kl_async_suspend as the code that owns the connection calls it: inside a frame driving it (the
@@ -108,7 +108,7 @@ UTEST(async, suspend_sets_state) {
     KlHttpServer s;
     init_test_server(&s);
     ASSERT_EQ(kl_event_ctx_init(&s.ev, &s.alloc_storage), 0);
-    ASSERT_EQ(kl_http_conn_pool_init(&s.pool, 4, &s.alloc_storage), 0);
+    ASSERT_EQ(kl_internal_http_conn_pool_init(&s.pool, 4, &s.alloc_storage), 0);
     for (int i = 0; i < 4; i++) {
         s.pool.conns[i].parser = kl_http1_parser_llhttp(&s.alloc_storage);
         s.pool.conns[i].stream.ctx = &s.ev;   /* mirror http_server.c:419: a conn must know its event ctx */
@@ -120,7 +120,7 @@ UTEST(async, suspend_sets_state) {
     set_nonblocking(fds[1]);
 
     /* Use fds[1] as the "server side" connection */
-    KlHttpConn *c = kl_http_conn_acquire(&s.pool, fds[1]);
+    KlHttpConn *c = kl_internal_http_conn_acquire(&s.pool, fds[1]);
     ASSERT_TRUE(c != NULL);
     c->state = KL_HTTP_CONN_PROCESSING;   /* as in the handler that suspends */
     ASSERT_EQ(kl_event_add(&s.ev.loop, fds[1], KL_EVENT_READ, c), 0);
@@ -176,7 +176,7 @@ static void tc_helper(void *a) {
     tc_with = kl_async_suspend(tc_srv, tc_conn, &tc_op2, &tc_t2);      /* the frame, carried */
     if (tc_with == 0) (void)kl_async_complete(tc_srv, tc_t2);          /* ends it: no op pending */
     kl_http_server_exec_transfer_out(tc_srv, prev);
-    tc_innermost_after = kl_http_frame_innermost;                       /* the helper's own: none */
+    tc_innermost_after = kl_internal_http_frame_innermost;                       /* the helper's own: none */
     tc_conn->state = KL_HTTP_CONN_PROCESSING;   /* as in a handler: only the frame decides below */
     tc_after = kl_async_suspend(tc_srv, tc_conn, &tc_op3, &tc_t3);     /* back in no frame: refused */
     if (tc_after == 0) (void)kl_async_complete(tc_srv, tc_t3);
@@ -186,11 +186,11 @@ static void tc_helper(void *a) {
     KlHttpServerExecOwner p2 = kl_http_server_exec_transfer_in(tc_srv);
     KlHttpFrame stray = kl_http_conn_frame_enter(tc_conn);              /* not left before the out */
     kl_http_server_exec_transfer_out(tc_srv, p2);
-    tc_innermost_mismatch = kl_http_frame_innermost;
+    tc_innermost_mismatch = kl_internal_http_frame_innermost;
     tc_conn->dispatch_depth--;                                          /* undo the stray frame */
     if (tc_conn->frame_anchor) tc_conn->frame_anchor->frame_top = stray.outer_pub;
     (void)stray;
-    kl_http_frame_innermost = tc_conn2;
+    kl_internal_http_frame_innermost = tc_conn2;
     kl_http_conn_frame_leave(tc_conn2, own);
     tc_conn->state = KL_HTTP_CONN_SUSPENDED;
 }
@@ -198,7 +198,7 @@ UTEST(async_exec, the_transfer_carries_the_frame_outside_a_run) {
     KlHttpServer s;
     init_test_server(&s);
     ASSERT_EQ(kl_event_ctx_init(&s.ev, &s.alloc_storage), 0);
-    ASSERT_EQ(kl_http_conn_pool_init(&s.pool, 2, &s.alloc_storage), 0);
+    ASSERT_EQ(kl_internal_http_conn_pool_init(&s.pool, 2, &s.alloc_storage), 0);
     for (int i = 0; i < 2; i++) {
         s.pool.conns[i].parser = kl_http1_parser_llhttp(&s.alloc_storage);
         s.pool.conns[i].stream.ctx = &s.ev;
@@ -207,7 +207,7 @@ UTEST(async_exec, the_transfer_carries_the_frame_outside_a_run) {
     ASSERT_EQ(kl_test_socketpair(fds), 0);
     set_nonblocking(fds[0]);
     set_nonblocking(fds[1]);
-    KlHttpConn *c = kl_http_conn_acquire(&s.pool, fds[1]);
+    KlHttpConn *c = kl_internal_http_conn_acquire(&s.pool, fds[1]);
     ASSERT_TRUE(c != NULL);
     c->state = KL_HTTP_CONN_PROCESSING;
     ASSERT_EQ(kl_event_add(&s.ev.loop, fds[1], KL_EVENT_READ, c), 0);
@@ -215,15 +215,15 @@ UTEST(async_exec, the_transfer_carries_the_frame_outside_a_run) {
     tc_op2.on_resume = test_resume_cb;
     AsyncCtx actx = {0};
     tc_op2.user_data = &actx;
-    KlHttpConn *c2 = kl_http_conn_acquire(&s.pool, fds[0]);
+    KlHttpConn *c2 = kl_internal_http_conn_acquire(&s.pool, fds[0]);
     ASSERT_TRUE(c2 != NULL);
     tc_srv = &s; tc_conn = c; tc_conn2 = c2;
     tc_innermost_after = tc_innermost_mismatch = (void *)1;
     tc_without = tc_with = tc_after = 99;
     KlHttpFrame f = kl_http_conn_frame_enter(c);   /* this thread is in c's frame, blocked below */
     KlPlatThread t;
-    ASSERT_EQ(kl_plat_thread_create(&t, tc_helper, NULL), 0);
-    kl_plat_thread_join(&t);
+    ASSERT_EQ(kl_internal_plat_thread_create(&t, tc_helper, NULL), 0);
+    kl_internal_plat_thread_join(&t);
     kl_http_conn_frame_leave(c, f);
     EXPECT_EQ(tc_without, -1);
     EXPECT_EQ(tc_with, 0);
@@ -263,13 +263,13 @@ static int bt_suspend(KlHttpServer *s, KlHttpConn *c) {   /* suspend and end it 
 }
 static void bt_helper(void *u) {
     (void)u;
-    bt_start = kl_http_frame_innermost;                                 /* a fresh thread: none */
+    bt_start = kl_internal_http_frame_innermost;                                 /* a fresh thread: none */
     for (int i = 0; i < BT_ROUNDS; i++) {                               /* dedicated thread */
         KlHttpServerExecOwner p = kl_http_server_exec_transfer_in(bt_s1);
-        bt_expect(kl_http_frame_innermost == bt_a, 100 + i);            /* a's frame installed */
+        bt_expect(kl_internal_http_frame_innermost == bt_a, 100 + i);            /* a's frame installed */
         bt_expect(bt_suspend(bt_s1, bt_a) == 0, 110 + i);
         kl_http_server_exec_transfer_out(bt_s1, p);
-        bt_expect(kl_http_frame_innermost == NULL, 120 + i);            /* the empty context back */
+        bt_expect(kl_internal_http_frame_innermost == NULL, 120 + i);            /* the empty context back */
         bt_expect(bt_suspend(bt_s1, bt_a) == -1, 130 + i);              /* no authority kept */
     }
     KlHttpFrame own = kl_http_conn_frame_enter(bt_b);                   /* its own handler frame */
@@ -278,12 +278,12 @@ static void bt_helper(void *u) {
         bt_expect(bt_suspend(bt_s2, bt_b) == -1, 200 + i);              /* its own frame is covered */
         bt_expect(bt_suspend(bt_s1, bt_a) == 0, 210 + i);
         KlHttpServerExecOwner p2 = kl_http_server_exec_transfer_in(bt_s2);  /* handed on: b's frame */
-        bt_expect(kl_http_frame_innermost == bt_b, 220 + i);
+        bt_expect(kl_internal_http_frame_innermost == bt_b, 220 + i);
         bt_expect(bt_suspend(bt_s1, bt_a) == -1, 230 + i);
         kl_http_server_exec_transfer_out(bt_s2, p2);
-        bt_expect(kl_http_frame_innermost == bt_a, 240 + i);            /* the first hand-off's */
+        bt_expect(kl_internal_http_frame_innermost == bt_a, 240 + i);            /* the first hand-off's */
         kl_http_server_exec_transfer_out(bt_s1, p1);
-        bt_expect(kl_http_frame_innermost == bt_b, 250 + i);            /* its own frame back */
+        bt_expect(kl_internal_http_frame_innermost == bt_b, 250 + i);            /* its own frame back */
         bt_expect(bt_suspend(bt_s2, bt_b) == 0, 260 + i);
         bt_expect(bt_suspend(bt_s1, bt_a) == -1, 270 + i);
     }
@@ -293,19 +293,19 @@ static void bt_helper(void *u) {
     KlHttpServerExecOwner q2 = kl_http_server_exec_transfer_in(bt_s2);
     kl_http_server_exec_transfer_out(bt_s1, q1);
     kl_http_server_exec_transfer_out(bt_s2, q2);
-    bt_misorder = kl_http_frame_innermost;
+    bt_misorder = kl_internal_http_frame_innermost;
     bt_expect(bt_suspend(bt_s1, bt_a) == -1, 300);
-    kl_http_frame_innermost = bt_b;                                     /* back in b, to leave it */
+    kl_internal_http_frame_innermost = bt_b;                                     /* back in b, to leave it */
     kl_http_conn_frame_leave(bt_b, own);
-    bt_end = kl_http_frame_innermost;
+    bt_end = kl_internal_http_frame_innermost;
 }
 static int bt_server(KlHttpServer *s, int fd, KlHttpConn **out) {
     init_test_server(s);
     if (kl_event_ctx_init(&s->ev, &s->alloc_storage) != 0) return -1;
-    if (kl_http_conn_pool_init(&s->pool, 1, &s->alloc_storage) != 0) return -1;
+    if (kl_internal_http_conn_pool_init(&s->pool, 1, &s->alloc_storage) != 0) return -1;
     s->pool.conns[0].parser = kl_http1_parser_llhttp(&s->alloc_storage);
     s->pool.conns[0].stream.ctx = &s->ev;
-    *out = kl_http_conn_acquire(&s->pool, fd);
+    *out = kl_internal_http_conn_acquire(&s->pool, fd);
     if (!*out) return -1;
     (*out)->state = KL_HTTP_CONN_PROCESSING;
     return kl_event_add(&s->ev.loop, fd, KL_EVENT_READ, *out);
@@ -323,11 +323,11 @@ UTEST(async_exec, balanced_transfers_restore_the_frame_every_time) {
     bt_bad = bt_first_bad = 0;
     KlHttpFrame f = kl_http_conn_frame_enter(bt_a);
     KlPlatThread t;
-    ASSERT_EQ(kl_plat_thread_create(&t, bt_helper, NULL), 0);
-    kl_plat_thread_join(&t);
-    EXPECT_TRUE(kl_http_frame_innermost == bt_a);   /* this thread's own frame, untouched */
+    ASSERT_EQ(kl_internal_plat_thread_create(&t, bt_helper, NULL), 0);
+    kl_internal_plat_thread_join(&t);
+    EXPECT_TRUE(kl_internal_http_frame_innermost == bt_a);   /* this thread's own frame, untouched */
     kl_http_conn_frame_leave(bt_a, f);
-    EXPECT_TRUE(kl_http_frame_innermost == NULL);
+    EXPECT_TRUE(kl_internal_http_frame_innermost == NULL);
     EXPECT_TRUE(bt_start == NULL);
     EXPECT_EQ(bt_bad, 0);
     EXPECT_EQ(bt_first_bad, 0);                     /* the first step that failed, if any */
@@ -365,35 +365,35 @@ static void ox_helper(void *u) {
                     KlHttpServer *s2 = inner[i] < 0 ? s1 : ox_srv[inner[i]];
                     KlHttpFrame f = { 0 };
                     if (own) f = kl_http_conn_frame_enter(ox_c);
-                    void *before = kl_http_frame_innermost;
+                    void *before = kl_internal_http_frame_innermost;
                     int ok = 1;
                     KlHttpServerExecOwner p1 = kl_http_server_exec_transfer_in(s1);
-                    void *in1 = kl_http_frame_innermost;
+                    void *in1 = kl_internal_http_frame_innermost;
                     if (outer[o] == 0) ok &= in1 == (void *)ox_a;                /* a's frame installed */
                     if (outer[o] == 3 && own) ok &= in1 == (void *)ox_c;         /* its own, published */
                     KlHttpServerExecOwner p2 = kl_http_server_exec_transfer_in(s2);
-                    void *in2 = kl_http_frame_innermost;
+                    void *in2 = kl_internal_http_frame_innermost;
                     if (inner[i] == 1) ok &= in2 == (void *)ox_b;
                     if (inner[i] == 2) ok &= in2 != (void *)ox_a && in2 != (void *)ox_b && in2 != (void *)ox_c;
                     if (inner[i] == 3 && own) ok &= in2 == (void *)ox_c;
                     if (!misorder) {
                         kl_http_server_exec_transfer_out(s2, p2);
-                        ok &= kl_http_frame_innermost == in1;           /* the outer hand-off's */
+                        ok &= kl_internal_http_frame_innermost == in1;           /* the outer hand-off's */
                         kl_http_server_exec_transfer_out(s1, p1);
-                        ok &= kl_http_frame_innermost == before;        /* the thread's own */
+                        ok &= kl_internal_http_frame_innermost == before;        /* the thread's own */
                     } else {
                         kl_http_server_exec_transfer_out(s1, p1);
-                        void *mid = kl_http_frame_innermost;
+                        void *mid = kl_internal_http_frame_innermost;
                         ok &= mid == NULL || mid == before;             /* none, or its own */
                         kl_http_server_exec_transfer_out(s2, p2);
-                        ok &= kl_http_frame_innermost == NULL ||         /* none, or its own: */
-                              kl_http_frame_innermost == before;          /* never a, never b */
+                        ok &= kl_internal_http_frame_innermost == NULL ||         /* none, or its own: */
+                              kl_internal_http_frame_innermost == before;          /* never a, never b */
                     }
-                    ok &= kl_http_frame_innermost != (void *)ox_a && kl_http_frame_innermost != (void *)ox_b;
+                    ok &= kl_internal_http_frame_innermost != (void *)ox_a && kl_internal_http_frame_innermost != (void *)ox_b;
                     if (!ok && ox_bad++ == 0) ox_first_bad = id;
                     ox_cases++;
-                    if (own) { kl_http_frame_innermost = ox_c; kl_http_conn_frame_leave(ox_c, f); }
-                    kl_http_frame_innermost = NULL;
+                    if (own) { kl_internal_http_frame_innermost = ox_c; kl_http_conn_frame_leave(ox_c, f); }
+                    kl_internal_http_frame_innermost = NULL;
                 }
 }
 UTEST(async_exec, every_ordering_of_two_nested_transfers_ends_in_the_right_frame_or_none) {
@@ -411,8 +411,8 @@ UTEST(async_exec, every_ordering_of_two_nested_transfers_ends_in_the_right_frame
     KlHttpFrame fa = kl_http_conn_frame_enter(ox_a);
     KlHttpFrame fb = kl_http_conn_frame_enter(ox_b);
     KlPlatThread t;
-    ASSERT_EQ(kl_plat_thread_create(&t, ox_helper, NULL), 0);
-    kl_plat_thread_join(&t);
+    ASSERT_EQ(kl_internal_plat_thread_create(&t, ox_helper, NULL), 0);
+    kl_internal_plat_thread_join(&t);
     kl_http_conn_frame_leave(ox_b, fb);
     kl_http_conn_frame_leave(ox_a, fa);
     EXPECT_EQ(ox_cases, 48);
@@ -429,7 +429,7 @@ UTEST(async, complete_calls_on_resume) {
     KlHttpServer s;
     init_test_server(&s);
     ASSERT_EQ(kl_event_ctx_init(&s.ev, &s.alloc_storage), 0);
-    ASSERT_EQ(kl_http_conn_pool_init(&s.pool, 4, &s.alloc_storage), 0);
+    ASSERT_EQ(kl_internal_http_conn_pool_init(&s.pool, 4, &s.alloc_storage), 0);
     for (int i = 0; i < 4; i++) {
         s.pool.conns[i].parser = kl_http1_parser_llhttp(&s.alloc_storage);
         s.pool.conns[i].stream.ctx = &s.ev;   /* mirror http_server.c:419: a conn must know its event ctx */
@@ -440,13 +440,13 @@ UTEST(async, complete_calls_on_resume) {
     set_nonblocking(fds[0]);
     set_nonblocking(fds[1]);
 
-    KlHttpConn *c = kl_http_conn_acquire(&s.pool, fds[1]);
+    KlHttpConn *c = kl_internal_http_conn_acquire(&s.pool, fds[1]);
 
     c->state = KL_HTTP_CONN_PROCESSING;   /* as in the handler that suspends */
     ASSERT_TRUE(c != NULL);
     ASSERT_EQ(kl_event_add(&s.ev.loop, fds[1], KL_EVENT_READ, c), 0);
 
-    /* Need response initialized for kl_http_conn_on_writable to work */
+    /* Need response initialized for kl_internal_http_conn_on_writable to work */
     c->res.alloc = &s.alloc_storage;
     kl_http_response_init(&c->res, c->res.alloc);
     kl_http_response_json(&c->res, 200, "{}", 2);
@@ -489,7 +489,7 @@ UTEST(async, deadline_fires_on_timeout) {
     KlHttpServer s;
     init_test_server(&s);
     ASSERT_EQ(kl_event_ctx_init(&s.ev, &s.alloc_storage), 0);
-    ASSERT_EQ(kl_http_conn_pool_init(&s.pool, 4, &s.alloc_storage), 0);
+    ASSERT_EQ(kl_internal_http_conn_pool_init(&s.pool, 4, &s.alloc_storage), 0);
     for (int i = 0; i < 4; i++) {
         s.pool.conns[i].parser = kl_http1_parser_llhttp(&s.alloc_storage);
         s.pool.conns[i].stream.ctx = &s.ev;   /* mirror http_server.c:419: a conn must know its event ctx */
@@ -500,7 +500,7 @@ UTEST(async, deadline_fires_on_timeout) {
     set_nonblocking(fds[0]);
     set_nonblocking(fds[1]);
 
-    KlHttpConn *c = kl_http_conn_acquire(&s.pool, fds[1]);
+    KlHttpConn *c = kl_internal_http_conn_acquire(&s.pool, fds[1]);
 
     c->state = KL_HTTP_CONN_PROCESSING;   /* as in the handler that suspends */
     ASSERT_TRUE(c != NULL);
@@ -528,7 +528,7 @@ UTEST(async, deadline_fires_on_timeout) {
     kl_test_sleep_ms(30);  /* 30ms */
 
     /* Run the deadline sweep both run loops use */
-    kl_async_sweep_deadlines(&s, kl_monotonic_ms());
+    kl_internal_async_sweep_deadlines(&s, kl_monotonic_ms());
 
     /* on_deadline should have been called, which calls kl_async_complete */
     ASSERT_EQ(actx.deadline_called, 1);
@@ -570,7 +570,7 @@ static KlHttpConn *sw_conn(KlHttpServer *s, int fds[2]) {
     if (kl_test_socketpair(fds) != 0) return NULL;
     set_nonblocking(fds[0]);
     set_nonblocking(fds[1]);
-    KlHttpConn *c = kl_http_conn_acquire(&s->pool, fds[1]);
+    KlHttpConn *c = kl_internal_http_conn_acquire(&s->pool, fds[1]);
     if (!c) return NULL;
     c->state = KL_HTTP_CONN_PROCESSING;   /* as in the handler that suspends */
     if (kl_event_add(&s->ev.loop, fds[1], KL_EVENT_READ, c) != 0) return NULL;
@@ -585,7 +585,7 @@ UTEST(async, deadline_sweep_survives_a_callback_that_releases_the_next_op) {
     KlHttpServer s;
     init_test_server(&s);
     ASSERT_EQ(kl_event_ctx_init(&s.ev, &s.alloc_storage), 0);
-    ASSERT_EQ(kl_http_conn_pool_init(&s.pool, 4, &s.alloc_storage), 0);
+    ASSERT_EQ(kl_internal_http_conn_pool_init(&s.pool, 4, &s.alloc_storage), 0);
     for (int i = 0; i < 4; i++) {
         s.pool.conns[i].parser = kl_http1_parser_llhttp(&s.alloc_storage);
         s.pool.conns[i].stream.ctx = &s.ev;
@@ -610,7 +610,7 @@ UTEST(async, deadline_sweep_survives_a_callback_that_releases_the_next_op) {
     g_sw_a_tok = a_tok;
     ASSERT_TRUE(s.async_ops == &a && a.next == &b);
 
-    kl_async_sweep_deadlines(&s, kl_monotonic_ms());
+    kl_internal_async_sweep_deadlines(&s, kl_monotonic_ms());
 
     EXPECT_EQ(g_sw_a_fired, 1);
     EXPECT_EQ(g_sw_b_cancelled, 1);
@@ -632,7 +632,7 @@ UTEST(async, deadline_sweep_cancels_a_deadline_rearmed_into_the_past) {
     KlHttpServer s;
     init_test_server(&s);
     ASSERT_EQ(kl_event_ctx_init(&s.ev, &s.alloc_storage), 0);
-    ASSERT_EQ(kl_http_conn_pool_init(&s.pool, 2, &s.alloc_storage), 0);
+    ASSERT_EQ(kl_internal_http_conn_pool_init(&s.pool, 2, &s.alloc_storage), 0);
     for (int i = 0; i < 2; i++) {
         s.pool.conns[i].parser = kl_http1_parser_llhttp(&s.alloc_storage);
         s.pool.conns[i].stream.ctx = &s.ev;
@@ -645,11 +645,11 @@ UTEST(async, deadline_sweep_cancels_a_deadline_rearmed_into_the_past) {
                      .on_cancel = sw_noop };
     KlAsyncToken op_tok = {0};
     ASSERT_EQ(frame_suspend(&s, c, &op, &op_tok), 0);
-    kl_async_sweep_deadlines(&s, kl_monotonic_ms());
+    kl_internal_async_sweep_deadlines(&s, kl_monotonic_ms());
     EXPECT_EQ(g_sw_rearm_fired, 1);
     EXPECT_TRUE(s.async_ops == NULL);                    /* cancelled, not left to spin */
     EXPECT_TRUE(kl_async_conn(&s, op_tok) == NULL);
-    kl_async_sweep_deadlines(&s, kl_monotonic_ms());
+    kl_internal_async_sweep_deadlines(&s, kl_monotonic_ms());
     EXPECT_EQ(g_sw_rearm_fired, 1);                      /* never fires again */
     EXPECT_EQ(kl_async_cancel(&s, op_tok), -1);
     kl_test_closesock(f[0]);
@@ -663,7 +663,7 @@ UTEST(async, deadline_sweep_rearm_does_not_starve_the_next_op) {
     KlHttpServer s;
     init_test_server(&s);
     ASSERT_EQ(kl_event_ctx_init(&s.ev, &s.alloc_storage), 0);
-    ASSERT_EQ(kl_http_conn_pool_init(&s.pool, 2, &s.alloc_storage), 0);
+    ASSERT_EQ(kl_internal_http_conn_pool_init(&s.pool, 2, &s.alloc_storage), 0);
     for (int i = 0; i < 2; i++) {
         s.pool.conns[i].parser = kl_http1_parser_llhttp(&s.alloc_storage);
         s.pool.conns[i].stream.ctx = &s.ev;
@@ -682,7 +682,7 @@ UTEST(async, deadline_sweep_rearm_does_not_starve_the_next_op) {
     ASSERT_EQ(frame_suspend(&s, cb, &b, &b_tok), 0);
     ASSERT_EQ(frame_suspend(&s, ca, &a, &a_tok), 0);   /* the list is A -> B; both due, both re-arm */
     for (int i = 0; i < 5; i++)
-        kl_async_sweep_deadlines(&s, kl_monotonic_ms());
+        kl_internal_async_sweep_deadlines(&s, kl_monotonic_ms());
     EXPECT_EQ(g_sw_rearm_fired, 1);                       /* each fired once in the first sweep */
     EXPECT_EQ(g_sw_other_fired, 1);
     EXPECT_TRUE(s.async_ops == NULL);                     /* both cancelled: past re-arms */
@@ -697,7 +697,7 @@ UTEST(async, cancel_on_server_free) {
     KlHttpServer s;
     init_test_server(&s);
     ASSERT_EQ(kl_event_ctx_init(&s.ev, &s.alloc_storage), 0);
-    ASSERT_EQ(kl_http_conn_pool_init(&s.pool, 4, &s.alloc_storage), 0);
+    ASSERT_EQ(kl_internal_http_conn_pool_init(&s.pool, 4, &s.alloc_storage), 0);
     for (int i = 0; i < 4; i++) {
         s.pool.conns[i].parser = kl_http1_parser_llhttp(&s.alloc_storage);
         s.pool.conns[i].stream.ctx = &s.ev;   /* mirror http_server.c:419: a conn must know its event ctx */
@@ -708,7 +708,7 @@ UTEST(async, cancel_on_server_free) {
     set_nonblocking(fds[0]);
     set_nonblocking(fds[1]);
 
-    KlHttpConn *c = kl_http_conn_acquire(&s.pool, fds[1]);
+    KlHttpConn *c = kl_internal_http_conn_acquire(&s.pool, fds[1]);
 
     c->state = KL_HTTP_CONN_PROCESSING;   /* as in the handler that suspends */
     ASSERT_TRUE(c != NULL);
@@ -753,7 +753,7 @@ UTEST(async, suspend_exempt_from_idle_timeout) {
     KlHttpServer s;
     init_test_server(&s);
     ASSERT_EQ(kl_event_ctx_init(&s.ev, &s.alloc_storage), 0);
-    ASSERT_EQ(kl_http_conn_pool_init(&s.pool, 4, &s.alloc_storage), 0);
+    ASSERT_EQ(kl_internal_http_conn_pool_init(&s.pool, 4, &s.alloc_storage), 0);
     for (int i = 0; i < 4; i++) {
         s.pool.conns[i].parser = kl_http1_parser_llhttp(&s.alloc_storage);
         s.pool.conns[i].stream.ctx = &s.ev;   /* mirror http_server.c:419: a conn must know its event ctx */
@@ -764,7 +764,7 @@ UTEST(async, suspend_exempt_from_idle_timeout) {
     set_nonblocking(fds[0]);
     set_nonblocking(fds[1]);
 
-    KlHttpConn *c = kl_http_conn_acquire(&s.pool, fds[1]);
+    KlHttpConn *c = kl_internal_http_conn_acquire(&s.pool, fds[1]);
 
     c->state = KL_HTTP_CONN_PROCESSING;   /* as in the handler that suspends */
     ASSERT_TRUE(c != NULL);
@@ -836,7 +836,7 @@ UTEST(async, watcher_completes_suspended_conn) {
     KlHttpServer s;
     init_test_server(&s);
     ASSERT_EQ(kl_event_ctx_init(&s.ev, &s.alloc_storage), 0);
-    ASSERT_EQ(kl_http_conn_pool_init(&s.pool, 4, &s.alloc_storage), 0);
+    ASSERT_EQ(kl_internal_http_conn_pool_init(&s.pool, 4, &s.alloc_storage), 0);
     for (int i = 0; i < 4; i++) {
         s.pool.conns[i].parser = kl_http1_parser_llhttp(&s.alloc_storage);
         s.pool.conns[i].stream.ctx = &s.ev;   /* mirror http_server.c:419: a conn must know its event ctx */
@@ -848,7 +848,7 @@ UTEST(async, watcher_completes_suspended_conn) {
     set_nonblocking(conn_fds[0]);
     set_nonblocking(conn_fds[1]);
 
-    KlHttpConn *c = kl_http_conn_acquire(&s.pool, conn_fds[1]);
+    KlHttpConn *c = kl_internal_http_conn_acquire(&s.pool, conn_fds[1]);
     c->state = KL_HTTP_CONN_PROCESSING;   /* as in the handler that suspends */
     ASSERT_TRUE(c != NULL);
     ASSERT_EQ(kl_event_add(&s.ev.loop, conn_fds[1], KL_EVENT_READ, c), 0);
@@ -915,11 +915,11 @@ UTEST(async, server_ctx_set_on_request) {
     /* Verify _server_ctx is set to KlHttpConn* when processing a request */
     KlAllocator a = kl_allocator_default();
     KlHttpConnPool pool;
-    ASSERT_EQ(kl_http_conn_pool_init(&pool, 2, &a), 0);
+    ASSERT_EQ(kl_internal_http_conn_pool_init(&pool, 2, &a), 0);
     for (int i = 0; i < 2; i++)
         pool.conns[i].parser = kl_http1_parser_llhttp(&a);
 
-    KlHttpConn *c = kl_http_conn_acquire(&pool, 100);
+    KlHttpConn *c = kl_internal_http_conn_acquire(&pool, 100);
     ASSERT_TRUE(c != NULL);
 
     /* _server_ctx should be NULL after acquire (request memset to 0) */
@@ -930,7 +930,7 @@ UTEST(async, server_ctx_set_on_request) {
     ASSERT_EQ(c->suspend_start_ms, (uint64_t)0);
 
     c->stream.fd = -1;
-    kl_http_conn_pool_free(&pool);
+    kl_internal_http_conn_pool_free(&pool);
 }
 
 /* ── Integration test: async handler in real server ──────────────── */
@@ -1031,7 +1031,7 @@ UTEST(async, e2e_handler_suspend_resume) {
     kl_http_server_route(&async_server, "GET", "/async",
                     handle_async_sleep, &async_server, NULL);
 
-    kl_plat_thread_create(&async_server_tid, async_server_thread, NULL);
+    kl_internal_plat_thread_create(&async_server_tid, async_server_thread, NULL);
     for (int i = 0; i < 200 && kl_http_server_bound_port(&async_server) == 0; i++) kl_test_sleep_ms(10);
     int port = kl_http_server_bound_port(&async_server);
 
@@ -1052,7 +1052,7 @@ UTEST(async, e2e_handler_suspend_resume) {
     ASSERT_TRUE(strstr(buf, "{\"slept\":true}") != NULL);
 
     kl_http_server_stop(&async_server);
-    kl_plat_thread_join(&async_server_tid);
+    kl_internal_plat_thread_join(&async_server_tid);
     kl_http_server_free(&async_server);
 }
 
@@ -1119,7 +1119,7 @@ UTEST(async, e2e_resume_without_state_still_sends) {
     kl_http_server_route(&async_server, "GET", "/nostate",
                     handle_async_nostate, &async_server, NULL);
 
-    kl_plat_thread_create(&async_server_tid, async_server_thread, NULL);
+    kl_internal_plat_thread_create(&async_server_tid, async_server_thread, NULL);
     for (int i = 0; i < 200 && kl_http_server_bound_port(&async_server) == 0; i++) kl_test_sleep_ms(10);
 
     int fd = connect_to(kl_http_server_bound_port(&async_server));
@@ -1143,7 +1143,7 @@ UTEST(async, e2e_resume_without_state_still_sends) {
     ASSERT_TRUE(strstr(buf, "{\"resumed\":true}") != NULL);
 
     kl_http_server_stop(&async_server);
-    kl_plat_thread_join(&async_server_tid);
+    kl_internal_plat_thread_join(&async_server_tid);
     kl_http_server_free(&async_server);
 }
 
@@ -1159,14 +1159,14 @@ static void terminal_resume_cb(KlAsyncOp *op, void *ud) {
 #define RFC_TERMINAL_SETUP()                                                   \
     KlHttpServer s; init_test_server(&s);                                          \
     ASSERT_EQ(kl_event_ctx_init(&s.ev, &s.alloc_storage), 0);                  \
-    ASSERT_EQ(kl_http_conn_pool_init(&s.pool, 4, &s.alloc_storage), 0);             \
+    ASSERT_EQ(kl_internal_http_conn_pool_init(&s.pool, 4, &s.alloc_storage), 0);             \
     for (int i = 0; i < 4; i++) {                                              \
         s.pool.conns[i].parser = kl_http1_parser_llhttp(&s.alloc_storage);          \
         s.pool.conns[i].stream.ctx = &s.ev;   /* mirror http_server.c:419 */               \
     }                                                                          \
     int fds[2]; ASSERT_EQ(kl_test_socketpair(fds), 0);                         \
     set_nonblocking(fds[0]); set_nonblocking(fds[1]);                          \
-    KlHttpConn *c = kl_http_conn_acquire(&s.pool, fds[1]);                              \
+    KlHttpConn *c = kl_internal_http_conn_acquire(&s.pool, fds[1]);                              \
     ASSERT_TRUE(c != NULL);                                                    \
     c->state = KL_HTTP_CONN_PROCESSING;    /* as in the handler that suspends */\
     ASSERT_EQ(kl_event_add(&s.ev.loop, fds[1], KL_EVENT_READ, c), 0);          \
@@ -1331,13 +1331,13 @@ static void end_start_with(int body_timeout_ms) {
     kl_http_server_route(&end_srv, "GET", "/inr", handle_inr, NULL, NULL);
     g_end_cancels = 0;
     (void)kl_test_stats_probe_init(&end_probe, &end_srv);
-    kl_plat_thread_create(&end_tid, end_server_thread, NULL);
+    kl_internal_plat_thread_create(&end_tid, end_server_thread, NULL);
     for (int i = 0; i < 200 && kl_http_server_bound_port(&end_srv) == 0; i++) kl_test_sleep_ms(10);
 }
 static void end_start(void) { end_start_with(0); }
 static void end_stop(void) {
     kl_http_server_stop(&end_srv);
-    kl_plat_thread_join(&end_tid);
+    kl_internal_plat_thread_join(&end_tid);
     kl_test_stats_probe_free(&end_probe);
     kl_http_server_free(&end_srv);
 }
@@ -2029,7 +2029,7 @@ static size_t rr_run(int mode, int tls) {
     size_t got = 0;
     if (kl_http_server_init(&rr.srv, &cfg) != 0) { free(rr.big); return 0; }
     (void)kl_http_server_route_streaming_async(&rr.srv, "POST", "/rr", rr_handler, NULL, rr_factory);
-    kl_plat_thread_create(&rr.tid, rr_thread, NULL);
+    kl_internal_plat_thread_create(&rr.tid, rr_thread, NULL);
     for (int i = 0; i < 200 && kl_http_server_bound_port(&rr.srv) == 0; i++) kl_test_sleep_ms(5);
     /* A small receive buffer, set before connecting (so the window is sized for it), keeps most of
      * the answer in the server's hands until the client reads. */
@@ -2058,7 +2058,7 @@ static size_t rr_run(int mode, int tls) {
     }
     kl_test_sleep_ms(30);
     kl_http_server_stop(&rr.srv);
-    kl_plat_thread_join(&rr.tid);
+    kl_internal_plat_thread_join(&rr.tid);
     kl_http_server_free(&rr.srv);
     free(rr.big);
     rr.big = NULL;
@@ -2216,7 +2216,7 @@ static TfRes tf_case(int mode) {
     r.active = (int)st.active_connections;
     r.served = end_hellos(kl_http_server_bound_port(&end_srv));
     kl_http_server_stop(&end_srv);
-    kl_plat_thread_join(&end_tid);
+    kl_internal_plat_thread_join(&end_tid);
     if (g_tf_pool) { kl_thread_pool_free(g_tf_pool); g_tf_pool = NULL; }   /* before its ctx */
     kl_test_stats_probe_free(&end_probe);
     kl_http_server_free(&end_srv);
@@ -2386,7 +2386,7 @@ static int tw_run(const char *kinds) {
     if (kl_http_server_init(&tw_srv, &cfg) != 0) return -1;
     (void)kl_http_server_route(&tw_srv, "GET", "/s", tw_handle_s, NULL, NULL);
     (void)kl_http_server_route_streaming_async(&tw_srv, "POST", "/w", tw_handle_w, NULL, tf_factory);
-    (void)kl_plat_thread_create(&tw_tid, tw_thread, NULL);
+    (void)kl_internal_plat_thread_create(&tw_tid, tw_thread, NULL);
     for (int i = 0; i < 200 && kl_http_server_bound_port(&tw_srv) == 0; i++) kl_test_sleep_ms(10);
     const int port = kl_http_server_bound_port(&tw_srv);
     int fds[TW_CONNS];
@@ -2401,7 +2401,7 @@ static int tw_run(const char *kinds) {
     const int handled = kl_atomic_load_int(&tw_nconn);
     for (int c = 0; c < handled; c++) tw_slot[c] = tw_conn[c]->pool_slot;
     kl_http_server_stop(&tw_srv);
-    kl_plat_thread_join(&tw_tid);
+    kl_internal_plat_thread_join(&tw_tid);
     kl_http_server_free(&tw_srv);                        /* the plans run in its cancel pass */
     for (int c = 0; c < n; c++) kl_test_closesock(fds[c]);
     return handled;
@@ -2545,7 +2545,7 @@ static int tr_run(int mode, int nconn) {
     KlHttpServerConfig cfg = { .port = 0, .max_connections = 4 };
     if (kl_http_server_init(&tr_srv, &cfg) != 0) return -1;
     (void)kl_http_server_route_streaming_async(&tr_srv, "POST", "/r", tr_handle, NULL, tf_factory);
-    (void)kl_plat_thread_create(&tr_tid, tr_thread, NULL);
+    (void)kl_internal_plat_thread_create(&tr_tid, tr_thread, NULL);
     for (int i = 0; i < 200 && kl_http_server_bound_port(&tr_srv) == 0; i++) kl_test_sleep_ms(10);
     const int port = kl_http_server_bound_port(&tr_srv);
     int fds[2];
@@ -2557,7 +2557,7 @@ static int tr_run(int mode, int nconn) {
     }
     const int handled = kl_atomic_load_int(&tr_n);
     kl_http_server_stop(&tr_srv);
-    kl_plat_thread_join(&tr_tid);
+    kl_internal_plat_thread_join(&tr_tid);
     kl_http_server_free(&tr_srv);
     for (int c = 0; c < nconn; c++) kl_test_closesock(fds[c]);
     return handled;
@@ -2632,7 +2632,7 @@ UTEST(async, the_frees_on_cancel_may_resume_a_connection_that_suspends_itself_ag
     ASSERT_EQ(kl_http_server_init(&rf_srv, &cfg), 0);
     ASSERT_EQ(kl_http_server_route(&rf_srv, "GET", "/a", rf_handle_a, NULL, NULL), 0);
     ASSERT_EQ(kl_http_server_route(&rf_srv, "GET", "/b", rf_handle_b, NULL, NULL), 0);
-    ASSERT_EQ(kl_plat_thread_create(&rf_tid, rf_thread, NULL), 0);
+    ASSERT_EQ(kl_internal_plat_thread_create(&rf_tid, rf_thread, NULL), 0);
     for (int i = 0; i < 200 && kl_http_server_bound_port(&rf_srv) == 0; i++) kl_test_sleep_ms(10);
     const int port = kl_http_server_bound_port(&rf_srv);
     int fb = connect_to(port);
@@ -2644,7 +2644,7 @@ UTEST(async, the_frees_on_cancel_may_resume_a_connection_that_suspends_itself_ag
     (void)kl_test_sockwrite(fa, "GET /a HTTP/1.1\r\nHost: x\r\n\r\n", 28);
     for (int i = 0; i < 200 && kl_atomic_load_int(&rf_ready) < 2; i++) kl_test_sleep_ms(10);
     kl_http_server_stop(&rf_srv);
-    kl_plat_thread_join(&rf_tid);
+    kl_internal_plat_thread_join(&rf_tid);
     kl_http_server_free(&rf_srv);                        /* A's on_cancel completes B */
     kl_test_closesock(fa);
     kl_test_closesock(fb);
@@ -2702,7 +2702,7 @@ UTEST(async, a_handler_cannot_suspend_another_connection_waiting_for_its_body) {
     ASSERT_EQ(kl_http_server_init(&xc_srv, &cfg), 0);
     ASSERT_EQ(kl_http_server_route(&xc_srv, "GET", "/a", xc_handle_a, NULL, NULL), 0);
     ASSERT_EQ(kl_http_server_route_streaming_async(&xc_srv, "POST", "/b", xc_handle_b, NULL, tf_factory), 0);
-    ASSERT_EQ(kl_plat_thread_create(&xc_tid, xc_thread, NULL), 0);
+    ASSERT_EQ(kl_internal_plat_thread_create(&xc_tid, xc_thread, NULL), 0);
     for (int i = 0; i < 200 && kl_http_server_bound_port(&xc_srv) == 0; i++) kl_test_sleep_ms(10);
     const int port = kl_http_server_bound_port(&xc_srv);
     int fb = connect_to(port);
@@ -2725,7 +2725,7 @@ UTEST(async, a_handler_cannot_suspend_another_connection_waiting_for_its_body) {
     (void)read_for(fb, bbuf, sizeof bbuf, 2000, &bclosed);
     kl_test_closesock(fb);
     kl_http_server_stop(&xc_srv);
-    kl_plat_thread_join(&xc_tid);
+    kl_internal_plat_thread_join(&xc_tid);
     kl_http_server_free(&xc_srv);
     ASSERT_TRUE(strstr(abuf, "{\"a\":1}") != NULL);
     ASSERT_EQ(xc_rc, -1);                                /* was: 0, A suspended B */
@@ -2821,7 +2821,7 @@ static void nf_round(int mode, char *ry, size_t cy, char *rz, size_t cz) {
     (void)kl_http_server_route(&nf_srv, "GET", "/z", nf_handle_z, NULL, NULL);
     (void)kl_http_server_route(&nf_srv, "GET", "/x", nf_handle_x, NULL, NULL);
     (void)kl_http_server_route(&nf_srv, "GET", "/y", nf_handle_y, NULL, NULL);
-    if (kl_plat_thread_create(&nf_tid, nf_thread, NULL) != 0) return;
+    if (kl_internal_plat_thread_create(&nf_tid, nf_thread, NULL) != 0) return;
     for (int i = 0; i < 200 && kl_http_server_bound_port(&nf_srv) == 0; i++) kl_test_sleep_ms(10);
     const int port = kl_http_server_bound_port(&nf_srv);
     int fz = connect_to(port);
@@ -2844,7 +2844,7 @@ static void nf_round(int mode, char *ry, size_t cy, char *rz, size_t cz) {
     kl_test_closesock(fy);
     kl_test_closesock(fz);
     kl_http_server_stop(&nf_srv);
-    kl_plat_thread_join(&nf_tid);
+    kl_internal_plat_thread_join(&nf_tid);
     kl_http_server_free(&nf_srv);
 }
 
@@ -2927,7 +2927,7 @@ UTEST(async, a_handler_may_complete_and_cancel_another_connections_suspension) {
     ASSERT_EQ(kl_http_server_route(&xt_srv, "GET", "/a", xt_handle_a, NULL, NULL), 0);
     ASSERT_EQ(kl_http_server_route(&xt_srv, "GET", "/b", xt_handle_b, NULL, NULL), 0);
     ASSERT_EQ(kl_http_server_route(&xt_srv, "GET", "/c", xt_handle_c, NULL, NULL), 0);
-    ASSERT_EQ(kl_plat_thread_create(&xt_tid, xt_thread, NULL), 0);
+    ASSERT_EQ(kl_internal_plat_thread_create(&xt_tid, xt_thread, NULL), 0);
     for (int i = 0; i < 200 && kl_http_server_bound_port(&xt_srv) == 0; i++) kl_test_sleep_ms(10);
     const int port = kl_http_server_bound_port(&xt_srv);
     int fb = connect_to(port), fc = connect_to(port);
@@ -2946,7 +2946,7 @@ UTEST(async, a_handler_may_complete_and_cancel_another_connections_suspension) {
     (void)read_for(fc, cbuf, sizeof cbuf, 1000, &cc);
     kl_test_closesock(fa); kl_test_closesock(fb); kl_test_closesock(fc);
     kl_http_server_stop(&xt_srv);
-    kl_plat_thread_join(&xt_tid);
+    kl_internal_plat_thread_join(&xt_tid);
     kl_http_server_free(&xt_srv);
     ASSERT_EQ(kl_atomic_load_int(&xt_ready), 2);
     ASSERT_EQ(xt_complete_rc, 0);
@@ -2975,7 +2975,7 @@ static void id_cancel(KlAsyncOp *op, void *ud) { (void)op; IdRec *r = ud; r->can
     KlHttpServer s; init_test_server(&s);                                          \
     ASSERT_EQ(kl_event_ctx_init(&s.ev, &s.alloc_storage), 0);                      \
     s.config.suspended_hangup = KL_HTTP_SUSPEND_HANGUP_OFF;                        \
-    ASSERT_EQ(kl_http_conn_pool_init(&s.pool, (N), &s.alloc_storage), 0);          \
+    ASSERT_EQ(kl_internal_http_conn_pool_init(&s.pool, (N), &s.alloc_storage), 0);          \
     for (int i_ = 0; i_ < (N); i_++) {                                             \
         s.pool.conns[i_].parser = kl_http1_parser_llhttp(&s.alloc_storage);        \
         s.pool.conns[i_].stream.ctx = &s.ev;                                       \
@@ -2987,7 +2987,7 @@ static KlHttpConn *id_conn(KlHttpServer *s, int *peer) {
     set_nonblocking(fds[0]);
     set_nonblocking(fds[1]);
     *peer = fds[0];
-    KlHttpConn *c = kl_http_conn_acquire(&s->pool, fds[1]);
+    KlHttpConn *c = kl_internal_http_conn_acquire(&s->pool, fds[1]);
     if (c) c->state = KL_HTTP_CONN_PROCESSING;
     return c;
 }
@@ -3106,7 +3106,7 @@ UTEST(async_identity, tokens_are_rejected_after_teardown) {
     KlAsyncOp op = { .on_resume = id_resume, .on_cancel = id_cancel, .user_data = &r };
     KlAsyncToken t;
     ASSERT_EQ(frame_suspend(&s, a, &op, &t), 0);
-    kl_async_cancel_all(&s);                                   /* kl_http_server_free's first step */
+    kl_internal_async_cancel_all(&s);                                   /* kl_http_server_free's first step */
     ASSERT_EQ(r.cancelled, 1);
     ASSERT_EQ(op._gen, (uint64_t)0);
     a->stream.fd = -1;
@@ -3273,7 +3273,7 @@ UTEST(async_identity, retire_needs_the_connection_and_the_op_to_agree) {
     ASSERT_EQ(kl_async_complete(&s, t), -1);
     ASSERT_EQ(kl_async_cancel(&s, t), -1);
     ASSERT_EQ(r.resumed + r.cancelled, 0);
-    kl_async_cancel_all(&s);                                   /* terminates: the op is unlinked */
+    kl_internal_async_cancel_all(&s);                                   /* terminates: the op is unlinked */
     ASSERT_TRUE(s.async_ops == NULL);
     ASSERT_EQ(r.cancelled, 0);
     a->async_op = NULL;
@@ -3315,7 +3315,7 @@ UTEST(async_identity, an_on_deadline_cannot_suspend_another_connection) {
                      .on_cancel = oc_noop };
     KlAsyncToken ta;
     ASSERT_EQ(frame_suspend(&s, a, &op, &ta), 0);
-    kl_async_sweep_deadlines(&s, kl_monotonic_ms());      /* on_deadline, then the cancel of A */
+    kl_internal_async_sweep_deadlines(&s, kl_monotonic_ms());      /* on_deadline, then the cancel of A */
     ASSERT_EQ(g_oc_calls, 1);
     ASSERT_EQ(g_oc_rc, -1);                                /* refused: no frame of B */
     ASSERT_EQ(b->state, KL_HTTP_CONN_PROCESSING);
@@ -3356,7 +3356,7 @@ UTEST(async_identity, only_a_connection_handling_a_request_can_be_suspended) {
     KlHttpConn *c = id_conn(&s, &p1);
     ASSERT_TRUE(c != NULL);
     c->stream.fd = KL_INVALID_SOCKET;                /* the test closes its own socket pair */
-    kl_http_server_conn_release(&s, c);              /* slot back on the free list, CLOSED */
+    kl_internal_http_server_conn_release(&s, c);              /* slot back on the free list, CLOSED */
     ASSERT_EQ(c->state, KL_HTTP_CONN_CLOSED);
     IdRec r = {0};
     KlAsyncOp *op = calloc(1, sizeof *op);
@@ -3394,9 +3394,9 @@ UTEST(async_identity, only_a_connection_handling_a_request_can_be_suspended) {
     ASSERT_EQ(frame_suspend(&s, d, &op2, NULL), -1);
     d->route = &stream_route;                        /* a streaming route looks for it */
     ASSERT_EQ(frame_suspend(&s, d, &op2, NULL), 0);
-    kl_async_cancel_all(&s);
+    kl_internal_async_cancel_all(&s);
     free(op);
-    kl_async_sweep_deadlines(&s, kl_monotonic_ms()); /* nothing listed: no walk of freed memory */
+    kl_internal_async_sweep_deadlines(&s, kl_monotonic_ms()); /* nothing listed: no walk of freed memory */
     kl_test_closesock(p1); kl_test_closesock(p2); kl_test_closesock(p3);
     cleanup_test_server(&s);
 }
@@ -3453,7 +3453,7 @@ UTEST(async_identity, a_plain_routes_body_reader_cannot_suspend_and_no_response_
     ASSERT_EQ(kl_http_server_init(&pr_srv, &cfg), 0);
     ASSERT_EQ(kl_http_server_route(&pr_srv, "POST", "/b", pr_handle, NULL, pr_factory), 0);
     ASSERT_EQ(kl_http_server_route(&pr_srv, "GET", "/b", pr_handle, NULL, NULL), 0);
-    ASSERT_EQ(kl_plat_thread_create(&pr_tid, pr_thread, NULL), 0);
+    ASSERT_EQ(kl_internal_plat_thread_create(&pr_tid, pr_thread, NULL), 0);
     for (int i = 0; i < 200 && kl_http_server_bound_port(&pr_srv) == 0; i++) kl_test_sleep_ms(10);
     int fd = connect_to(kl_http_server_bound_port(&pr_srv));
     ASSERT_TRUE(fd >= 0);
@@ -3473,7 +3473,7 @@ UTEST(async_identity, a_plain_routes_body_reader_cannot_suspend_and_no_response_
     size_t nx = read_for(fd, extra, sizeof extra, 200, &closed);
     kl_test_closesock(fd);
     kl_http_server_stop(&pr_srv);
-    kl_plat_thread_join(&pr_tid);
+    kl_internal_plat_thread_join(&pr_tid);
     kl_http_server_free(&pr_srv);
     EXPECT_EQ(pr_susp_rc, -1);                          /* refused in a plain route's on_data */
     EXPECT_EQ(count_of(b1, "HTTP/1.1 200"), 1);
@@ -3501,14 +3501,14 @@ static void deadline_unresolved_case(int *utest_result, KlAsyncFn on_deadline) {
                      .on_cancel = id_cancel, .user_data = &r };
     KlAsyncToken t;
     ASSERT_EQ(frame_suspend(&s, a, &op, &t), 0);
-    kl_async_sweep_deadlines(&s, kl_monotonic_ms());
+    kl_internal_async_sweep_deadlines(&s, kl_monotonic_ms());
     ASSERT_EQ(g_dl_fired, on_deadline ? 1 : 0);
     ASSERT_EQ(r.cancelled, 1);
     ASSERT_EQ(r.resumed, 0);
     ASSERT_TRUE(s.async_ops == NULL);
     ASSERT_EQ(a->state, KL_HTTP_CONN_CLOSED);                  /* released, not stuck SUSPENDED */
     ASSERT_EQ(kl_async_complete(&s, t), -1);
-    kl_async_sweep_deadlines(&s, kl_monotonic_ms());           /* nothing left to fire */
+    kl_internal_async_sweep_deadlines(&s, kl_monotonic_ms());           /* nothing left to fire */
     ASSERT_EQ(r.cancelled, 1);
     kl_test_closesock(pa);
     cleanup_test_server(&s);
@@ -3532,16 +3532,16 @@ UTEST(async_deadline, a_rearmed_deadline_keeps_the_suspension) {
                      .on_cancel = id_cancel, .user_data = &r };
     KlAsyncToken t;
     ASSERT_EQ(frame_suspend(&s, a, &op, &t), 0);
-    kl_async_sweep_deadlines(&s, kl_monotonic_ms());
+    kl_internal_async_sweep_deadlines(&s, kl_monotonic_ms());
     ASSERT_EQ(g_dl_fired, 1);
     ASSERT_EQ(r.cancelled, 0);
     ASSERT_EQ(a->state, KL_HTTP_CONN_SUSPENDED);
     op.on_deadline = dl_rearm_later;                           /* re-arms beyond the sweep's now */
-    kl_async_sweep_deadlines(&s, op.deadline_ms);              /* the new deadline, unresolved */
+    kl_internal_async_sweep_deadlines(&s, op.deadline_ms);              /* the new deadline, unresolved */
     ASSERT_EQ(g_dl_fired, 2);
     ASSERT_EQ(r.cancelled, 0);                                 /* re-armed again */
     op.on_deadline = dl_nothing;
-    kl_async_sweep_deadlines(&s, op.deadline_ms);
+    kl_internal_async_sweep_deadlines(&s, op.deadline_ms);
     ASSERT_EQ(r.cancelled, 1);
     kl_test_closesock(pa);
     cleanup_test_server(&s);
@@ -3562,7 +3562,7 @@ UTEST(async_deadline, a_deadline_rearmed_to_now_is_cancelled_not_spun) {
     KlAsyncToken t;
     ASSERT_EQ(frame_suspend(&s, a, &op, &t), 0);
     for (int i = 0; i < 10; i++)
-        kl_async_sweep_deadlines(&s, kl_monotonic_ms() + 1);
+        kl_internal_async_sweep_deadlines(&s, kl_monotonic_ms() + 1);
     ASSERT_EQ(g_dl_fired, 1);
     ASSERT_EQ(r.cancelled, 1);
     ASSERT_TRUE(s.async_ops == NULL);
@@ -3592,7 +3592,7 @@ UTEST(async_deadline, a_deadline_sleep_resumes_with_its_kept_token) {
     k.op.deadline_ms = 1; k.op.on_resume = sk_resume; k.op.on_cancel = sk_cancel;
     k.op.on_deadline = sk_deadline;
     ASSERT_EQ(frame_suspend(&s, a, &k.op, &k.tok), 0);
-    kl_async_sweep_deadlines(&s, kl_monotonic_ms());
+    kl_internal_async_sweep_deadlines(&s, kl_monotonic_ms());
     ASSERT_EQ(k.resumed, 1);                              /* success, not the sweep's cancel */
     ASSERT_EQ(k.cancelled, 0);
     ASSERT_TRUE(s.async_ops == NULL);
@@ -3609,7 +3609,7 @@ UTEST(async_deadline, a_suspension_without_a_token_ends_by_the_deadline_cancel) 
     k.op.deadline_ms = 1; k.op.on_resume = sk_resume; k.op.on_cancel = sk_cancel;   /* no on_deadline */
     ASSERT_EQ(frame_suspend(&s, a, &k.op, NULL), 0);
     ASSERT_EQ(k.tok.gen, (uint64_t)0);                    /* nothing to resume it with */
-    kl_async_sweep_deadlines(&s, kl_monotonic_ms());
+    kl_internal_async_sweep_deadlines(&s, kl_monotonic_ms());
     ASSERT_EQ(k.cancelled, 1);
     ASSERT_EQ(k.resumed, 0);
     ASSERT_EQ(a->state, KL_HTTP_CONN_CLOSED);
@@ -3636,7 +3636,7 @@ UTEST(async_deadline, a_slow_callbacks_rearm_to_now_is_judged_on_the_fresh_clock
                      .on_cancel = id_cancel, .user_data = &r };
     KlAsyncToken t;
     ASSERT_EQ(frame_suspend(&s, a, &op, &t), 0);
-    kl_async_sweep_deadlines(&s, kl_monotonic_ms());     /* now is captured before the slow callback */
+    kl_internal_async_sweep_deadlines(&s, kl_monotonic_ms());     /* now is captured before the slow callback */
     ASSERT_EQ(g_dl_fired, 1);
     ASSERT_EQ(r.cancelled, 1);                            /* already due: unresolved */
     kl_test_closesock(pa);
@@ -3670,7 +3670,7 @@ static void heap_deadline_case(int *utest_result, int cancel) {
     h->op.on_deadline = heap_deadline;
     ASSERT_EQ(frame_suspend(&s, a, &h->op, &h->tok), 0);
     const KlAsyncToken t = h->tok;
-    kl_async_sweep_deadlines(&s, kl_monotonic_ms());
+    kl_internal_async_sweep_deadlines(&s, kl_monotonic_ms());
     ASSERT_EQ(g_heap_frees, 1);
     ASSERT_TRUE(s.async_ops == NULL);
     ASSERT_EQ(kl_async_complete(&s, t), -1);                   /* the freed op is never read */
@@ -3711,7 +3711,7 @@ UTEST(async_deadline, a_suspension_started_by_the_resume_is_not_cancelled) {
     ASSERT_TRUE(first != NULL);
     first->deadline_ms = 1; first->on_resume = chain2_resume; first->on_deadline = chain2_deadline;
     ASSERT_EQ(frame_suspend(&s, a, first, &g_chain_first_tok), 0);
-    kl_async_sweep_deadlines(&s, kl_monotonic_ms());
+    kl_internal_async_sweep_deadlines(&s, kl_monotonic_ms());
     ASSERT_EQ(a->state, KL_HTTP_CONN_SUSPENDED);               /* the second suspension holds */
     ASSERT_TRUE(kl_async_conn(&s, g_chain_next_tok) == a);
     ASSERT_TRUE(a->async_op == &g_chain_next);
@@ -3733,31 +3733,31 @@ typedef struct {
     void (*job)(void *);
     void *ud;
 } Baton;
-static void baton_init(Baton *b) { kl_plat_mutex_init(&b->mu); kl_plat_cond_init(&b->cv); b->phase = 0; }
-static void baton_free(Baton *b) { kl_plat_cond_destroy(&b->cv); kl_plat_mutex_destroy(&b->mu); }
+static void baton_init(Baton *b) { kl_internal_plat_mutex_init(&b->mu); kl_internal_plat_cond_init(&b->cv); b->phase = 0; }
+static void baton_free(Baton *b) { kl_internal_plat_cond_destroy(&b->cv); kl_internal_plat_mutex_destroy(&b->mu); }
 /* The helper thread: wait for the baton, run the job while holding the context, give it back. */
 static void baton_helper(void *arg) {
     Baton *b = arg;
-    kl_plat_mutex_lock(&b->mu);
-    while (b->phase != 1) kl_plat_cond_wait(&b->cv, &b->mu);
-    kl_plat_mutex_unlock(&b->mu);
+    kl_internal_plat_mutex_lock(&b->mu);
+    while (b->phase != 1) kl_internal_plat_cond_wait(&b->cv, &b->mu);
+    kl_internal_plat_mutex_unlock(&b->mu);
     b->job(b->ud);
-    kl_plat_mutex_lock(&b->mu);
+    kl_internal_plat_mutex_lock(&b->mu);
     b->phase = 2;
-    kl_plat_cond_broadcast(&b->cv);
-    kl_plat_mutex_unlock(&b->mu);
+    kl_internal_plat_cond_broadcast(&b->cv);
+    kl_internal_plat_mutex_unlock(&b->mu);
 }
 /* The current owner: hand the baton over and block until it comes back. */
 static void baton_run(Baton *b, void (*job)(void *), void *ud) {
     KlPlatThread t;
     b->job = job; b->ud = ud; b->phase = 0;
-    kl_plat_thread_create(&t, baton_helper, b);
-    kl_plat_mutex_lock(&b->mu);
+    kl_internal_plat_thread_create(&t, baton_helper, b);
+    kl_internal_plat_mutex_lock(&b->mu);
     b->phase = 1;
-    kl_plat_cond_broadcast(&b->cv);
-    while (b->phase != 2) kl_plat_cond_wait(&b->cv, &b->mu);
-    kl_plat_mutex_unlock(&b->mu);
-    kl_plat_thread_join(&t);
+    kl_internal_plat_cond_broadcast(&b->cv);
+    while (b->phase != 2) kl_internal_plat_cond_wait(&b->cv, &b->mu);
+    kl_internal_plat_mutex_unlock(&b->mu);
+    kl_internal_plat_thread_join(&t);
 }
 
 static KlHttpServer ho_srv;
@@ -3805,7 +3805,7 @@ UTEST(async_exec, a_synchronized_cross_thread_hand_off_completes_and_restores_th
     KlHttpServerConfig cfg = {.port = 0};
     ASSERT_EQ(kl_http_server_init(&ho_srv, &cfg), 0);
     ASSERT_EQ(kl_http_server_route(&ho_srv, "GET", "/h", ho_handle, NULL, NULL), 0);
-    ASSERT_EQ(kl_plat_thread_create(&ho_tid, ho_thread, NULL), 0);
+    ASSERT_EQ(kl_internal_plat_thread_create(&ho_tid, ho_thread, NULL), 0);
     for (int i = 0; i < 200 && kl_http_server_bound_port(&ho_srv) == 0; i++) kl_test_sleep_ms(10);
     int fd = connect_to(kl_http_server_bound_port(&ho_srv));
     ASSERT_TRUE(fd >= 0);
@@ -3815,7 +3815,7 @@ UTEST(async_exec, a_synchronized_cross_thread_hand_off_completes_and_restores_th
     read_until(fd, buf, sizeof buf, "helper\"}", 3000);
     kl_test_closesock(fd);
     kl_http_server_stop(&ho_srv);
-    kl_plat_thread_join(&ho_tid);
+    kl_internal_plat_thread_join(&ho_tid);
     kl_http_server_free(&ho_srv);
     EXPECT_TRUE(strstr(buf, "200 OK") != NULL);
     EXPECT_TRUE(strstr(buf, "{\"via\":\"helper\"}") != NULL);
@@ -3866,7 +3866,7 @@ UTEST(async_exec, a_hand_off_from_the_handler_may_suspend_its_connection) {
     KlHttpServerConfig cfg = {.port = 0};
     ASSERT_EQ(kl_http_server_init(&hs_srv, &cfg), 0);
     ASSERT_EQ(kl_http_server_route(&hs_srv, "GET", "/h", hs_handle, NULL, NULL), 0);
-    ASSERT_EQ(kl_plat_thread_create(&hs_tid, hs_thread, NULL), 0);
+    ASSERT_EQ(kl_internal_plat_thread_create(&hs_tid, hs_thread, NULL), 0);
     for (int i = 0; i < 200 && kl_http_server_bound_port(&hs_srv) == 0; i++) kl_test_sleep_ms(10);
     int fd = connect_to(kl_http_server_bound_port(&hs_srv));
     ASSERT_TRUE(fd >= 0);
@@ -3876,7 +3876,7 @@ UTEST(async_exec, a_hand_off_from_the_handler_may_suspend_its_connection) {
     read_until(fd, buf, sizeof buf, "handoff\"}", 3000);
     kl_test_closesock(fd);
     kl_http_server_stop(&hs_srv);
-    kl_plat_thread_join(&hs_tid);
+    kl_internal_plat_thread_join(&hs_tid);
     kl_http_server_free(&hs_srv);
     EXPECT_GT(hs_depth, 0);                            /* the handler's frame, seen from the helper */
     EXPECT_EQ(hs_rc, 0);
@@ -3893,7 +3893,7 @@ UTEST(async_exec, a_hand_off_without_transfer_in_cannot_suspend) {
     KlHttpServerConfig cfg = {.port = 0};
     ASSERT_EQ(kl_http_server_init(&hs_srv, &cfg), 0);
     ASSERT_EQ(kl_http_server_route(&hs_srv, "GET", "/h", hs_handle, NULL, NULL), 0);
-    ASSERT_EQ(kl_plat_thread_create(&hs_tid, hs_thread, NULL), 0);
+    ASSERT_EQ(kl_internal_plat_thread_create(&hs_tid, hs_thread, NULL), 0);
     for (int i = 0; i < 200 && kl_http_server_bound_port(&hs_srv) == 0; i++) kl_test_sleep_ms(10);
     int fd = connect_to(kl_http_server_bound_port(&hs_srv));
     ASSERT_TRUE(fd >= 0);
@@ -3903,7 +3903,7 @@ UTEST(async_exec, a_hand_off_without_transfer_in_cannot_suspend) {
     read_until(fd, buf, sizeof buf, "handler\"}", 3000);
     kl_test_closesock(fd);
     kl_http_server_stop(&hs_srv);
-    kl_plat_thread_join(&hs_tid);
+    kl_internal_plat_thread_join(&hs_tid);
     kl_http_server_free(&hs_srv);
     hs_annotate = 1;
     EXPECT_GT(hs_depth, 0);                            /* the handler's frame is on the loop thread */
@@ -3989,8 +3989,8 @@ UTEST(async_exec, a_frame_of_another_servers_connection_on_top_cannot_suspend_th
     ASSERT_EQ(kl_http_server_route(&xs_a, "GET", "/z", xs_handle_z, NULL, NULL), 0);
     ASSERT_EQ(kl_http_server_route(&xs_b, "GET", "/x", xs_handle_x, NULL, NULL), 0);
     ASSERT_EQ(kl_http_server_route(&xs_b, "GET", "/y", xs_handle_y, NULL, NULL), 0);
-    ASSERT_EQ(kl_plat_thread_create(&xs_ta, xs_run_a, NULL), 0);
-    ASSERT_EQ(kl_plat_thread_create(&xs_tb, xs_run_b, NULL), 0);
+    ASSERT_EQ(kl_internal_plat_thread_create(&xs_ta, xs_run_a, NULL), 0);
+    ASSERT_EQ(kl_internal_plat_thread_create(&xs_tb, xs_run_b, NULL), 0);
     for (int i = 0; i < 200 && (kl_http_server_bound_port(&xs_a) == 0 || kl_http_server_bound_port(&xs_b) == 0); i++)
         kl_test_sleep_ms(10);
     const int pa = kl_http_server_bound_port(&xs_a), pb = kl_http_server_bound_port(&xs_b);
@@ -4015,8 +4015,8 @@ UTEST(async_exec, a_frame_of_another_servers_connection_on_top_cannot_suspend_th
     kl_test_closesock(fz);
     kl_http_server_stop(&xs_a);
     kl_http_server_stop(&xs_b);
-    kl_plat_thread_join(&xs_ta);
-    kl_plat_thread_join(&xs_tb);
+    kl_internal_plat_thread_join(&xs_ta);
+    kl_internal_plat_thread_join(&xs_tb);
     kl_http_server_free(&xs_a);
     kl_http_server_free(&xs_b);
     ASSERT_TRUE(xs_kept != NULL && xs_kept == xs_conn_y);   /* the slot was reused */
@@ -4051,14 +4051,14 @@ static KlHttpServer dt_srv;
 static KlHttpServerExecOwner dt_prev;
 static void dt_bind(void) {
     memset(&dt_srv, 0, sizeof dt_srv);
-    dt_srv.exec_owner_tag = kl_plat_thread_tag();
+    dt_srv.exec_owner_tag = kl_internal_plat_thread_tag();
     dt_srv.exec_depth = 0;
     dt_srv.exec_bound = 1;
 }
 static void dt_on_thread(void (*fn)(void *)) {
     KlPlatThread t;
-    kl_plat_thread_create(&t, fn, NULL);
-    kl_plat_thread_join(&t);
+    kl_internal_plat_thread_create(&t, fn, NULL);
+    kl_internal_plat_thread_join(&t);
 }
 static int dt_aborts(void (*scenario)(void)) {
     fflush(stdout);
@@ -4126,21 +4126,21 @@ static int tk_in;
 static void tk_holder(void *u) {
     (void)u;
     (void)kl_http_server_exec_transfer_in(&tk_srv);
-    kl_plat_mutex_lock(&tk_mu);
+    kl_internal_plat_mutex_lock(&tk_mu);
     tk_in = 1;
-    kl_plat_cond_broadcast(&tk_cv);
-    for (;;) kl_plat_cond_wait(&tk_cv, &tk_mu);      /* holds the context and never gives it back */
+    kl_internal_plat_cond_broadcast(&tk_cv);
+    for (;;) kl_internal_plat_cond_wait(&tk_cv, &tk_mu);      /* holds the context and never gives it back */
 }
 static void tk_timer(void *u) {
     (void)u;
     static KlPlatThread t;
-    kl_plat_thread_create(&t, tk_holder, NULL);
-    kl_plat_mutex_lock(&tk_mu);
-    while (!tk_in) kl_plat_cond_wait(&tk_cv, &tk_mu);
-    kl_plat_mutex_unlock(&tk_mu);                    /* returns without waiting for it to come back */
+    kl_internal_plat_thread_create(&t, tk_holder, NULL);
+    kl_internal_plat_mutex_lock(&tk_mu);
+    while (!tk_in) kl_internal_plat_cond_wait(&tk_cv, &tk_mu);
+    kl_internal_plat_mutex_unlock(&tk_mu);                    /* returns without waiting for it to come back */
 }
 static void sc_loop_ticks_while_handed_off(void) {
-    kl_plat_mutex_init(&tk_mu); kl_plat_cond_init(&tk_cv);
+    kl_internal_plat_mutex_init(&tk_mu); kl_internal_plat_cond_init(&tk_cv);
     KlHttpServerConfig cfg = {.port = 0};
     if (kl_http_server_init(&tk_srv, &cfg) != 0) _exit(3);
     (void)kl_timer_add(kl_http_server_event_ctx(&tk_srv), 0, tk_timer, NULL);
@@ -4256,7 +4256,7 @@ UTEST(async_identity, e2e_a_job_outliving_a_deadline_resume_cannot_resume_the_ne
     KlThreadPoolConfig pc = { .num_workers = 1, .queue_capacity = 4 };
     tp_pool = kl_thread_pool_create(kl_http_server_event_ctx(&tp_srv), &pc);
     ASSERT_TRUE(tp_pool != NULL);
-    ASSERT_EQ(kl_plat_thread_create(&tp_tid, tp_thread, NULL), 0);
+    ASSERT_EQ(kl_internal_plat_thread_create(&tp_tid, tp_thread, NULL), 0);
     for (int i = 0; i < 200 && kl_http_server_bound_port(&tp_srv) == 0; i++) kl_test_sleep_ms(10);
     int fd = connect_to(kl_http_server_bound_port(&tp_srv));
     ASSERT_TRUE(fd >= 0);
@@ -4271,7 +4271,7 @@ UTEST(async_identity, e2e_a_job_outliving_a_deadline_resume_cannot_resume_the_ne
     for (int i = 0; i < 200 && !kl_atomic_load_int(&tp_job_done); i++) kl_test_sleep_ms(10);
     kl_test_closesock(fd);
     kl_http_server_stop(&tp_srv);
-    kl_plat_thread_join(&tp_tid);
+    kl_internal_plat_thread_join(&tp_tid);
     kl_thread_pool_free(tp_pool);
     kl_http_server_free(&tp_srv);
 
@@ -4375,13 +4375,13 @@ static int st_start(int read_timeout_ms, int drain_timeout_ms) {
     g_st_free_len = g_st_cyclic = g_st_active = g_st_occupied = g_st_slot_state = -1;
     if (kl_test_stats_probe_init(&st_probe, &st_srv) != 0) return -1;
     st_probe.on_loop = st_on_loop;
-    kl_plat_thread_create(&st_tid, st_thread, NULL);
+    kl_internal_plat_thread_create(&st_tid, st_thread, NULL);
     for (int i = 0; i < 200 && kl_http_server_bound_port(&st_srv) == 0; i++) kl_test_sleep_ms(10);
     return kl_http_server_bound_port(&st_srv);
 }
 static void st_stop(void) {
     kl_http_server_stop(&st_srv);
-    kl_plat_thread_join(&st_tid);
+    kl_internal_plat_thread_join(&st_tid);
     kl_test_stats_probe_free(&st_probe);
     kl_http_server_free(&st_srv);
 }
@@ -4458,7 +4458,7 @@ static void stale_drain_case(int *utest_result, int writer) {
     int p1 = st_probe_do(ST_STALE);
     uint64_t t0 = kl_monotonic_ms();
     kl_http_server_stop(&st_srv);
-    kl_plat_thread_join(&st_tid);
+    kl_internal_plat_thread_join(&st_tid);
     uint64_t took = kl_monotonic_ms() - t0;
     kl_test_stats_probe_free(&st_probe);
     kl_http_server_free(&st_srv);
@@ -4533,7 +4533,7 @@ static void stale_draining_case(int *utest_result, int writer) {
     g_st_req = NULL; g_st_conn = NULL; g_st_action = ST_NONE; g_st_state_after = -1;
     ASSERT_EQ(kl_test_stats_probe_init(&st_probe, &st_srv), 0);
     st_probe.on_loop = st_on_loop;
-    kl_plat_thread_create(&st_tid, st_thread, NULL);
+    kl_internal_plat_thread_create(&st_tid, st_thread, NULL);
     for (int i = 0; i < 200 && kl_http_server_bound_port(&st_srv) == 0; i++) kl_test_sleep_ms(10);
     int port = kl_http_server_bound_port(&st_srv);
     char b[1024];
@@ -4569,7 +4569,7 @@ UTEST(async, a_stale_await_body_on_a_draining_connection_is_refused) {
 }
 
 /* A completion loop closes a connection whose client half-closed while output is still queued
- * only once that output is out (kl_comp_close_after_output): the slot is CLOSED but not released,
+ * only once that output is out (kl_internal_comp_close_after_output): the slot is CLOSED but not released,
  * and its request still names it. A stale call in that window must leave it CLOSED, and the sweep
  * then releases it once, when the client that never reads times out. Here the output is a streamed
  * answer larger than the socket takes, sent before the handler parks on the body, and the client
@@ -4598,7 +4598,7 @@ UTEST(async, a_stale_call_while_closing_after_output_is_refused) {
     KlHttpServerConfig cfg = { .port = 0, .max_connections = 4, .read_timeout_ms = 1000,
                                .body_timeout_ms = 60000, .header_timeout_ms = -1 };
     ASSERT_EQ(kl_http_server_init(&st_srv, &cfg), 0);
-    if (!(kl_event_caps(&kl_http_server_event_ctx(&st_srv)->loop) & KL_EVENT_CAP_COMPLETION)) {
+    if (!(kl_internal_event_caps(&kl_http_server_event_ctx(&st_srv)->loop) & KL_EVENT_CAP_COMPLETION)) {
         kl_http_server_free(&st_srv);
         UTEST_SKIP("the close-after-output window is a completion-loop state");
     }
@@ -4610,7 +4610,7 @@ UTEST(async, a_stale_call_while_closing_after_output_is_refused) {
     kl_atomic_store_int(&g_st_destroyed, 0);
     ASSERT_EQ(kl_test_stats_probe_init(&st_probe, &st_srv), 0);
     st_probe.on_loop = st_on_loop;
-    kl_plat_thread_create(&st_tid, st_thread, NULL);
+    kl_internal_plat_thread_create(&st_tid, st_thread, NULL);
     for (int i = 0; i < 200 && kl_http_server_bound_port(&st_srv) == 0; i++) kl_test_sleep_ms(10);
     int port = kl_http_server_bound_port(&st_srv);
     int p = -1, closing_state = -1, closing_then_close = -1, closing_deferred = -1;
@@ -4832,7 +4832,7 @@ static void sg_case(int *utest_result, int mode, const char *want) {
     ASSERT_EQ(0, kl_http_server_init(&sg_srv, &cfg));
     kl_http_server_route_streaming_async(&sg_srv, "POST", "/sg", sg_handle, NULL, sg_factory);
     kl_http_server_route(&sg_srv, "GET", "/hello", sg_hello, NULL, NULL);
-    kl_plat_thread_create(&sg_tid, sg_thread, NULL);
+    kl_internal_plat_thread_create(&sg_tid, sg_thread, NULL);
     for (int i = 0; i < 200 && kl_http_server_bound_port(&sg_srv) == 0; i++) kl_test_sleep_ms(10);
     int port = kl_http_server_bound_port(&sg_srv);
     int fd = connect_to(port);
@@ -4863,7 +4863,7 @@ static void sg_case(int *utest_result, int mode, const char *want) {
         kl_test_closesock(h);
     }
     kl_http_server_stop(&sg_srv);
-    kl_plat_thread_join(&sg_tid);
+    kl_internal_plat_thread_join(&sg_tid);
     kl_http_server_free(&sg_srv);
     ASSERT_TRUE(fd >= 0);
     ASSERT_EQ(sg_susp_rc, 0);
@@ -5154,7 +5154,7 @@ static int cs_run(const CsCase *c, const char *pipelined, const char *then, char
     if (kl_http_server_init(&cs.srv, &cfg) != 0) return 0;
     (void)kl_http_server_route_streaming_async(&cs.srv, "POST", "/cs", cs_handler, NULL, cs_factory);
     (void)kl_http_server_route(&cs.srv, "GET", "/next", cs_next, NULL, NULL);
-    kl_plat_thread_create(&cs.tid, cs_thread, NULL);
+    kl_internal_plat_thread_create(&cs.tid, cs_thread, NULL);
     for (int i = 0; i < 200 && kl_http_server_bound_port(&cs.srv) == 0; i++) kl_test_sleep_ms(5);
     int fd = connect_to(kl_http_server_bound_port(&cs.srv));
     int ok = fd >= 0;
@@ -5175,7 +5175,7 @@ static int cs_run(const CsCase *c, const char *pipelined, const char *then, char
     }
     kl_test_sleep_ms(30);
     kl_http_server_stop(&cs.srv);
-    kl_plat_thread_join(&cs.tid);
+    kl_internal_plat_thread_join(&cs.tid);
     kl_http_server_free(&cs.srv);
     mock_tls_split_record = 0;
     mock_tls_sock_serve_max = 0;
@@ -5254,7 +5254,7 @@ UTEST(chunk_stop, pause_from_a_timer_holds_what_arrives) {
                                    .read_timeout_ms = 3000, .tls = tls ? &tc : NULL };
         ASSERT_EQ(kl_http_server_init(&cs.srv, &cfg), 0);
         (void)kl_http_server_route_streaming_async(&cs.srv, "POST", "/cs", cs_handler, NULL, cs_factory);
-        kl_plat_thread_create(&cs.tid, cs_thread, NULL);
+        kl_internal_plat_thread_create(&cs.tid, cs_thread, NULL);
         for (int i = 0; i < 200 && kl_http_server_bound_port(&cs.srv) == 0; i++) kl_test_sleep_ms(5);
         int fd = connect_to(kl_http_server_bound_port(&cs.srv));
         ASSERT_TRUE(fd >= 0);
@@ -5268,7 +5268,7 @@ UTEST(chunk_stop, pause_from_a_timer_holds_what_arrives) {
         (void)cs_read_one(fd, out, sizeof out, 3000);
         kl_test_closesock(fd);
         kl_http_server_stop(&cs.srv);
-        kl_plat_thread_join(&cs.tid);
+        kl_internal_plat_thread_join(&cs.tid);
         kl_http_server_free(&cs.srv);
         EXPECT_TRUE(cs_whole(out, "AAAAABBBBBCCCCC"));      /* was (completion): the posted receive
                                                               * reached on_data while paused */
@@ -5382,7 +5382,7 @@ UTEST(chunk_stop, paused_with_kept_bytes_then_the_client_resets) {
                                .read_timeout_ms = 400 };
     ASSERT_EQ(kl_http_server_init(&cs.srv, &cfg), 0);
     (void)kl_http_server_route_streaming_async(&cs.srv, "POST", "/cs", cs_handler, NULL, cs_factory);
-    kl_plat_thread_create(&cs.tid, cs_thread, NULL);
+    kl_internal_plat_thread_create(&cs.tid, cs_thread, NULL);
     for (int i = 0; i < 200 && kl_http_server_bound_port(&cs.srv) == 0; i++) kl_test_sleep_ms(5);
     int fd = connect_to(kl_http_server_bound_port(&cs.srv));
     ASSERT_TRUE(fd >= 0);
@@ -5396,7 +5396,7 @@ UTEST(chunk_stop, paused_with_kept_bytes_then_the_client_resets) {
     kl_test_closesock(fd);
     kl_test_sleep_ms(900);
     kl_http_server_stop(&cs.srv);
-    kl_plat_thread_join(&cs.tid);
+    kl_internal_plat_thread_join(&cs.tid);
     kl_http_server_free(&cs.srv);
     cs_pause_ms = 60;
     EXPECT_EQ(cs.calls, 1);
@@ -5404,7 +5404,7 @@ UTEST(chunk_stop, paused_with_kept_bytes_then_the_client_resets) {
     EXPECT_LE(cs.errors, 1);
     EXPECT_EQ(cs.destroys, 1);
 #ifdef __linux__
-    if (!(kl_event_caps(&cs.srv.ev.loop) & KL_EVENT_CAP_COMPLETION)) EXPECT_EQ(cs.errors, 1);
+    if (!(kl_internal_event_caps(&cs.srv.ev.loop) & KL_EVENT_CAP_COMPLETION)) EXPECT_EQ(cs.errors, 1);
 #endif
 }
 
@@ -5426,7 +5426,7 @@ UTEST(chunk_stop, paused_with_a_full_kept_buffer_then_the_client_resets) {
                                .read_timeout_ms = 4000 };
     ASSERT_EQ(kl_http_server_init(&cs.srv, &cfg), 0);
     (void)kl_http_server_route(&cs.srv, "POST", "/cs", cs_plain, NULL, cs_factory);
-    kl_plat_thread_create(&cs.tid, cs_thread, NULL);
+    kl_internal_plat_thread_create(&cs.tid, cs_thread, NULL);
     for (int i = 0; i < 200 && kl_http_server_bound_port(&cs.srv) == 0; i++) kl_test_sleep_ms(5);
     int fd = connect_to(kl_http_server_bound_port(&cs.srv));
     ASSERT_TRUE(fd >= 0);
@@ -5442,7 +5442,7 @@ UTEST(chunk_stop, paused_with_a_full_kept_buffer_then_the_client_resets) {
     kl_test_sleep_ms(1000);                    /* well inside read_timeout_ms */
     uint64_t cpu = process_cpu_ms() - cpu0;
     kl_http_server_stop(&cs.srv);
-    kl_plat_thread_join(&cs.tid);
+    kl_internal_plat_thread_join(&cs.tid);
     kl_http_server_free(&cs.srv);
     cs_pause_ms = 60;
     EXPECT_EQ(cs.calls, 1);
@@ -5451,7 +5451,7 @@ UTEST(chunk_stop, paused_with_a_full_kept_buffer_then_the_client_resets) {
     EXPECT_EQ(cs.destroys, 1);
     EXPECT_LT(cpu, (uint64_t)400);                       /* was (epoll, poll): a busy loop for the whole wait */
 #ifdef __linux__
-    if (!(kl_event_caps(&cs.srv.ev.loop) & KL_EVENT_CAP_COMPLETION)) EXPECT_EQ(cs.errors, 1);
+    if (!(kl_internal_event_caps(&cs.srv.ev.loop) & KL_EVENT_CAP_COMPLETION)) EXPECT_EQ(cs.errors, 1);
 #endif
 }
 
@@ -5537,7 +5537,7 @@ UTEST(chunk_stop, on_data_that_suspends_and_refuses_the_body) {
                                        .read_timeout_ms = 3000 };
             ASSERT_EQ(kl_http_server_init(&se.srv, &cfg), 0);
             (void)kl_http_server_route_streaming_async(&se.srv, "POST", "/se", se_handler, NULL, se_factory);
-            kl_plat_thread_create(&se.tid, se_thread, NULL);
+            kl_internal_plat_thread_create(&se.tid, se_thread, NULL);
             for (int i = 0; i < 200 && kl_http_server_bound_port(&se.srv) == 0; i++) kl_test_sleep_ms(5);
             int fd = connect_to(kl_http_server_bound_port(&se.srv));
             ASSERT_TRUE(fd >= 0);
@@ -5559,7 +5559,7 @@ UTEST(chunk_stop, on_data_that_suspends_and_refuses_the_body) {
                 kl_test_sleep_ms(30);
             }
             kl_http_server_stop(&se.srv);
-            kl_plat_thread_join(&se.tid);
+            kl_internal_plat_thread_join(&se.tid);
             kl_http_server_free(&se.srv);
             if (se.ctx) { free(se.ctx); se.ctx = NULL; }
             EXPECT_EQ(se.bad, 0);
@@ -5762,7 +5762,7 @@ static int ra_run(int cl, int free_in_destroy, int hangup, char *out, size_t cap
                                .read_timeout_ms = 3000 };
     if (kl_http_server_init(&cs.srv, &cfg) != 0) return 0;
     (void)kl_http_server_route_streaming_async(&cs.srv, "POST", "/ra", cs_handler, NULL, ra_factory);
-    kl_plat_thread_create(&cs.tid, cs_thread, NULL);
+    kl_internal_plat_thread_create(&cs.tid, cs_thread, NULL);
     for (int i = 0; i < 200 && kl_http_server_bound_port(&cs.srv) == 0; i++) kl_test_sleep_ms(5);
     int fd = connect_to(kl_http_server_bound_port(&cs.srv));
     if (fd >= 0) {
@@ -5781,7 +5781,7 @@ static int ra_run(int cl, int free_in_destroy, int hangup, char *out, size_t cap
         }
     }
     kl_http_server_stop(&cs.srv);
-    kl_plat_thread_join(&cs.tid);
+    kl_internal_plat_thread_join(&cs.tid);
     kl_http_server_free(&cs.srv);
     if (ra.ctx) { free(ra.ctx); ra.ctx = NULL; }
     return fd >= 0;
@@ -5831,7 +5831,7 @@ UTEST(owed_complete, paused_with_completion_owed_then_the_client_leaves) {
                                    .read_timeout_ms = 400 };
         ASSERT_EQ(kl_http_server_init(&cs.srv, &cfg), 0);
         (void)kl_http_server_route_streaming_async(&cs.srv, "POST", "/cs", cs_handler, NULL, cs_factory);
-        kl_plat_thread_create(&cs.tid, cs_thread, NULL);
+        kl_internal_plat_thread_create(&cs.tid, cs_thread, NULL);
         for (int i = 0; i < 200 && kl_http_server_bound_port(&cs.srv) == 0; i++) kl_test_sleep_ms(5);
         int fd = connect_to(kl_http_server_bound_port(&cs.srv));
         ASSERT_TRUE(fd >= 0);
@@ -5845,7 +5845,7 @@ UTEST(owed_complete, paused_with_completion_owed_then_the_client_leaves) {
         kl_test_closesock(fd);
         kl_test_sleep_ms(900);
         kl_http_server_stop(&cs.srv);
-        kl_plat_thread_join(&cs.tid);
+        kl_internal_plat_thread_join(&cs.tid);
         kl_http_server_free(&cs.srv);
         cs_pause_ms = 60;
         EXPECT_EQ(cs.complete_while_stopped, 0);
@@ -5856,7 +5856,7 @@ UTEST(owed_complete, paused_with_completion_owed_then_the_client_leaves) {
         /* epoll and poll report a reset even with no interest registered: the cut body's on_error.
          * (A completion loop posts no receive while paused, and kqueue's filters are disabled: the
          * deadline ends it, a 408 and only the destroy.) */
-        if (!(kl_event_caps(&cs.srv.ev.loop) & KL_EVENT_CAP_COMPLETION)) EXPECT_EQ(cs.errors, 1);
+        if (!(kl_internal_event_caps(&cs.srv.ev.loop) & KL_EVENT_CAP_COMPLETION)) EXPECT_EQ(cs.errors, 1);
 #endif
     }
 }

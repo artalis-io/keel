@@ -4,7 +4,7 @@
 #include <keel/event_ctx.h>
 #include <keel/socket.h>
 #include <keel/tls.h>     /* KlTls: a fake session for the HEAD file resend test */
-#include "event_caps.h"   /* kl_event_caps: the loop's drive model decides the stream writer */
+#include "event_caps.h"   /* kl_internal_event_caps: the loop's drive model decides the stream writer */
 #include "http_response_internal.h"
 #include <keel/http_compress.h>
 #include "net_compat.h"
@@ -34,7 +34,7 @@ UTEST(response, stream_writev_rejects_length_sum_overflow) {
         { .base = (void *)"y", .len = 1 },
     };
 
-    ASSERT_EQ(kl_http_response_stream_writev(&res, iov, 2), -1);
+    ASSERT_EQ(kl_internal_http_response_stream_writev(&res, iov, 2), -1);
     ASSERT_EQ(res.stream_error, 1);
     kl_http_response_free(&res);
 }
@@ -252,7 +252,7 @@ UTEST(response, streaming_chunked_explicit_builtin_provider) {
     KlAllocator a = kl_allocator_default();
     KlEventCtx ectx;
     ASSERT_EQ(kl_event_ctx_init(&ectx, &a), 0);
-    int completion = (kl_event_caps(&ectx.loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    int completion = (kl_internal_event_caps(&ectx.loop) & KL_EVENT_CAP_COMPLETION) != 0;
 #ifdef _WIN32
     ectx.sockets = kl_socket_provider_winsock();
 #else
@@ -1295,7 +1295,7 @@ UTEST(http_response, end_stream_on_a_failed_drain_still_fails) { end_stream_at_c
 
 /* ── Bounded streaming: kl_http_response_stream_try_writev and the writable edge ───────────────────
  * A response over a fake socket provider whose send takes everything or nothing on demand, and
- * records what reached the wire. The progress point (kl_http_response_stream_progress) is called
+ * records what reached the wire. The progress point (kl_internal_http_response_stream_progress) is called
  * directly, as the server's flush points do. */
 typedef struct {
     int open;                 /* 1 = send takes everything, 0 = takes nothing (would-block) */
@@ -1349,7 +1349,7 @@ static int gate_begin(Gate *t, size_t cap) {
 static void gate_progress(Gate *t) {
     t->g.open = 1;
     (void)kl_drain_flush(&t->res.drain);
-    kl_http_response_stream_progress(&t->res);
+    kl_internal_http_response_stream_progress(&t->res);
 }
 
 UTEST(stream_admission, statuses_before_begin_after_end_and_on_null) {
@@ -1433,7 +1433,7 @@ UTEST(stream_admission, no_edge_while_pending_is_at_capacity) {
     memset(p, 'p', sizeof p);
     EXPECT_EQ(kl_http_response_stream_try_write(&t.res, p, 1024 - 7), KL_HTTP_STREAM_ACCEPTED);
     EXPECT_EQ(kl_http_response_stream_try_write(&t.res, "x", 1), KL_HTTP_STREAM_WOULD_BLOCK);
-    kl_http_response_stream_progress(&t.res);              /* pending == capacity: no edge */
+    kl_internal_http_response_stream_progress(&t.res);              /* pending == capacity: no edge */
     EXPECT_EQ(t.fired, 0);
     EXPECT_TRUE(t.res.stream_writable_armed);
     gate_progress(&t);
@@ -1454,7 +1454,7 @@ UTEST(stream_admission, a_retry_that_still_does_not_fit_re_arms) {
     t.g.wire_len = sizeof t.g.wire - 10;                   /* the "socket" takes 10 bytes */
     (void)kl_drain_flush(&t.res.drain);
     t.g.open = 0;
-    kl_http_response_stream_progress(&t.res);
+    kl_internal_http_response_stream_progress(&t.res);
     EXPECT_EQ(t.fired, 1);
     /* ...but the retry still does not fit (517 + 527 > 1024): WOULD_BLOCK again, which re-arms. */
     EXPECT_EQ(kl_http_response_stream_try_write(&t.res, p, 520), KL_HTTP_STREAM_WOULD_BLOCK);
@@ -1518,7 +1518,7 @@ UTEST(stream_admission, invalid_arguments_fail_the_stream) {
 }
 
 /* ── The legacy writers' invalid input: the bounded writer's rule ─────────────────────────────────
- * kl_http_response_stream_write (the writer from begin_stream) and kl_http_response_stream_writev
+ * kl_internal_http_response_stream_write (the writer from begin_stream) and kl_internal_http_response_stream_writev
  * refuse an invalid write on an open stream as the bounded writer does: -1, the stream failed
  * (sticky, the end refused), nothing emitted. The arguments are checked before the HEAD shortcut. */
 enum { LW_NULL_DATA, LW_V_NULL_BASE, LW_V_NULL_IOV, LW_V_IOVCNT_NEG, LW_V_IOVCNT_OVER, LW_V_OVERFLOW,
@@ -1527,14 +1527,14 @@ static int lw_invalid(int site, KlHttpResponse *res) {
     KlIoVec iov[KL_HTTP_STREAM_IOV_MAX + 1];
     for (int i = 0; i <= KL_HTTP_STREAM_IOV_MAX; i++) iov[i] = (KlIoVec){ .base = "x", .len = 1 };
     switch (site) {
-    case LW_NULL_DATA:     return kl_http_response_stream_write(res, NULL, 5);
+    case LW_NULL_DATA:     return kl_internal_http_response_stream_write(res, NULL, 5);
     case LW_V_NULL_BASE:   iov[1] = (KlIoVec){ .base = NULL, .len = 5 };   /* after a valid entry */
-                           return kl_http_response_stream_writev(res, iov, 2);
-    case LW_V_NULL_IOV:    return kl_http_response_stream_writev(res, NULL, 1);
-    case LW_V_IOVCNT_NEG:  return kl_http_response_stream_writev(res, iov, -1);
-    case LW_V_IOVCNT_OVER: return kl_http_response_stream_writev(res, iov, KL_HTTP_STREAM_IOV_MAX + 1);
+                           return kl_internal_http_response_stream_writev(res, iov, 2);
+    case LW_V_NULL_IOV:    return kl_internal_http_response_stream_writev(res, NULL, 1);
+    case LW_V_IOVCNT_NEG:  return kl_internal_http_response_stream_writev(res, iov, -1);
+    case LW_V_IOVCNT_OVER: return kl_internal_http_response_stream_writev(res, iov, KL_HTTP_STREAM_IOV_MAX + 1);
     default:               iov[0].len = SIZE_MAX;                  /* the total overflows; never read */
-                           return kl_http_response_stream_writev(res, iov, 2);
+                           return kl_internal_http_response_stream_writev(res, iov, 2);
     }
 }
 
@@ -1544,12 +1544,12 @@ UTEST(stream_legacy_invalid, every_invalid_write_fails_the_stream_and_emits_noth
             Gate t;
             ASSERT_EQ(gate_begin(&t, 1024), 0);
             t.res.head_request = head;
-            if (!head) ASSERT_EQ(kl_http_response_stream_write(&t.res, "ab", 2), 0);
+            if (!head) ASSERT_EQ(kl_internal_http_response_stream_write(&t.res, "ab", 2), 0);
             size_t pending = kl_http_response_stream_pending(&t.res);
             ASSERT_EQ(-1, lw_invalid(site, &t.res));
             EXPECT_EQ(1, t.res.stream_error);
             EXPECT_EQ(pending, kl_http_response_stream_pending(&t.res));   /* nothing added */
-            EXPECT_EQ(-1, kl_http_response_stream_write(&t.res, "x", 1));   /* sticky */
+            EXPECT_EQ(-1, kl_internal_http_response_stream_write(&t.res, "x", 1));   /* sticky */
             EXPECT_EQ(-1, kl_http_response_end_stream(&t.res));
             EXPECT_FALSE(t.res.stream_ended);
             t.g.open = 1;
@@ -1569,11 +1569,11 @@ UTEST(stream_legacy_invalid, empty_writes_and_head_stay_valid) {
         ASSERT_EQ(gate_begin(&t, 1024), 0);
         t.res.head_request = head;
         KlIoVec v[2] = { { NULL, 0 }, { "ab", 2 } };
-        EXPECT_EQ(0, kl_http_response_stream_write(&t.res, NULL, 0));
-        EXPECT_EQ(0, kl_http_response_stream_writev(&t.res, NULL, 0));
-        EXPECT_EQ(0, kl_http_response_stream_writev(&t.res, v, 1));
+        EXPECT_EQ(0, kl_internal_http_response_stream_write(&t.res, NULL, 0));
+        EXPECT_EQ(0, kl_internal_http_response_stream_writev(&t.res, NULL, 0));
+        EXPECT_EQ(0, kl_internal_http_response_stream_writev(&t.res, v, 1));
         EXPECT_EQ((size_t)0, kl_http_response_stream_pending(&t.res));
-        EXPECT_EQ(0, kl_http_response_stream_writev(&t.res, v, 2));     /* a NULL empty entry */
+        EXPECT_EQ(0, kl_internal_http_response_stream_writev(&t.res, v, 2));     /* a NULL empty entry */
         EXPECT_EQ(0, t.res.stream_error);
         EXPECT_EQ(head ? (size_t)0 : (size_t)7, kl_http_response_stream_pending(&t.res));
         EXPECT_EQ(0, kl_http_response_end_stream(&t.res));
@@ -1591,8 +1591,8 @@ UTEST(stream_legacy_invalid, empty_writes_and_head_stay_valid) {
 /* No open stream: refused before the arguments are looked at, nothing changed (not sticky); no
  * response at all: -1. As the bounded writer answers CLOSED and ERROR there. */
 UTEST(stream_legacy_invalid, no_stream_is_refused_without_failing_it) {
-    EXPECT_EQ(-1, kl_http_response_stream_write(NULL, NULL, 5));
-    EXPECT_EQ(-1, kl_http_response_stream_writev(NULL, NULL, 1));
+    EXPECT_EQ(-1, kl_internal_http_response_stream_write(NULL, NULL, 5));
+    EXPECT_EQ(-1, kl_internal_http_response_stream_writev(NULL, NULL, 1));
     KlAllocator a = kl_allocator_default();
     KlHttpResponse res;
     ASSERT_EQ(kl_http_response_init(&res, &a), 0);
@@ -1619,8 +1619,8 @@ UTEST(stream_legacy_invalid, a_null_base_of_length_one_fails_the_stream) {
         Gate t;
         ASSERT_EQ(gate_begin(&t, 1024), 0);
         KlIoVec v[2] = { { "a", 1 }, { NULL, 1 } };
-        if (site == 0) EXPECT_EQ(-1, kl_http_response_stream_write(&t.res, NULL, 1));
-        else if (site == 1) EXPECT_EQ(-1, kl_http_response_stream_writev(&t.res, v, 2));
+        if (site == 0) EXPECT_EQ(-1, kl_internal_http_response_stream_write(&t.res, NULL, 1));
+        else if (site == 1) EXPECT_EQ(-1, kl_internal_http_response_stream_writev(&t.res, v, 2));
         else EXPECT_EQ(KL_HTTP_STREAM_ERROR, kl_http_response_stream_try_writev(&t.res, v, 2));
         EXPECT_EQ(1, t.res.stream_error);
         EXPECT_EQ((size_t)0, kl_http_response_stream_pending(&t.res));
@@ -1698,8 +1698,8 @@ UTEST(stream_admission, the_stream_capacity_also_caps_the_legacy_writer) {
     EXPECT_EQ(t.res.drain.max_size, (size_t)4096);         /* begin_stream used the capacity */
     static char p[4096];
     memset(p, 'p', sizeof p);
-    EXPECT_EQ(kl_http_response_stream_write(&t.res, p, 3000), 0);
-    EXPECT_EQ(kl_http_response_stream_write(&t.res, p, 3000), -1);   /* past it: fatal, as before */
+    EXPECT_EQ(kl_internal_http_response_stream_write(&t.res, p, 3000), 0);
+    EXPECT_EQ(kl_internal_http_response_stream_write(&t.res, p, 3000), -1);   /* past it: fatal, as before */
     EXPECT_TRUE(t.res.stream_error);
     kl_http_response_free(&t.res);
     ASSERT_EQ(gate_begin(&t, 0), 0);
@@ -1727,11 +1727,11 @@ UTEST(stream_termination, a_write_after_end_is_refused_and_emits_nothing) {
     Gate t;
     ASSERT_EQ(gate_begin(&t, 4096), 0);
     t.g.open = 1;
-    EXPECT_EQ(kl_http_response_stream_write(&t.res, "abc", 3), 0);
+    EXPECT_EQ(kl_internal_http_response_stream_write(&t.res, "abc", 3), 0);
     EXPECT_EQ(kl_http_response_end_stream(&t.res), 0);
-    EXPECT_EQ(kl_http_response_stream_write(&t.res, "late", 4), -1);   /* was 0, and on the wire */
+    EXPECT_EQ(kl_internal_http_response_stream_write(&t.res, "late", 4), -1);   /* was 0, and on the wire */
     KlIoVec v = { (void *)"late", 4 };
-    EXPECT_EQ(kl_http_response_stream_writev(&t.res, &v, 1), -1);
+    EXPECT_EQ(kl_internal_http_response_stream_writev(&t.res, &v, 1), -1);
     EXPECT_EQ(kl_http_response_stream_try_write(&t.res, "late", 4), KL_HTTP_STREAM_CLOSED);
     EXPECT_EQ(kl_http_response_end_stream(&t.res), 0);                  /* still idempotent */
     EXPECT_FALSE(t.res.stream_error);                                   /* the ended body is intact */
@@ -1749,7 +1749,7 @@ static void od_end(void *ctx) {
     (void)ctx;
     if (g_od_calls++) return;
     g_od->g.open = 0;                                 /* the socket is full again */
-    (void)kl_http_response_stream_write(&g_od->res, "TAIL", 4);
+    (void)kl_internal_http_response_stream_write(&g_od->res, "TAIL", 4);
     (void)kl_http_response_end_stream(&g_od->res);
 }
 UTEST(stream_termination, send_is_not_done_while_on_drain_refilled_the_drain) {
@@ -1757,7 +1757,7 @@ UTEST(stream_termination, send_is_not_done_while_on_drain_refilled_the_drain) {
     ASSERT_EQ(gate_begin(&t, 4096), 0);
     g_od = &t;
     g_od_calls = 0;
-    EXPECT_EQ(kl_http_response_stream_write(&t.res, "abc", 3), 0);     /* buffered: gate closed */
+    EXPECT_EQ(kl_internal_http_response_stream_write(&t.res, "abc", 3), 0);     /* buffered: gate closed */
     kl_drain_on_drain(&t.res.drain, od_end, NULL);
     t.g.open = 1;
     EXPECT_EQ(kl_http_response_send(&t.res), 1);       /* was 0: the tail is still buffered */
@@ -1777,12 +1777,12 @@ UTEST(stream_termination, stream_calls_after_reset_answer_closed_and_write_nothi
     Gate t;
     ASSERT_EQ(gate_begin(&t, 4096), 0);
     t.g.open = 1;
-    EXPECT_EQ(kl_http_response_stream_write(&t.res, "abc", 3), 0);
+    EXPECT_EQ(kl_internal_http_response_stream_write(&t.res, "abc", 3), 0);
     EXPECT_EQ(kl_http_response_end_stream(&t.res), 0);
     size_t before = t.g.wire_len;
     kl_http_response_reset(&t.res);
     EXPECT_EQ(kl_http_response_stream_try_write(&t.res, "x", 1), KL_HTTP_STREAM_CLOSED);
-    EXPECT_EQ(kl_http_response_stream_write(&t.res, "x", 1), -1);      /* was 0, a chunk on the wire */
+    EXPECT_EQ(kl_internal_http_response_stream_write(&t.res, "x", 1), -1);      /* was 0, a chunk on the wire */
     EXPECT_EQ(kl_http_response_end_stream(&t.res), -1);                /* was 0, a bare terminator */
     EXPECT_EQ(kl_http_response_stream_pending(&t.res), (size_t)0);
     EXPECT_EQ(t.g.wire_len, before);
@@ -1795,16 +1795,16 @@ UTEST(stream_termination, stream_calls_after_free_answer_closed_and_write_nothin
     Gate t;
     ASSERT_EQ(gate_begin(&t, 4096), 0);
     t.g.open = 1;
-    EXPECT_EQ(kl_http_response_stream_write(&t.res, "abc", 3), 0);   /* begun, not ended */
+    EXPECT_EQ(kl_internal_http_response_stream_write(&t.res, "abc", 3), 0);   /* begun, not ended */
     size_t before = t.g.wire_len;
     kl_http_response_free(&t.res);
     EXPECT_EQ(kl_http_response_stream_try_write(&t.res, "x", 1), KL_HTTP_STREAM_CLOSED);  /* was ERROR */
     EXPECT_FALSE(t.res.stream_error);
-    EXPECT_EQ(kl_http_response_stream_write(&t.res, "x", 1), -1);
+    EXPECT_EQ(kl_internal_http_response_stream_write(&t.res, "x", 1), -1);
     EXPECT_EQ(kl_http_response_end_stream(&t.res), -1);
     EXPECT_EQ(kl_http_response_stream_pending(&t.res), (size_t)0);
     EXPECT_EQ(kl_http_response_stream_on_writable(&t.res, gate_on_writable, &t), 0);
-    kl_http_response_stream_progress(&t.res);                          /* never fires: no stream */
+    kl_internal_http_response_stream_progress(&t.res);                          /* never fires: no stream */
     EXPECT_EQ(t.fired, 0);
     KlHttpResponseWriteFn w;
     void *wc;
@@ -1825,7 +1825,7 @@ UTEST(stream_termination, a_second_begin_is_refused_and_writes_nothing) {
     void *wc;
     size_t hdr_len = t.res.hdr_len;
     EXPECT_EQ(kl_http_response_begin_stream(&t.res, 200, &w, &wc), -1);   /* begun: refused */
-    EXPECT_EQ(kl_http_response_stream_write(&t.res, "abc", 3), 0);
+    EXPECT_EQ(kl_internal_http_response_stream_write(&t.res, "abc", 3), 0);
     EXPECT_EQ(kl_http_response_end_stream(&t.res), 0);
     size_t wire = t.g.wire_len;
     EXPECT_EQ(kl_http_response_begin_stream(&t.res, 200, &w, &wc), -1);   /* ended: refused */
@@ -1939,10 +1939,10 @@ UTEST(response, sink_takes_the_body_unframed_and_bounded) {
     memset(fill, 'x', sizeof(fill));
     ASSERT_EQ(KL_HTTP_STREAM_ACCEPTED, kl_http_response_stream_try_write(&res, fill, 59));  /* = 64 */
     ASSERT_EQ(KL_HTTP_STREAM_WOULD_BLOCK, kl_http_response_stream_try_write(&res, "!", 1));
-    ASSERT_EQ(KL_HTTP_STREAM_WOULD_BLOCK, kl_http_response_stream_admit(&res, 1));
+    ASSERT_EQ(KL_HTTP_STREAM_WOULD_BLOCK, kl_internal_http_response_stream_admit(&res, 1));
     ASSERT_EQ((size_t)64, f.len);                                       /* nothing of it taken */
     f.taken = 10;                                                       /* the transport pulled */
-    kl_http_response_stream_progress(&res);
+    kl_internal_http_response_stream_progress(&res);
     ASSERT_EQ(1, g_sink_edges);                                         /* the edge fires once */
     ASSERT_EQ(KL_HTTP_STREAM_ACCEPTED, kl_http_response_stream_try_write(&res, "!", 1));
 
@@ -2023,12 +2023,12 @@ UTEST(response, stream_on_close_is_for_sink_streams_and_fires_once) {
     ASSERT_EQ(KL_HTTP_STREAM_WOULD_BLOCK, kl_http_response_stream_try_write(&res, "q", 1));
     g_close_calls = 0; g_sink_edges = 0;
     res.stream_ended = 1;                            /* sealed, as the transport does first */
-    kl_http_response_stream_closed(&res, 0);
-    kl_http_response_stream_closed(&res, 1);         /* a second report is not a second call */
+    kl_internal_http_response_stream_closed(&res, 0);
+    kl_internal_http_response_stream_closed(&res, 1);         /* a second report is not a second call */
     ASSERT_EQ(1, g_close_calls);
     ASSERT_EQ(0, g_close_completed);
     f.taken = 64;
-    kl_http_response_stream_progress(&res);
+    kl_internal_http_response_stream_progress(&res);
     ASSERT_EQ(0, g_sink_edges);                       /* no edge after the close */
     kl_http_response_free(&res);
 }
@@ -2096,9 +2096,9 @@ UTEST(response, stream_abort_terminates_a_sink_stream_once) {
     ASSERT_EQ(-1, w(wc, "a", 1));
     ASSERT_EQ(-1, kl_http_response_end_stream(&res));
     ASSERT_EQ(0, f.ends);
-    kl_http_response_stream_progress(&res);
+    kl_internal_http_response_stream_progress(&res);
     ASSERT_EQ(0, g_sink_edges);                     /* the armed edge was dropped */
-    kl_http_response_stream_closed(&res, 0);        /* the transport reports the reset */
+    kl_internal_http_response_stream_closed(&res, 0);        /* the transport reports the reset */
     ASSERT_EQ(1, g_close_calls);
     ASSERT_EQ(0, g_close_completed);
     kl_http_response_free(&res);
@@ -2290,9 +2290,9 @@ UTEST(stream_fail, a_sink_stream_is_failed_through_its_sink_once) {
     ASSERT_EQ(-1, kl_http_response_end_stream(&res));
     ASSERT_EQ(0, f.ends);
     f.taken = 64;
-    kl_http_response_stream_progress(&res);
+    kl_internal_http_response_stream_progress(&res);
     ASSERT_EQ(0, g_sink_edges);
-    kl_http_response_stream_closed(&res, 0);                            /* the transport's reset */
+    kl_internal_http_response_stream_closed(&res, 0);                            /* the transport's reset */
     ASSERT_EQ(1, g_close_calls);
     ASSERT_EQ(0, g_close_completed);
     kl_http_response_free(&res);
@@ -2364,7 +2364,7 @@ UTEST(stream_fail, every_refusal_leaves_the_response_byte_identical) {
     sink_res(&res, &a, &f);                                             /* sink: closed by peer */
     ASSERT_EQ(0, kl_http_response_begin_stream(&res, 200, &w, &wc));
     res.stream_ended = 1;                                               /* as h2_stream_closed seals */
-    kl_http_response_stream_closed(&res, 0);
+    kl_internal_http_response_stream_closed(&res, 0);
     ASSERT_TRUE(fail_refused_unchanged(&res));
     ASSERT_EQ(0, f.fails);
     kl_http_response_free(&res);
@@ -2384,7 +2384,7 @@ UTEST(stream_fail, every_refusal_leaves_the_response_byte_identical) {
     ASSERT_TRUE(fail_refused_unchanged(&res));
     ASSERT_EQ(1, res.stream_writable_armed);
     ASSERT_EQ(0, f.fails);
-    kl_http_response_stream_closed(&res, 0);
+    kl_internal_http_response_stream_closed(&res, 0);
     kl_http_response_free(&res);
 
     sink_res(&res, &a, &f);                                             /* sink: a buffered body */
@@ -2422,7 +2422,7 @@ UTEST(stream_fail, an_already_failed_stream_answers_0_unchanged) {
     kl_http_response_free(&res);
 }
 
-/* ── kl_http_response_stream_error: every failure the response layer records ───────────────────── */
+/* ── kl_internal_http_response_stream_error: every failure the response layer records ───────────────────── */
 
 enum { RE_NULL_BASE, RE_IOVCNT_OVER, RE_IOVCNT_NEG, RE_NULL_IOV, RE_LEGACY_NULL_IOV,
        RE_LEGACY_CAP, RE_LEGACY_NULL_DATA, RE_LEGACY_V_NULL_BASE, RE_LEGACY_IOVCNT_NEG,
@@ -2438,13 +2438,13 @@ static int re_trigger(int site, KlHttpResponse *res) {
                                 == KL_HTTP_STREAM_ERROR;
     case RE_IOVCNT_NEG:  return kl_http_response_stream_try_writev(res, iov, -1) == KL_HTTP_STREAM_ERROR;
     case RE_NULL_IOV:    return kl_http_response_stream_try_writev(res, NULL, 1) == KL_HTTP_STREAM_ERROR;
-    case RE_LEGACY_NULL_IOV: return kl_http_response_stream_writev(res, NULL, 1) == -1;
-    case RE_LEGACY_CAP:  return kl_http_response_stream_write(res, big, sizeof big) == -1;
-    case RE_LEGACY_NULL_DATA:   return kl_http_response_stream_write(res, NULL, 3) == -1;
+    case RE_LEGACY_NULL_IOV: return kl_internal_http_response_stream_writev(res, NULL, 1) == -1;
+    case RE_LEGACY_CAP:  return kl_internal_http_response_stream_write(res, big, sizeof big) == -1;
+    case RE_LEGACY_NULL_DATA:   return kl_internal_http_response_stream_write(res, NULL, 3) == -1;
     case RE_LEGACY_V_NULL_BASE: iov[1] = (KlIoVec){ .base = NULL, .len = 3 };
-                                return kl_http_response_stream_writev(res, iov, 2) == -1;
-    case RE_LEGACY_IOVCNT_NEG:  return kl_http_response_stream_writev(res, iov, -1) == -1;
-    case RE_LEGACY_IOVCNT_OVER: return kl_http_response_stream_writev(res, iov,
+                                return kl_internal_http_response_stream_writev(res, iov, 2) == -1;
+    case RE_LEGACY_IOVCNT_NEG:  return kl_internal_http_response_stream_writev(res, iov, -1) == -1;
+    case RE_LEGACY_IOVCNT_OVER: return kl_internal_http_response_stream_writev(res, iov,
                                                                       KL_HTTP_STREAM_IOV_MAX + 1) == -1;
     case RE_SINK_WRITE:  ((FakeSink *)res->stream_sink_ctx)->fail_write = 1;   /* sink responses only */
                          return kl_http_response_stream_try_write(res, "c", 1) == KL_HTTP_STREAM_ERROR;
@@ -2478,7 +2478,7 @@ UTEST(stream_error, each_recorded_failure_tells_a_sink_once) {
         ASSERT_EQ(1, f.fails);                                          /* told once */
         ASSERT_EQ(-1, kl_http_response_end_stream(&res));
         ASSERT_EQ(site == RE_SINK_END ? 1 : 0, f.ends);                 /* the refused end only */
-        kl_http_response_stream_closed(&res, 0);
+        kl_internal_http_response_stream_closed(&res, 0);
         ASSERT_EQ(1, g_close_calls);
         kl_http_response_free(&res);
     }
@@ -2530,7 +2530,7 @@ UTEST(stream_error, a_compressed_write_the_sink_refuses_tells_it_once) {
  * kl_http_compress_stream_write and kl_http_compress_stream_end whose codec fails, and a write
  * refused as invalid (NULL data with a length, through the bounded or the legacy writer), leave the
  * compressed stream unable to finish: the response's stream fails with it
- * (kl_http_response_stream_error), so it can never be ended cleanly around a truncated codec member
+ * (kl_internal_http_response_stream_error), so it can never be ended cleanly around a truncated codec member
  * or a body missing what the producer meant to write. On a sink (HTTP/2) the sink is told once and nothing runs
  * from inside the call; on HTTP/1.x nothing is written and the driven send refuses to finish it. */
 static int g_lc_fail;                                /* 1: every feed fails */
@@ -2597,7 +2597,7 @@ UTEST(stream_error, a_legacy_compressed_failure_tells_a_sink_once) {
         ASSERT_EQ(1, f.fails);                                          /* told once */
         ASSERT_EQ(0, f.ends);
         kl_http_compress_stream_release(&cs);
-        kl_http_response_stream_closed(&res, 0);
+        kl_internal_http_response_stream_closed(&res, 0);
         ASSERT_EQ(1, g_close_calls);
         kl_http_response_free(&res);
     }
@@ -2636,7 +2636,7 @@ UTEST(stream_error, a_legacy_compressed_failure_fails_an_http11_stream) {
         ASSERT_EQ(-1, kl_http_response_end_stream(&t.res));              /* never terminated */
         ASSERT_EQ(-1, kl_http_compress_stream_end(&cs));
         ASSERT_EQ(held, kl_http_response_stream_pending(&t.res));
-        ASSERT_EQ(-1, kl_http_response_send_driven(&t.res));             /* the driver closes */
+        ASSERT_EQ(-1, kl_internal_http_response_send_driven(&t.res));             /* the driver closes */
         ASSERT_EQ(wire, t.g.wire_len);                                  /* still no terminator */
         kl_http_compress_stream_release(&cs);
         kl_http_response_free(&t.res);
@@ -2832,7 +2832,7 @@ UTEST(stream_fail, no_callback_and_no_byte_from_inside_the_call) {
     ASSERT_EQ(0, g_close_calls);
     ASSERT_EQ(0, f.ends);
     ASSERT_EQ(0, f.aborts);
-    kl_http_response_stream_closed(&res, 0);
+    kl_internal_http_response_stream_closed(&res, 0);
     ASSERT_EQ(1, g_close_calls);
     kl_http_response_free(&res);
 }
@@ -2843,7 +2843,7 @@ UTEST(stream_fail, no_callback_and_no_byte_from_inside_the_call) {
  * keeps the file itself out of it, the head alone carries the length. */
 UTEST(response, a_file_larger_than_the_send_paths_count_is_refused_at_its_head) {
     KlAllocator a = kl_allocator_default();
-    uint64_t saved = kl_http_response_file_max;
+    uint64_t saved = kl_internal_http_response_file_max;
     ASSERT_EQ(saved, (uint64_t)SIZE_MAX);
     /* Every assertion that can return early runs before the bound is lowered or after it is
      * restored, so a failure here never leaves it lowered for the rest of the binary. */
@@ -2853,7 +2853,7 @@ UTEST(response, a_file_larger_than_the_send_paths_count_is_refused_at_its_head) 
         kl_test_closesock(over_pfd[0]); kl_test_closesock(over_pfd[1]);
         ASSERT_TRUE(0);
     }
-    kl_http_response_file_max = 4096;
+    kl_internal_http_response_file_max = 4096;
 
     int over_build, over_send, fit_build, fit_send;
     size_t over_n, fit_n;
@@ -2866,7 +2866,7 @@ UTEST(response, a_file_larger_than_the_send_paths_count_is_refused_at_its_head) 
         res.head_request = 1;
         kl_http_response_file(&res, -1, 4097);
         char cl_buf[48]; KlIoVec iov[7]; size_t total = 0;
-        over_build = kl_http_response_build_iovec(&res, iov, 7, cl_buf, sizeof cl_buf, &total);
+        over_build = kl_internal_http_response_build_iovec(&res, iov, 7, cl_buf, sizeof cl_buf, &total);
         over_send = kl_http_response_send(&res);
         over_n = read_all_now(pfd[0], over_buf, sizeof over_buf);
         kl_test_closesock(pfd[0]); kl_test_closesock(pfd[1]);
@@ -2881,14 +2881,14 @@ UTEST(response, a_file_larger_than_the_send_paths_count_is_refused_at_its_head) 
         res.head_request = 1;
         kl_http_response_file(&res, -1, 4096);
         char cl_buf[48]; KlIoVec iov[7]; size_t total = 0;
-        fit_build = kl_http_response_build_iovec(&res, iov, 7, cl_buf, sizeof cl_buf, &total);
+        fit_build = kl_internal_http_response_build_iovec(&res, iov, 7, cl_buf, sizeof cl_buf, &total);
         fit_send = kl_http_response_send(&res);
         fit_n = read_all_now(pfd[0], fit_buf, sizeof fit_buf);
         kl_test_closesock(pfd[0]); kl_test_closesock(pfd[1]);
         res.file_fd = -1;
         kl_http_response_free(&res);
     }
-    kl_http_response_file_max = saved;
+    kl_internal_http_response_file_max = saved;
 
     ASSERT_EQ(-1, over_build);
     ASSERT_EQ(-1, over_send);
@@ -2900,7 +2900,7 @@ UTEST(response, a_file_larger_than_the_send_paths_count_is_refused_at_its_head) 
 }
 
 /* ── A handler's own Connection: close, as the head is assembled ───────────────────────────────
- * kl_http_response_build_iovec on a kept-alive response whose handler set the Connection fields
+ * kl_internal_http_response_build_iovec on a kept-alive response whose handler set the Connection fields
  * below: the head carries them and, only when one lists the close option (a case-insensitive token
  * of the comma-separated list, RFC 9110 section 7.6.1), no Connection: keep-alive, and the
  * response notes that the connection ends (close_notice, which the connection layer acts on). */
@@ -2923,7 +2923,7 @@ static void ac_build(int *utest_result, const char *const *values, int n, AcHead
     char cl_buf[48];
     KlIoVec iov[7];
     size_t total = 0;
-    int cnt = kl_http_response_build_iovec(&res, iov, 7, cl_buf, sizeof cl_buf, &total);
+    int cnt = kl_internal_http_response_build_iovec(&res, iov, 7, cl_buf, sizeof cl_buf, &total);
     ASSERT_GT(cnt, 0);
     memset(out, 0, sizeof *out);
     size_t off = 0;

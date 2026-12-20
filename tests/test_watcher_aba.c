@@ -12,7 +12,7 @@
  * on sizeof(KlWatcher): a freed watcher node is handed back to the very next watcher allocation), and
  * drive all three internal dispatch loops:
  *   - readiness  (kl_event_ctx_run over a mock loop whose .wait returns a scripted [A, staleB] batch)
- *   - completion (kl_event_ctx_run → kl_comp_run over a mock .drain returning [A, staleB] as
+ *   - completion (kl_event_ctx_run → kl_internal_comp_run over a mock .drain returning [A, staleB] as
  *                 KL_COMP_WATCHER)
  *   - server     (a real kl_http_server_run: a pre-armed watcher runs a probe INSIDE the server's batch)
  * plus unit checks for nested brackets, unmatched end, overflow refusal, and depth-0 reclamation.
@@ -29,11 +29,11 @@
 #include <keel/event_ctx.h>
 #include <keel/event.h>
 #include "../src/completion.h"   /* KlCompletionOps, KlCompletionEvent, KL_COMP_WATCHER */
-#include "../src/completion_io.h"     /* kl_comp_post_connect: the deleted-watcher connect cases below */
-#include "../src/watcher_internal.h"  /* kl_watcher_add_detached: the connect's watcher */
+#include "../src/completion_io.h"     /* kl_internal_comp_post_connect: the deleted-watcher connect cases below */
+#include "../src/watcher_internal.h"  /* kl_internal_watcher_add_detached: the connect's watcher */
 #include "../src/event_builtin.h"     /* the compiled-in backend's ops, forwarded by the deleted-watcher recorder */
 #include "../src/socket.h"            /* kl_sockdef_*: the listener and the connecting socket */
-#include "../src/event_caps.h"        /* kl_event_caps */
+#include "../src/event_caps.h"        /* kl_internal_event_caps */
 #include "net_compat.h"
 #include <string.h>
 #include <limits.h>
@@ -183,7 +183,7 @@ UTEST(watcher_aba, completion_loop_no_misdelivery) {
     g_drain.evs[0].kind = KL_COMP_WATCHER; g_drain.evs[0].target = tag(Anode);   g_drain.evs[0].bytes = KL_EVENT_READ;
     g_drain.evs[1].kind = KL_COMP_WATCHER; g_drain.evs[1].target = tag(g_Bnode); g_drain.evs[1].bytes = KL_EVENT_READ;
 
-    ASSERT_TRUE(kl_event_ctx_run(&ctx, 8, 0) >= 0);   /* delegates to kl_comp_run (caps=COMPLETION) */
+    ASSERT_TRUE(kl_event_ctx_run(&ctx, 8, 0) >= 0);   /* delegates to kl_internal_comp_run (caps=COMPLETION) */
 
     ASSERT_NE((uintptr_t)g_Cnode, (uintptr_t)g_Bnode);
     ASSERT_EQ(g_c_called, 0);
@@ -270,7 +270,7 @@ UTEST(watcher_aba, overflow_refusal_completion_acquires_nothing) {
     memset(g_drain.evs, 0, sizeof(g_drain.evs));
     g_drain.evs[0].kind = KL_COMP_WATCHER; g_drain.evs[0].target = tag((void *)0x10); g_drain.evs[0].bytes = KL_EVENT_READ;
 
-    ASSERT_EQ(kl_event_ctx_run(&ctx, 8, 0), -1);   /* delegates to kl_comp_run; begin precedes drain */
+    ASSERT_EQ(kl_event_ctx_run(&ctx, 8, 0), -1);   /* delegates to kl_internal_comp_run; begin precedes drain */
     ASSERT_EQ(g_drain.calls, 0);                   /* .drain never reached */
     ASSERT_EQ(g_drain.served, 0);                  /* no event consumed */
     ctx.dispatch_depth = 0;
@@ -328,13 +328,13 @@ UTEST(watcher_aba, server_loop_no_misdelivery) {
     g_srv_batch_dispatched = 0;
 
     KlPlatThread th;
-    ASSERT_EQ(kl_plat_thread_create(&th, srv_thread, NULL), 0);
+    ASSERT_EQ(kl_internal_plat_thread_create(&th, srv_thread, NULL), 0);
     for (int i = 0; i < 1000 && !kl_atomic_load_int(&g_srv_batch_dispatched); i++) {
         kl_test_sleep_ms(2);
     }
     int dispatched = kl_atomic_load_int(&g_srv_batch_dispatched);
     kl_http_server_stop(&g_srv);
-    kl_plat_thread_join(&th);
+    kl_internal_plat_thread_join(&th);
 
     ASSERT_TRUE(dispatched);
     ASSERT_NE((uintptr_t)g_Cnode, (uintptr_t)g_Bnode);   /* C did not reuse B's address */
@@ -382,7 +382,7 @@ static int dw_ctx_init(KlEventCtx *ev, KlAllocator *a) {
     KlEventCtx probe;
     if (kl_event_ctx_init(&probe, a) != 0)
         return -1;
-    int completion = (kl_event_caps(&probe.loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    int completion = (kl_internal_event_caps(&probe.loop) & KL_EVENT_CAP_COMPLETION) != 0;
     kl_event_ctx_free(&probe);
     if (!completion)
         return 0;
@@ -449,12 +449,12 @@ UTEST(watcher_aba, connect_posted_on_a_deleted_watcher_is_cancelled_by_the_delet
     ASSERT_EQ(0, kl_sockdef_set_nonblocking(cs));
     g_dw.fd = cs;
 
-    void *tagp = kl_watcher_add_detached(&ev, cs, dw_old_cb, NULL);
+    void *tagp = kl_internal_watcher_add_detached(&ev, cs, dw_old_cb, NULL);
     ASSERT_TRUE(tagp != NULL);
     void *node = (void *)((uintptr_t)tagp & ~(uintptr_t)1);
-    ASSERT_EQ(0, kl_comp_post_connect(&ev, cs, &to, tagp));
+    ASSERT_EQ(0, kl_internal_comp_post_connect(&ev, cs, &to, tagp));
 
-    kl_watcher_del(&ev, cs);                 /* no kl_comp_cancel here, and no tick before it */
+    kl_watcher_del(&ev, cs);                 /* no kl_internal_comp_cancel here, and no tick before it */
     int cancels_by_del = g_dw.cancels;
 
     int sv[2];
@@ -501,9 +501,9 @@ UTEST(watcher_aba, connect_posted_reports_once_and_its_later_delete_cancels_noth
     ASSERT_EQ(0, kl_sockdef_set_nonblocking(cs));
     g_dw.fd = cs;
 
-    void *tagp = kl_watcher_add_detached(&ev, cs, dw_old_cb, NULL);
+    void *tagp = kl_internal_watcher_add_detached(&ev, cs, dw_old_cb, NULL);
     ASSERT_TRUE(tagp != NULL);
-    ASSERT_EQ(0, kl_comp_post_connect(&ev, cs, &to, tagp));
+    ASSERT_EQ(0, kl_internal_comp_post_connect(&ev, cs, &to, tagp));
     for (int i = 0; i < 200 && g_dw.old_calls == 0; i++)
         dw_drive(&ev, 1);
     int calls = g_dw.old_calls, drained = g_dw.connects_drained;
@@ -538,11 +538,11 @@ UTEST(watcher_aba, refused_connect_post_leaves_nothing_for_the_delete_to_cancel)
     ASSERT_EQ(0, kl_sockdef_set_nonblocking(cs));
     g_dw.fd = cs;
 
-    void *tagp = kl_watcher_add_detached(&ev, cs, dw_old_cb, NULL);
+    void *tagp = kl_internal_watcher_add_detached(&ev, cs, dw_old_cb, NULL);
     ASSERT_TRUE(tagp != NULL);
     KlSockAddr none;
     memset(&none, 0, sizeof(none));   /* KL_AF_UNSPEC */
-    int posted = kl_comp_post_connect(&ev, cs, &none, tagp);
+    int posted = kl_internal_comp_post_connect(&ev, cs, &none, tagp);
     kl_watcher_del(&ev, cs);
     int cancels = g_dw.cancels;
     dw_drive(&ev, 3);

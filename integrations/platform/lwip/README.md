@@ -17,7 +17,8 @@ build against your own lwIP (`LWIP_DIR`) + `lwipopts.h`.
 - `resolve_sync_lwip.c`: blocking name resolution over `lwip_getaddrinfo` (the
   client-axis seam; overrides the stock host `kl_resolve_sync` at link time).
 - `platform_wakeup_lwip.c`: self-connected lwIP UDP wakeup (responsive
-  `kl_http_server_stop`; overrides the generic `src/platform_wakeup_*` seam).
+  `kl_http_server_stop`; overrides the generic `src/platform_wakeup_*` seam: it defines the
+  `kl_plat_wakeup_*` porting interface, open, signal, drain and close).
 - `keel_lwip.h`: `kl_socket_provider_lwip()` + `kl_event_provider_lwip()`.
 - `lwipopts.h`, a **production-oriented baseline** config (Keel provider
   requirements + security hardening + a documented sizing block to TUNE per
@@ -143,7 +144,7 @@ support:
 | Capability | Status | Notes |
 |------------|--------|-------|
 | IPv4 TCP **server** (`KlHttpServer`) | **Supported** | accept/recv/send over the loopback netif |
-| IPv4 TCP **client** (`KlHttpClient`) | **Supported** (LC-1/2) | outbound connect via the **completion** connect primitive (`kl_comp_post_connect` → `tcp_connect`) + Happy-Eyeballs address racing; send/recv on an emulated readiness watcher |
+| IPv4 TCP **client** (`KlHttpClient`) | **Supported** (LC-1/2) | outbound connect via the **completion** connect primitive (the provider's `post_connect` completion op → `tcp_connect`) + Happy-Eyeballs address racing; send/recv on an emulated readiness watcher |
 | HTTP/1.1 incl. keep-alive | **Supported** | rides `KlHttpServer` / `KlHttpClient` |
 | **HTTPS** (client + server) | **Supported** (LC-4) | client over the mbedTLS socket-BIO routed through `kl_socket_provider_lwip_raw()`; server over the generic memory-BIO completion-TLS leg. Buffered HTTP/1.1 over TLS (no ALPN-h2, no TLS file/stream body). BYO mbedTLS |
 | **UDP** / `udp_server` | **Supported** (LC-3a) | provider exposes datagram ops (`.dgram != NULL`); `kl_datagram_socket_init` runs `KlDatagram` over the raw completion loop |

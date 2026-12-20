@@ -283,7 +283,7 @@ void *kl_lwr_listen_pcb(void *lwrctx);
  * connection closed already, its slot possibly reused since) is a no-op. Safe on NULL. */
 void  kl_lwr_tcp_close(void *lwrctx, void *sock);
 
-/* Forcibly abort a live connection (idle timeout / kl_comp_cancel) on `lwrctx`: an accepted
+/* Forcibly abort a live connection (idle timeout / kl_internal_comp_cancel) on `lwrctx`: an accepted
  * or client connection's handle. Marks the slot dead and detaches the callbacks first (so
  * lwIP's err callback is not re-entered), then tcp_abort. The connection's posted ops complete as
  * failures (the send's WRITE ok=0, an armed recv's READ ok=0). Idempotent: on a dead connection

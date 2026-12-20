@@ -4,9 +4,9 @@
 #include "server_stats_probe.h"   /* loop-owned state (the listen fd), read on the loop */
 #include "completion.h"      /* KlCompletionOps, kl_comp_ops_builtin: the recording provider */
 #include "event_builtin.h"   /* the compiled-in backend's ops, forwarded by that provider */
-#include "event_caps.h"      /* kl_event_caps: whether the compiled-in backend is a completion one */
-#include "completion_io.h"    /* kl_comp_post_connect: the posted-connect cases */
-#include "watcher_internal.h" /* kl_watcher_add_detached: the connect's watcher */
+#include "event_caps.h"      /* kl_internal_event_caps: whether the compiled-in backend is a completion one */
+#include "completion_io.h"    /* kl_internal_comp_post_connect: the posted-connect cases */
+#include "watcher_internal.h" /* kl_internal_watcher_add_detached: the connect's watcher */
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1249,7 +1249,7 @@ static int ord_ctx_init(KlEventCtx *ev, KlAllocator *a) {
     KlEventCtx probe;
     if (kl_event_ctx_init(&probe, a) != 0)
         return -1;
-    int completion = (kl_event_caps(&probe.loop) & KL_EVENT_CAP_COMPLETION) != 0;
+    int completion = (kl_internal_event_caps(&probe.loop) & KL_EVENT_CAP_COMPLETION) != 0;
     kl_event_ctx_free(&probe);
     if (!completion)
         return 0;
@@ -1388,7 +1388,7 @@ UTEST(unix_socket, request_failing_while_connecting_cancels_its_connect_before_c
     ASSERT_EQ(0, g_ord.cancel_gone);
 }
 
-/* Which deletes cancel a posted connect. kl_comp_post_connect marks the connect's watcher; the
+/* Which deletes cancel a posted connect. kl_internal_comp_post_connect marks the connect's watcher; the
  * connect's report clears the mark before the watcher's callback runs, and only a delete that finds
  * the mark cancels (once). So a delete after the report cancels nothing: from outside, from inside
  * the report's own callback, after kl_watcher_mod armed the connected socket's readiness watch, and
@@ -1417,8 +1417,8 @@ static int fl_post(KlEventCtx *ev, const char *path) {
     fcntl(s, F_SETFL, fcntl(s, F_GETFL) | O_NONBLOCK);
     fcntl(s, F_SETFD, FD_CLOEXEC);
     KlSockAddr to;
-    void *tag = kl_watcher_add_detached(ev, s, fl_cb, NULL);
-    if (!tag || kl_sockaddr_from_unix(&to, path) != 0 || kl_comp_post_connect(ev, s, &to, tag) != 0) {
+    void *tag = kl_internal_watcher_add_detached(ev, s, fl_cb, NULL);
+    if (!tag || kl_sockaddr_from_unix(&to, path) != 0 || kl_internal_comp_post_connect(ev, s, &to, tag) != 0) {
         if (tag)
             kl_watcher_del(ev, s);
         close(s);

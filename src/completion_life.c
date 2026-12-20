@@ -16,7 +16,7 @@ struct KlCompLife {
     KlCompLifeDispatchFn dispatch;         /* the owner's completion handler (routing identity) */
 };
 
-KlCompLife *kl_comp_life_create(KlAllocator *alloc, void *target,
+KlCompLife *kl_internal_comp_life_create(KlAllocator *alloc, void *target,
                                   void (*on_final)(void *final_ctx), void *final_ctx,
                                   KlCompLifeDispatchFn dispatch) {
     if (!alloc)
@@ -34,16 +34,16 @@ KlCompLife *kl_comp_life_create(KlAllocator *alloc, void *target,
     return l;
 }
 
-KlCompLifeDispatchFn kl_comp_life_dispatch(const KlCompLife *l) {
+KlCompLifeDispatchFn kl_internal_comp_life_dispatch(const KlCompLife *l) {
     return l ? l->dispatch : (KlCompLifeDispatchFn)0;
 }
 
-void kl_comp_life_retain(KlCompLife *l) {
+void kl_internal_comp_life_retain(KlCompLife *l) {
     if (l)
         l->refs++;
 }
 
-void kl_comp_life_release(KlCompLife *l) {
+void kl_internal_comp_life_release(KlCompLife *l) {
     if (!l)
         return;
     if (--l->refs > 0)
@@ -55,14 +55,14 @@ void kl_comp_life_release(KlCompLife *l) {
     kl_free(l->alloc, l, sizeof(*l));
 }
 
-void kl_comp_life_mark_dead(KlCompLife *l) {
+void kl_internal_comp_life_mark_dead(KlCompLife *l) {
     if (l) {
         l->live   = 0;
         l->target = NULL;
     }
 }
 
-void *kl_comp_life_target(const KlCompLife *l) {
+void *kl_internal_comp_life_target(const KlCompLife *l) {
     return (l && l->live) ? l->target : NULL;
 }
 

@@ -130,7 +130,7 @@ static void rm_workdir(const char *dir) { run_cmd("cmd /c rmdir /s /q \"%s\" >nu
  * per-component ACL diagnostic rather than silently skipping the security tests. */
 UTEST(unix_node_win, aa_native_trusted_chain_available) {
     WSADATA w; WSAStartup(MAKEWORD(2,2), &w);
-    NodeStore st; kl_unix_socket_node_init(&st);
+    NodeStore st; kl_internal_unix_socket_node_init(&st);
     KlAllocator al = kl_allocator_default();
     char dir[MAX_PATH]; mk_workdir(dir, sizeof(dir), "verify");
     ASSERT_NE(0, dir[0]);   /* LocalAppData resolved */
@@ -138,7 +138,7 @@ UTEST(unix_node_win, aa_native_trusted_chain_available) {
 
     KlUnixNodePolicy pol = { .path = path, .unlink_stale = 1 };
     KlSocketHandle fd = KL_INVALID_SOCKET; int err = 0;
-    KlUnixNodeStatus s = kl_unix_socket_node_bind(&pol, sk(), &al, &st, &fd, &err);
+    KlUnixNodeStatus s = kl_internal_unix_socket_node_bind(&pol, sk(), &al, &st, &fd, &err);
     if (s != KL_UNIX_NODE_OK) {
         printf("native per-user chain UNSAFE: bind status=%d err=%d path=%s\n", (int)s, err, path);
         size_t len = strlen(path), cut = 0;
@@ -159,7 +159,7 @@ UTEST(unix_node_win, aa_native_trusted_chain_available) {
         }
     }
     ASSERT_EQ(KL_UNIX_NODE_OK, s);   /* the security tests must be exercised, never silently skipped */
-    if (kl_handle_valid(fd)) { kl_sock_close(sk(), fd); kl_unix_socket_node_teardown(&st, 1); }
+    if (kl_handle_valid(fd)) { kl_sock_close(sk(), fd); kl_internal_unix_socket_node_teardown(&st, 1); }
     rm_workdir(dir);
     WSACleanup();
 }
@@ -167,19 +167,19 @@ UTEST(unix_node_win, aa_native_trusted_chain_available) {
 /* Safe creation + owned-node removal (the verified happy path on local NTFS). */
 UTEST(unix_node_win, safe_create_and_teardown) {
     WSADATA w; WSAStartup(MAKEWORD(2,2), &w);
-    NodeStore st; kl_unix_socket_node_init(&st);
+    NodeStore st; kl_internal_unix_socket_node_init(&st);
     KlAllocator al = kl_allocator_default();
     char dir[MAX_PATH]; mk_workdir(dir, sizeof(dir), "ok");
     char path[MAX_PATH]; snprintf(path, sizeof(path), "%s\\x.sock", dir);
 
     KlUnixNodePolicy pol = { .path = path, .unlink_stale = 1 };
     KlSocketHandle fd = KL_INVALID_SOCKET; int err = -1;
-    ASSERT_EQ(KL_UNIX_NODE_OK, kl_unix_socket_node_bind(&pol, sk(), &al, &st, &fd, &err));
+    ASSERT_EQ(KL_UNIX_NODE_OK, kl_internal_unix_socket_node_bind(&pol, sk(), &al, &st, &fd, &err));
     ASSERT_TRUE(kl_handle_valid(fd));
     ASSERT_NE(INVALID_FILE_ATTRIBUTES, GetFileAttributesA(path));   /* node exists */
 
     kl_sock_close(sk(), fd);
-    ASSERT_EQ(KL_UNIX_NODE_OK, kl_unix_socket_node_teardown(&st, 1));
+    ASSERT_EQ(KL_UNIX_NODE_OK, kl_internal_unix_socket_node_teardown(&st, 1));
     ASSERT_EQ(INVALID_FILE_ATTRIBUTES, GetFileAttributesA(path));   /* removed */
     rm_workdir(dir);
     WSACleanup();
@@ -188,33 +188,33 @@ UTEST(unix_node_win, safe_create_and_teardown) {
 /* Repeated bind on an open state is rejected with a deterministic error and does not clobber fd. */
 UTEST(unix_node_win, repeated_bind_rejected) {
     WSADATA w; WSAStartup(MAKEWORD(2,2), &w);
-    NodeStore st; kl_unix_socket_node_init(&st);
+    NodeStore st; kl_internal_unix_socket_node_init(&st);
     KlAllocator al = kl_allocator_default();
     char dir[MAX_PATH]; mk_workdir(dir, sizeof(dir), "rep");
     char path[MAX_PATH]; snprintf(path, sizeof(path), "%s\\x.sock", dir);
 
     KlUnixNodePolicy pol = { .path = path, .unlink_stale = 1 };
     KlSocketHandle fd = KL_INVALID_SOCKET; int err = 0;
-    ASSERT_EQ(KL_UNIX_NODE_OK, kl_unix_socket_node_bind(&pol, sk(), &al, &st, &fd, &err));
+    ASSERT_EQ(KL_UNIX_NODE_OK, kl_internal_unix_socket_node_bind(&pol, sk(), &al, &st, &fd, &err));
     KlSocketHandle fd2 = fd; int err2 = 0;
-    ASSERT_EQ(KL_UNIX_NODE_ERR_BIND, kl_unix_socket_node_bind(&pol, sk(), &al, &st, &fd2, &err2));
+    ASSERT_EQ(KL_UNIX_NODE_ERR_BIND, kl_internal_unix_socket_node_bind(&pol, sk(), &al, &st, &fd2, &err2));
     ASSERT_TRUE(kl_handle_valid(fd2));   /* untouched */
 
     kl_sock_close(sk(), fd);
-    kl_unix_socket_node_teardown(&st, 1);
+    kl_internal_unix_socket_node_teardown(&st, 1);
     rm_workdir(dir);
     WSACleanup();
 }
 
 UTEST(unix_node_win, zero_init_is_safe_not_open) {
     NodeStore st; memset(&st, 0, sizeof(st));   /* no init call */
-    ASSERT_EQ(KL_UNIX_NODE_OK, kl_unix_socket_node_teardown(&st, 1));
+    ASSERT_EQ(KL_UNIX_NODE_OK, kl_internal_unix_socket_node_teardown(&st, 1));
 }
 
 /* An intermediate junction (reparse point) in the path is rejected. */
 UTEST(unix_node_win, intermediate_reparse_rejected) {
     WSADATA w; WSAStartup(MAKEWORD(2,2), &w);
-    NodeStore st; kl_unix_socket_node_init(&st);
+    NodeStore st; kl_internal_unix_socket_node_init(&st);
     KlAllocator al = kl_allocator_default();
     char base[MAX_PATH]; mk_workdir(base, sizeof(base), "rp");
     char real[MAX_PATH], link[MAX_PATH], sub[MAX_PATH];
@@ -228,7 +228,7 @@ UTEST(unix_node_win, intermediate_reparse_rejected) {
     char path[MAX_PATH]; snprintf(path, sizeof(path), "%s\\link\\sub\\x.sock", base);
     KlUnixNodePolicy pol = { .path = path, .unlink_stale = 1 };
     KlSocketHandle fd = KL_INVALID_SOCKET; int err = 0;
-    KlUnixNodeStatus rc = kl_unix_socket_node_bind(&pol, sk(), &al, &st, &fd, &err);
+    KlUnixNodeStatus rc = kl_internal_unix_socket_node_bind(&pol, sk(), &al, &st, &fd, &err);
     ASSERT_EQ(KL_UNIX_NODE_ERR_UNTRUSTED_PARENT, rc);   /* junction on the path -> fail closed */
     ASSERT_FALSE(kl_handle_valid(fd));
     rm_workdir(base);
@@ -238,7 +238,7 @@ UTEST(unix_node_win, intermediate_reparse_rejected) {
 /* A directory whose ACL grants an untrusted SID (Everyone) full control is rejected. */
 UTEST(unix_node_win, unsafe_acl_rejected) {
     WSADATA w; WSAStartup(MAKEWORD(2,2), &w);
-    NodeStore st; kl_unix_socket_node_init(&st);
+    NodeStore st; kl_internal_unix_socket_node_init(&st);
     KlAllocator al = kl_allocator_default();
     char dir[MAX_PATH]; mk_workdir(dir, sizeof(dir), "acl");
     /* grant the Everyone group full control on the socket's parent (an untrusted principal that can
@@ -249,7 +249,7 @@ UTEST(unix_node_win, unsafe_acl_rejected) {
     KlUnixNodePolicy pol = { .path = path, .unlink_stale = 1 };
     KlSocketHandle fd = KL_INVALID_SOCKET; int err = 0;
     ASSERT_EQ(KL_UNIX_NODE_ERR_UNTRUSTED_PARENT,
-              kl_unix_socket_node_bind(&pol, sk(), &al, &st, &fd, &err));
+              kl_internal_unix_socket_node_bind(&pol, sk(), &al, &st, &fd, &err));
     ASSERT_FALSE(kl_handle_valid(fd));
     rm_workdir(dir);
     WSACleanup();
@@ -260,7 +260,7 @@ UTEST(unix_node_win, unsafe_acl_rejected) {
  * default C:\ DACL, which carries an inherit-only Modify for Authenticated Users. */
 UTEST(unix_node_win, inherit_only_ace_does_not_reject) {
     WSADATA w; WSAStartup(MAKEWORD(2,2), &w);
-    NodeStore st; kl_unix_socket_node_init(&st);
+    NodeStore st; kl_internal_unix_socket_node_init(&st);
     KlAllocator al = kl_allocator_default();
     char dir[MAX_PATH]; mk_workdir(dir, sizeof(dir), "io");
     /* (IO) = inherit-only: applies only to children created here, not to the directory object. */
@@ -269,11 +269,11 @@ UTEST(unix_node_win, inherit_only_ace_does_not_reject) {
     char path[MAX_PATH]; snprintf(path, sizeof(path), "%s\\x.sock", dir);
     KlUnixNodePolicy pol = { .path = path, .unlink_stale = 1 };
     KlSocketHandle fd = KL_INVALID_SOCKET; int err = 0;
-    ASSERT_EQ(KL_UNIX_NODE_OK, kl_unix_socket_node_bind(&pol, sk(), &al, &st, &fd, &err));
+    ASSERT_EQ(KL_UNIX_NODE_OK, kl_internal_unix_socket_node_bind(&pol, sk(), &al, &st, &fd, &err));
     ASSERT_TRUE(kl_handle_valid(fd));
 
     kl_sock_close(sk(), fd);
-    ASSERT_EQ(KL_UNIX_NODE_OK, kl_unix_socket_node_teardown(&st, 1));
+    ASSERT_EQ(KL_UNIX_NODE_OK, kl_internal_unix_socket_node_teardown(&st, 1));
     rm_workdir(dir);
     WSACleanup();
 }
@@ -281,14 +281,14 @@ UTEST(unix_node_win, inherit_only_ace_does_not_reject) {
 /* Teardown refuses a node whose identity no longer matches (replaced after bind). */
 UTEST(unix_node_win, teardown_refuses_identity_mismatch) {
     WSADATA w; WSAStartup(MAKEWORD(2,2), &w);
-    NodeStore st; kl_unix_socket_node_init(&st);
+    NodeStore st; kl_internal_unix_socket_node_init(&st);
     KlAllocator al = kl_allocator_default();
     char dir[MAX_PATH]; mk_workdir(dir, sizeof(dir), "mis");
     char path[MAX_PATH]; snprintf(path, sizeof(path), "%s\\x.sock", dir);
 
     KlUnixNodePolicy pol = { .path = path, .unlink_stale = 1 };
     KlSocketHandle fd = KL_INVALID_SOCKET; int err = 0;
-    ASSERT_EQ(KL_UNIX_NODE_OK, kl_unix_socket_node_bind(&pol, sk(), &al, &st, &fd, &err));
+    ASSERT_EQ(KL_UNIX_NODE_OK, kl_internal_unix_socket_node_bind(&pol, sk(), &al, &st, &fd, &err));
 
     /* Replace the node with a DIFFERENT AF_UNIX socket (new file id). */
     kl_sock_close(sk(), fd);
@@ -298,7 +298,7 @@ UTEST(unix_node_win, teardown_refuses_identity_mismatch) {
     snprintf(a.sun_path, sizeof(a.sun_path), "%s", path);
     ASSERT_EQ(0, bind(s2, (struct sockaddr *)&a, sizeof(a)));
 
-    ASSERT_EQ(KL_UNIX_NODE_ERR_FOREIGN_NODE, kl_unix_socket_node_teardown(&st, 1));
+    ASSERT_EQ(KL_UNIX_NODE_ERR_FOREIGN_NODE, kl_internal_unix_socket_node_teardown(&st, 1));
     ASSERT_NE(INVALID_FILE_ATTRIBUTES, GetFileAttributesA(path));   /* replacement survives */
     closesocket(s2);
     DeleteFileA(path);
@@ -309,18 +309,18 @@ UTEST(unix_node_win, teardown_refuses_identity_mismatch) {
 /* Teardown after external deletion refuses cleanly (nothing to identity-verify). */
 UTEST(unix_node_win, teardown_after_external_deletion) {
     WSADATA w; WSAStartup(MAKEWORD(2,2), &w);
-    NodeStore st; kl_unix_socket_node_init(&st);
+    NodeStore st; kl_internal_unix_socket_node_init(&st);
     KlAllocator al = kl_allocator_default();
     char dir[MAX_PATH]; mk_workdir(dir, sizeof(dir), "ext");
     char path[MAX_PATH]; snprintf(path, sizeof(path), "%s\\x.sock", dir);
 
     KlUnixNodePolicy pol = { .path = path, .unlink_stale = 1 };
     KlSocketHandle fd = KL_INVALID_SOCKET; int err = 0;
-    ASSERT_EQ(KL_UNIX_NODE_OK, kl_unix_socket_node_bind(&pol, sk(), &al, &st, &fd, &err));
+    ASSERT_EQ(KL_UNIX_NODE_OK, kl_internal_unix_socket_node_bind(&pol, sk(), &al, &st, &fd, &err));
     kl_sock_close(sk(), fd);
     DeleteFileA(path);   /* external removal */
 
-    ASSERT_EQ(KL_UNIX_NODE_ERR_FOREIGN_NODE, kl_unix_socket_node_teardown(&st, 1));
+    ASSERT_EQ(KL_UNIX_NODE_ERR_FOREIGN_NODE, kl_internal_unix_socket_node_teardown(&st, 1));
     rm_workdir(dir);
     WSACleanup();
 }
@@ -334,7 +334,7 @@ UTEST(unix_node_win, teardown_after_external_deletion) {
  * refuses rather than acting on an ambiguous entry). Never a wrong deletion. */
 UTEST(unix_node_win, parent_pin_or_identity_keeps_teardown_safe) {
     WSADATA w; WSAStartup(MAKEWORD(2,2), &w);
-    NodeStore st; kl_unix_socket_node_init(&st);
+    NodeStore st; kl_internal_unix_socket_node_init(&st);
     KlAllocator al = kl_allocator_default();
     char base[MAX_PATH]; mk_workdir(base, sizeof(base), "pin");
     char parent[MAX_PATH]; snprintf(parent, sizeof(parent), "%s\\p", base);
@@ -343,19 +343,19 @@ UTEST(unix_node_win, parent_pin_or_identity_keeps_teardown_safe) {
 
     KlUnixNodePolicy pol = { .path = path, .unlink_stale = 1 };
     KlSocketHandle fd = KL_INVALID_SOCKET; int err = 0;
-    ASSERT_EQ(KL_UNIX_NODE_OK, kl_unix_socket_node_bind(&pol, sk(), &al, &st, &fd, &err));
+    ASSERT_EQ(KL_UNIX_NODE_OK, kl_internal_unix_socket_node_bind(&pol, sk(), &al, &st, &fd, &err));
 
     char moved[MAX_PATH]; snprintf(moved, sizeof(moved), "%s\\p2", base);
     if (MoveFileA(parent, moved)) {
         /* The environment permitted renaming the held parent: the identity anchor must still protect.
          * The original leaf path no longer resolves, so teardown refuses (never a mis-identified delete). */
-        ASSERT_EQ(KL_UNIX_NODE_ERR_FOREIGN_NODE, kl_unix_socket_node_teardown(&st, 1));
+        ASSERT_EQ(KL_UNIX_NODE_ERR_FOREIGN_NODE, kl_internal_unix_socket_node_teardown(&st, 1));
         kl_sock_close(sk(), fd);
     } else {
         /* Pinned: the no-delete-sharing hold blocked the rename (the sharing conflict). A normal
          * teardown then removes exactly the node we bound. */
         kl_sock_close(sk(), fd);
-        ASSERT_EQ(KL_UNIX_NODE_OK, kl_unix_socket_node_teardown(&st, 1));
+        ASSERT_EQ(KL_UNIX_NODE_OK, kl_internal_unix_socket_node_teardown(&st, 1));
         ASSERT_EQ(INVALID_FILE_ATTRIBUTES, GetFileAttributesA(path));
     }
     rm_workdir(base);

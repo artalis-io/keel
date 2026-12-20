@@ -12,7 +12,7 @@
  */
 #include "utest.h"
 #include "../src/event_caps.h"
-#include "../src/socket.h"     /* KL_SOCK_CAP_OVERLAPPED + kl_socket_provider_iocp */
+#include "../src/socket.h"     /* KL_SOCK_CAP_OVERLAPPED + kl_internal_socket_provider_iocp */
 
 #include <keel/event.h>
 #include <keel/event_ctx.h>
@@ -20,8 +20,8 @@
 #include <keel/socket.h>
 #include <keel/sockaddr.h>
 #include "../src/platform_thread.h"
-#include "../src/completion.h"     /* kl_comp_drain, kl_comp_post_*_raw, KlCompletionEvent */
-#include "../src/completion_io.h"  /* kl_comp_cancel */
+#include "../src/completion.h"     /* kl_internal_comp_drain, kl_internal_comp_post_*_raw, KlCompletionEvent */
+#include "../src/completion_io.h"  /* kl_internal_comp_cancel */
 #include <keel/stream.h>
 #include <keel/stream_detail.h>    /* struct KlStream layout: a bare stream over one socket */
 #include <fcntl.h>
@@ -38,7 +38,7 @@ UTEST(iocp, loop_boots_and_advertises_completion) {
     loop.alloc = &alloc;
     ASSERT_EQ(kl_event_init(&loop), 0);
 
-    unsigned caps = kl_event_caps(&loop);
+    unsigned caps = kl_internal_event_caps(&loop);
     ASSERT_TRUE(caps & KL_EVENT_CAP_COMPLETION);
     ASSERT_TRUE(caps & KL_EVENT_CAP_NATIVE_FD);
     ASSERT_FALSE(caps & KL_EVENT_CAP_READINESS);
@@ -47,7 +47,7 @@ UTEST(iocp, loop_boots_and_advertises_completion) {
 }
 
 UTEST(iocp, overlapped_provider_negotiates) {
-    const KlSocketProvider *p = kl_socket_provider_iocp();
+    const KlSocketProvider *p = kl_internal_socket_provider_iocp();
     ASSERT_TRUE(p != NULL);
     ASSERT_TRUE(kl_socket_provider_has_cap(p, KL_SOCK_CAP_OVERLAPPED));
 
@@ -57,10 +57,10 @@ UTEST(iocp, overlapped_provider_negotiates) {
     KlEventLoop loop;
     loop.alloc = &alloc;
     ASSERT_EQ(kl_event_init(&loop), 0);
-    unsigned caps = kl_event_caps(&loop);
+    unsigned caps = kl_internal_event_caps(&loop);
 
-    ASSERT_TRUE(kl_caps_compatible(caps, p));       /* overlapped provider: OK */
-    ASSERT_FALSE(kl_caps_compatible(caps, NULL));   /* POSIX/default: rejected */
+    ASSERT_TRUE(kl_internal_caps_compatible(caps, p));       /* overlapped provider: OK */
+    ASSERT_FALSE(kl_internal_caps_compatible(caps, NULL));   /* POSIX/default: rejected */
 
     kl_event_close(&loop);
 }
@@ -168,10 +168,10 @@ UTEST(iocp, failed_watcher_rearm_does_not_hang_close) {
     kl_watcher_del(&ev, x);
     g_teardown_done = 0;
     KlPlatThread t;
-    ASSERT_EQ(kl_plat_thread_create(&t, watchdog, NULL), 0);
+    ASSERT_EQ(kl_internal_plat_thread_create(&t, watchdog, NULL), 0);
     kl_event_ctx_free(&ev);                       /* hung here before the fix */
     g_teardown_done = 1;
-    kl_plat_thread_join(&t);
+    kl_internal_plat_thread_join(&t);
     kl_sockdef_close(y);
     ASSERT_EQ(g_blocks, 0);                       /* the failed op was freed, not leaked */
 }
@@ -249,10 +249,10 @@ static SOCKET connect_fresh(SOCKET s) {
 static void free_with_watchdog(KlEventCtx *ev) {
     g_teardown_done = 0;
     KlPlatThread t;
-    int have = kl_plat_thread_create(&t, watchdog, NULL) == 0;
+    int have = kl_internal_plat_thread_create(&t, watchdog, NULL) == 0;
     kl_event_ctx_free(ev);
     g_teardown_done = 1;
-    if (have) kl_plat_thread_join(&t);
+    if (have) kl_internal_plat_thread_join(&t);
 }
 
 /* The audit's reproduction: closed without del, value reused by a socket no port knows, made readable.
@@ -808,7 +808,7 @@ UTEST(iocp, reregister_in_callback_under_oom_still_checks_the_handle) {
 
 /* ── A cancelled send is never re-posted ─────────────────────────────────────────────────────────
  * A send longer than one WSASend (or one TransmitFile chunk) is re-posted by the drain from its
- * part-way completion. kl_comp_cancel used to issue only CancelIoEx(fd, NULL): when the cancel came
+ * part-way completion. kl_internal_comp_cancel used to issue only CancelIoEx(fd, NULL): when the cancel came
  * while such a part-way success was queued, not yet drained, there was nothing to abort, the drain
  * then re-posted the rest, and no cancel ever reached that new send. A connection released once
  * (comp_closing) to a client that stopped reading kept its slot for good. The cancel now marks the
@@ -875,10 +875,10 @@ static int sc_file(SendCase *c, size_t n) {
 static int sc_post(SendCase *c, int sendfile) {
     if (!sendfile) {
         KlIoVec iov = { .base = c->buf, .len = c->total };
-        return kl_comp_post_send_raw(&c->st, &iov, 1, c->total);
+        return kl_internal_comp_post_send_raw(&c->st, &iov, 1, c->total);
     }
     KlIoVec head = { .base = "HEAD", .len = 4 };
-    return kl_comp_post_sendfile_raw(&c->st, &head, 1, 4, c->file_fd, (uint64_t)c->total);
+    return kl_internal_comp_post_sendfile_raw(&c->st, &head, 1, 4, c->file_fd, (uint64_t)c->total);
 }
 
 /* 1 once the send's completion packet is on the port, undrained (left there); 0 if none came in
@@ -893,7 +893,7 @@ static int sc_drain(SendCase *c, int ms, int stop_writes, int *reads, int *last_
     const ULONGLONG until = GetTickCount64() + (ULONGLONG)ms;
     while (GetTickCount64() < until) {
         KlCompletionEvent ev[16];
-        int n = kl_comp_drain(&c->ev, ev, 16, 10);
+        int n = kl_internal_comp_drain(&c->ev, ev, 16, 10);
         for (int i = 0; i < n; i++) {
             if (ev[i].target != &c->st) continue;
             if (ev[i].kind == KL_COMP_WRITE) { writes++; if (last_ok) *last_ok = ev[i].ok; }
@@ -932,7 +932,7 @@ static int sc_advance_reading(SendCase *c, uint64_t bytes, int ms) {
     for (ULONGLONG until = GetTickCount64() + (ULONGLONG)ms;
          GetTickCount64() < until && c->st.send_progress < bytes && !writes;) {
         KlCompletionEvent ev[16];
-        int n = kl_comp_drain(&c->ev, ev, 16, 10);
+        int n = kl_internal_comp_drain(&c->ev, ev, 16, 10);
         for (int i = 0; i < n; i++) if (ev[i].target == &c->st && ev[i].kind == KL_COMP_WRITE) writes++;
         sc_peer_read(c);
     }
@@ -959,7 +959,7 @@ static int sc_drive_to_stall(SendCase *c) {
     uint64_t last = c->st.send_progress;
     while (GetTickCount64() < deadline && GetTickCount64() - since < 500) {
         KlCompletionEvent ev[16];
-        int n = kl_comp_drain(&c->ev, ev, 16, 10);
+        int n = kl_internal_comp_drain(&c->ev, ev, 16, 10);
         for (int i = 0; i < n; i++)
             if (ev[i].target == &c->st && ev[i].kind == KL_COMP_WRITE) return -1;   /* ended early */
         if (c->st.send_progress != last) { last = c->st.send_progress; since = GetTickCount64(); }
@@ -1002,7 +1002,7 @@ static void cancel_before_completion(int *result, int sendfile) {
     if (sc_post(&c, sendfile) != 0) *result = 2;
     else if (sc_queued(&c, 200)) *result = 3;   /* precondition: still pending in the kernel */
     else {
-        kl_comp_cancel(&c.ev, c.end);
+        kl_internal_comp_cancel(&c.ev, c.end);
         int ok = -1;
         int w = sc_drain(&c, 3000, 1, NULL, &ok);
         int more = sc_drain(&c, 200, 0, NULL, NULL);
@@ -1033,7 +1033,7 @@ static void cancel_after_partial_queued(int *result, int sendfile) {
     if (sc_post(&c, sendfile) != 0) *result = 2;
     else if (!sc_queued_reading(&c, 3000)) *result = 3;   /* precondition: the part-way packet is queued */
     else {
-        kl_comp_cancel(&c.ev, c.end);
+        kl_internal_comp_cancel(&c.ev, c.end);
         int ok = -1;
         int w = sc_drain(&c, 3000, 1, NULL, &ok);
         int more = sc_drain(&c, 200, 0, NULL, NULL);
@@ -1065,7 +1065,7 @@ static void cancel_with_repost_in_flight(int *result, int sendfile) {
     if (sc_post(&c, sendfile) != 0) *result = 2;
     else if (sc_drive_to_stall(&c) != 0) *result = 3;   /* precondition: re-posted, now pending */
     else {
-        kl_comp_cancel(&c.ev, c.end);
+        kl_internal_comp_cancel(&c.ev, c.end);
         int ok = -1;
         int w = sc_drain(&c, 3000, 1, NULL, &ok);
         int more = sc_drain(&c, 200, 0, NULL, NULL);
@@ -1107,7 +1107,7 @@ static void final_queued_before_cancel(int *result, int sendfile) {
     else if (c.st.send_progress != (uint64_t)(head + 3 * SC_CAP)) *result = 4;   /* final part posted */
     else if (!queued) *result = 5;                                                /* ... and queued */
     else {
-        kl_comp_cancel(&c.ev, c.end);
+        kl_internal_comp_cancel(&c.ev, c.end);
         int ok = -1;
         if (sc_drain(&c, 2000, 1, NULL, &ok) != 1) *result = 6;
         else if (ok != 1) *result = 7;                 /* it did complete: all of it is out */
@@ -1145,8 +1145,8 @@ UTEST(iocp_cancel, cancel_right_after_post_retires_exactly_once_size_sweep) {
     for (int it = 0; it < 70 && !bad; it++) {
         size_t n = sizes[it % (int)(sizeof sizes / sizeof sizes[0])];
         KlIoVec iov = { .base = c.buf, .len = n };
-        if (kl_comp_post_send_raw(&c.st, &iov, 1, n) != 0) { bad = 1; break; }
-        kl_comp_cancel(&c.ev, c.end);
+        if (kl_internal_comp_post_send_raw(&c.st, &iov, 1, n) != 0) { bad = 1; break; }
+        kl_internal_comp_cancel(&c.ev, c.end);
         int ok = -1;
         int w = sc_drain(&c, 2000, 1, NULL, &ok);
         if (w != 1 || sc_drain(&c, 20, 0, NULL, NULL) != 0 || sc_registered(&c)) bad = 2;
@@ -1176,13 +1176,13 @@ UTEST(iocp_cancel, cancel_on_one_socket_leaves_another_sockets_send_whole) {
     ASSERT_EQ(kl_event_add(&c.ev.loop, e2, KL_EVENT_READ, &b), 0);
     kl_iocp_test_set_send_cap(SC_CAP);
     KlIoVec iov = { .base = c.buf, .len = c.total };
-    ASSERT_EQ(kl_comp_post_send_raw(&b, &iov, 1, c.total), 0);
+    ASSERT_EQ(kl_internal_comp_post_send_raw(&b, &iov, 1, c.total), 0);
     EXPECT_TRUE(kl_iocp_test_send_queued(&c.ev, &b, 2000));   /* B's first part queued */
-    kl_comp_cancel(&c.ev, c.end);                              /* cancel A only */
+    kl_internal_comp_cancel(&c.ev, c.end);                              /* cancel A only */
     int writes = 0, ok = -1;
     for (ULONGLONG until = GetTickCount64() + 3000; GetTickCount64() < until && !writes;) {
         KlCompletionEvent ev[16];
-        int n = kl_comp_drain(&c.ev, ev, 16, 10);
+        int n = kl_internal_comp_drain(&c.ev, ev, 16, 10);
         for (int i = 0; i < n; i++)
             if (ev[i].target == &b && ev[i].kind == KL_COMP_WRITE) { writes++; ok = ev[i].ok; }
     }
@@ -1216,15 +1216,15 @@ UTEST(iocp_cancel, released_connection_to_a_client_that_stopped_reading_returns_
         if (sendfile) { kl_iocp_test_set_tf_chunk(SC_CAP); ASSERT_EQ(sc_file(&c, SC_TOTAL), 0); }
         else kl_iocp_test_set_send_cap(SC_CAP);
         char rbuf[256];
-        ASSERT_EQ(kl_comp_post_recv_raw(&c.st, rbuf, sizeof rbuf), 0);
+        ASSERT_EQ(kl_internal_comp_post_recv_raw(&c.st, rbuf, sizeof rbuf), 0);
         ASSERT_EQ(sc_post(&c, sendfile), 0);
         int comp_ops = 2;
         ASSERT_TRUE(sc_queued_reading(&c, 3000));    /* the peer reads up to here, never after */
-        kl_comp_cancel(&c.ev, c.end);                 /* the one release-time cancel */
+        kl_internal_comp_cancel(&c.ev, c.end);                 /* the one release-time cancel */
         int released = 0;
         for (ULONGLONG until = GetTickCount64() + 5000; GetTickCount64() < until && !released;) {
             KlCompletionEvent ev[16];
-            int n = kl_comp_drain(&c.ev, ev, 16, 10);
+            int n = kl_internal_comp_drain(&c.ev, ev, 16, 10);
             for (int i = 0; i < n; i++)
                 if (ev[i].target == &c.st && (ev[i].kind == KL_COMP_WRITE || ev[i].kind == KL_COMP_READ))
                     if (--comp_ops == 0) released = 1;

@@ -6,7 +6,7 @@
 #ifndef _WIN32
 #include <unistd.h>            /* dup/close/dup2 for the descriptor-zero test (POSIX) */
 #endif
-#include "../src/event_caps.h" /* kl_event_caps: gate the descriptor-zero round-trip to native-fd readiness */
+#include "../src/event_caps.h" /* kl_internal_event_caps: gate the descriptor-zero round-trip to native-fd readiness */
 
 /* ═══════════════════════════════════════════════════════════════════
  * Event backend tests
@@ -249,7 +249,7 @@ UTEST(event, backend_descriptor_zero) {
     ASSERT_EQ(kl_event_init(&loop), 0);    /* an epoll/kqueue descriptor lands on fd 0 */
     ASSERT_TRUE(loop._backend != NULL);
 
-    unsigned caps = kl_event_caps(&loop);
+    unsigned caps = kl_internal_event_caps(&loop);
     if ((caps & KL_EVENT_CAP_READINESS) && (caps & KL_EVENT_CAP_NATIVE_FD) &&
         !(caps & KL_EVENT_CAP_COMPLETION)) {
         int fds[2];

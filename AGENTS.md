@@ -157,7 +157,7 @@ live under `src/`. Protocol implementations live under `src/protocols/<family>/`
    `src/protocols/<family>/<module>.c`
 3. Add it to `CORE_SRC` in `Makefile`
 4. Add `#include <keel/<module>.h>` to `include/keel/keel.h`
-5. Prefix all public functions with `kl_<module>_`
+5. Prefix all public functions with `kl_<module>_`. Public API symbols use the `kl_` prefix and are declared in supported public headers. Private cross-translation-unit implementation symbols use `kl_internal_`. Supported porting-interface exceptions are explicitly inventoried. Translation-unit-local functions should remain static where appropriate.
 6. Write tests: substrate / shared / backend-axis -> `tests/test_<module>.c`; a protocol
    implementation -> `tests/protocols/<family>/test_<module>.c`
 
@@ -287,6 +287,7 @@ make test               # the unit + integration suites
 make debug-test         # ASan + UBSan (catches memory errors, undefined behavior)
 make analyze            # Clang static analyzer via scan-build
 make cppcheck           # cppcheck static analysis
+make check-symbol-namespace check-symbol-namespace-selftest   # exported kl_ symbols: public, kl_internal_, or an inventoried porting interface
 ```
 
 Fuzz testing covers the primary attack surface (untrusted network bytes):

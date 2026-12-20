@@ -10,7 +10,7 @@
  * "compile-gated only" caveat on TLS-over-completion, and runs under the ASan CI.
  */
 #include <keel/keel.h>
-#include "../src/socket.h"     /* internal kl_socket_provider_pollcomp() */
+#include "../src/socket.h"     /* internal kl_internal_socket_provider_pollcomp() */
 #include "mock_tls.h"
 
 #include <pthread.h>
@@ -67,7 +67,7 @@ static void h_stream(KlHttpRequest *q, KlHttpResponse *r, void *c) {
 }
 
 /* GET /bigstream: a TLS streaming response far larger than the socket buffers. The completion TLS
- * path pushes each chunk's ciphertext with kl_comp_tls_flush; on pollcomp the accepted socket is
+ * path pushes each chunk's ciphertext with kl_internal_comp_tls_flush; on pollcomp the accepted socket is
  * non-blocking, so a client that reads slowly fills the send buffer. That must be backpressure, not
  * a closed connection. */
 #define BIG_CHUNK  (64 * 1024)
@@ -134,7 +134,7 @@ static int req(KlAllocator *alloc, KlHttpClientConfig *ccfg, const char *method,
 int main(void) {
     KlTlsConfig srv_tls = { .ctx = NULL, .factory = mock_tls_create, .ctx_destroy = NULL };
     KlHttpServerConfig cfg = { .port = PORT, .bind_addr = "127.0.0.1",
-                     .sockets = kl_socket_provider_pollcomp(), .tls = &srv_tls };
+                     .sockets = kl_internal_socket_provider_pollcomp(), .tls = &srv_tls };
     if (kl_http_server_init(&g_srv, &cfg) < 0) {
         fprintf(stderr, "smoke-pollcomp-tls: server init failed (err=%d)\n", g_srv.last_error);
         return 1;

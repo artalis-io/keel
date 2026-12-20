@@ -13,14 +13,14 @@
 /* Outcome of the one and only WSAStartup attempt. Written inside the InitOnce callback (which
  * publishes them to every later caller) and read afterwards.
  *
- * `volatile LONG` rather than a C11 atomic: kl_plat_socket_runtime_status() is a test seam that may
+ * `volatile LONG` rather than a C11 atomic: kl_internal_plat_socket_runtime_status() is a test seam that may
  * legitimately read these BEFORE initialisation has been attempted, so it cannot rely on the InitOnce
  * barrier. An aligned 32-bit load on Windows is indivisible, which is all the seam needs; the real
- * ordering guarantee for kl_plat_socket_runtime_init() still comes from InitOnceExecuteOnce. */
+ * ordering guarantee for kl_internal_plat_socket_runtime_init() still comes from InitOnceExecuteOnce. */
 static volatile LONG g_attempted;    /* 0 until the callback has run */
 static volatile LONG g_startup_err;  /* WSAStartup's return: 0 on success */
 
-/* Translate a WSAStartup failure into the CRT errno space, matching what kl_wsa_set_errno() does for
+/* Translate a WSAStartup failure into the CRT errno space, matching what kl_internal_wsa_set_errno() does for
  * ordinary Winsock errors so that callers branching on errno see one coherent error model. */
 static int startup_errno(int wsa_err) {
     switch (wsa_err) {
@@ -29,7 +29,7 @@ static int startup_errno(int wsa_err) {
         case WSAEINPROGRESS:     return EINPROGRESS; /* a blocking 1.1 op is in progress */
         case WSAEPROCLIM:        return EMFILE;      /* implementation socket/task limit */
         case WSAEFAULT:          return EFAULT;
-        default:                 return EIO;         /* kl_wsa_set_errno()'s default, same taxonomy */
+        default:                 return EIO;         /* kl_internal_wsa_set_errno()'s default, same taxonomy */
     }
 }
 
@@ -47,7 +47,7 @@ static BOOL CALLBACK runtime_init_once(PINIT_ONCE once, PVOID param, PVOID *ctx)
     return TRUE;
 }
 
-int kl_plat_socket_runtime_init(void) {
+int kl_internal_plat_socket_runtime_init(void) {
     static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
     (void)InitOnceExecuteOnce(&once, runtime_init_once, NULL, NULL);
     int err = (int)g_startup_err;
@@ -56,7 +56,7 @@ int kl_plat_socket_runtime_init(void) {
     return -1;
 }
 
-int kl_plat_socket_runtime_status(void) {
+int kl_internal_plat_socket_runtime_status(void) {
     if (!g_attempted) return 0;
     int err = (int)g_startup_err;
     return err == 0 ? 1 : -err;

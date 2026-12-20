@@ -16,7 +16,7 @@
 #include <keel/allocator.h>
 #include <keel/http1_parser.h>
 #include <keel/http_request.h>
-#include "../src/protocols/http/http1_chunked_internal.h"   /* kl_http1_chunked_decode_used */
+#include "../src/protocols/http/http1_chunked_internal.h"   /* kl_internal_http1_chunked_decode_used */
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,7 +26,7 @@ typedef struct {
     unsigned char *buf;
     size_t len, cap;
     size_t limit;          /* > 0: refuse a delivery past this many bytes */
-    size_t max_body;       /* > 0: the decoder's body limit (kl_http1_chunked_decode_used) */
+    size_t max_body;       /* > 0: the decoder's body limit (kl_internal_http1_chunked_decode_used) */
     size_t delivered;      /* every byte handed to on_data, refused deliveries included */
     unsigned calls;
     uint32_t mask;         /* stop after on_data call k when bit (k-1) % 32 is set */
@@ -60,7 +60,7 @@ static int fz_decode(const unsigned char *in, size_t n, size_t piece, FzReader *
         size_t avail = n - pos;
         if (piece && avail > piece) avail = piece;
         size_t used = 0;
-        rc = kl_http1_chunked_decode_used(&dec, (const char *)in + pos, avail, &r->base, &used,
+        rc = kl_internal_http1_chunked_decode_used(&dec, (const char *)in + pos, avail, &r->base, &used,
                                           r->mask ? fz_stop : NULL, r, r->max_body);
         if (rc == KL_HTTP1_CHUNKED_STOPPED) {
             /* A stop splits the input, after a delivery, at the end of that chunk's bytes. */

@@ -101,14 +101,14 @@ UTEST(server_state, overlapping_stop_leaves_a_claimed_drain_alone) {
     kl_atomic_store_int(&s.running, 1);
     kl_atomic_store_int(&s.draining, 0);
 
-    ASSERT_EQ(1, kl_http_server_stop_claim(&s));    /* the first caller claims, then pauses */
-    ASSERT_EQ(0, kl_http_server_stop_claim(&s));    /* nobody else can claim it */
+    ASSERT_EQ(1, kl_internal_http_server_stop_claim(&s));    /* the first caller claims, then pauses */
+    ASSERT_EQ(0, kl_internal_http_server_stop_claim(&s));    /* nobody else can claim it */
     const uint64_t sentinel = 0x5a5a5a5a5a5aull;    /* unpublished: no caller may have written this */
     s.drain_deadline_ms = sentinel;
 
     KlPlatThread th;
-    ASSERT_EQ(0, kl_plat_thread_create(&th, stop_from_thread, &s));
-    kl_plat_thread_join(&th);                       /* the second caller ran entirely in the interval */
+    ASSERT_EQ(0, kl_internal_plat_thread_create(&th, stop_from_thread, &s));
+    kl_internal_plat_thread_join(&th);                       /* the second caller ran entirely in the interval */
 
     EXPECT_EQ(sentinel, s.drain_deadline_ms);       /* deadline untouched */
     EXPECT_EQ(1, kl_atomic_load_int(&s.running));   /* not forced to exit */
@@ -116,7 +116,7 @@ UTEST(server_state, overlapping_stop_leaves_a_claimed_drain_alone) {
     EXPECT_EQ(KL_HTTP_STOP_CLAIMED, kl_atomic_load_int(&s.stop_requested));
 
     const uint64_t before = kl_monotonic_ms();
-    kl_http_server_stop_publish(&s);                /* the first caller resumes */
+    kl_internal_http_server_stop_publish(&s);                /* the first caller resumes */
     EXPECT_EQ(1, kl_atomic_load_int(&s.draining));
     EXPECT_EQ(1, kl_atomic_load_int(&s.running));
     EXPECT_EQ(KL_HTTP_STOP_ESTABLISHED, kl_atomic_load_int(&s.stop_requested));
@@ -124,8 +124,8 @@ UTEST(server_state, overlapping_stop_leaves_a_claimed_drain_alone) {
     EXPECT_LE(s.drain_deadline_ms, kl_monotonic_ms() + 60000u);
 
     const uint64_t published = s.drain_deadline_ms;
-    ASSERT_EQ(0, kl_plat_thread_create(&th, stop_from_thread, &s));
-    kl_plat_thread_join(&th);                       /* a stop of the established drain */
+    ASSERT_EQ(0, kl_internal_plat_thread_create(&th, stop_from_thread, &s));
+    kl_internal_plat_thread_join(&th);                       /* a stop of the established drain */
     EXPECT_EQ(0, kl_atomic_load_int(&s.running));   /* escalates: stops at once */
     EXPECT_EQ(published, s.drain_deadline_ms);      /* and still never rewrites the deadline */
 }

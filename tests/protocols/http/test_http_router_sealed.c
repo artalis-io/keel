@@ -33,8 +33,8 @@
 #include "platform_thread.h"
 #include "atomic_flags.h"
 #include "socket.h"          /* kl_sock_*: the listener a freestanding server brings up by hand */
-#include "event_caps.h"      /* kl_event_caps: is the loop a completion loop? */
-#include "http_internal.h"   /* kl_http_server_run_completion_loop: the freestanding run entry */
+#include "event_caps.h"      /* kl_internal_event_caps: is the loop a completion loop? */
+#include "http_internal.h"   /* kl_internal_http_server_run_completion_loop: the freestanding run entry */
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -277,13 +277,13 @@ static int start_server(void) {
     g_base_mw = g_srv.router.mw_count;
     g_base_pmw = g_srv.router.post_mw_count;
     g_base_table = g_srv.router.routes;
-    if (kl_plat_thread_create(&g_tid, server_thread_fn, &g_srv) != 0) return -1;
+    if (kl_internal_plat_thread_create(&g_tid, server_thread_fn, &g_srv) != 0) return -1;
     g_running = 1;
     for (int i = 0; i < 300 && kl_http_server_bound_port(&g_srv) <= 0; i++) kl_test_sleep_ms(10);
     return kl_http_server_bound_port(&g_srv);
 }
 static void stop_server(void) {
-    if (g_running) { kl_http_server_stop(&g_srv); kl_plat_thread_join(&g_tid); g_running = 0; }
+    if (g_running) { kl_http_server_stop(&g_srv); kl_internal_plat_thread_join(&g_tid); g_running = 0; }
 }
 static void free_server(void) {
     stop_server();
@@ -462,7 +462,7 @@ UTEST(server_registration, refused_after_a_run_that_returned_at_once) {
 
 /* ── The freestanding run entry: the completion loop driven directly ─────────────────────────────
  * A freestanding server (the UEFI selftests) never calls kl_http_server_run: it brings its listener
- * up by hand and calls kl_http_server_run_completion_loop in a loop of its own. That entry closes
+ * up by hand and calls kl_internal_http_server_run_completion_loop in a loop of its own. That entry closes
  * registration on its first tick, before the tick accepts or matches anything. Here the same loop
  * runs on a hosted completion backend (pollcomp, io_uring, IOCP); a readiness build skips. On
  * POSIX a request is already waiting on a listener brought up by hand, as the UEFI selftests bring
@@ -484,7 +484,7 @@ static void fs_handler(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
 UTEST(freestanding_entry, the_first_completion_tick_closes_registration) {
     KlHttpServerConfig cfg = quiet_cfg();
     ASSERT_EQ(kl_http_server_init(&fs_srv, &cfg), 0);
-    if (!(kl_event_caps(&fs_srv.ev.loop) & KL_EVENT_CAP_COMPLETION)) {
+    if (!(kl_internal_event_caps(&fs_srv.ev.loop) & KL_EVENT_CAP_COMPLETION)) {
         kl_http_server_free(&fs_srv);
         UTEST_SKIP("a readiness loop: the completion loop is not its run");
     }
@@ -521,7 +521,7 @@ UTEST(freestanding_entry, the_first_completion_tick_closes_registration) {
 #endif
 
     EXPECT_EQ(kl_http_router_is_sealed(&fs_srv.router), 0);
-    (void)kl_http_server_run_completion_loop(&fs_srv);               /* the first tick */
+    (void)kl_internal_http_server_run_completion_loop(&fs_srv);               /* the first tick */
     EXPECT_EQ(kl_http_router_is_sealed(&fs_srv.router), 1);
     EXPECT_EQ(kl_atomic_load_int(&fs_srv.run_started), 1);
 #ifndef KEEL_DEBUG
@@ -537,7 +537,7 @@ UTEST(freestanding_entry, the_first_completion_tick_closes_registration) {
     size_t got = 0;
     buf[0] = '\0';
     for (int i = 0; i < 200 && !strstr(buf, "{\"fs\":1}"); i++) {
-        (void)kl_http_server_run_completion_loop(&fs_srv);
+        (void)kl_internal_http_server_run_completion_loop(&fs_srv);
         while (got < sizeof buf - 1 && kl_test_poll1(fd, 0, 0) > 0) {
             long n = kl_test_sockread(fd, buf + got, sizeof buf - 1 - got);
             if (n <= 0) break;

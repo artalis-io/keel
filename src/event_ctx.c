@@ -6,8 +6,8 @@
  * seams (no KlHttpServer / KlHttpConn / connection state machine), so a completion HTTP
  * client can link it WITHOUT dragging in the server connection driver. The
  * server-side connection-suspension API (kl_async_suspend/complete/cancel) stays
- * in async.c, which references kl_http_conn_on_writable / kl_http_server_conn_release /
- * kl_http_comp_resume: the exact server symbols that must not leak
+ * in async.c, which references kl_internal_http_conn_on_writable / kl_internal_http_server_conn_release /
+ * kl_internal_http_comp_resume: the exact server symbols that must not leak
  * into the freestanding client archive.
  */
 #include <keel/event_ctx.h>
@@ -21,9 +21,9 @@
 #include "event_ctx_internal.h"  /* KlWatcher/KlTimerEntry layouts (opaque on the public surface) */
 #include "event_caps.h"
 #include "allocator_validate.h"   /* kl_allocator_ops_valid: valid-allocator gate */
-#include "completion_io.h"   /* kl_comp_run: the generic completion tick */
-#include "completion.h"      /* kl_comp_teardown_begin_raw */
-#include "watcher_internal.h"   /* kl_watcher_add_detached: completion connect */
+#include "completion_io.h"   /* kl_internal_comp_run: the generic completion tick */
+#include "completion.h"      /* kl_internal_comp_teardown_begin_raw */
+#include "watcher_internal.h"   /* kl_internal_watcher_add_detached: completion connect */
 
 /* ── Tagged pointer helpers ────────────────────────────────────────── */
 
@@ -83,8 +83,8 @@ int kl_event_ctx_init(KlEventCtx *ctx, KlAllocator *alloc) {
 
 void kl_event_ctx_teardown_begin(KlEventCtx *ctx) {
     if (!ctx || !ctx->loop._backend) return;
-    if (kl_event_caps(&ctx->loop) & KL_EVENT_CAP_COMPLETION)
-        kl_comp_teardown_begin_raw(ctx);
+    if (kl_internal_event_caps(&ctx->loop) & KL_EVENT_CAP_COMPLETION)
+        kl_internal_comp_teardown_begin_raw(ctx);
 }
 
 void kl_event_ctx_free(KlEventCtx *ctx) {
@@ -127,14 +127,14 @@ void kl_event_ctx_free(KlEventCtx *ctx) {
  * two axes (event model × handle domain), taking the loop caps explicitly so it is
  * unit-testable without a real backend. Reads only capability bits, never
  * crosses the socket↔event seam. A NULL provider is the built-in POSIX default. */
-int kl_caps_compatible(unsigned ev_caps, const struct KlSocketProvider *sockets) {
+int kl_internal_caps_compatible(unsigned ev_caps, const struct KlSocketProvider *sockets) {
     if (ev_caps & KL_EVENT_CAP_COMPLETION) {
         /* Completion model: the provider must route I/O through the
          * loop's overlapped submit path rather than synchronous send/recv. Also reject it
          * fail-loud when the completion axis was compiled out (KEEL_NO_COMPLETION): the
          * driver/dispatch are absent, so a completion loop cannot be driven. Keeps that
          * build knob out of the shared negotiation; the axis TU reports its presence. */
-        if (!kl_completion_axis_available()) return 0;
+        if (!kl_internal_completion_axis_available()) return 0;
         return kl_socket_provider_has_cap(sockets, KL_SOCK_CAP_OVERLAPPED);
     }
     /* Readiness model (shipped): provider exposes native fds AND the loop is a
@@ -150,9 +150,9 @@ int kl_caps_compatible(unsigned ev_caps, const struct KlSocketProvider *sockets)
  * neutral meeting point: this ctx already holds both the loop and the provider, so
  * the socket seam and the event axis stay decoupled. Rejects an incoherent
  * pairing here rather than failing obscurely at kl_event_add. */
-int kl_event_ctx_sockets_compatible(const struct KlEventCtx *ctx) {
+int kl_internal_event_ctx_sockets_compatible(const struct KlEventCtx *ctx) {
     if (!ctx) return 0;
-    return kl_caps_compatible(kl_event_caps(&ctx->loop), ctx->sockets);
+    return kl_internal_caps_compatible(kl_internal_event_caps(&ctx->loop), ctx->sockets);
 }
 
 /* ── KlWatcher ─────────────────────────────────────────────────────── */
@@ -213,7 +213,7 @@ int kl_watcher_add(KlEventCtx *ctx, KlSocketHandle fd, KlEventMask mask,
  * The mask is stored (KL_EVENT_WRITE: the connect result) but no readiness watch is armed;
  * the completion connect fires the tagged pointer directly. A later kl_watcher_mod arms the
  * real readiness relay for the send/recv phase. Idempotent per fd. */
-void *kl_watcher_add_detached(KlEventCtx *ctx, KlSocketHandle fd,
+void *kl_internal_watcher_add_detached(KlEventCtx *ctx, KlSocketHandle fd,
                               KlWatcherFn on_ready, void *user_data)
 {
     if (!ctx || !kl_handle_valid(fd) || !on_ready) return NULL;
@@ -341,7 +341,7 @@ void kl_watcher_del(KlEventCtx *ctx, KlSocketHandle fd) {
              * re-enter the ctx (a provider assumption, completion.h), so pp stays valid. */
             if (w->connect_posted) {
                 w->connect_posted = 0;
-                kl_comp_cancel(ctx, fd);
+                kl_internal_comp_cancel(ctx, fd);
             }
             *pp = w->next;
             if (kl_event_del(&ctx->loop, fd) < 0)
@@ -405,8 +405,8 @@ int kl_event_ctx_run(KlEventCtx *ctx, int max_events, int timeout_ms) {
      * readiness wait/dispatch, so standalone consumers (UDP/DNS) run on a
      * completion loop too. Dead on readiness backends (none advertise COMPLETION),
      * so the path below is unchanged there (byte-identical). */
-    if (kl_event_caps(&ctx->loop) & KL_EVENT_CAP_COMPLETION)
-        return kl_comp_run(ctx, max_events, timeout_ms);
+    if (kl_internal_event_caps(&ctx->loop) & KL_EVENT_CAP_COMPLETION)
+        return kl_internal_comp_run(ctx, max_events, timeout_ms);
 
     KlEvent stack_buf[KL_CTX_STACK_EVENTS];
     KlEvent *events = stack_buf;

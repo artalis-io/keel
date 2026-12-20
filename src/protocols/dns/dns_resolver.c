@@ -3,12 +3,12 @@
  *
  * The datagram transport is the Tier-1 KlDatagram
  * (docs/archive/designs/datagram_consolidation_design.md §2): a fixed-slot, count-budgeted, confirmed-detachment-close
- * datagram primitive. The socket is prepared provider-neutrally by kl_datagram_open and adopted by
+ * datagram primitive. The socket is prepared provider-neutrally by kl_internal_datagram_open and adopted by
  * kl_datagram_init. Send backpressure is a datagram COUNT (send_slots): a transient WOULD_BLOCK does NOT
  * fail the leg; the leg is marked send_pending and retried on the writable edge, bounded by a
  * send-admission guard timer so a permanently-full/dead socket can never hang a resolve.
  *
- * The resolver's query socket is a Tier-1 KlDatagram; the kl_datagram_open prep input is a
+ * The resolver's query socket is a Tier-1 KlDatagram; the kl_internal_datagram_open prep input is a
  * KlDatagramSocketConfig (the provider's datagram socket-option config), carrying family only.
  *
  * FREESTANDING (KEEL_FREESTANDING): the UDP query engine (dual-family queries,
@@ -29,7 +29,7 @@
  * TC-settles-clean branch is runtime-proven by tests/freestanding_dns_harness.c.
  */
 #include <keel/dns_resolver.h>
-#include <keel/datagram.h>       /* KlDatagram public API + KlDatagramSocketConfig (kl_datagram_open prep) */
+#include <keel/datagram.h>       /* KlDatagram public API + KlDatagramSocketConfig (kl_internal_datagram_open prep) */
 #include <keel/datagram_detail.h>/* KlDatagram layout: the resolver embeds one by value */
 #include <keel/timer.h>
 #include <keel/event_ctx.h>
@@ -42,11 +42,11 @@
 
 #include "socket.h"      /* kl_sock_* seam + AF_INET/AF_INET6/SOCK_* (via sockcompat / the fs shim) */
 #include "../../allocator_validate.h" /* kl_allocator_ops_valid: valid-allocator gate */
-#include "datagram_open.h" /* kl_datagram_open: provider-neutral datagram socket prep */
+#include "datagram_open.h" /* kl_internal_datagram_open: provider-neutral datagram socket prep */
 #include "platform.h"
 #include "kl_cstr.h"     /* locale-free bounded string primitives (freestanding-safe) */
 #include "dns_sys.h"     /* platform config discovery (nameservers/hosts/search); hosted-only uses */
-#include "dns_resolver_internal.h"   /* kl_dns_resolver_create_sp */
+#include "dns_resolver_internal.h"   /* kl_internal_dns_resolver_create_sp */
 
 #define DNS_NAME_MAX      256
 _Static_assert(DNS_NAME_MAX == KL_DNS_SYS_NAME_MAX,
@@ -163,7 +163,7 @@ struct KlDnsResolver {
     KlEventCtx    *ctx;
     const KlSocketProvider *sockets; /* every socket this resolver makes (UDP and TCP) goes through it */
     KlAllocator   *alloc;
-    KlDatagram     sock;          /* Tier-1 datagram transport; prepared via kl_datagram_open */
+    KlDatagram     sock;          /* Tier-1 datagram transport; prepared via kl_internal_datagram_open */
     int            send_slots;    /* outbound slot count (burst sizing) */
     int            in_done;       /* >0 while a user done() callback is on the stack (dns_complete depth) */
     int            destroy_requested; /* destroy() called from within done() → run at dns_complete's tail */
@@ -338,7 +338,7 @@ static int dns_build_query(KlDnsResolver *r, uint8_t *buf, size_t cap, uint16_t 
     size_t off = 12;
     const char *p = host;
     while (*p) {
-        const char *dot = kl_strchr(p, '.');
+        const char *dot = kl_internal_strchr(p, '.');
         size_t lab = dot ? (size_t)(dot - p) : strlen(p);
         if (lab == 0 || lab > 63)
             return -1;             /* empty or over-long label */
@@ -1342,7 +1342,7 @@ static int dns_hosts_lookup(const char *path, const char *host, int port,
     (void)path; (void)host; (void)port; (void)prefer_ipv6; (void)out;
     return 0;
 #else
-    FILE *f = kl_dns_sys_fopen_read(path);
+    FILE *f = kl_internal_dns_sys_fopen_read(path);
     if (!f)
         return 0;
 
@@ -1535,7 +1535,7 @@ static void dns_cancel(KlResolveReq *req) {
     dns_tcp_touch_idle_all(r);   /* a TCP-pending leg may have just vanished */
 }
 
-/* Owner reclaim for kl_datagram_teardown (§4a destructive tail): free the resolver itself. Runs once the
+/* Owner reclaim for kl_internal_datagram_teardown (§4a destructive tail): free the resolver itself. Runs once the
  * datagram has reclaimed its own state: synchronously on readiness / when no callback frame is active,
  * or at the outermost frame leave if destroy was reached from within a datagram callback. Either way it
  * is the last action of the teardown, so `r` (which embeds the now-detached facade) is safe to free. */
@@ -1545,10 +1545,10 @@ static void dns_free_self(void *ud) {
 }
 
 /* The real teardown body. Frees the TCP conns + in-flight requests, then reclaims the datagram + the
- * resolver via kl_datagram_teardown (dns_free_self is its destructive-tail owner reclaim). Reached either
+ * resolver via kl_internal_datagram_teardown (dns_free_self is its destructive-tail owner reclaim). Reached either
  * directly from dns_destroy (no done callback active) or, when destroy was requested from within a done
  * callback, from dns_complete's tail once it is finished touching `r` (in_done back to 0). DO NOT touch
- * `r` after the kl_datagram_teardown call: it may free `r` synchronously (no datagram frame) or defer to
+ * `r` after the kl_internal_datagram_teardown call: it may free `r` synchronously (no datagram frame) or defer to
  * the outermost datagram frame leave (recv delivery). */
 static void dns_teardown(KlDnsResolver *r) {
 #ifndef KEEL_FREESTANDING
@@ -1564,7 +1564,7 @@ static void dns_teardown(KlDnsResolver *r) {
         q = next;
     }
     r->inflight = NULL;
-    kl_datagram_teardown(&r->sock, dns_free_self, r);
+    kl_internal_datagram_teardown(&r->sock, dns_free_self, r);
 }
 
 static void dns_destroy(KlResolver *self) {
@@ -1593,13 +1593,13 @@ static int dns_parse_ns(const char *s, uint16_t defport, KlSockAddr *out) {
         return -1;                /* nameserver token too long */
     memcpy(buf, s, sl + 1);
     uint16_t port = defport;
-    char *hash = (char *)kl_strchr(buf, '#');   /* resolv.conf "ip#port" extension */
+    char *hash = (char *)kl_internal_strchr(buf, '#');   /* resolv.conf "ip#port" extension */
     if (hash) {
         *hash = '\0';
         const char *ps = hash + 1;
         uint16_t p;
-        /* Full-token decimal, 1..65535 (kl_parse_u16_decimal rejects empty / non-digit / >65535). */
-        if (kl_parse_u16_decimal(ps, strlen(ps), &p) == 0 && p > 0)
+        /* Full-token decimal, 1..65535 (kl_internal_parse_u16_decimal rejects empty / non-digit / >65535). */
+        if (kl_internal_parse_u16_decimal(ps, strlen(ps), &p) == 0 && p > 0)
             port = p;
     }
     /* Numeric IPv4/IPv6 literal → neutral KlSockAddr (a nameserver is always a literal, never a
@@ -1608,9 +1608,9 @@ static int dns_parse_ns(const char *s, uint16_t defport, KlSockAddr *out) {
 }
 
 /* Internal TEST hook too (NOT in the public header): the pure selection over the candidate strings. */
-int kl_dns_select_ns(const char *const *ns, int count, uint16_t defport,
+int kl_internal_dns_select_ns(const char *const *ns, int count, uint16_t defport,
                      KlSockAddr *out, int max, KlAddrFamily *family);
-int kl_dns_select_ns(const char *const *ns, int count, uint16_t defport,
+int kl_internal_dns_select_ns(const char *const *ns, int count, uint16_t defport,
                      KlSockAddr *out, int max, KlAddrFamily *family) {
     /* Parse; keep only nameservers of the first USABLE one's family (one socket). A link-local
      * IPv6 address (fe80::/10) with no scope id cannot be reached (it needs its interface), and a
@@ -1663,8 +1663,8 @@ static int dns_build_ns_list(KlDnsResolver *r, const KlDnsResolverConfig *cfg, i
         return -1;
 #else
         const char *rc = (cfg && cfg->resolv_conf_path) ? cfg->resolv_conf_path : NULL;
-        count = kl_dns_sys_nameservers(r->alloc, rc, nsbuf, DNS_MAX_NS);
-        kl_dns_sys_resolv_options(r->alloc, rc, r->search, DNS_MAX_SEARCH,
+        count = kl_internal_dns_sys_nameservers(r->alloc, rc, nsbuf, DNS_MAX_NS);
+        kl_internal_dns_sys_resolv_options(r->alloc, rc, r->search, DNS_MAX_SEARCH,
                                   &r->nsearch, &r->ndots);
         if (count == 0) {
             snprintf(nsbuf[0], sizeof(nsbuf[0]), "127.0.0.1");
@@ -1677,16 +1677,16 @@ static int dns_build_ns_list(KlDnsResolver *r, const KlDnsResolverConfig *cfg, i
     for (int i = 0; i < count; i++)
         nsp[i] = nsbuf[i];
     KlAddrFamily fam = KL_AF_UNSPEC;
-    /* nsp[0..count) is filled just above and kl_dns_select_ns reads only those; cppcheck assumes the
+    /* nsp[0..count) is filled just above and kl_internal_dns_select_ns reads only those; cppcheck assumes the
      * loop may run zero times and flags the (then unread) array. */
     // cppcheck-suppress uninitvar
-    int nns = kl_dns_select_ns(nsp, count, defport, r->ns, DNS_MAX_NS, &fam);
+    int nns = kl_internal_dns_select_ns(nsp, count, defport, r->ns, DNS_MAX_NS, &fam);
 #ifndef KEEL_FREESTANDING
     if (nns == 0 && !(cfg && cfg->nameserver)) {
         /* Discovery listed servers but none usable (e.g. only unscoped link-local ones): the
          * same local fallback as a discovery that found none. */
         static const char *const loopback[1] = { "127.0.0.1" };
-        nns = kl_dns_select_ns(loopback, 1, defport, r->ns, DNS_MAX_NS, &fam);
+        nns = kl_internal_dns_select_ns(loopback, 1, defport, r->ns, DNS_MAX_NS, &fam);
     }
 #endif
     if (nns == 0)
@@ -1703,8 +1703,8 @@ static int dns_build_ns_list(KlDnsResolver *r, const KlDnsResolverConfig *cfg, i
 /* Internal TEST hook (NOT in the public header): replace the resolver's entropy source, so a test can
  * make a draw fail deterministically. NULL restores kl_plat_random. Only a DNS resolver (known by its
  * resolve function) is changed: any other KlResolver is left alone. */
-void kl_dns_resolver_set_random(KlResolver *self, int (*fn)(void *buf, size_t len));
-void kl_dns_resolver_set_random(KlResolver *self, int (*fn)(void *buf, size_t len)) {
+void kl_internal_dns_resolver_set_random(KlResolver *self, int (*fn)(void *buf, size_t len));
+void kl_internal_dns_resolver_set_random(KlResolver *self, int (*fn)(void *buf, size_t len)) {
     if (self && self->resolve == dns_resolve)
         ((KlDnsResolver *)self)->rnd_fn = fn;
 }
@@ -1744,7 +1744,7 @@ static KlResolver *dns_resolver_create(KlEventCtx *ctx, const KlSocketProvider *
     if (cfg && cfg->hosts_path)
         snprintf(r->hosts_path, sizeof(r->hosts_path), "%s", cfg->hosts_path);
     else
-        kl_dns_sys_default_hosts_path(r->hosts_path, sizeof(r->hosts_path));
+        kl_internal_dns_sys_default_hosts_path(r->hosts_path, sizeof(r->hosts_path));
 #else
     r->hosts_path[0] = '\0';            /* no hosts file in the freestanding build */
 #endif
@@ -1768,7 +1768,7 @@ static KlResolver *dns_resolver_create(KlEventCtx *ctx, const KlSocketProvider *
      * source port), no extensions (want_caps 0; the resolver reads neither `local` nor recv-TOS). */
     KlDatagramSocketConfig uc = { .family = family };
     KlDatagramPrep prep;
-    if (kl_datagram_open(sp, &uc, &prep) != 0) {
+    if (kl_internal_datagram_open(sp, &uc, &prep) != 0) {
         kl_free(alloc, r, sizeof(*r));
         return NULL;
     }
@@ -1785,24 +1785,24 @@ static KlResolver *dns_resolver_create(KlEventCtx *ctx, const KlSocketProvider *
     /* Register the writable-edge handler ONCE: it re-sends every send_pending leg. */
     kl_datagram_on_writable(&r->sock, dns_on_writable, r);
     if (kl_datagram_recv_start(&r->sock, dns_on_recv, r) != 0) {
-        kl_datagram_teardown(&r->sock, NULL, NULL);   /* synchronous abandon (no owner reclaim: r freed below) */
+        kl_internal_datagram_teardown(&r->sock, NULL, NULL);   /* synchronous abandon (no owner reclaim: r freed below) */
         kl_free(alloc, r, sizeof(*r));
         return NULL;
     }
     return &r->base;
 }
 
-KlResolver *kl_dns_resolver_create_slots(KlEventCtx *ctx, const KlDnsResolverConfig *cfg, int send_slots) {
+KlResolver *kl_internal_dns_resolver_create_slots(KlEventCtx *ctx, const KlDnsResolverConfig *cfg, int send_slots) {
     return ctx ? dns_resolver_create(ctx, ctx->sockets, cfg, send_slots) : NULL;
 }
 
-KlResolver *kl_dns_resolver_create_sp(KlEventCtx *ctx, const KlSocketProvider *sp,
+KlResolver *kl_internal_dns_resolver_create_sp(KlEventCtx *ctx, const KlSocketProvider *sp,
                                       const KlDnsResolverConfig *cfg) {
     return dns_resolver_create(ctx, sp, cfg, 0);
 }
 
 KlResolver *kl_dns_resolver_create(KlEventCtx *ctx, const KlDnsResolverConfig *cfg) {
-    return kl_dns_resolver_create_slots(ctx, cfg, 0);   /* 0 = default outbound-slot count */
+    return kl_internal_dns_resolver_create_slots(ctx, cfg, 0);   /* 0 = default outbound-slot count */
 }
 
 /* Every object type this file places in memory obtained from a KlAllocator. */

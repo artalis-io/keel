@@ -104,7 +104,7 @@ Abstraction:
 - The deadline sweep's cursor across several ops when an `on_cancel` frees other ops. That is
   unit-tested only (`async.deadline_sweep_survives_a_callback_that_releases_the_next_op`).
 - The deadline value. A re-arm is a future deadline (`rearm`), and a re-arm to now or earlier is the
-  "nothing" branch, as `kl_async_sweep_deadlines` treats it. "Now" is the clock read after the
+  "nothing" branch, as `kl_internal_async_sweep_deadlines` treats it. "Now" is the clock read after the
   callback, so a slow callback's re-arm that is already due is the "nothing" branch too.
 - `kl_async_suspend`'s eligibility rule. Only a connection handling a request is accepted:
   PROCESSING, or READING_BODY on a streaming route, and only from inside a frame driving it (the

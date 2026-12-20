@@ -5,14 +5,14 @@
  * loop, TCP listener construction, and peer accessors. Parses the LISTEN_PID / LISTEN_FDS /
  * LISTEN_FDNAMES environment the service manager sets, validates it belongs to THIS process,
  * and returns the inherited listen fd (SD_LISTEN_FDS_START = 3). The env vars are cleared so
- * they are not inherited by children. Hosted-only; the pid comes from the PAL (kl_plat_pid) and
+ * they are not inherited by children. Hosted-only; the pid comes from the PAL (kl_internal_plat_pid) and
  * getenv from <stdlib.h>, so no POSIX header is needed and cross-platform behaviour is unchanged.
  */
 
 #include <keel/http_server.h>
 #include "http_internal.h"
-#include "platform.h"           /* kl_plat_pid: the LISTEN_PID check, no platform branch here */
-#include "http_server_plat.h"   /* kl_http_server_plat_unsetenv */
+#include "platform.h"           /* kl_internal_plat_pid: the LISTEN_PID check, no platform branch here */
+#include "http_server_plat.h"   /* kl_internal_http_server_plat_unsetenv */
 #include <stdlib.h>        /* getenv, strtol */
 #include <string.h>        /* strchr, strlen, memcmp */
 
@@ -25,7 +25,7 @@ int kl_systemd_listen_fds(int *count) {
     if (pid_s && fds_s) {
         char *end;
         long lpid = strtol(pid_s, &end, 10);
-        if (end != pid_s && *end == '\0' && kl_plat_pid() == lpid) {
+        if (end != pid_s && *end == '\0' && kl_internal_plat_pid() == lpid) {
             long nfds = strtol(fds_s, &end, 10);
             if (end != fds_s && *end == '\0' && nfds >= 1 && nfds <= 4096) {
                 n = (int)nfds;
@@ -35,9 +35,9 @@ int kl_systemd_listen_fds(int *count) {
     }
 
     /* Clear so the variables are not inherited by child processes. */
-    kl_http_server_plat_unsetenv("LISTEN_PID");
-    kl_http_server_plat_unsetenv("LISTEN_FDS");
-    kl_http_server_plat_unsetenv("LISTEN_FDNAMES");
+    kl_internal_http_server_plat_unsetenv("LISTEN_PID");
+    kl_internal_http_server_plat_unsetenv("LISTEN_FDS");
+    kl_internal_http_server_plat_unsetenv("LISTEN_FDNAMES");
     if (count)
         *count = n;
     return first;
@@ -59,7 +59,7 @@ int kl_systemd_listen_fd_by_name(const char *name) {
         char *end;
         long lpid = strtol(pid_s, &end, 10);
         long nfds = 0;
-        if (end != pid_s && *end == '\0' && kl_plat_pid() == lpid) {
+        if (end != pid_s && *end == '\0' && kl_internal_plat_pid() == lpid) {
             nfds = strtol(fds_s, &end, 10);
             if (!(end != fds_s && *end == '\0' && nfds >= 1 && nfds <= 4096))
                 nfds = 0;
@@ -79,8 +79,8 @@ int kl_systemd_listen_fd_by_name(const char *name) {
         }
     }
 
-    kl_http_server_plat_unsetenv("LISTEN_PID");
-    kl_http_server_plat_unsetenv("LISTEN_FDS");
-    kl_http_server_plat_unsetenv("LISTEN_FDNAMES");
+    kl_internal_http_server_plat_unsetenv("LISTEN_PID");
+    kl_internal_http_server_plat_unsetenv("LISTEN_FDS");
+    kl_internal_http_server_plat_unsetenv("LISTEN_FDNAMES");
     return result;
 }

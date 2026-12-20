@@ -40,7 +40,7 @@ UTEST(connection, readiness_transient_recv_does_not_end_headers_or_body) {
         transient_calls = transient_errors = transient_terminal = 0;
         transient_interrupt = interrupt;
         KlHttpConnState state = c.state;
-        ASSERT_EQ(state, kl_http_conn_on_readable(&c, &router));
+        ASSERT_EQ(state, kl_internal_http_conn_on_readable(&c, &router));
         ASSERT_EQ(1 + interrupt, transient_calls); /* EINTR retried, would-block re-armed */
         ASSERT_EQ(0, transient_errors);
         ASSERT_EQ((size_t)0, c.stream.read_len);
@@ -63,7 +63,7 @@ UTEST(connection, readiness_eof_and_reset_still_end_headers_or_body) {
         c.max_header_size = sizeof(buf);
         transient_calls = transient_errors = transient_interrupt = 0;
         transient_terminal = terminal;
-        ASSERT_EQ(KL_HTTP_CONN_CLOSED, kl_http_conn_on_readable(&c, &router));
+        ASSERT_EQ(KL_HTTP_CONN_CLOSED, kl_internal_http_conn_on_readable(&c, &router));
         ASSERT_EQ(1, transient_calls);
         ASSERT_EQ(body, transient_errors);
     }
@@ -82,7 +82,7 @@ UTEST(connection, head_parse_only_in_reading) {
         c.parser = parser;
         c.stream.read_buf = buf; c.stream.read_cap = sizeof buf; c.stream.read_len = sizeof buf - 1;
         parser->reset(parser);
-        KlHttp1ParseResult pr = kl_http_conn_parse_headers(&c, &rest, &rest_len);
+        KlHttp1ParseResult pr = kl_internal_http_conn_parse_headers(&c, &rest, &rest_len);
         EXPECT_EQ(st == (int)KL_HTTP_CONN_READING, pr != KL_HTTP1_PARSE_ERROR);
         EXPECT_EQ(st == (int)KL_HTTP_CONN_READING, c.req.path != NULL);
     }
@@ -92,15 +92,15 @@ UTEST(connection, head_parse_only_in_reading) {
 UTEST(connection, pool_init_and_free) {
     KlAllocator a = kl_allocator_default();
     KlHttpConnPool pool;
-    ASSERT_EQ(kl_http_conn_pool_init(&pool, 8, &a), 0);
+    ASSERT_EQ(kl_internal_http_conn_pool_init(&pool, 8, &a), 0);
     ASSERT_EQ(pool.capacity, 8);
-    kl_http_conn_pool_free(&pool);
+    kl_internal_http_conn_pool_free(&pool);
 }
 
 UTEST(connection, acquire_and_release) {
     KlAllocator a = kl_allocator_default();
     KlHttpConnPool pool;
-    kl_http_conn_pool_init(&pool, 4, &a);
+    kl_internal_http_conn_pool_init(&pool, 4, &a);
 
     /* Create parsers for the pool */
     for (int i = 0; i < 4; i++) {
@@ -109,86 +109,86 @@ UTEST(connection, acquire_and_release) {
 
     /* Acquire connections with fake fds */
     int fakefd = 100;
-    KlHttpConn *c1 = kl_http_conn_acquire(&pool, fakefd);
+    KlHttpConn *c1 = kl_internal_http_conn_acquire(&pool, fakefd);
     ASSERT_TRUE(c1 != NULL);
     ASSERT_EQ(c1->stream.fd, fakefd);
     ASSERT_EQ(c1->state, KL_HTTP_CONN_READING);
 
-    KlHttpConn *c2 = kl_http_conn_acquire(&pool, fakefd + 1);
+    KlHttpConn *c2 = kl_internal_http_conn_acquire(&pool, fakefd + 1);
     ASSERT_TRUE(c2 != NULL);
     ASSERT_TRUE(c1 != c2);
 
     /* Release: set fd to -1 to avoid closing real fds */
     c1->stream.fd = -1;
-    kl_http_conn_release(&pool, c1);
+    kl_internal_http_conn_release(&pool, c1);
 
     /* Should be able to acquire again */
-    KlHttpConn *c3 = kl_http_conn_acquire(&pool, fakefd + 2);
+    KlHttpConn *c3 = kl_internal_http_conn_acquire(&pool, fakefd + 2);
     ASSERT_TRUE(c3 != NULL);
 
     /* Clean up */
     c2->stream.fd = -1;
     c3->stream.fd = -1;
-    kl_http_conn_pool_free(&pool);
+    kl_internal_http_conn_pool_free(&pool);
 }
 
 UTEST(connection, pool_exhaustion) {
     KlAllocator a = kl_allocator_default();
     KlHttpConnPool pool;
-    kl_http_conn_pool_init(&pool, 2, &a);
+    kl_internal_http_conn_pool_init(&pool, 2, &a);
 
     for (int i = 0; i < 2; i++) {
         pool.conns[i].parser = kl_http1_parser_llhttp(&a);
     }
 
-    KlHttpConn *c1 = kl_http_conn_acquire(&pool, 100);
-    KlHttpConn *c2 = kl_http_conn_acquire(&pool, 101);
+    KlHttpConn *c1 = kl_internal_http_conn_acquire(&pool, 100);
+    KlHttpConn *c2 = kl_internal_http_conn_acquire(&pool, 101);
     ASSERT_TRUE(c1 != NULL);
     ASSERT_TRUE(c2 != NULL);
 
     /* Pool exhausted */
-    KlHttpConn *c3 = kl_http_conn_acquire(&pool, 102);
+    KlHttpConn *c3 = kl_internal_http_conn_acquire(&pool, 102);
     ASSERT_TRUE(c3 == NULL);
 
     c1->stream.fd = -1;
     c2->stream.fd = -1;
-    kl_http_conn_pool_free(&pool);
+    kl_internal_http_conn_pool_free(&pool);
 }
 
 UTEST(connection, active_count_tracking) {
     KlAllocator a = kl_allocator_default();
     KlHttpConnPool pool;
-    kl_http_conn_pool_init(&pool, 4, &a);
+    kl_internal_http_conn_pool_init(&pool, 4, &a);
     ASSERT_EQ(pool.active_count, 0);
 
     for (int i = 0; i < 4; i++) {
         pool.conns[i].parser = kl_http1_parser_llhttp(&a);
     }
 
-    KlHttpConn *c1 = kl_http_conn_acquire(&pool, 100);
+    KlHttpConn *c1 = kl_internal_http_conn_acquire(&pool, 100);
     ASSERT_EQ(pool.active_count, 1);
 
-    KlHttpConn *c2 = kl_http_conn_acquire(&pool, 101);
+    KlHttpConn *c2 = kl_internal_http_conn_acquire(&pool, 101);
     ASSERT_EQ(pool.active_count, 2);
 
-    KlHttpConn *c3 = kl_http_conn_acquire(&pool, 102);
+    KlHttpConn *c3 = kl_internal_http_conn_acquire(&pool, 102);
     ASSERT_EQ(pool.active_count, 3);
 
     /* Release one, count decrements, free_list non-NULL */
     c2->stream.fd = -1;
-    kl_http_conn_release(&pool, c2);
+    kl_internal_http_conn_release(&pool, c2);
     ASSERT_EQ(pool.active_count, 2);
     ASSERT_TRUE(pool.free_list != NULL);
 
     /* Acquire again, count back to 3 */
-    KlHttpConn *c4 = kl_http_conn_acquire(&pool, 103);
+    KlHttpConn *c4 = kl_internal_http_conn_acquire(&pool, 103);
     ASSERT_TRUE(c4 != NULL);
     ASSERT_EQ(pool.active_count, 3);
 
     c1->stream.fd = -1;
     c3->stream.fd = -1;
     c4->stream.fd = -1;
-    kl_http_conn_pool_free(&pool);
+    kl_internal_http_conn_pool_free(&pool);
 }
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -198,26 +198,26 @@ UTEST(connection, active_count_tracking) {
 UTEST(connection, state_initial) {
     KlAllocator a = kl_allocator_default();
     KlHttpConnPool pool;
-    kl_http_conn_pool_init(&pool, 4, &a);
+    kl_internal_http_conn_pool_init(&pool, 4, &a);
     for (int i = 0; i < 4; i++)
         pool.conns[i].parser = kl_http1_parser_llhttp(&a);
 
-    KlHttpConn *c = kl_http_conn_acquire(&pool, 100);
+    KlHttpConn *c = kl_internal_http_conn_acquire(&pool, 100);
     ASSERT_TRUE(c != NULL);
     ASSERT_EQ(c->state, KL_HTTP_CONN_READING);
 
     c->stream.fd = -1;
-    kl_http_conn_pool_free(&pool);
+    kl_internal_http_conn_pool_free(&pool);
 }
 
 UTEST(connection, release_resets_state) {
     KlAllocator a = kl_allocator_default();
     KlHttpConnPool pool;
-    kl_http_conn_pool_init(&pool, 4, &a);
+    kl_internal_http_conn_pool_init(&pool, 4, &a);
     for (int i = 0; i < 4; i++)
         pool.conns[i].parser = kl_http1_parser_llhttp(&a);
 
-    KlHttpConn *c = kl_http_conn_acquire(&pool, 100);
+    KlHttpConn *c = kl_internal_http_conn_acquire(&pool, 100);
     ASSERT_TRUE(c != NULL);
 
     /* Simulate some activity */
@@ -226,46 +226,46 @@ UTEST(connection, release_resets_state) {
 
     /* Release and re-acquire */
     c->stream.fd = -1;
-    kl_http_conn_release(&pool, c);
+    kl_internal_http_conn_release(&pool, c);
 
-    KlHttpConn *c2 = kl_http_conn_acquire(&pool, 101);
+    KlHttpConn *c2 = kl_internal_http_conn_acquire(&pool, 101);
     ASSERT_TRUE(c2 != NULL);
     ASSERT_EQ(c2->state, KL_HTTP_CONN_READING);
     ASSERT_EQ(c2->stream.read_len, (size_t)0);
 
     c2->stream.fd = -1;
-    kl_http_conn_pool_free(&pool);
+    kl_internal_http_conn_pool_free(&pool);
 }
 
 UTEST(connection, acquire_after_release) {
     KlAllocator a = kl_allocator_default();
     KlHttpConnPool pool;
-    kl_http_conn_pool_init(&pool, 2, &a);
+    kl_internal_http_conn_pool_init(&pool, 2, &a);
     for (int i = 0; i < 2; i++)
         pool.conns[i].parser = kl_http1_parser_llhttp(&a);
 
-    KlHttpConn *c1 = kl_http_conn_acquire(&pool, 100);
-    KlHttpConn *c2 = kl_http_conn_acquire(&pool, 101);
+    KlHttpConn *c1 = kl_internal_http_conn_acquire(&pool, 100);
+    KlHttpConn *c2 = kl_internal_http_conn_acquire(&pool, 101);
     ASSERT_TRUE(c1 != NULL);
     ASSERT_TRUE(c2 != NULL);
 
     /* Pool full */
-    ASSERT_TRUE(kl_http_conn_acquire(&pool, 102) == NULL);
+    ASSERT_TRUE(kl_internal_http_conn_acquire(&pool, 102) == NULL);
 
     /* Release c1 */
     c1->stream.fd = -1;
-    kl_http_conn_release(&pool, c1);
+    kl_internal_http_conn_release(&pool, c1);
     ASSERT_EQ(pool.active_count, 1);
 
     /* Acquire again; should succeed */
-    KlHttpConn *c3 = kl_http_conn_acquire(&pool, 103);
+    KlHttpConn *c3 = kl_internal_http_conn_acquire(&pool, 103);
     ASSERT_TRUE(c3 != NULL);
     ASSERT_EQ(c3->stream.fd, 103);
     ASSERT_EQ(pool.active_count, 2);
 
     c2->stream.fd = -1;
     c3->stream.fd = -1;
-    kl_http_conn_pool_free(&pool);
+    kl_internal_http_conn_pool_free(&pool);
 }
 
 UTEST(connection, monotonic_ms) {
@@ -281,12 +281,12 @@ UTEST(connection, pool_capacity_zero) {
     KlAllocator a = kl_allocator_default();
     KlHttpConnPool pool;
     /* Capacity 0, should handle gracefully (return error or empty pool) */
-    int rc = kl_http_conn_pool_init(&pool, 0, &a);
+    int rc = kl_internal_http_conn_pool_init(&pool, 0, &a);
     if (rc == 0) {
         /* If it succeeds with 0 capacity, acquire should return NULL */
-        KlHttpConn *c = kl_http_conn_acquire(&pool, 100);
+        KlHttpConn *c = kl_internal_http_conn_acquire(&pool, 100);
         ASSERT_TRUE(c == NULL);
-        kl_http_conn_pool_free(&pool);
+        kl_internal_http_conn_pool_free(&pool);
     } else {
         /* Init returning -1 for 0 capacity is also acceptable */
         ASSERT_EQ(rc, -1);
@@ -300,34 +300,34 @@ UTEST(connection, pool_capacity_zero) {
 UTEST(connection, read_buf_allocated) {
     KlAllocator a = kl_allocator_default();
     KlHttpConnPool pool;
-    ASSERT_EQ(kl_http_conn_pool_init(&pool, 4, &a), 0);
+    ASSERT_EQ(kl_internal_http_conn_pool_init(&pool, 4, &a), 0);
 
     for (int i = 0; i < 4; i++) {
         ASSERT_TRUE(pool.conns[i].stream.read_buf != NULL);
         ASSERT_EQ(pool.conns[i].stream.read_cap, (size_t)KL_HTTP_CONN_READ_BUF_SIZE);
     }
 
-    kl_http_conn_pool_free(&pool);
+    kl_internal_http_conn_pool_free(&pool);
 }
 
 UTEST(connection, read_buf_survives_acquire_release) {
     KlAllocator a = kl_allocator_default();
     KlHttpConnPool pool;
-    kl_http_conn_pool_init(&pool, 2, &a);
+    kl_internal_http_conn_pool_init(&pool, 2, &a);
     for (int i = 0; i < 2; i++)
         pool.conns[i].parser = kl_http1_parser_llhttp(&a);
 
-    KlHttpConn *c = kl_http_conn_acquire(&pool, 100);
+    KlHttpConn *c = kl_internal_http_conn_acquire(&pool, 100);
     ASSERT_TRUE(c != NULL);
     ASSERT_TRUE(c->stream.read_buf != NULL);
     ASSERT_EQ(c->stream.read_cap, (size_t)KL_HTTP_CONN_READ_BUF_SIZE);
 
     char *buf_ptr = c->stream.read_buf;
     c->stream.fd = -1;
-    kl_http_conn_release(&pool, c);
+    kl_internal_http_conn_release(&pool, c);
 
     /* Re-acquire; buffer should still be valid */
-    KlHttpConn *c2 = kl_http_conn_acquire(&pool, 101);
+    KlHttpConn *c2 = kl_internal_http_conn_acquire(&pool, 101);
     ASSERT_TRUE(c2 != NULL);
     ASSERT_TRUE(c2->stream.read_buf != NULL);
     ASSERT_EQ(c2->stream.read_cap, (size_t)KL_HTTP_CONN_READ_BUF_SIZE);
@@ -335,14 +335,14 @@ UTEST(connection, read_buf_survives_acquire_release) {
     ASSERT_EQ(c2->stream.read_buf, buf_ptr);
 
     c2->stream.fd = -1;
-    kl_http_conn_pool_free(&pool);
+    kl_internal_http_conn_pool_free(&pool);
 }
 
 UTEST(connection, max_header_size_default) {
     /* max_header_size defaults to KL_HTTP_CONN_READ_BUF_SIZE when 0 */
     KlAllocator a = kl_allocator_default();
     KlHttpConnPool pool;
-    kl_http_conn_pool_init(&pool, 2, &a);
+    kl_internal_http_conn_pool_init(&pool, 2, &a);
 
     /* Before server init sets it, max_header_size is 0 */
     ASSERT_EQ(pool.conns[0].max_header_size, (size_t)0);
@@ -354,18 +354,18 @@ UTEST(connection, max_header_size_default) {
     ASSERT_EQ(pool.conns[0].max_header_size, (size_t)KL_HTTP_CONN_READ_BUF_SIZE);
     ASSERT_EQ(pool.conns[1].max_header_size, (size_t)KL_HTTP_CONN_READ_BUF_SIZE);
 
-    kl_http_conn_pool_free(&pool);
+    kl_internal_http_conn_pool_free(&pool);
 }
 
 /* F2-B accessor: kl_http_conn_response[_const] return the connection's response, NULL on NULL. */
 UTEST(connection, response_accessor) {
     KlAllocator a = kl_allocator_default();
     KlHttpConnPool pool;
-    ASSERT_EQ(kl_http_conn_pool_init(&pool, 2, &a), 0);
+    ASSERT_EQ(kl_internal_http_conn_pool_init(&pool, 2, &a), 0);
     for (int i = 0; i < 2; i++)
         pool.conns[i].parser = kl_http1_parser_llhttp(&a);
 
-    KlHttpConn *c = kl_http_conn_acquire(&pool, 100);
+    KlHttpConn *c = kl_internal_http_conn_acquire(&pool, 100);
     ASSERT_TRUE(c != NULL);
     ASSERT_EQ((void *)kl_http_conn_response(c), (void *)&c->res);
     ASSERT_EQ((const void *)kl_http_conn_response_const(c), (const void *)&c->res);
@@ -381,7 +381,7 @@ UTEST(connection, response_accessor) {
     ASSERT_EQ(4321, (int)kl_sockaddr_port(pa));
 
     c->stream.fd = -1;
-    kl_http_conn_pool_free(&pool);
+    kl_internal_http_conn_pool_free(&pool);
 }
 
 /* ── A posted send stays where it is until it completes ─────────────────────────────────────────
@@ -391,7 +391,7 @@ UTEST(connection, response_accessor) {
  * the posted bytes exactly where they were. The allocator never really frees: it poisons a block
  * when it is released (or moved by realloc), so a posted region that was moved or freed shows. */
 #ifndef KEEL_NO_COMPLETION
-kl_ssize_t kl_comp_queue_write(KlHttpConn *c, const void *buf, size_t len);
+kl_ssize_t kl_internal_comp_queue_write(KlHttpConn *c, const void *buf, size_t len);
 
 #define PQ_MAX_BLOCKS 16
 static struct { void *p; size_t n; } pq_blocks[PQ_MAX_BLOCKS];
@@ -436,7 +436,7 @@ UTEST(conn, a_posted_send_is_not_moved_while_the_queue_grows) {
 
     static unsigned char more[64 * 1024];
     memset(more, 'B', sizeof more);
-    kl_ssize_t n = kl_comp_queue_write(&conn, more, sizeof more);   /* must grow the queue */
+    kl_ssize_t n = kl_internal_comp_queue_write(&conn, more, sizeof more);   /* must grow the queue */
 
     size_t intact = 0;                                     /* the posted bytes, where they were */
     while (intact < posted && region[intact] == 'A') intact++;
