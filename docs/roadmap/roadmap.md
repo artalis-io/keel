@@ -374,6 +374,124 @@ Use evidence-based labels:
 
 README and site claims must use the same categories.
 
+## Phase R: Follow-ups from the 4.0 release review
+
+These items came out of the 4.0.0-rc.1 review. None blocks 4.0.0. Each one is a documented limitation
+or an observation today; the register entries in
+[limitations_and_deferrals.md](../release/limitations_and_deferrals.md) stay normative until an item
+lands. Items marked "behaviour change" need a compatibility decision before they are scheduled.
+
+### R1: streaming producers always end their streams (priority: high)
+
+Problem: a producer that begins a streamed response (`kl_http_response_begin_stream`) and never ends
+or fails it keeps the stream open until the connection closes. Keel imposes no response-production
+deadline. On HTTP/2, the per-connection stream limit and `max_connections` bound how many streams
+are retained, not for how long, so a leaking producer slowly takes those slots.
+
+- FIXME (docs, now): every streaming example and `streaming.md` show a producer-owned timer that
+  ends or fails its stream, and say that the request-body and idle timeouts do not cover it.
+- TODO (4.1): an optional response-production deadline. The design must tell producer inactivity
+  apart from transport backpressure and HTTP/2 flow-control stalls (a stalled client is not an idle
+  producer), and leave to application policy whether a long-running response, such as an inference
+  stream or an SSE feed, is legitimate. Off by default.
+- TODO: a debug-build report of streams still begun at connection or server teardown.
+
+### R2: a byte bound on a response's header block (priority: medium)
+
+Problem: a response holds at most 64 application header fields, but their total size is unbounded on
+HTTP/1.x; on HTTP/2 only nghttp2's own send limit applies (64 KiB of encoded block by default), and
+only after the submit, so an oversized block fails late instead of being refused when it is added.
+The values are application-written, so the exposure is an application that copies client- or
+upstream-controlled data into response headers (echoed headers, proxied headers, large cookies).
+
+- TODO: an optional per-response header-block byte cap, enforced when a field is added, with the
+  same refusal on HTTP/1.x and HTTP/2 (behaviour change only if it gets a non-zero default).
+- FIXME (docs): `streaming.md` and the response header documentation say that echoing or proxying
+  headers needs an application bound.
+
+### R3: pipelined HTTP/1.1 requests (priority: low)
+
+Current behaviour: when bytes of a further request arrive with the current one, the current response
+says `Connection: close`, is sent in full, and the connection ends through the bounded drain. The
+pipelined requests are not served on that connection; the client resends them on a new one. This is
+permitted by HTTP/1.1 and removes a class of request-smuggling and desync risks. Browsers and common
+client libraries do not pipeline. Pipelining benchmarks and clients that pipeline non-idempotent
+requests see reconnects or errors.
+
+- FIXME (docs): the first sentence of `streaming.md` ("Pipelined requests are not supported") and
+  the 4.0.0-rc release notes say pipelined requests are "served one at a time"; they should say the
+  pipelined requests are refused by ending the connection after the current response, as the
+  register does. The rc.1 and rc.2 notes are frozen with their candidates; 4.0.0's must not repeat it.
+- TODO (only if a consumer needs it): in-order pipelining support, bounded in depth and bytes,
+  designed together with the request-identity model (`http1_reuse`) and the early-rejection drain.
+
+### R4: hang-up detection for suspended connections (priority: low)
+
+Problem: on epoll and kqueue a client's hang-up during a suspension is seen promptly. On IOCP only
+the 1 s sweep detects it, and a FIN behind unread bytes is not seen at all; on lwIP and UEFI the
+detection is reasoned, not exercised. The cost is wasted work whose answer is discarded, not a wrong
+result; a request deadline (`on_deadline`) bounds it.
+
+- TODO: IOCP detection of a FIN behind unread bytes, or a documented reason it cannot be done.
+- TODO: runtime tests of hang-up detection on lwIP raw and the UEFI mock.
+- TODO: a configurable sweep interval.
+- TODO: hang-up detection while a request body is paused (already deferred in the register).
+
+### R5: the early-rejection drain residual (priority: watch)
+
+A peer that resumes sending after the drain observed an empty receive queue may still see an
+abortive close instead of the early response. It is not decidable from HTTP state and stays an
+accepted limitation.
+
+- TODO: keep measuring its rate per backend in the conformance harness (E1) and the stress campaign
+  (E2); revisit only if a real client is affected.
+
+### R6: response-policy items already deferred in the register (priority: medium)
+
+- TODO: one header policy for framework-generated rejections (413, 408, 404, 405) on HTTP/1.x and
+  HTTP/2.
+- TODO: status-specific framing checks (a Content-Length on a 1xx, 204 or 304 answer); behaviour
+  change.
+- TODO: field-name validation and normalisation beyond the current refusals; behaviour change.
+- TODO: public calls that replace or remove a header (additive).
+- TODO: fold the connection's `conn_head_committed` into `kl_http_response_committed`
+  (internal refactor).
+
+### R7: smaller API surface and fewer caller obligations (priority: medium, 4.1 design)
+
+4.0 exposes 337 public functions and 43 porting interfaces, and several correctness rules are caller
+obligations checked only in `KEEL_DEBUG` builds (balanced execution hand-offs, server lifetime, no
+stale request or response pointers past their request).
+
+- TODO: an inventory of public calls by consumer use (Hull first), and a deprecation plan for calls
+  with no consumer.
+- TODO: move every cheap obligation check from debug-only to release builds; record the cost of the
+  rest.
+- TODO: a "safe defaults" guide: the smallest set of calls a typical server and client need.
+
+### R8: exposure before and after 4.0.0 (priority: high)
+
+The 4.0 assurance is mostly internal: Keel's own tests, models and reviewers.
+
+- TODO: Hull's qualification against the candidate, and every API defect it reports fixed before
+  4.0.0.
+- TODO: a soak and load run of a real application on the candidate (part of E2), with the result
+  recorded in the qualification matrix.
+
+### R9: the verification programme after 4.0 (priority: medium)
+
+The TLA+ models give non-vacuous regression evidence for the core lifecycles and found one security
+defect (a connect queued on io_uring after its socket was closed). Most 4.0 defects were found by
+review, audits and native tests, and keeping the models in step costs a large share of each
+lifecycle change.
+
+- TODO: keep the models of the lifecycles that keep changing (`completion_retire`, `slot_pool`,
+  `http1_reuse`, `async_op`); stop adding a model per fix.
+- TODO: write a model before the code for each new lifecycle design.
+- TODO: trace validation (checking recorded runtime traces against the specs) in place of much of
+  the hand-written correspondence.
+- TODO: a model with a hand-off thread, or keep execution transfer explicitly test-only.
+
 ## Phase A: Optional ABI modernization
 
 This phase carries forward the former R7 item as a separately reviewed compatibility decision.
@@ -431,6 +549,7 @@ P1    platform-layout inventory
 P2-P3 optional platform moves and platform-owned tests
 E1    unified conformance harness
 E2-E3 stress campaign and confidence publication
+R1-R9 4.0 release-review follow-ups (R1, R8 first)
 A1-A2 optional KlEventLoop.fd modernization
 B     independently scoped new capabilities
 ```
