@@ -15,6 +15,10 @@
  * Interim responses. A 1xx other than 101 (103 Early Hints, 100 Continue) is followed by the final
  * response on the same connection; the client must report the final one, not the interim one.
  *
+ * A response may be preceded by at most KL_HTTP_CLIENT_MAX_INTERIM_RESPONSES interim responses;
+ * one more fails the request with KL_ERR_PARSE (they were discarded without limit, and a peer that
+ * kept sending them never ended the response).
+ *
  * Pooled requests. kl_http_client_start_pooled left the timer ids at the memset's 0 and never set a
  * timeout: every completion cancelled whichever timer held id 0 (someone else's), and a pooled
  * request to a silent server never timed out.
@@ -874,6 +878,64 @@ UTEST(decompress, buffered_limit_stops_inflation_early) {
     ASSERT_EQ(rc, -1);
     ASSERT_EQ((int)err, (int)KL_ERR_TOO_LARGE);
     ASSERT_LT(g_peak, (1L << 20));               /* was: 32 MiB inflated before the check */
+}
+
+/* ── Interim responses: a bounded number before the final response ── */
+
+/* n interim responses, then final. Each call returns its own buffer. */
+static const char *interims_then(int n, const char *final) {
+    static char bufs[2][4096];
+    static int which;
+    char *b = bufs[which++ & 1];
+    size_t len = 0;
+    for (int i = 0; i < n; i++)
+        len += (size_t)snprintf(b + len, sizeof(bufs[0]) - len, "HTTP/1.1 100 Continue\r\n\r\n");
+    snprintf(b + len, sizeof(bufs[0]) - len, "%s", final);
+    return b;
+}
+
+#define FINAL_OK "HTTP/1.1 200 OK\r\nX-Probe: yes\r\nContent-Length: 5\r\n\r\nhello"
+
+UTEST(interim, sync_up_to_the_cap_is_accepted) {
+    KlHttpClientResponse r;
+    ASSERT_EQ(sync_req("GET", interims_then(KL_HTTP_CLIENT_MAX_INTERIM_RESPONSES, FINAL_OK), 1, &r), 0);
+    ASSERT_EQ(r.status, 200);
+    ASSERT_EQ(r.body_len, (size_t)5);
+    kl_http_client_response_free(&r);
+}
+
+UTEST(interim, sync_one_past_the_cap_fails) {
+    KlHttpClientResponse r;
+    ASSERT_EQ(sync_req("GET", interims_then(KL_HTTP_CLIENT_MAX_INTERIM_RESPONSES + 1, FINAL_OK), 1, &r),
+              -1);   /* one interim response past the cap fails the request */
+    ASSERT_EQ((int)r.error, (int)KL_ERR_PARSE);
+    kl_http_client_response_free(&r);
+}
+
+UTEST(interim, async_up_to_the_cap_is_accepted) {
+    AsyncResult r;
+    async_req("GET", interims_then(KL_HTTP_CLIENT_MAX_INTERIM_RESPONSES, FINAL_OK), 1, &r);
+    ASSERT_EQ(r.done, 1);
+    ASSERT_EQ(r.err, 0);
+    ASSERT_EQ(r.status, 200);
+    ASSERT_EQ(r.has_probe, 1);
+}
+
+UTEST(interim, async_one_past_the_cap_fails) {
+    AsyncResult r;
+    async_req("GET", interims_then(KL_HTTP_CLIENT_MAX_INTERIM_RESPONSES + 1, FINAL_OK), 1, &r);
+    ASSERT_EQ(r.done, 1);
+    ASSERT_EQ(r.err, (int)KL_ERR_PARSE);   /* one interim response past the cap */
+}
+
+/* 101 is a final response: interim responses before it are counted, it is not. */
+UTEST(interim, switching_protocols_after_the_cap_is_final) {
+    KlHttpClientResponse r;
+    ASSERT_EQ(sync_req("GET", interims_then(KL_HTTP_CLIENT_MAX_INTERIM_RESPONSES,
+                                            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\n"
+                                            "Connection: Upgrade\r\n\r\n"), 1, &r), 0);
+    ASSERT_EQ(r.status, 101);
+    kl_http_client_response_free(&r);
 }
 
 UTEST_MAIN();

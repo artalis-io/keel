@@ -33,6 +33,7 @@ typedef struct {
     int              complete;
     int              error;
     int              no_body;   /* expect_no_body: the request was HEAD */
+    int              interim_seen; /* interim (1xx) responses discarded before the final one */
 
     /* Header accumulation */
     char            *hdr_name;
@@ -304,8 +305,15 @@ static int resp_on_message_complete(llhttp_t *parser)
     RespLlhttpParser *p = (RespLlhttpParser *)parser->data;
     if (is_interim(parser->status_code)) {
         /* Not the response: forget it and keep parsing. Returning 0 (not PAUSED) lets llhttp go
-         * straight on to the final response, whether it is in this buffer or a later one. */
+         * straight on to the final response, whether it is in this buffer or a later one. A peer
+         * that sends more than KL_HTTP_CLIENT_MAX_INTERIM_RESPONSES of them fails the parse: an
+         * endless stream of interim responses would otherwise never end the response, and none of
+         * it counts against the body limit. */
         discard_message(p);
+        if (++p->interim_seen > KL_HTTP_CLIENT_MAX_INTERIM_RESPONSES) {
+            p->error = 1;
+            return -1;
+        }
         return 0;
     }
     p->complete = 1;
@@ -452,6 +460,7 @@ static void resp_parser_reset(KlHttp1ResponseParser *self)
     p->complete = 0;
     p->error = 0;
     p->no_body = 0;
+    p->interim_seen = 0;         /* the interim cap counts one response */
     p->body_paused = 0;
     p->body_streamed = 0;        /* the size limit counts one response */
 

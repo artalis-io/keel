@@ -48,6 +48,16 @@ extern "C" {
 #define KL_HTTP_CLIENT_FINAL_CHUNK_LEN    5     /**< "0\\r\\n\\r\\n" */
 /** @brief Default Happy Eyeballs Connection Attempt Delay, ms (RFC 8305 §5). */
 #define KL_HTTP_CLIENT_CONNECT_ATTEMPT_DELAY_MS 250
+/**
+ * @brief Interim (1xx other than 101) responses accepted before the final response.
+ *
+ * The HTTP/1.1 clients (sync and async, buffered and streaming) skip interim responses such as
+ * 100 Continue and 103 Early Hints: they are not reported and their headers are not merged into
+ * the final response. A response that is preceded by more than this many fails with KL_ERR_PARSE.
+ * 101 Switching Protocols is a final response and is not counted. The bundled llhttp response
+ * parser enforces this cap; a custom KlHttp1ResponseParser is not bound by it.
+ */
+#define KL_HTTP_CLIENT_MAX_INTERIM_RESPONSES 16
 
 /* ── Proxy ────────────────────────────────────────────────────────── */
 
