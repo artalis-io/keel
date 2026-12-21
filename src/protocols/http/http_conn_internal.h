@@ -353,7 +353,8 @@ void    kl_internal_http_conn_pool_free(KlHttpConnPool *pool);
 /* Process TLS handshake on a connection. Returns the new connection state. */
 KlHttpConnState kl_internal_http_conn_on_handshake(KlHttpConn *c);
 
-/* Read/parse a PROXY protocol header (readiness path, MSG_PEEK). 1 = done, 0 = need more, -1 = close. */
+/* Read/parse a PROXY protocol header (readiness path): receives the header's bytes into read_buf as they
+ * arrive, leaving what follows it on the socket. 1 = done, 0 = need more, -1 = close. */
 int kl_internal_http_conn_read_proxy_header(KlHttpConn *c);
 
 /* Ingest a PROXY header from bytes already in read_buf (completion path). Header bytes to consume
