@@ -51,6 +51,12 @@ responses; multipart uploads; connection timeouts; thread pool; zero forced buff
 **111K req/s** on a single thread. **Tested under ASan/UBSan on both execution models.**
 **One vendored dependency** (llhttp).
 
+**Upgrading from 3.6:** this tree is Keel 4.0.0-rc.1, the first release candidate of 4.0, a breaking
+release. Follow the migration guide, [docs/migrations/3.6-to-4.0.md](docs/migrations/3.6-to-4.0.md)
+(its incompatibility map leads from each compile error or refused call to its entry), and read the
+[release notes](docs/release/notes/4.0.0-rc.1.md). The 3.6.x line is maintained for 12 months after
+4.0.0 ([version policy](docs/release/version_policy.md)).
+
 ## Build
 
 ```bash
