@@ -5,6 +5,29 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ## [Unreleased]
 
+## [4.0.0-rc.1] - 2026-12-21
+
+First release candidate of Keel 4.0, a major release, prepared on 2026-12-21; the tag and the
+prerelease are a separately authorized step. 4.0 turns the lifecycle rules Keel already documented
+into enforced contracts: every async suspension has its own identity (`KlAsyncToken`) and only the
+frame that drives a connection may suspend it or write its response; a committed response refuses
+every change, owns its derived headers and carries one body; `max_body_size` applies to every route
+and the routing table is sealed while serving; allocators are held to an alignment and a realloc
+contract; held input is driven once per loop iteration; a refused watcher change keeps the previous
+registration; a failed send is terminal on TLS and plaintext; `kl_http_server_free` ends WebSocket
+and HTTP/2 sessions before it frees its loop; the 65th response header field is refused on HTTP/1.x
+and HTTP/2; the access log reports each response's transmission outcome; an idle connection closes
+without a 408; and the library's private cross-file symbols carry the `kl_internal_` prefix.
+
+Upgrade: this is a breaking release. Source changes are required where the prototypes changed
+(`kl_async_suspend`, `kl_async_complete`, `kl_async_cancel`, `KlHttpAccessLogFn`, and three functions
+that now return `int`), and every consumer must be recompiled, since several public structs changed
+layout. The step-by-step guide, with an incompatibility map from each change to its entry, is
+`docs/migrations/3.6-to-4.0.md`; the complete public API and ABI inventory is
+`docs/release/api_abi_changes_3.6_to_4.0.md`; the release notes, with the accepted limitations and
+the platform categories, are `docs/release/notes/4.0.0-rc.1.md`. The 3.6.x line stays maintained for
+12 months after 4.0.0 (`docs/release/version_policy.md`).
+
 ### Upgrade notes
 
 The consolidated checklist for moving from 3.6 to 4.0, one entry per breaking or behaviour change
