@@ -19,6 +19,10 @@
  * one more fails the request with KL_ERR_PARSE (they were discarded without limit, and a peer that
  * kept sending them never ended the response).
  *
+ * Receive budget. One receive callback of the async client reads at most a fixed number of times
+ * before it hands the loop back, so a peer that sends faster than the response is consumed cannot
+ * hold the event loop: the request deadline and every other timer on the context still fire on time.
+ *
  * Pooled requests. kl_http_client_start_pooled left the timer ids at the memset's 0 and never set a
  * timeout: every completion cancelled whichever timer held id 0 (someone else's), and a pooled
  * request to a silent server never timed out.
@@ -35,8 +39,12 @@
 #include "net_compat.h"
 #include "platform_thread.h"   /* Keel PAL threads: portable to MSVC */
 #include "platform_socket.h"   /* kl_internal_plat_socket_runtime_init */
+#include <keel/clock.h>
 #include <string.h>
 #include <stdio.h>
+#if !defined(_WIN32)
+#include <signal.h>
+#endif
 
 /* ── A one-shot raw peer ─────────────────────────────────────────── */
 
@@ -938,4 +946,130 @@ UTEST(interim, switching_protocols_after_the_cap_is_final) {
     kl_http_client_response_free(&r);
 }
 
-UTEST_MAIN();
+/* ── A peer that never stops sending ─────────────────────────────── */
+
+#define FLOOD_MAX_MS 3000   /* the peer gives up after this long, or when the client closes */
+
+typedef struct {
+    Peer        base;
+    const char *head;   /* sent once first; NULL = nothing */
+    const char *unit;   /* repeated without end */
+} FloodPeer;
+
+static void flood_thread(void *arg) {
+    FloodPeer *f = arg;
+    if (kl_test_poll1(f->base.listen_fd, 0, 5000) <= 0) return;
+    KlSocketHandle c = (KlSocketHandle)accept((int)f->base.listen_fd, NULL, NULL);
+    if (!kl_handle_valid(c)) return;
+    static char blk[1 << 16];   /* one flood at a time: the suite runs its tests in sequence */
+    char req[2048];
+    size_t got = 0;
+    while (got < sizeof(req) - 1 && kl_test_poll1(c, 0, 3000) > 0) {
+        long n = kl_test_sockread(c, req + got, sizeof(req) - 1 - got);
+        if (n <= 0) break;
+        got += (size_t)n;
+        req[got] = '\0';
+        if (strstr(req, "\r\n\r\n")) break;
+    }
+    if (f->head) (void)kl_test_sockwrite(c, f->head, strlen(f->head));
+    size_t ul = strlen(f->unit), bl = 0;
+    while (bl + ul <= sizeof(blk)) { memcpy(blk + bl, f->unit, ul); bl += ul; }
+    uint64_t t0 = kl_monotonic_ms();
+    while (kl_monotonic_ms() - t0 < FLOOD_MAX_MS)
+        if (kl_test_sockwrite(c, blk, bl) <= 0) break;   /* the client closed */
+    kl_test_closesock(c);
+}
+
+typedef struct {
+    int      done;
+    int      err;
+    uint64_t done_at;
+    uint64_t timer_at;
+} FloodResult;
+
+static FloodResult g_flood;
+
+static void flood_done(KlHttpClient *c, void *ud) {
+    (void)ud;
+    g_flood.done = 1;
+    g_flood.done_at = kl_monotonic_ms();
+    g_flood.err = (int)kl_http_client_last_error(c);
+}
+
+static void flood_timer(void *ud) { (void)ud; g_flood.timer_at = kl_monotonic_ms(); }
+
+/* A body callback slower than the loopback peer: the socket never runs dry while the peer sends. */
+static int slow_body(const char *data, size_t len, void *ud) {
+    (void)data; (void)len; (void)ud;
+    kl_test_sleep_ms(1);
+    return KL_HTTP_CLIENT_BODY_CONTINUE;
+}
+
+#define FLOOD_TIMER_MS 100
+
+/* Runs one flooded request with a FLOOD_TIMER_MS timer armed on the same context. Returns the
+ * request's start time. */
+static uint64_t flood_run(const char *head, const char *unit, int timeout_ms, int streaming) {
+    static FloodPeer f;   /* outlives an early return: the peer thread uses it */
+    memset(&g_flood, 0, sizeof(g_flood));
+    if (peer_listen(&f.base, NULL) != 0) return 0;
+    f.head = head;
+    f.unit = unit;
+    kl_internal_plat_thread_create(&f.base.tid, flood_thread, &f);
+    KlAllocator a = kl_allocator_default();
+    KlEventCtx ev;
+    if (kl_event_ctx_init(&ev, &a) != 0) { peer_finish(&f.base); return 0; }
+    KlHttpClientConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.timeout_ms = timeout_ms;
+    cfg.max_response_size = (size_t)1 << 30;   /* the body limit is not what ends the request */
+    KlHttpClientStreamCfg st;
+    memset(&st, 0, sizeof(st));
+    st.on_body = slow_body;
+    uint64_t t0 = kl_monotonic_ms();
+    (void)kl_timer_add(&ev, FLOOD_TIMER_MS, flood_timer, NULL);
+    KlHttpClient *c = streaming
+        ? kl_http_client_start_s(&ev, &a, &cfg, "GET", url_for(&f.base), NULL, 0, NULL, 0, &st,
+                                 flood_done, NULL)
+        : kl_http_client_start(&ev, &a, &cfg, "GET", url_for(&f.base), NULL, 0, NULL, 0,
+                               flood_done, NULL);
+    while (c && (!g_flood.done || !g_flood.timer_at) && kl_monotonic_ms() - t0 < 10000)
+        (void)kl_event_ctx_run(&ev, 16, 10);
+    if (c) kl_http_client_free(c);   /* closes the socket: the peer's next write fails */
+    kl_event_ctx_free(&ev);
+    peer_finish(&f.base);
+    return t0;
+}
+
+/* An endless body consumed more slowly than it arrives: the deadline ends the request on time, and
+ * another timer on the same context fires on time while the body is still arriving. */
+UTEST(recv_budget, endless_body_keeps_timers_running) {
+    uint64_t t0 = flood_run("HTTP/1.1 200 OK\r\n\r\n", "0123456789abcdef", 300, 1);
+    ASSERT_NE(t0, (uint64_t)0);
+    ASSERT_EQ(g_flood.done, 1);
+    ASSERT_NE(g_flood.timer_at, (uint64_t)0);
+    ASSERT_LT(g_flood.timer_at - t0, (uint64_t)(FLOOD_TIMER_MS + 400));   /* on time, not after the flood */
+    ASSERT_EQ(g_flood.err, (int)KL_ERR_TIMEOUT);   /* the deadline ends the request */
+    ASSERT_LT(g_flood.done_at - t0, (uint64_t)(300 + 1500));
+}
+
+/* A peer that sends nothing but 100 Continue: the request fails at the interim cap, promptly, and
+ * the loop keeps running meanwhile. */
+UTEST(recv_budget, interim_flood_fails_promptly) {
+    uint64_t t0 = flood_run(NULL, "HTTP/1.1 100 Continue\r\n\r\n", 2000, 0);
+    ASSERT_NE(t0, (uint64_t)0);
+    ASSERT_EQ(g_flood.done, 1);
+    ASSERT_EQ(g_flood.err, (int)KL_ERR_PARSE);   /* the interim cap, while the peer still sends */
+    ASSERT_LT(g_flood.done_at - t0, (uint64_t)1500);   /* well before the 2000 ms deadline */
+    ASSERT_NE(g_flood.timer_at, (uint64_t)0);
+    ASSERT_LT(g_flood.timer_at - t0, (uint64_t)(FLOOD_TIMER_MS + 400));
+}
+
+UTEST_STATE();
+
+int main(int argc, const char *const argv[]) {
+#if !defined(_WIN32)
+    signal(SIGPIPE, SIG_IGN);   /* the flood peer writes until the client closes */
+#endif
+    return utest_main(argc, argv);
+}

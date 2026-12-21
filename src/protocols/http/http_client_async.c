@@ -50,7 +50,7 @@ static void he_win(KlHttpClient *c, KlSocketHandle fd);
 static void he_on_writable(KlHttpClient *c, KlSocketHandle fd);
 static void he_on_connect_result(KlHttpClient *c, KlSocketHandle fd, KlEventMask ready);
 static void he_cancel_timers(KlHttpClient *c);
-static void cli_cancel_resume_timer(KlHttpClient *c);
+static void cli_cancel_recv_timers(KlHttpClient *c);
 static void he_on_deadline(void *user_data);
 static void he_on_delay(void *user_data);
 static void dns_resolved(KlResolveReq *req, const KlResolveResult *result,
@@ -232,13 +232,18 @@ static void cli_cancel_done_timer(KlHttpClient *c)
     }
 }
 
-/* Drop a scheduled pause continuation (kl_http_client_resume). Every path that completes the
- * request, cancels it or frees the client calls this, so it can never fire after. */
-static void cli_cancel_resume_timer(KlHttpClient *c)
+/* Drop a scheduled pause continuation (kl_http_client_resume) and a scheduled receive continuation
+ * (a spent read budget, cli_recv_yield). Every path that completes the request, cancels it or frees
+ * the client calls this, so neither can fire after. */
+static void cli_cancel_recv_timers(KlHttpClient *c)
 {
     if (c->resume_timer >= 0) {
         kl_timer_cancel(c->ev_ctx, c->resume_timer);
         c->resume_timer = -1;
+    }
+    if (c->recv_timer >= 0) {
+        kl_timer_cancel(c->ev_ctx, c->recv_timer);
+        c->recv_timer = -1;
     }
 }
 
@@ -1028,11 +1033,46 @@ static void cli_response_done(KlHttpClient *c)
     async_complete_success(c);
 }
 
+/* Reads (of up to KL_HTTP_CLIENT_RECV_BUF_SIZE bytes each, from TLS or the socket) one receive
+ * callback makes before it hands the loop back: 16 reads, 128 KiB. A peer that sends faster than
+ * the response is parsed and delivered (an endless body, a stream of interim responses, a slow
+ * streaming callback) would otherwise keep the callback reading for as long as it keeps sending, and
+ * no timer (the request deadline included) and no other watcher on the event context would run. */
+#define KL_HTTP_CLIENT_RECV_READ_BUDGET 16
+
+static void async_handle_receiving(KlHttpClient *c);
+
+/* The receive continuation scheduled by cli_recv_yield. A pause in between owns the continuation
+ * (cli_on_resume reads again), and a finished request, or one whose failure is already scheduled
+ * (done_timer), has nothing to read. */
+static void cli_recv_continue(void *user_data)
+{
+    KlHttpClient *c = user_data;
+    c->recv_timer = -1;
+    if (c->state != KL_HTTP_CLIENT_RECEIVING || c->paused || c->done_timer >= 0)
+        return;
+    async_handle_receiving(c);
+}
+
+/* The read budget is spent: continue on a later loop tick, after the timers and the other watchers
+ * that are due. A 0 ms timer, not the watcher: the rest may already sit in the TLS engine, which no
+ * readiness report announces, and an edge-triggered engine reports no new edge for bytes that were
+ * already in the socket buffer. Every byte read so far was parsed (rbuf holds no residual), so the
+ * continuation reads on in byte order. Returns 0 if the continuation is scheduled (or already was),
+ * -1 if it could not be (the caller then reads on: never worse than having no budget). */
+static int cli_recv_yield(KlHttpClient *c)
+{
+    if (c->recv_timer < 0)
+        c->recv_timer = kl_timer_add(c->ev_ctx, 0, cli_recv_continue, c);
+    return c->recv_timer >= 0 ? 0 : -1;
+}
+
 static void async_handle_receiving(KlHttpClient *c)
 {
     char stack_buf[KL_HTTP_CLIENT_RECV_BUF_SIZE];
     /* A streaming client reads into its own rbuf so the unparsed rest of a read survives a pause. */
     char *buf = c->rbuf ? c->rbuf : stack_buf;
+    int reads = 0;
 
     for (;;) {
         const char *data;
@@ -1043,6 +1083,12 @@ static void async_handle_receiving(KlHttpClient *c)
             data = c->rbuf + c->rbuf_off;
             n = c->rbuf_len - c->rbuf_off;
         } else {
+            if (reads == KL_HTTP_CLIENT_RECV_READ_BUDGET) {
+                if (cli_recv_yield(c) == 0)
+                    return;
+                reads = 0;
+            }
+            reads++;
             kl_ssize_t nread = kl_internal_http_client_io_read(c->sockets, c->fd, c->tls, buf,
                                                       KL_HTTP_CLIENT_RECV_BUF_SIZE);
             if (nread < 0) {
@@ -1307,7 +1353,7 @@ static void async_complete_success(KlHttpClient *c)
 {
     he_cancel_timers(c);
     cli_cancel_done_timer(c);
-    cli_cancel_resume_timer(c);
+    cli_cancel_recv_timers(c);
 
     /* A pooled connection goes back to its pool unless it is not reusable: bytes followed the
      * response, or it ended at end of stream (the server closed, so the connection is dead whatever
@@ -1364,13 +1410,14 @@ static void async_complete_error(KlHttpClient *c)
          * deadline likewise already released its slot. Never invoke on_done from this frame: it
          * may free the client and its connect op while co_terminal still borrows them. */
         he_cancel_timers(c);
+        cli_cancel_recv_timers(c);   /* nothing may drive the receive of a failing request again */
         if (c->done_timer < 0)
             c->done_timer = kl_timer_add(c->ev_ctx, 0, async_deferred_error, c);
         return;
     }
     he_cancel_timers(c);
     cli_cancel_done_timer(c);
-    cli_cancel_resume_timer(c);
+    cli_cancel_recv_timers(c);
     /* A failed request never returns its connection to a pool. A request that fails while
      * connecting (its deadline, say) releases its pending connect operation here. */
     client_release_transport(c, 0);
@@ -1582,6 +1629,7 @@ KlHttpClient *kl_http_client_start_s(KlEventCtx *ev_ctx, KlAllocator *alloc,
     c->deadline_timer = -1;
     c->done_timer = -1;
     c->resume_timer = -1;
+    c->recv_timer = -1;
     c->timeout_ms = (cfg && cfg->timeout_ms > 0) ? cfg->timeout_ms
                                                  : KL_HTTP_CLIENT_DEFAULT_TIMEOUT_MS;
     c->connect_delay_ms = (cfg && cfg->connect_attempt_delay_ms > 0)
@@ -1816,7 +1864,7 @@ void kl_http_client_cancel(KlHttpClient *client)
     /* A deferred error completion must not fire into a cancelled (or freed) client, nor a pause
      * continuation: cancellation takes precedence over a pause. */
     cli_cancel_done_timer(client);
-    cli_cancel_resume_timer(client);
+    cli_cancel_recv_timers(client);
 
     /* The request's own connection, including a single-fd completion connect still in flight (the
      * racing attempts were already dropped by kl_connect_op_cancel above). */
@@ -1836,7 +1884,7 @@ void kl_http_client_free(KlHttpClient *client)
     if (client->state != KL_HTTP_CLIENT_DONE)
         kl_http_client_cancel(client);
     cli_cancel_done_timer(client);   /* never fire into the freed client, whatever the state */
-    cli_cancel_resume_timer(client);
+    cli_cancel_recv_timers(client);
 
     /* Destroy the auto-created resolver (after any resolve_req was cancelled). */
     if (client->owns_resolver && client->resolver) {
@@ -1957,6 +2005,7 @@ KlHttpClient *kl_http_client_start_pooled(KlHttpClientPool *pool,
     memset(c, 0, sizeof(*c));
     c->done_timer = -1;
     c->resume_timer = -1;   /* no streaming here, but every terminal path cancels it */
+    c->recv_timer = -1;
 
     c->fd = KL_INVALID_SOCKET;
     c->ev_ctx = ev_ctx;

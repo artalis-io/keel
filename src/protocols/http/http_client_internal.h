@@ -210,6 +210,7 @@ struct KlHttpClient {
     int                 in_delivery;       /* a streaming callback is on the stack */
     int                 resume_req;        /* resume called from the callback that then paused */
     int64_t             resume_timer;      /* scheduled continuation (-1) */
+    int64_t             recv_timer;        /* receive continuation after a spent read budget (-1) */
 
     /* Response decompression */
     KlDecompressConfig *decompress_cfg;
