@@ -301,8 +301,12 @@ For a release or a candidate (the policy for 4.0 is `docs/release/version_policy
    3.6.x tag is signed by the release key, keeping each commit's tree, author, date and message;
    check that the signed and unsigned commits have the same trees and metadata, and that
    `git verify-commit --raw` reports the key's `VALIDSIG` for each.
-2. **CI on the exact signed head**, with zero non-success jobs. 4.0 candidates are cut from main, so
-   that is the head's push to main (plus a dispatch of the TLA+ full tier); a maintenance release
+2. **CI on the exact signed head**, with zero non-success jobs. A 4.0 candidate is cut from main but
+   not merged before publication: its signed head is pushed to a `release/**` branch and opened as a
+   pull request, whose push and pull-request runs give CI, CodeQL and the TLA+ full tier; the merge
+   to main (which deploys the API documentation through `docs.yml`), the tag and the GitHub release
+   are then one publication step, and the merge keeps the signed commits (a fast-forward or a merge
+   commit, never a squash or rebase), so the tagged SHA is the one CI checked. A maintenance release
    pushed to a `release/**` branch gets CI, CodeQL and the full tier from the push.
 3. **Download that run's archive** (never rebuild it locally) and run the script on the signed
    commit before tagging: `sh tools/release_reproduce.sh <sha> keel-X.Y.Z.tar.gz` (a 3.6.x release
