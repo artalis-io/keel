@@ -2047,6 +2047,176 @@ static void test_server_tls_mfl_file_failure(KlAllocator *alloc, PemPair *server
     if (!g_wf_fail) printf("  PASS: the body stays a correct prefix; the failed response is not delivered\n");
 }
 
+/* ── KlPeerCert.verified reports a verification that ran and passed ── */
+
+/* peer_cert's `verified` must mean the certificate chain was checked and passed. Under
+ * MBEDTLS_SSL_VERIFY_NONE mbedTLS runs no verification yet mbedtls_ssl_get_verify_result() reads 0,
+ * so an insecure client handed any certificate, an attacker's included, must still report 0. Each
+ * check records its result and the suite fails at the end, so every other test still reports. */
+static int g_vf_fail;
+#define VF_CHECK(cond, what) do { if (!(cond)) { printf("  FAIL: %s\n", what); g_vf_fail++; } } while (0)
+
+/* Drive a client and a server session to handshake completion over the memory BIO.
+ * Returns 1 when both complete, else 0. The sessions stay alive for the caller. */
+static int vf_mem_handshake(KlTls *cli, KlTls *srv)
+{
+    assert(cli->feed_input(cli, NULL, 0) == 0);
+    assert(srv->feed_input(srv, NULL, 0) == 0);
+    int cdone = 0, sdone = 0;
+    for (int iter = 0; iter < 200 && (!cdone || !sdone); iter++) {
+        if (!cdone) {
+            KlTlsResult r = cli->handshake(cli, KL_INVALID_SOCKET);
+            if (r == KL_TLS_OK) cdone = 1; else if (r == KL_TLS_ERROR) return 0;
+        }
+        if (!sdone) {
+            KlTlsResult r = srv->handshake(srv, KL_INVALID_SOCKET);
+            if (r == KL_TLS_OK) sdone = 1; else if (r == KL_TLS_ERROR) return 0;
+        }
+        pump(cli, srv);
+        pump(srv, cli);
+    }
+    return cdone && sdone;
+}
+
+/* A client ctx (verifying when ca != NULL, else insecure) against a server presenting `leaf`:
+ * returns the client's peer_cert verified flag, -1 when the handshake or peer_cert failed. */
+static int vf_client_sees(KlAllocator *alloc, const PemPair *ca, const PemPair *leaf,
+                          const char *sni)
+{
+    KlTlsCtx *sctx = kl_tls_mbedtls_ctx_create_from_buf(
+        (const unsigned char *)leaf->cert_pem, pemlen(leaf->cert_pem),
+        (const unsigned char *)leaf->key_pem, pemlen(leaf->key_pem),
+        NULL, 0, KL_MTLS_NONE, alloc);
+    KlTlsCtx *cctx = ca ? kl_tls_mbedtls_client_ctx_create_from_buf(
+                              (const unsigned char *)ca->cert_pem, pemlen(ca->cert_pem), alloc)
+                        : kl_tls_mbedtls_client_ctx_create_insecure(alloc);
+    assert(sctx && cctx);
+    KlTls *srv = kl_tls_mbedtls_create(sctx, alloc);
+    KlTls *cli = kl_tls_mbedtls_create(cctx, alloc);
+    assert(srv && cli);
+    assert(kl_tls_mbedtls_set_hostname(cli, sni) == 0);
+    int verified = -1;
+    KlPeerCert pc;
+    memset(&pc, 0, sizeof pc);
+    if (vf_mem_handshake(cli, srv) && cli->peer_cert(cli, &pc) == 0)
+        verified = pc.verified;
+    cli->destroy(cli);
+    srv->destroy(srv);
+    kl_tls_mbedtls_ctx_destroy(sctx);
+    kl_tls_mbedtls_ctx_destroy(cctx);
+    return verified;
+}
+
+/* A server with KL_MTLS_OPTIONAL (trusting `ca`) against a raw mbedTLS client presenting
+ * `client_crt`/`client_key` over a socketpair: returns the server's peer_cert verified flag, -1
+ * when the handshake or peer_cert failed. The adapter has no client-cert setter, so the client is
+ * plain mbedTLS. */
+static int vf_server_sees(KlAllocator *alloc, Rng *rng, const PemPair *ca, const PemPair *server,
+                          const PemPair *client_pem, mbedtls_pk_context *client_key)
+{
+    KlTlsCtx *sctx = kl_tls_mbedtls_ctx_create_from_buf(
+        (const unsigned char *)server->cert_pem, pemlen(server->cert_pem),
+        (const unsigned char *)server->key_pem, pemlen(server->key_pem),
+        (const unsigned char *)ca->cert_pem, pemlen(ca->cert_pem),
+        KL_MTLS_OPTIONAL, alloc);
+    assert(sctx);
+    KlTls *srv = kl_tls_mbedtls_create(sctx, alloc);
+    assert(srv);
+
+    mbedtls_x509_crt crt;
+    mbedtls_ssl_config conf;
+    mbedtls_ssl_context ssl;
+    mbedtls_net_context net;
+    mbedtls_x509_crt_init(&crt);
+    mbedtls_ssl_config_init(&conf);
+    mbedtls_ssl_init(&ssl);
+    mbedtls_net_init(&net);
+    assert(mbedtls_x509_crt_parse(&crt, (const unsigned char *)client_pem->cert_pem,
+                                  pemlen(client_pem->cert_pem)) == 0);
+    assert(mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM,
+                                       MBEDTLS_SSL_PRESET_DEFAULT) == 0);
+    mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_NONE);
+    mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &rng->drbg);
+    assert(mbedtls_ssl_conf_own_cert(&conf, &crt, client_key) == 0);
+    assert(mbedtls_ssl_setup(&ssl, &conf) == 0);
+
+    int fds[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    assert(nonblock(fds[0]) == 0 && nonblock(fds[1]) == 0);
+    net.fd = fds[0];
+    mbedtls_ssl_set_bio(&ssl, &net, mbedtls_net_send, mbedtls_net_recv, NULL);
+
+    int cdone = 0, sdone = 0, failed = 0;
+    for (int iter = 0; iter < 400 && (!cdone || !sdone) && !failed; iter++) {
+        if (!cdone) {
+            int r = mbedtls_ssl_handshake(&ssl);
+            if (r == 0) cdone = 1;
+            else if (r != MBEDTLS_ERR_SSL_WANT_READ && r != MBEDTLS_ERR_SSL_WANT_WRITE) failed = 1;
+        }
+        if (!sdone) {
+            KlTlsResult r = srv->handshake(srv, fds[1]);
+            if (r == KL_TLS_OK) sdone = 1; else if (r == KL_TLS_ERROR) failed = 1;
+        }
+    }
+    int verified = -1;
+    KlPeerCert pc;
+    memset(&pc, 0, sizeof pc);
+    if (cdone && sdone && !failed && srv->peer_cert(srv, &pc) == 0)
+        verified = pc.verified;
+
+    mbedtls_ssl_free(&ssl);
+    mbedtls_ssl_config_free(&conf);
+    mbedtls_x509_crt_free(&crt);
+    net.fd = -1;
+    close(fds[0]);
+    close(fds[1]);
+    srv->destroy(srv);
+    kl_tls_mbedtls_ctx_destroy(sctx);
+    return verified;
+}
+
+static void test_peer_cert_verified_flag(KlAllocator *alloc, Rng *rng, PemPair *ca,
+                                         mbedtls_pk_context *ca_key, PemPair *server)
+{
+    printf("== peer_cert.verified: set only by a verification that ran and passed ==\n");
+    PemPair evil_ca = {0}, evil_leaf = {0}, good_client = {0}, evil_client = {0};
+    mbedtls_pk_context evil_key, good_client_key, evil_client_key;
+    gen_cert(rng, "Evil CA", 1, NULL, NULL, NULL, &evil_ca, &evil_key);
+    gen_cert(rng, "attacker.local", 0, &evil_key, "CN=Evil CA", "attacker.local", &evil_leaf, NULL);
+    gen_cert(rng, "client.local", 0, ca_key, "CN=Keel Test CA", "client.local",
+             &good_client, &good_client_key);
+    gen_cert(rng, "intruder.local", 0, &evil_key, "CN=Evil CA", "intruder.local",
+             &evil_client, &evil_client_key);
+
+    /* A verifying client and a certificate under the CA it trusts. */
+    int v = vf_client_sees(alloc, ca, server, "server.local");
+    printf("  verifying client, trusted server cert: verified %d\n", v);
+    VF_CHECK(v == 1, "a verifying client did not report a trusted certificate verified");
+
+    /* An insecure client and a certificate under a CA nobody trusts, for another name: the
+     * handshake completes, unauthenticated by request, and nothing was verified. */
+    v = vf_client_sees(alloc, NULL, &evil_leaf, "bank.example");
+    printf("  insecure client, untrusted server cert: verified %d\n", v);
+    VF_CHECK(v == 0, "an insecure client reported an unverified certificate verified");
+
+    /* Optional client auth: the handshake completes either way, and the flag says which. */
+    v = vf_server_sees(alloc, rng, ca, server, &good_client, &good_client_key);
+    printf("  optional client auth, trusted client cert: verified %d\n", v);
+    VF_CHECK(v == 1, "optional client auth did not report a trusted client certificate verified");
+    v = vf_server_sees(alloc, rng, ca, server, &evil_client, &evil_client_key);
+    printf("  optional client auth, untrusted client cert: verified %d\n", v);
+    VF_CHECK(v == 0, "optional client auth reported an untrusted client certificate verified");
+
+    mbedtls_pk_free(&evil_key);
+    mbedtls_pk_free(&good_client_key);
+    mbedtls_pk_free(&evil_client_key);
+    pem_pair_free(&evil_ca);
+    pem_pair_free(&evil_leaf);
+    pem_pair_free(&good_client);
+    pem_pair_free(&evil_client);
+    if (!g_vf_fail) printf("  PASS: verified is 1 only where the chain was checked and passed\n");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);   /* progress is visible in a log, also if a case hangs */
     KlAllocator alloc = kl_allocator_default();
@@ -2084,6 +2254,7 @@ int main(void) {
     test_write_failure_is_terminal(&alloc, &ca, &server);
     test_server_tls_send_failure(&alloc, &server);
     test_server_tls_mfl_file_failure(&alloc, &server, &rng);
+    test_peer_cert_verified_flag(&alloc, &rng, &ca, &ca_key, &server);
 
     /* Scenarios omitted because the mbedTLS adapter's public API cannot express
      * them (documented rather than faked):
@@ -2104,6 +2275,7 @@ int main(void) {
     if (g_pause_fail) { printf("\nFAIL: %d client pause/resume check(s)\n", g_pause_fail); return 1; }
     if (g_hup_fail) { printf("\nFAIL: %d server hang-up check(s)\n", g_hup_fail); return 1; }
     if (g_wf_fail) { printf("\nFAIL: %d write-failure check(s)\n", g_wf_fail); return 1; }
+    if (g_vf_fail) { printf("\nFAIL: %d peer_cert verified check(s)\n", g_vf_fail); return 1; }
     printf("\nALL PASS: both KlTls transport axes + hardening suite verified\n");
     return 0;
 }

@@ -55,6 +55,10 @@ typedef struct {
     KlAllocator           *alloc;     /* allocator used to create this context */
     int                    is_server;  /* 1 = server, 0 = client */
     int                    has_ca;     /* 1 = ca_cert loaded */
+    /* The MBEDTLS_SSL_VERIFY_* mode `conf` was given. peer_cert reports a certificate verified only
+     * when this is not MBEDTLS_SSL_VERIFY_NONE: under NONE mbedTLS never runs verification and
+     * mbedtls_ssl_get_verify_result() still answers 0. */
+    int                    authmode;
     /* Optional socket provider the socket-BIO routes ciphertext through (NULL =
      * host kl_sockdef_*). Set via kl_tls_mbedtls_ctx_set_socket_provider so TLS can
      * run over a non-kernel stack (e.g. lwIP). Inherited by each session. */
@@ -534,7 +538,12 @@ static int tls_peer_cert(KlTls *self, KlPeerCert *out)
         return -1;   /* no client certificate presented */
 
     memset(out, 0, sizeof(*out));
-    out->verified = (mbedtls_ssl_get_verify_result(&t->ssl) == 0) ? 1 : 0;
+    /* verified == 1 means the chain was checked and passed. Under MBEDTLS_SSL_VERIFY_NONE on a
+     * client (an insecure client ctx) no verification runs and the verify result still reads 0, so
+     * the ctx's authmode is checked as well. (A server without client auth requests no certificate,
+     * so it returns -1 above.) */
+    out->verified = (t->ctx->authmode != MBEDTLS_SSL_VERIFY_NONE &&
+                     mbedtls_ssl_get_verify_result(&t->ssl) == 0) ? 1 : 0;
     x509_extract_cn(&crt->subject, out->subject_cn, sizeof(out->subject_cn));
     x509_extract_cn(&crt->issuer, out->issuer_cn, sizeof(out->issuer_cn));
     x509_extract_san(&crt->subject_alt_names, out->san, sizeof(out->san));
@@ -785,15 +794,16 @@ static KlTlsCtx *server_ctx_from_mem(const unsigned char *cert_buf, size_t cert_
     /* mTLS: set client authentication mode */
     switch (client_auth) {
     case KL_MTLS_OPTIONAL:
-        mbedtls_ssl_conf_authmode(&ctx->conf, MBEDTLS_SSL_VERIFY_OPTIONAL);
+        ctx->authmode = MBEDTLS_SSL_VERIFY_OPTIONAL;
         break;
     case KL_MTLS_REQUIRED:
-        mbedtls_ssl_conf_authmode(&ctx->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+        ctx->authmode = MBEDTLS_SSL_VERIFY_REQUIRED;
         break;
     default:
-        mbedtls_ssl_conf_authmode(&ctx->conf, MBEDTLS_SSL_VERIFY_NONE);
+        ctx->authmode = MBEDTLS_SSL_VERIFY_NONE;
         break;
     }
+    mbedtls_ssl_conf_authmode(&ctx->conf, ctx->authmode);
 
     return (KlTlsCtx *)ctx;
 
@@ -915,12 +925,13 @@ static KlTlsCtx *client_ctx_create_from_mem(const unsigned char *ca_buf,
 
     if (ctx->has_ca) {
         mbedtls_ssl_conf_ca_chain(&ctx->conf, &ctx->ca_cert, NULL);
-        mbedtls_ssl_conf_authmode(&ctx->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+        ctx->authmode = MBEDTLS_SSL_VERIFY_REQUIRED;
     } else {
         /* Reached only through kl_tls_mbedtls_client_ctx_create_insecure: certificate
          * verification DISABLED by request. Encrypted but open to impersonation. */
-        mbedtls_ssl_conf_authmode(&ctx->conf, MBEDTLS_SSL_VERIFY_NONE);
+        ctx->authmode = MBEDTLS_SSL_VERIFY_NONE;
     }
+    mbedtls_ssl_conf_authmode(&ctx->conf, ctx->authmode);
 
     return (KlTlsCtx *)ctx;
 
