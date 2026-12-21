@@ -5,6 +5,11 @@ names where it is documented normatively, its disposition, and whether it blocks
 candidate. "Blocks the RC" items are tracked in [rc_gate.md](rc_gate.md); everything else is
 accepted for 4.0 as stated.
 
+Final for 4.0.0-rc.1 (2026-12-21): no entry blocks this candidate except the hosted CI run on its
+signed head, an RC gate in [rc_gate.md](rc_gate.md); the candidate's release notes
+([notes/4.0.0-rc.1.md](notes/4.0.0-rc.1.md)) summarise the accepted limitations. A later candidate
+revises this register only with the change that resolves, adds or reclassifies an entry.
+
 Dispositions: **accepted** (documented, no change planned for 4.0); **deferred to 4.x** (additive,
 can land in a minor version); **deferred by maintainer decision** (a decision is recorded);
 **resolved** (fixed on main, with the commit).
@@ -101,16 +106,19 @@ Feature candidates, not committed deliverables. No design work is scheduled befo
 | Candidate | Notes |
 |-----------|-------|
 | Optional response-production deadline | Addresses the abandoned response stream above. A design must distinguish producer inactivity from transport backpressure and HTTP/2 flow-control stalls (a stalled client is not an idle producer), and leave to application policy whether a long-running response, such as an inference stream, is legitimate. |
+| A way to tell a Content-Encoding refusal apart from the field-limit refusal | Keel refuses an application Content-Encoding only on a compressed body, and the public API cannot report whether the body is compression-encoded, so an integration cannot distinguish that refusal from the 65th-field refusal. Options: a public query for the body's compression encoding, or a distinct refusal code. Reported by the Hull integration on b3e909f0; not a contract defect. |
 
 ## Qualification items
 
 | Item | Disposition | Blocks the RC |
 |------|-------------|---------------|
-| `Archive build (macOS (kqueue))` failed in the push run of 271234e5 (50493487103) at `file_tail.large_body_on_a_reused_connection` (`test_http_file_tail.c:422`, "holds 3, missed 1") | EXPLAINED and FIXED: a test-fixture defect (the macOS retransmit accounting of the test's bytes-in-flight formula), fixed in the readiness branch's commit "test(file_tail): count each transmitted byte once on macOS"; no implementation change ([qualification_matrix.md](qualification_matrix.md)) | no |
+| `Archive build (macOS (kqueue))` failed in the push run of 271234e5 (50493487103) at `file_tail.large_body_on_a_reused_connection` (`test_http_file_tail.c:422`, "holds 3, missed 1") | EXPLAINED and FIXED: a test-fixture defect (the macOS retransmit accounting of the test's bytes-in-flight formula), fixed in b3e909f0 ("test(file_tail): count each transmitted byte once on macOS"); no implementation change; 100 consecutive kqueue runs pass on the candidate ([qualification_matrix.md](qualification_matrix.md)) | no |
 | macOS ASan toolchain hang: the Apple CLT clang ASan runtime deadlocks in its initialiser on macOS 26.6 (stack saved) | accepted: environment qualification limitation; ASan targets run on Linux in the local record | no |
 | Freestanding DNS harness timeout on the Mac | cause unestablished (not attributed to the ASan hang; no sample taken); passed on Linux | no |
 | Linux fuzz build needed `--gcc-install-dir` (GCC 13) on rtx | accepted local environment adjustment, provided `make fuzz CC=clang` passes in hosted CI | no |
-| Windows, MSVC, Cosmopolitan, musl, i386, TLS, HTTP/2, compression and lwIP not in the local record | require hosted CI qualification on the final signed head | yes (an RC gate) |
+| Windows (MinGW select() and IOCP), MSVC (both backends), the TLS adapters (mbedTLS, OpenSSL, BoringSSL), HTTP/2 (nghttp2), compression (miniz) and lwIP | run in the candidate's local record (Windows and MSVC on a Windows host; the rest on Linux x86-64), with the 7 known `unix_node_win` failures on Windows | no |
+| Cosmopolitan, musl and i386 runtime; h2spec, h2load and the curl and nghttpd interop | hosted CI only (no local host has the toolchain or the tools; i386 objects only are built locally); green on b3e909f0 (PR #646), whose compiled objects equal the candidate's but for the version string and number | no |
+| Every standing CI lane and CodeQL on the signed head, with zero non-success jobs | open until the maintainer signs the candidate and its CI runs | yes (an RC gate) |
 
 ## Investigations resolved
 

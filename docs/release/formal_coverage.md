@@ -14,26 +14,28 @@ statement sits in exactly one category:
 The authoritative per-config record is [coverage.tsv](../../verification/tla/coverage.tsv) (generated,
 validated by `make check-tla-manifest`); waivers are in
 [coverage-waivers.txt](../../verification/tla/coverage-waivers.txt); the gaps the models assume rather
-than verify are in the TLA+ README, "Formal-coverage gaps". Recorded at main 65900914; reconcile on
-the candidate ([rc_gate.md](rc_gate.md)).
+than verify are in the TLA+ README, "Formal-coverage gaps". Reconciled on the 4.0.0-rc.1 candidate
+(2026-12-21) against both ([rc_gate.md](rc_gate.md)); see "Reconciliation for a candidate" below.
 
 ## 1. Verified properties (TLC)
 
-Config counts are from `coverage.tsv` (total, of which in the subset tier, of which negative
-controls, limits or witnesses, that is, an expected outcome other than `ok`). Every property has
-non-vacuity evidence in its model: a `MC_Buggy_*` control that violates it, or a witness. The local
-full-tier run is part of the readiness record; the hosted full tier on the candidate is an RC gate.
+Config counts are from `coverage.tsv`, live configs only (tier `subset` or `full`; the `dropped`
+tombstones, 36 rows, are not configs): total, of which in the subset tier, of which negative
+controls, limits or witnesses, that is, an expected outcome other than `ok`. The nine models hold
+613 configs (518 in the subset, 431 non-ok). Every property has non-vacuity evidence in its model: a
+`MC_Buggy_*` control that violates it, or a witness. The full tier passed locally on the candidate
+(613 configs, COMPLETE-PASS); the hosted full tier on the signed head is an RC gate.
 
 | Model | Lifecycle | Properties checked by the passing configs | Configs (subset / non-ok) |
 |-------|-----------|--------------------------------------------|---------------------------|
 | [async_op](../../verification/tla/async_op/README.md) | `KlAsyncOp` suspension: suspend, complete, cancel, deadline sweep, hang-up, reuse across slots | ExactlyOneTerminalAtMost, NoStaleResume, NoUseAfterFree, NoAccessAfterRelease, NoOrphanSuspended, PendingOwnsLifecycle, SweepCancelsOnlyItsOwn, DeadlineBounded, ListSound, SentAtMostOnce, Progress, TypeOK | 20 (20 / 16) |
 | [comp_conn](../../verification/tla/comp_conn/README.md) | a completion-axis server connection slot from acquire to release: receive and send posts, the carry's deferred receive, suspension, reuse, close, drain, linger, cancels, the idle close without a 408 | OpsAccounted, NoReleaseWithOp, NoPostWhileClosing, NoOrphanRead, NoStaleDispatch, CancelOnlyHasOp, DrainEndsIdle, DrivenOnCompletion, QuietCloseHoldsNothing, IdleNo408, IdleCloseHoldsNothing, PartialAnswered, WsHasOp, Ends, TypeOK | 40 (36 / 28) |
-| [completion_retire](../../verification/tla/completion_retire/README.md) | posted completion operations on io_uring, IOCP and pollcomp (refinements of one core): cancel, neuter, retire, reclaim, loop close, fork child | CoreRefinement, RetireAtMostOnce, RetireOnTermination, ReclaimAfterRetire, NoUseAfterReclaim, NoReclaimWhileAccessible, NoStaleDispatch, NoStaleExec, NoStaleFlush, NoCancelBehindLiveSqe, NeutOnlyCancelled, IdentityAcrossReuse, ChildNoInterference, CloseEnds, CancelledRetires, CompletedRetires, and 18 more (see coverage.tsv) | 144 (127 / 96) |
+| [completion_retire](../../verification/tla/completion_retire/README.md) | posted completion operations on io_uring, IOCP and pollcomp (refinements of one core): cancel, neuter, retire, reclaim, loop close, fork child | CoreRefinement, RetireAtMostOnce, RetireOnTermination, ReclaimAfterRetire, NoUseAfterReclaim, NoReclaimWhileAccessible, NoStaleDispatch, NoStaleExec, NoStaleFlush, NoCancelBehindLiveSqe, NeutOnlyCancelled, IdentityAcrossReuse, ChildNoInterference, CloseEnds, CancelledRetires, CompletedRetires, and 18 more (see coverage.tsv) | 141 (127 / 93) |
 | [dispatch_carry](../architecture/dispatch_carry.md) | one drive of held input per connection per loop iteration (TLS-held pipelined heads and body rests) | TurnBound, PerConnOrder, DispatchAuthority, DeferredToNextPass, SubsequentIteration, BodyInOrder, BodyServed, BufferedServed, BoundedWait, CountExact, DueCoversBuffered, NoStaleDrive, PausedNeverFed, Settles, TypeOK | 52 (47 / 37) |
 | h2_linger (TLA+ README, "h2_linger") | the lingering half-close after an HTTP/2 session (and HTTP/1.1) ends | TailNotCut, AlertNotDropped, EndedAtMostOnce, NoCNAfterShut, NoLateCallback, NoReleaseWithOp, PendingReadinessOnly, Termination, TypeOK | 16 (16 / 12) |
-| [http1_reuse](../../verification/tla/http1_reuse/README.md) | request identity on a kept-alive HTTP/1.1 connection: head to terminal, the frame authority, the response commit, the terminal send failure, exactly-once access log entries, keep-alive reuse | OneTerminal, OneDispatch, KeepOnce, ReuseFramed, NoReuseAfterEnd, NoInputLost, FrameOwn, WriteInFrame, TokenOwn, ConfigFrozen, CommitMonotone, OwnershipKept, HandoffCommitted, FailSticky, FailCommitted, FailNotDelivered, FailNoReuse, FailNoNotify, LogOnce, LogAtEnd, LogCommitted, LogOkNotFailed, LogFailNotCompleted, and 40 more (see coverage.tsv) | 243 (145 / 174) |
+| [http1_reuse](../../verification/tla/http1_reuse/README.md) | request identity on a kept-alive HTTP/1.1 connection: head to terminal, the frame authority, the response commit, the terminal send failure, exactly-once access log entries, keep-alive reuse | OneTerminal, OneDispatch, KeepOnce, ReuseFramed, NoReuseAfterEnd, NoInputLost, FrameOwn, WriteInFrame, TokenOwn, ConfigFrozen, CommitMonotone, OwnershipKept, HandoffCommitted, FailSticky, FailCommitted, FailNotDelivered, FailNoReuse, FailNoNotify, LogOnce, LogAtEnd, LogCommitted, LogOkNotFailed, LogFailNotCompleted, and 39 more (see coverage.tsv) | 211 (145 / 142) |
 | [server_teardown](../../verification/tla/server_teardown/README.md) | stop, graceful drain and `kl_http_server_free` on both event models, each terminal callback (`on_cancel`, WebSocket `on_close`, HTTP/2 stream close) in its own step; the HTTP/2 stream response commit; the access log entry at teardown | TerminalAtMostOnce, TerminalsComplete, CallbacksWhileLoopAlive, NoSuspensionOutlivesCancel, NothingDeliveredInFree, StopEndsRun, RunStopsAtDeadline, DrainWaitsForClosing, FailureFinal, ConfigFrozen, CommitMonotone, OwnershipKept, HandoffCommitted, AccessLogOnce, AccessLogComplete, AccessLogCommitted, AccessLogRequestLive, and 6 more | 56 (56 / 42) |
-| [slot_pool](../../verification/tla/slot_pool/README.md) | the `KlHttpConn` slot pool on the three accept drivers: free list, admission credits, listener pause and resume, slot identity across reuse | NoTwoTenants, FreeListSound, CreditBalance, AcquireFindsSlot, ReleasedAcquirable, NoStaleCompletion, NoStaleEventDispatch, StaleTokenNeverResolves, OutsideFrameRefused, CtxRefusesIdle, CtxRefusesReleased, NoCrossTenantRawWrite, PauseJustified, PausedResumes, FreeSlotClean, TypeOK | 51 (47 / 40) |
+| [slot_pool](../../verification/tla/slot_pool/README.md) | the `KlHttpConn` slot pool on the three accept drivers: free list, admission credits, listener pause and resume, slot identity across reuse | NoTwoTenants, FreeListSound, CreditBalance, AcquireFindsSlot, ReleasedAcquirable, NoStaleCompletion, NoStaleEventDispatch, StaleTokenNeverResolves, OutsideFrameRefused, CtxRefusesIdle, CtxRefusesReleased, NoCrossTenantRawWrite, PauseJustified, PausedResumes, FreeSlotClean, TypeOK | 50 (47 / 39) |
 | [watcher_lifecycle](../../verification/tla/watcher_lifecycle/README.md) | `KlWatcher` deletion, quarantine until the outermost dispatch bracket, dispatch membership scan | NoDispatchAfterDel, NoStaleWatcherDispatch, NoUseAfterFree, QuarantineSound, DetachConfirmed, GDel, TypeOK | 27 (24 / 22) |
 
 ## 2. Tested properties (no model)
@@ -43,6 +45,7 @@ full-tier run is part of the readiness record; the hosted full tier on the candi
 | Execution-transfer frame authority | install and restore of the frame on a hand-off thread, refusal on an unannotated thread, every ordering of two nested hand-offs | `test_http_async` (`async_exec.*`) |
 | Watcher add/mod failure atomicity per backend | a refused add leaves no watcher; a refused mod or upsert keeps the previous registration | `test_watcher_failure`, `test_iouring_sqe_fail`, `test_watcher_aba`, `test_event_ctx` |
 | Response header ownership and the field limit | which lines a response holds and who owns them; the 65th field refused | `test_http_response_headers`, `test_http2_response_headers` |
+| A write on a released response | every head and body setter refuses a response its slot released, with no allocator call; a reset afterwards gives a whole response; a second free is harmless (`slot_pool`'s `MC_Witness_ResOnFreed` reaches the write; the refusal is not modelled; TLA+ README, "Formal-coverage gaps") | `test_http_response` (`response_released.*`) |
 | HTTP/1.x begin that fails part way | the bytes on the wire (partial head, no second head) | `test_http_response_commit`, `test_http_stream_begin_suspended`, `test_stream_fail` |
 | HTTP/2 server stream failure, abort and close notification | reset once, producer told once, abort refused after the body's end, `completed` 0 for a failed stream | `test_http2` (`h2_stream_error.*`, abort and close cases), nghttp2 `e2e_h2_stream_*` |
 | WebSocket server connection | handshake, frames, ping, close handshake | `test_websocket`, `test_ws_server_close`, `test_websocket_split_frames`, `test_websocket_overflow`, `smoke_pollcomp_ws`; `fuzz_websocket` |
@@ -102,6 +105,18 @@ Each is an entry of [limitations_and_deferrals.md](limitations_and_deferrals.md)
 | Runtime behaviour on FreeBSD, OpenBSD and NetBSD, and of Cosmopolitan binaries on macOS and Windows hosts | never run ([qualification_matrix.md](qualification_matrix.md), "Platform categories") |
 
 ## Reconciliation for a candidate
+
+Done on 4.0.0-rc.1: the candidate changes no model, config, modelled file or record, so
+`coverage.tsv` and the gap table are those of main b3e909f0. The per-model counts above were
+corrected to live configs (they had counted the dropped tombstones of `completion_retire`,
+`http1_reuse` and `slot_pool`, and `http1_reuse`'s passing properties beyond the 23 listed are
+39); every property listed in section 1 is checked by a passing config of its model; each gap of
+the README's table is in exactly one section here (the hand-off frame authority in 3 and 2, the
+released-response write in 2, the HTTP/2 stream failure, abort and completion rows in 2 and 3, no
+begin during release in 3, the real nghttp2 close order in 5); no live `MC_Defect_*` config
+remains. `check-tla-sync`, `check-tla-manifest` and the full tier pass on the candidate.
+
+The procedure, for each candidate:
 
 - `make check-tla-sync` and `make check-tla-manifest` pass on the candidate, and every modelled file
   changed since the recorded base carries a correspondence note (the model-sync policy in the TLA+

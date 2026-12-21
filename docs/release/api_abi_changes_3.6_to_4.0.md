@@ -9,8 +9,15 @@ from commit history, by three independent methods, which agree:
    `public_functions.tsv`, `public_types.tsv`, `type_classification.tsv`), diffed over the same range;
 3. the external symbols of `libkeel.a` (`nm -g`, default macOS build) of both trees.
 
-Recorded at main 65900914. Refresh it on the exact candidate commit (see [rc_gate.md](rc_gate.md));
-the commands are at the end.
+Refreshed on the 4.0.0-rc.1 candidate (2026-12-21; [rc_gate.md](rc_gate.md)), with the commands at
+the end. Since 65900914, where it was first recorded, the public headers changed only in a comment
+(`kl_http_server_route` in `http_server.h`) and, on the candidate, the version macros
+(`KL_VERSION_*` in `version.h`: 4.0.0-rc.1, prerelease `rc.1`, number 40000); the export counts are
+unchanged. In the manifest view (method 2), `public_functions.tsv` gained two rows since 65900914,
+`kl_decompress_stream_feed` (`decompress.h`) and `kl_http1_response_parser_llhttp_s`
+(`http_client.h`): the inventory tool had skipped functions with a function-pointer parameter
+(fixed in f2ea9634). Both are declared in v3.6.0's headers, so they are not additions, although the
+manifest diff against v3.6.0's own manifest lists them.
 
 **Summary.** No public function, type, macro, enum constant or header was removed. Six public
 prototypes and one public callback type (`KlHttpAccessLogFn`) changed. Fourteen public functions,
@@ -18,7 +25,7 @@ four public types, five macros, two enum constants and one installed header were
 structs changed layout. Every entry is in the CHANGELOG; the
 consolidated migration steps are in `docs/migrations/3.6-to-4.0.md`.
 
-CHANGELOG references name the `[Unreleased]` subsection and the entry's bold lead.
+CHANGELOG references name the subsection of the `[4.0.0-rc.1]` section and the entry's bold lead.
 
 ## Changed prototypes (source-visible)
 
@@ -127,9 +134,9 @@ symbols carry the `kl_internal_` prefix; the porting interfaces are inventoried"
   them itself no longer links. `make check-symbol-namespace` (with `-selftest` and `-freestanding`)
   holds the build to these categories.
 
-`nm -g` of the default macOS `libkeel.a` at main 65900914:
+`nm -g` of the default macOS `libkeel.a` of the candidate (identical to main 65900914's counts):
 
-| | v3.6.0 | 4.0 (65900914) |
+| | v3.6.0 | 4.0.0-rc.1 |
 |---|---|---|
 | external symbols | 804 | 883 |
 | `kl_` public (declared in a public header) | | 337 |
