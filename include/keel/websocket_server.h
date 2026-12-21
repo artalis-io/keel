@@ -46,8 +46,17 @@ struct KlWsServerConfig {
     size_t max_frame_size;          /**< 0 = 64KB default */
     int close_timeout_ms;           /**< 0 = 5000ms default */
     int ping_interval_ms;           /**< 0 = disabled (default): no pings, no liveness check. Else
-                                         a PING every interval; a peer that sends nothing for a
-                                         whole interval after one is failed (Close 1001). */
+                                         each interval is checked. With no output waiting, a PING
+                                         is sent and any bytes from the peer answer it; a peer that
+                                         sends nothing for a whole interval after one is failed
+                                         (Close 1001). With output still waiting to leave, no PING
+                                         is sent and only that output moving answers the interval;
+                                         bytes the peer sends do not. Output that has not moved
+                                         for at least the server's read timeout since that interval
+                                         began fails the connection (Close 1001) at the next check
+                                         (checked each ping interval), whether the peer keeps
+                                         sending or not. The same rule holds on readiness and
+                                         completion event loops. */
 };
 typedef struct KlWsServerConfig KlWsServerConfig;
 

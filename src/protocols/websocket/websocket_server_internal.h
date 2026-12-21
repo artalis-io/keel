@@ -33,8 +33,9 @@ struct KlWsServerConn {
     int close_received;          /* Close frame received flag */
     uint64_t close_deadline_ms;  /* Close handshake timeout deadline */
     uint64_t next_ping_ms;       /* 0 = auto-ping disabled */
-    int ping_unanswered;         /* an auto-ping interval began and nothing has arrived since */
-    int ping_behind;             /* it began behind output still waiting to leave (no ping sent) */
+    int ping_unanswered;         /* an auto-ping interval began and nothing has answered it yet */
+    int ping_behind;             /* it began behind output still waiting to leave (no ping sent):
+                                    only that output moving answers it, never inbound bytes */
     uint64_t ping_progress;      /* output moved so far, as of then (ws_out_progress) */
     uint64_t ping_sent_ms;       /* when it began */
     uint64_t drain_moved;        /* bytes the drain has flushed onto the socket (cumulative) */

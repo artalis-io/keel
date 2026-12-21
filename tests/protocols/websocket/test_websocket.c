@@ -1341,6 +1341,184 @@ UTEST(auto_ping, drain_progress_after_the_ping_keeps_the_connection) {
     ASSERT_EQ(closing, 1);
 }
 
+/* Auto-ping over a drained readiness connection, driven one interval at a time on a test clock.
+ * The server has a frame buffered that the socket would not take. Before every check after the
+ * first, the peer sends an empty masked PING if `sends`, and if `reads` it takes what the drain
+ * holds (a slow reader) while the server queues one more frame, so output is backed up at every
+ * check. Returns when the server failed the connection (0 = still open at `until`). */
+typedef struct {
+    int state_ok;                                          /* every feed left it a WebSocket */
+    int pong_owed;                                         /* at the end */
+    size_t held;                                           /* drain bytes at the end */
+} StallOut;
+
+static uint64_t stall_run(int sends, int reads, uint64_t until, uint64_t stall_ms, StallOut *out) {
+    KlAllocator alloc = kl_allocator_default();
+    KlWsServerConfig cfg;
+    kl_ws_server_config_init(&cfg);
+    cfg.ping_interval_ms = 100;
+
+    out->state_ok = 0;
+    out->pong_owed = 0;
+    out->held = 0;
+    KlWsServerConn *ws = kl_malloc(&alloc, sizeof(KlWsServerConn));
+    if (!ws) return 0;                                     /* state_ok 0 fails the caller */
+    memset(ws, 0, sizeof(*ws));
+    ws->config = &cfg;
+    ws->alloc = &alloc;
+    ws->next_ping_ms = 1000;
+    kl_ws_frame_init(&ws->frame);
+    KlHttpConn conn;
+    memset(&conn, 0, sizeof(conn));
+    conn.stream.fd = -1;
+    conn.stream.alloc = &alloc;
+    conn.ws = ws;
+    ws->conn = &conn;
+    kl_drain_init(&ws->drain, blockable_writer, NULL, &alloc);
+    ws->drain_enabled = 1;
+
+    g_wb_block = 1;
+    g_wb_len = 0;
+    char frame[200];
+    memset(frame, 'b', sizeof frame);
+    (void)kl_ws_server_send_binary(ws, frame, sizeof frame);       /* buffered: not taken */
+    static const uint8_t ping[6] = {0x89, 0x80, 1, 2, 3, 4};      /* masked, empty PING */
+
+    out->state_ok = 1;
+    uint64_t closed_at = 0;
+    for (uint64_t t = 1000; t <= until && !closed_at; t += 100) {
+        if (sends && t > 1000 &&
+            kl_internal_ws_server_on_readable_data(&conn, (uint8_t *)ping, sizeof ping)
+                != KL_HTTP_CONN_WEBSOCKET)
+            out->state_ok = 0;
+        if (reads && t > 1000) {
+            g_wb_block = 0;
+            g_wb_len = 0;
+            if (kl_internal_ws_server_on_writable(&conn) != KL_HTTP_CONN_WEBSOCKET) out->state_ok = 0;
+            g_wb_block = 1;
+            (void)kl_ws_server_send_binary(ws, frame, sizeof frame);
+        }
+        (void)kl_internal_ws_server_auto_ping(&conn, t, stall_ms);
+        if (ws->close_sent) closed_at = t;
+    }
+    out->pong_owed = ws->pong_owed;
+    out->held = ws->drain.buf_len;
+    kl_drain_free(&ws->drain);
+    kl_free(&alloc, ws, sizeof(KlWsServerConn));
+    return closed_at;
+}
+
+/* A peer that stopped reading but sends a PING every interval: on a readiness loop READ stays
+ * armed while the drain holds output, so its frames keep arriving. Inbound bytes do not answer an
+ * interval that began behind a backlog: the connection fails once the backlog has stood still for
+ * the stall bound, exactly as when the peer is silent and as on a completion loop. */
+UTEST(auto_ping, inbound_frames_do_not_answer_a_stalled_backlog) {
+    StallOut quiet, talking;
+    uint64_t silent_at = stall_run(0, 0, 200000, 1000, &quiet);
+    uint64_t sending_at = stall_run(1, 0, 200000, 1000, &talking);
+
+    ASSERT_EQ(silent_at, (uint64_t)2000);                  /* behind at 1000, stalled 1000 ms */
+    ASSERT_EQ(sending_at, silent_at);                      /* its PINGs do not keep it open */
+    ASSERT_EQ(talking.state_ok, 1);
+    ASSERT_EQ(talking.pong_owed, 1);                       /* its PINGs coalesced into one PONG owed */
+    ASSERT_EQ(talking.held, (size_t)(4 + 200 + 4));        /* the frame, then the CLOSE 1001 */
+}
+
+/* An interval that began with nothing waiting sent a PING, and any bytes from the peer answer it,
+ * even when output has backed up since: the gate is how the interval began (ping_behind), not
+ * whether output is waiting when the bytes arrive. The next check finds the connection open and
+ * begins the next interval behind the backlog. */
+UTEST(auto_ping, a_pong_while_backed_up_answers_a_sent_ping) {
+    KlAllocator alloc = kl_allocator_default();
+    KlWsServerConfig cfg;
+    kl_ws_server_config_init(&cfg);
+    cfg.ping_interval_ms = 100;
+
+    KlWsServerConn *ws = kl_malloc(&alloc, sizeof(KlWsServerConn));
+    ASSERT_TRUE(ws != NULL);
+    memset(ws, 0, sizeof(*ws));
+    ws->config = &cfg;
+    ws->alloc = &alloc;
+    ws->next_ping_ms = 1000;
+    kl_ws_frame_init(&ws->frame);
+    KlHttpConn conn;
+    memset(&conn, 0, sizeof(conn));
+    conn.stream.fd = -1;
+    conn.stream.alloc = &alloc;
+    conn.ws = ws;
+    ws->conn = &conn;
+    kl_drain_init(&ws->drain, blockable_writer, NULL, &alloc);
+    ws->drain_enabled = 1;
+
+    g_wb_block = 0;
+    g_wb_len = 0;
+    int r1 = kl_internal_ws_server_auto_ping(&conn, 1000, 30000);  /* nothing waiting: a PING */
+    g_wb_block = 1;
+    char frame[200];
+    memset(frame, 'b', sizeof frame);
+    (void)kl_ws_server_send_binary(ws, frame, sizeof frame);       /* output backs up */
+    static const uint8_t pong[6] = {0x8A, 0x80, 1, 2, 3, 4};      /* masked, empty PONG */
+    int st = kl_internal_ws_server_on_readable_data(&conn, (uint8_t *)pong, sizeof pong);
+    (void)kl_internal_ws_server_auto_ping(&conn, 1100, 30000);
+    int open_after = !ws->close_sent;
+    int behind = ws->ping_behind;
+
+    kl_drain_free(&ws->drain);
+    kl_free(&alloc, ws, sizeof(KlWsServerConn));
+
+    ASSERT_EQ(r1, 1);
+    ASSERT_EQ(st, KL_HTTP_CONN_WEBSOCKET);
+    ASSERT_EQ(open_after, 1);                              /* the PONG answered the PING */
+    ASSERT_EQ(behind, 1);                                  /* the next interval began behind */
+}
+
+/* No false positives. A slow reader that sends a PING each interval, with output backed up at
+ * every check, stays open: the drain moving answers each interval. A peer with nothing waiting for
+ * it, sending a frame each interval, answers every PING and stays open. */
+UTEST(auto_ping, a_slow_reader_and_a_reading_sender_stay_open) {
+    StallOut slow;
+    uint64_t slow_at = stall_run(1, 1, 20000, 1000, &slow);
+    ASSERT_EQ(slow_at, (uint64_t)0);
+    ASSERT_EQ(slow.state_ok, 1);
+
+    KlAllocator alloc = kl_allocator_default();
+    KlWsServerConfig cfg;
+    kl_ws_server_config_init(&cfg);
+    cfg.ping_interval_ms = 100;
+    KlWsServerConn *ws = kl_malloc(&alloc, sizeof(KlWsServerConn));
+    ASSERT_TRUE(ws != NULL);
+    memset(ws, 0, sizeof(*ws));
+    ws->config = &cfg;
+    ws->alloc = &alloc;
+    ws->next_ping_ms = 1000;
+    kl_ws_frame_init(&ws->frame);
+    KlHttpConn conn;
+    memset(&conn, 0, sizeof(conn));
+    conn.stream.fd = -1;
+    conn.stream.alloc = &alloc;
+    conn.ws = ws;
+    ws->conn = &conn;
+    kl_drain_init(&ws->drain, blockable_writer, NULL, &alloc);
+    ws->drain_enabled = 1;
+    g_wb_block = 0;                                        /* the peer reads everything */
+    g_wb_len = 0;
+    static const uint8_t pong[6] = {0x8A, 0x80, 1, 2, 3, 4};      /* masked, empty PONG */
+    int pings = 0, open_all = 1, behind = 0;
+    for (uint64_t t = 1000; t <= 20000; t += 100) {
+        if (t > 1000)
+            (void)kl_internal_ws_server_on_readable_data(&conn, (uint8_t *)pong, sizeof pong);
+        g_wb_len = 0;
+        pings += kl_internal_ws_server_auto_ping(&conn, t, 1000);
+        behind |= ws->ping_behind;
+        if (ws->close_sent) open_all = 0;
+    }
+    kl_drain_free(&ws->drain);
+    kl_free(&alloc, ws, sizeof(KlWsServerConn));
+    ASSERT_EQ(open_all, 1);
+    ASSERT_EQ(behind, 0);
+    ASSERT_EQ(pings, 191);                                 /* a PING at every check, each answered */
+}
+
 UTEST(cleanup, rejects_unmasked_client_frame) {
     /* RFC 6455 §5.1: server MUST close on unmasked client frame */
     KlAllocator alloc = kl_allocator_default();

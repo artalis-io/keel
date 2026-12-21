@@ -534,7 +534,13 @@ int kl_internal_ws_server_on_readable_data(KlHttpConn *c, uint8_t *data, size_t 
     KlWsServerConn *ws = c->ws;
     size_t pos = 0;
 
-    if (len > 0) ws->ping_unanswered = 0;   /* the peer is alive: any bytes answer the auto-ping */
+    /* Any bytes from the peer answer an auto-ping sent with nothing ahead of it. An interval that
+     * began behind a backlog (ping_behind) is answered only by that backlog moving
+     * (kl_internal_ws_server_auto_ping): inbound bytes are no progress for a stalled send. A
+     * readiness loop keeps reading while output waits; a completion loop posts no new receive
+     * while output is queued, though one posted before can still complete. Either way a peer that
+     * sends but does not read is failed alike. */
+    if (len > 0 && !ws->ping_behind) ws->ping_unanswered = 0;
 
     while (pos < len) {
         /* Remember where payload starts for this frame parse iteration */
@@ -809,10 +815,12 @@ int kl_internal_ws_server_auto_ping(KlHttpConn *c, uint64_t now, uint64_t stall_
             ws->next_ping_ms = now + (uint64_t)ws->config->ping_interval_ms;
             return 0;
         } else {
-            /* Nothing arrived for a whole interval after the last ping: the peer is gone (a dead
-             * peer behind a NAT never answers and never resets). Fail the connection: Close 1001
-             * as a courtesy, with a deadline already passed so the sweep closes it now rather than
-             * waiting out the close handshake with a peer that will not answer. */
+            /* Unanswered: nothing arrived for a whole interval after the last ping, or a backlog
+             * stood still for stall_ms (whatever the peer sent meanwhile). The peer is gone (a dead
+             * peer behind a NAT never answers and never resets) or has stopped reading. Fail the
+             * connection: Close 1001 as a courtesy, with a deadline already passed so the sweep
+             * closes it now rather than waiting out the close handshake with a peer that will not
+             * answer. */
             (void)kl_ws_server_close(ws, KL_WS_GOING_AWAY, NULL, 0);
             ws->close_deadline_ms = now;
             return 0;
