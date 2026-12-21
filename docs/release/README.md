@@ -12,6 +12,7 @@ publication, which stay separate, explicit steps ([releasing.md](../operations/r
 | [qualification_matrix.md](qualification_matrix.md) | Each CI and local lane, its last qualified commit, and the unqualified platforms |
 | [formal_coverage.md](formal_coverage.md) | Every identified state machine and lifecycle: modelled, test-only, or an accepted gap |
 | [limitations_and_deferrals.md](limitations_and_deferrals.md) | Accepted limitations and deferred work, with what blocks the first candidate |
+| [notes/](notes/4.0.0-rc.1.md) | The release notes of each 4.0 candidate and release, from [notes/4.0.0-rc.1.md](notes/4.0.0-rc.1.md); the text published with the tag |
 | [v3_release_version_policy_freeze.md](v3_release_version_policy_freeze.md) | Historical: the 3.0 release policy, kept unchanged for reference |
 
 The consolidated migration guide for applications is `docs/migrations/3.6-to-4.0.md`; the change
