@@ -134,7 +134,9 @@ int kl_stream_write_free(KlStream *s);
 /* ── Read (strict pause/resume) ────────────────────────────────────────────────────────────── */
 
 /** Deliver a completed receive. `ok`=1: `len` bytes in `buf` (the stream's stable read_buf).
- *  `ok`=0: terminal EOF/error (len 0). MUST NOT free/reuse the stream (reuse only after on_close). */
+ *  `ok`=0: terminal EOF/error (len 0). MUST NOT free/reuse the stream (reuse only after on_close).
+ *  May begin a close (kl_stream_close_begin / kl_stream_cancel): any detachment it causes is deferred
+ *  until the callback returns, so on_close never fires inside it. */
 typedef void (*KlStreamReadDeliverFn)(void *ctx, const char *buf, size_t len, int ok);
 /** Arm/post the next receive. Readiness: add READ interest. Completion: post_recv. 0 ok, -1 fail. */
 typedef int  (*KlStreamReadArmFn)(void *ctx);

@@ -131,6 +131,11 @@ ok)` where `buf` is the stream's stable read buffer.
   There is **no `recv ≤ 0 → EOF` rule**: `recv == 0` is orderly FIN but `recv < 0` may be
   would-block / interrupted (not terminal) / reset / fatal, and today's completion event carries only
   `bytes`+`ok`. After termination no further read callbacks fire.
+- **Closing from the callback**: `deliver` may call `kl_stream_close_begin` or `kl_stream_cancel`.
+  Any detachment that close causes is deferred until the callback (and the `kl_stream_on_recv`,
+  `kl_stream_resume` or `kl_stream_read_start` call that ran it) returns, so `on_close` never fires
+  inside `deliver`, and the owner may free the stream from `on_close` as usual. That entry point does
+  not touch the stream after `on_close`.
 
 ### Close (confirmed detachment)
 

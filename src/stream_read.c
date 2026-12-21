@@ -36,7 +36,22 @@ int kl_stream_read_init(KlStream *s, int completion_mode,
     s->arming                = 0;
     s->rearm_pending         = 0;
     s->completed_inline      = 0;
+    s->in_deliver            = 0;
     return 0;
+}
+
+/* Read-side callback window. Every read entry point that can reach a user hook (deliver, or a
+ * provider arm that completes inline) runs inside enter/exit. While in_deliver is non-zero
+ * stream_close.c defers close finalization, so a close begun from a deliver callback cannot detach
+ * the stream (and let its owner free it in on_close) while a frame below still uses it. The
+ * OUTERMOST exit re-attempts finalization as its LAST touch of the stream: after that call the
+ * stream may already be detached and freed, so the caller returns without reading it again. */
+static void stream_read_enter(KlStream *s) { s->in_deliver++; }
+
+static int stream_read_exit(KlStream *s, int result) {
+    if (--s->in_deliver == 0 && s->on_retire)
+        s->on_retire(s);                              /* may detach + fire on_close; last touch */
+    return result;
 }
 
 /* Arm the next receive. ITERATIVE trampoline so a provider that completes synchronously inside
@@ -95,7 +110,8 @@ static int stream_deliver_and_continue(KlStream *s, size_t len, int ok) {
 int kl_stream_read_start(KlStream *s) {
     if (!s || !s->read_inited) return -1;
     if (s->read_paused || s->read_closed || s->recv_inflight || s->recv_held) return 0;
-    return stream_arm(s);
+    stream_read_enter(s);                            /* an inline completion may deliver */
+    return stream_read_exit(s, stream_arm(s));
 }
 
 int kl_stream_on_recv(KlStream *s, size_t len, int ok) {
@@ -103,15 +119,15 @@ int kl_stream_on_recv(KlStream *s, size_t len, int ok) {
     if (!s->recv_inflight) return 0;                  /* duplicate/spurious; drop, never deliver */
     s->recv_inflight = 0;                             /* this receive op has retired */
     if (s->arming) s->completed_inline = 1;           /* synchronous completion of the current arm */
-    if (s->read_closed) {                             /* retirement of a closed op; drop data */
-        if (s->on_retire) s->on_retire(s);            /* recv physically retired; let close finalize */
-        return 0;
-    }
+    /* Every path below retires this receive; the exit re-attempts close finalization (deferred
+     * while an outer read frame or a delivery is still on the stack). */
+    stream_read_enter(s);
+    if (s->read_closed)                               /* retirement of a closed op; drop data */
+        return stream_read_exit(s, 0);
 
     if (ok && len > s->read_cap) {                    /* backend contract violation; fail closed */
         s->read_closed = 1;
-        if (s->on_retire) s->on_retire(s);            /* recv retired (into error); notify */
-        return -1;                                    /* not delivered as data; caller tears down */
+        return stream_read_exit(s, -1);               /* not delivered as data; caller tears down */
     }
     if (!ok) len = 0;                                 /* terminal carries no data */
 
@@ -119,14 +135,11 @@ int kl_stream_on_recv(KlStream *s, size_t len, int ok) {
         s->recv_held = 1;                             /* completed_inline (set above) still marks the */
         s->held_len  = len;                           /* arm retired; rearm_pending stays clear (no re-arm) */
         s->held_ok   = ok ? 1 : 0;
-        if (s->on_retire) s->on_retire(s);            /* recv op physically retired (held); notify */
-        return 0;
+        return stream_read_exit(s, 0);
     }
-    int r = stream_deliver_and_continue(s, len, ok ? 1 : 0);
-    /* If the deliver callback re-armed, recv_inflight is set again and finalize sees the read side
-     * busy; if it paused/closed instead, recv_inflight stays 0 and this notification detaches. */
-    if (!s->recv_inflight && s->on_retire) s->on_retire(s);
-    return r;
+    /* If the deliver callback re-armed, recv_inflight is set again and finalization sees the read
+     * side busy; if it paused/closed instead, the exit's finalization may detach. */
+    return stream_read_exit(s, stream_deliver_and_continue(s, len, ok ? 1 : 0));
 }
 
 void kl_stream_pause(KlStream *s) {
@@ -153,12 +166,14 @@ int kl_stream_resume(KlStream *s) {
         s->recv_held = 0;                             /* consume the held completion exactly once */
         s->held_len  = 0;
         s->held_ok   = 0;
-        return stream_deliver_and_continue(s, len, ok);  /* deliver once, then re-arm per re-check */
+        stream_read_enter(s);                         /* deliver once, then re-arm per re-check */
+        return stream_read_exit(s, stream_deliver_and_continue(s, len, ok));
     }
     /* No held data: re-arm to fetch more, unless a receive is already physically in flight
      * (completion mode: a recv posted before pause may still be outstanding). */
     if (s->recv_inflight) return 0;
-    return stream_arm(s);
+    stream_read_enter(s);                            /* an inline completion may deliver */
+    return stream_read_exit(s, stream_arm(s));
 }
 
 void kl_stream_read_close(KlStream *s) {

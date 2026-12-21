@@ -45,12 +45,15 @@ static int stream_fully_retired(const KlStream *s) {
 }
 
 /* Re-check the close condition and detach if it holds. Deferred while ANY cancel frame is on the
- * stack (in_close_cancel depth > 0, incl. a reentrant kl_stream_cancel from a hook); the
- * OUTERMOST cancel frame's unwinding re-attempts it. No-op unless CLOSING. */
+ * stack (in_close_cancel depth > 0, incl. a reentrant kl_stream_cancel from a hook), while the
+ * writable callback runs (in_writable), and while a read frame is on the stack (in_deliver: a
+ * delivery or an arm that may complete inline); the frame that deferred it re-attempts it as it
+ * unwinds. No-op unless CLOSING. */
 static void stream_close_finalize(KlStream *s) {
     if (s->close_state != KL_STREAM_STATE_CLOSING) return;   /* not closing, or already detached */
     if (s->in_close_cancel) return;                    /* defer past the (possibly nested) cancel window */
     if (s->in_writable) return;                        /* defer past on_writable; its caller retries */
+    if (s->in_deliver) return;                         /* defer past a read frame; its exit retries */
     if (!stream_fully_retired(s)) return;              /* an op is still physically outstanding */
     stream_detach(s);
 }

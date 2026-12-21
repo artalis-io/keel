@@ -76,6 +76,7 @@ struct KlStream {
     int                arming;            /* arm trampoline (bounds stack under sync completion) */
     int                rearm_pending;
     int                completed_inline;
+    int                in_deliver;        /* DEPTH: inside a read frame; defer close finalize */
 
     /* ── Graceful-close / confirmed-detachment (contract: kl_stream_close_* in <keel/stream.h>) */
     int                close_state;      /**< KL_STREAM_STATE_* */
