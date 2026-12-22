@@ -5,6 +5,65 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ## [Unreleased]
 
+Corrections found by the C and architecture audits of 4.0.0-rc.1. Each is a separate commit with its
+own regression tests.
+
+### Security
+
+- **HTTP/1.1 request smuggling through a Transfer-Encoding that does not end in `chunked`.** A
+  request whose `Transfer-Encoding` did not end in `chunked` (for example `gzip`, `identity` or
+  `xchunked`) was served as a request without a body and its connection kept alive, so a body that
+  arrived in a later read was parsed as the next request on the connection. Such a request is now
+  refused and the connection closed (RFC 9112 6.3); `Transfer-Encoding: gzip, chunked` is unaffected.
+  A `Transfer-Encoding` field with no coding (empty or whitespace only) is refused the same way. An HTTP/1.0 request carrying `Transfer-Encoding` is no longer kept alive (RFC 9112 6.1). Every
+  release before this one is affected; see the advisory.
+- **mbedTLS adapter: `KlPeerCert.verified` could report an unverified certificate as verified.** On
+  a client context created with `kl_tls_mbedtls_client_ctx_create_insecure`, `peer_cert` set
+  `verified = 1` for any server certificate, because mbedTLS leaves its verify result at 0 when no
+  verification runs. `verified` is now 1 only when the context verifies peers and verification passed,
+  as the OpenSSL adapter already did. Server contexts were not affected.
+
+### Fixed
+
+- **Async HTTP client: a peer that kept sending could hold the event loop.** One receive callback
+  read until the socket would block, so a response parsed or delivered more slowly than it arrived (an
+  endless body to a slow streaming callback, a stream of `100 Continue`) kept that callback running:
+  no timer fired, the request deadline included, and every other user of the `KlEventCtx` stalled. A
+  receive callback now makes at most 16 reads (128 KiB) and continues on a later loop tick.
+- **HTTP clients: interim responses are bounded.** A response may be preceded by at most
+  `KL_HTTP_CLIENT_MAX_INTERIM_RESPONSES` (16) interim (1xx other than 101) responses; one more fails
+  the request with `KL_ERR_PARSE`. Enforced by the bundled llhttp response parser, for the sync and
+  async clients.
+- **`KlStream`: closing from the read callback.** A read callback that began a close
+  (`kl_stream_close_begin`, `kl_stream_cancel`) with nothing else outstanding detached the stream
+  inside the callback, and the read machinery then touched it: a use-after-free for an owner that
+  frees the stream in `on_close`. `on_close` now fires after the callback returns, from the call that
+  ran it, which does not touch the stream afterwards. In-tree users (the HTTP server, pipes) were not
+  affected.
+- **Completion backends report the end of a client's input the same way.** `KL_COMP_READ` with
+  `ok = 1` and no bytes is an orderly FIN; `ok = 0` is a reset, an error or a cancel. On io_uring, lwIP
+  raw and EFI a client half-close cut off output still queued for it (a streamed answer, a TLS 408 or
+  413, a linger tail and close_notify, an HTTP/2 GOAWAY, WebSocket close frames); on pollcomp and IOCP
+  a reset (and on IOCP a failed or cancelled receive) was treated as an orderly end.
+- **WebSocket auto-ping: inbound frames no longer keep a stalled backlog alive.** With
+  `ping_interval_ms` set, a peer that stopped reading but sent a frame every interval was never failed
+  on readiness loops (epoll, kqueue, poll, Windows select()), so its backlog was kept for ever;
+  completion loops already failed it. An interval that begins behind queued output is now answered
+  only by that output moving, on every event loop.
+- **PROXY protocol: a partial header no longer spins the loop.** On readiness loops a trusted peer
+  that sent part of a PROXY header and stalled kept the event loop thread at full CPU until the header
+  deadline, because the header was only peeked. Its bytes are now taken off the socket and parsed by
+  the same code as the completion path.
+
+### Changed
+
+- **A request head the HTTP/1 parser refuses is answered `400 Bad Request`** with `Connection: close`
+  before the connection closes, through the same bounded drain as the 431, on the readiness and
+  completion paths. Before, the connection closed without a response. Such answers are not
+  access-logged.
+- `KlStream` gains an internal field (`stream_detail.h`, not part of the ABI): its size is unchanged
+  on 64-bit targets and grows on 32-bit ones.
+
 ## [4.0.0-rc.1] - 2026-12-21
 
 First release candidate of Keel 4.0, a major release, prepared on 2026-12-21; the tag and the

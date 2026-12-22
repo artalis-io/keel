@@ -99,6 +99,17 @@ Source: [gateway_readiness.md](../architecture/gateway_readiness.md) ("Deferred 
 | Pooling and redirects for streaming client requests | deferred to 4.x | no |
 | QUIC / HTTP-3, MQTT, AF_XDP, DPDK | not supported ([platform_support.md](../operations/platform_support.md)) | no |
 
+## Found by the audits of 4.0.0-rc.1
+
+Source: the C and architecture audits of the first candidate (2026-12-22). The corrections that block
+the next candidate are listed in its CHANGELOG section; these are the findings accepted for 4.0.x.
+
+| Item | Disposition | Blocks the RC |
+|------|-------------|---------------|
+| The async WebSocket and HTTP/2 clients do not apply `timeout_ms` (no connect, handshake, request or close-handshake bound; a silent server holds the connection until the application cancels it) | deferred to 4.0.x | no |
+| `KL_SOCK_CAP_NATIVE_FD` / `KL_EVENT_CAP_NATIVE_FD` carry no handle domain: the lwIP providers advertise them for lwIP descriptors, so an lwIP loop with the POSIX socket provider (or a kernel loop with the lwIP provider) negotiates as compatible; configure the matching `sockets` provider explicitly with `event_provider` (the lwIP README's automatic pairing is not done) | deferred to 4.0.x | no |
+| Send progress is observed per completed operation on lwIP raw (one operation per buffered or file response) and per WSASend / TransmitFile chunk on IOCP, so a steadily moving slow download can reach `read_timeout_ms` there; the 256 KiB window applies only to queued output | deferred to 4.0.x | no |
+
 ## Candidates for 4.1
 
 Feature candidates, not committed deliverables. No design work is scheduled before 4.0.0.
