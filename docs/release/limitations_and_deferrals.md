@@ -5,10 +5,11 @@ names where it is documented normatively, its disposition, and whether it blocks
 candidate. "Blocks the RC" items are tracked in [rc_gate.md](rc_gate.md); everything else is
 accepted for 4.0 as stated.
 
-Final for 4.0.0-rc.1 (2026-12-21): no entry blocks this candidate except the hosted CI run on its
+Final for 4.0.0-rc.2 (2026-12-22): no entry blocks this candidate except the hosted CI run on its
 signed head, an RC gate in [rc_gate.md](rc_gate.md); the candidate's release notes
-([notes/4.0.0-rc.1.md](notes/4.0.0-rc.1.md)) summarise the accepted limitations. A later candidate
-revises this register only with the change that resolves, adds or reclassifies an entry.
+([notes/4.0.0-rc.2.md](notes/4.0.0-rc.2.md)) summarise the accepted limitations, including the three
+findings of the rc.1 audits deferred to 4.0.x below. A later candidate revises this register only
+with the change that resolves, adds or reclassifies an entry.
 
 Dispositions: **accepted** (documented, no change planned for 4.0); **deferred to 4.x** (additive,
 can land in a minor version); **deferred by maintainer decision** (a decision is recorded);
@@ -126,9 +127,10 @@ Feature candidates, not committed deliverables. No design work is scheduled befo
 | `Archive build (macOS (kqueue))` failed in the push run of 271234e5 (50493487103) at `file_tail.large_body_on_a_reused_connection` (`test_http_file_tail.c:422`, "holds 3, missed 1") | EXPLAINED and FIXED: a test-fixture defect (the macOS retransmit accounting of the test's bytes-in-flight formula), fixed in b3e909f0 ("test(file_tail): count each transmitted byte once on macOS"); no implementation change; 100 consecutive kqueue runs pass on the candidate ([qualification_matrix.md](qualification_matrix.md)) | no |
 | macOS ASan toolchain hang: the Apple CLT clang ASan runtime deadlocks in its initialiser on macOS 26.6 (stack saved) | accepted: environment qualification limitation; ASan targets run on Linux in the local record | no |
 | Freestanding DNS harness timeout on the Mac | cause unestablished (not attributed to the ASan hang; no sample taken); passed on Linux | no |
-| Linux fuzz build needed `--gcc-install-dir` (GCC 13) on rtx | accepted local environment adjustment, provided `make fuzz CC=clang` passes in hosted CI | no |
+| Linux fuzz build needed `--gcc-install-dir` (GCC 13) on rtx; the canonical `make fuzz CC=clang` fails there (clang cannot link libstdc++ on that host) | accepted local environment adjustment, provided `make fuzz CC=clang` passes in hosted CI on the signed candidate (maintainer decision, 2026-12-22) | no |
+| The i386 objects-only build failed on rtx for rc.2 (no 32-bit multilib on that host) | host limitation; the i386 lane is required from hosted CI on the signed candidate (maintainer decision, 2026-12-22) | no |
 | Windows (MinGW select() and IOCP), MSVC (both backends), the TLS adapters (mbedTLS, OpenSSL, BoringSSL), HTTP/2 (nghttp2), compression (miniz) and lwIP | run in the candidate's local record (Windows and MSVC on a Windows host; the rest on Linux x86-64), with the 7 known `unix_node_win` failures on Windows | no |
-| Cosmopolitan, musl and i386 runtime; h2spec, h2load and the curl and nghttpd interop | hosted CI only (no local host has the toolchain or the tools; i386 objects only are built locally); green on b3e909f0 (PR #646), whose compiled objects equal the candidate's but for the version string and number | no |
+| Cosmopolitan, musl and i386 runtime; h2spec, h2load and the curl and nghttpd interop | hosted CI only (no local host has the toolchain or the tools); green for rc.1's implementation on b3e909f0 (PR #646); for rc.2 they run on the signed head | no |
 | Every standing CI lane and CodeQL on the signed head, with zero non-success jobs | open until the maintainer signs the candidate and its CI runs | yes (an RC gate) |
 
 ## Investigations resolved

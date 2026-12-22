@@ -14,22 +14,23 @@ statement sits in exactly one category:
 The authoritative per-config record is [coverage.tsv](../../verification/tla/coverage.tsv) (generated,
 validated by `make check-tla-manifest`); waivers are in
 [coverage-waivers.txt](../../verification/tla/coverage-waivers.txt); the gaps the models assume rather
-than verify are in the TLA+ README, "Formal-coverage gaps". Reconciled on the 4.0.0-rc.1 candidate
-(2026-12-21) against both ([rc_gate.md](rc_gate.md)); see "Reconciliation for a candidate" below.
+than verify are in the TLA+ README, "Formal-coverage gaps". Reconciled on the 4.0.0-rc.2 candidate
+(2026-12-22) against both ([rc_gate.md](rc_gate.md)); see "Reconciliation for a candidate" below.
 
 ## 1. Verified properties (TLC)
 
 Config counts are from `coverage.tsv`, live configs only (tier `subset` or `full`; the `dropped`
 tombstones, 36 rows, are not configs): total, of which in the subset tier, of which negative
 controls, limits or witnesses, that is, an expected outcome other than `ok`. The nine models hold
-613 configs (518 in the subset, 431 non-ok). Every property has non-vacuity evidence in its model: a
-`MC_Buggy_*` control that violates it, or a witness. The full tier passed locally on the candidate
-(613 configs, COMPLETE-PASS); the hosted full tier on the signed head is an RC gate.
+616 configs (521 in the subset, 434 non-ok). Every property has non-vacuity evidence in its model: a
+`MC_Buggy_*` control that violates it, or a witness. The full tier passed locally for the candidate
+(616 configs, COMPLETE-PASS, on 2c5a9e40, whose specifications and configs are byte-identical to
+the candidate's); the hosted full tier on the signed head is an RC gate.
 
 | Model | Lifecycle | Properties checked by the passing configs | Configs (subset / non-ok) |
 |-------|-----------|--------------------------------------------|---------------------------|
 | [async_op](../../verification/tla/async_op/README.md) | `KlAsyncOp` suspension: suspend, complete, cancel, deadline sweep, hang-up, reuse across slots | ExactlyOneTerminalAtMost, NoStaleResume, NoUseAfterFree, NoAccessAfterRelease, NoOrphanSuspended, PendingOwnsLifecycle, SweepCancelsOnlyItsOwn, DeadlineBounded, ListSound, SentAtMostOnce, Progress, TypeOK | 20 (20 / 16) |
-| [comp_conn](../../verification/tla/comp_conn/README.md) | a completion-axis server connection slot from acquire to release: receive and send posts, the carry's deferred receive, suspension, reuse, close, drain, linger, cancels, the idle close without a 408 | OpsAccounted, NoReleaseWithOp, NoPostWhileClosing, NoOrphanRead, NoStaleDispatch, CancelOnlyHasOp, DrainEndsIdle, DrivenOnCompletion, QuietCloseHoldsNothing, IdleNo408, IdleCloseHoldsNothing, PartialAnswered, WsHasOp, Ends, TypeOK | 40 (36 / 28) |
+| [comp_conn](../../verification/tla/comp_conn/README.md) | a completion-axis server connection slot from acquire to release: receive and send posts, the carry's deferred receive, suspension, reuse, close, drain, linger, cancels, the idle close without a 408 | OpsAccounted, NoReleaseWithOp, NoPostWhileClosing, NoOrphanRead, NoStaleDispatch, CancelOnlyHasOp, DrainEndsIdle, DrivenOnCompletion, QuietCloseHoldsNothing, IdleNo408, IdleCloseHoldsNothing, PartialAnswered, WsHasOp, FinKeepsOutput, Ends, TypeOK | 43 (39 / 31) |
 | [completion_retire](../../verification/tla/completion_retire/README.md) | posted completion operations on io_uring, IOCP and pollcomp (refinements of one core): cancel, neuter, retire, reclaim, loop close, fork child | CoreRefinement, RetireAtMostOnce, RetireOnTermination, ReclaimAfterRetire, NoUseAfterReclaim, NoReclaimWhileAccessible, NoStaleDispatch, NoStaleExec, NoStaleFlush, NoCancelBehindLiveSqe, NeutOnlyCancelled, IdentityAcrossReuse, ChildNoInterference, CloseEnds, CancelledRetires, CompletedRetires, and 18 more (see coverage.tsv) | 141 (127 / 93) |
 | [dispatch_carry](../architecture/dispatch_carry.md) | one drive of held input per connection per loop iteration (TLS-held pipelined heads and body rests) | TurnBound, PerConnOrder, DispatchAuthority, DeferredToNextPass, SubsequentIteration, BodyInOrder, BodyServed, BufferedServed, BoundedWait, CountExact, DueCoversBuffered, NoStaleDrive, PausedNeverFed, Settles, TypeOK | 52 (47 / 37) |
 | h2_linger (TLA+ README, "h2_linger") | the lingering half-close after an HTTP/2 session (and HTTP/1.1) ends | TailNotCut, AlertNotDropped, EndedAtMostOnce, NoCNAfterShut, NoLateCallback, NoReleaseWithOp, PendingReadinessOnly, Termination, TypeOK | 16 (16 / 12) |
@@ -66,6 +67,7 @@ controls, limits or witnesses, that is, an expected outcome other than `ok`. The
 | Compression and decompression streams, SSE | codec streams, gzip trailer, SSE framing | `test_compress*`, `test_decompress`, miniz `test_http_gzip_*`, `test_decompress_trailer`, `test_http_sse` |
 | lwIP raw provider slot handles; UEFI providers (mock) | handle identity, connect cancel | lwIP `raw_*_test`, `lwip_loopback_test`; the UEFI mock harnesses |
 | PROXY protocol parser, URL parser | stateless parsing | `test_proxy_protocol`, `test_url`; `fuzz_proxy`, `fuzz_url` |
+| A request head refused at READING on the completion driver (a 400 for a head the parser refuses, a 431, a partial-head 408) | the answer is queued, then the connection drains or closes; a `Transfer-Encoding` that does not end in `chunked` is refused (`comp_conn` covers it by abstraction only; TLA+ README, "Formal-coverage gaps") | `test_http_split_request` (`te_*_is_refused_*`), `smoke_pollcomp` (431), `test_timeout` (partial-head 408), on the completion lanes |
 
 ## 3. Assumptions
 
@@ -79,6 +81,8 @@ controls, limits or witnesses, that is, an expected outcome other than `ok`. The
 | `kl_event_del`'s provider requirement (confirmed detachment or suppression of late reports), per backend | `watcher_lifecycle/README.md` | each backend's delete path, mapped there |
 | Cross-model: `comp_conn` consumes `completion_retire`'s guarantees; `slot_pool` consumes `comp_conn`'s G-SP1 to G-SP5 and `completion_retire`'s S4 and S6; `watcher_lifecycle` leaves posted connects to `completion_retire` | each model's README (assume-guarantee tables) | the providing model's configs |
 | A completion provider's cancel invokes no callback and does not re-enter the context; a connect is the only operation posted on its handle | [invariants.md](../architecture/invariants.md) ("Provider assumptions") | the in-tree providers; `completion_retire` |
+| A receive reports how its input ended per the `KL_COMP_READ` contract (a FIN as `ok` 1 with no bytes, a reset, error or cancel as `ok` 0); `comp_conn` takes it as given (A-M1-EOF) | `comp_conn/README.md` (assume-guarantee table) | each backend's normalisation and its tests, listed there; `test_completion_output` on the pollcomp, io_uring and IOCP lanes |
+| A head refused at READING: `comp_conn` has no reject outcome for a READING receive (its timeout and dispatch-close stand in for it; the drain is `h2_linger`'s) | TLA+ README, "Formal-coverage gaps" | tested in section 2 |
 
 ## 4. Accepted limitations
 
@@ -105,6 +109,16 @@ Each is an entry of [limitations_and_deferrals.md](limitations_and_deferrals.md)
 | Runtime behaviour on FreeBSD, OpenBSD and NetBSD, and of Cosmopolitan binaries on macOS and Windows hosts | never run ([qualification_matrix.md](qualification_matrix.md), "Platform categories") |
 
 ## Reconciliation for a candidate
+
+Done on 4.0.0-rc.2: the corrections change modelled files, and each changed file carries its
+correspondence note (the re-records of 0cb64f7c; `check-tla-sync` passes). `comp_conn` gained the
+client's reset as an action and the property `FinKeepsOutput` with two controls and a witness
+(485a8e06), so the live count is 616 (521 in the subset, 434 non-ok); `coverage.tsv` records them.
+The README's gap table gained one row, a head refused at READING on the completion driver, placed
+here in sections 2 and 3; A-M1-EOF, the end-of-input assumption `comp_conn` takes, is in section 3.
+No live `MC_Defect_*` config remains. `check-tla-sync` and `check-tla-manifest` pass on the
+candidate (34a85fde) and the full tier passed on 2c5a9e40, whose specifications and configs are
+the candidate's byte for byte.
 
 Done on 4.0.0-rc.1: the candidate changes no model, config, modelled file or record, so
 `coverage.tsv` and the gap table are those of main b3e909f0. The per-model counts above were

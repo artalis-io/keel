@@ -9,11 +9,16 @@ from commit history, by three independent methods, which agree:
    `public_functions.tsv`, `public_types.tsv`, `type_classification.tsv`), diffed over the same range;
 3. the external symbols of `libkeel.a` (`nm -g`, default macOS build) of both trees.
 
-Refreshed on the 4.0.0-rc.1 candidate (2026-12-21; [rc_gate.md](rc_gate.md)), with the commands at
+Refreshed on the 4.0.0-rc.2 candidate (2026-12-22; [rc_gate.md](rc_gate.md)), with the commands at
 the end. Since 65900914, where it was first recorded, the public headers changed only in a comment
-(`kl_http_server_route` in `http_server.h`) and, on the candidate, the version macros
-(`KL_VERSION_*` in `version.h`: 4.0.0-rc.1, prerelease `rc.1`, number 40000); the export counts are
-unchanged. In the manifest view (method 2), `public_functions.tsv` gained two rows since 65900914,
+(`kl_http_server_route` in `http_server.h`) up to rc.1. Since rc.1 (v4.0.0-rc.1), the rc.2
+corrections added one macro, `KL_HTTP_CLIENT_MAX_INTERIM_RESPONSES` (`http_client.h`, 16), added
+one internal field to `KlStream` (`in_deliver`, in the opt-in layout header `stream_detail.h`; not
+part of the ABI, see below), and changed comments only in `http_server.h` (the drain's status list
+names 400), `stream.h` (a close begun from the read callback) and `websocket_server.h`
+(`ping_interval_ms`); no prototype changed. On the candidate the version macros are `4.0.0-rc.2`,
+prerelease `rc.2`, number 40000. The exported symbol set of the default macOS build is identical to
+rc.1's, so the export counts are unchanged. In the manifest view (method 2), `public_functions.tsv` gained two rows since 65900914,
 `kl_decompress_stream_feed` (`decompress.h`) and `kl_http1_response_parser_llhttp_s`
 (`http_client.h`): the inventory tool had skipped functions with a function-pointer parameter
 (fixed in f2ea9634). Both are declared in v3.6.0's headers, so they are not additions, although the
@@ -21,11 +26,12 @@ manifest diff against v3.6.0's own manifest lists them.
 
 **Summary.** No public function, type, macro, enum constant or header was removed. Six public
 prototypes and one public callback type (`KlHttpAccessLogFn`) changed. Fourteen public functions,
-four public types, five macros, two enum constants and one installed header were added. Seven public
+four public types, six macros, two enum constants and one installed header were added. Seven public
 structs changed layout. Every entry is in the CHANGELOG; the
 consolidated migration steps are in `docs/migrations/3.6-to-4.0.md`.
 
-CHANGELOG references name the subsection of the `[4.0.0-rc.1]` section and the entry's bold lead.
+CHANGELOG references name the subsection of the `[4.0.0-rc.1]` section and the entry's bold lead;
+those marked rc.2 are in the `[4.0.0-rc.2]` section.
 
 ## Changed prototypes (source-visible)
 
@@ -71,6 +77,7 @@ CHANGELOG references name the subsection of the `[4.0.0-rc.1]` section and the e
 | `KL_ALLOC_ALIGNMENT` | macro (build-configured) | `allocator.h`, value from `alloc_config.h` | Breaking: "Allocation alignment is part of the allocator contract" |
 | `KL_STATIC_ASSERT_ALLOC_ALIGN` | macro | `allocator.h` | Breaking: same entry |
 | `KL_HTTP2_BODY_DEFERRED` | macro (session `read_body` result) | `http2_server.h` | Added: "HTTP/2 streamed responses" |
+| `KL_HTTP_CLIENT_MAX_INTERIM_RESPONSES` | macro (16) | `http_client.h` | rc.2, Fixed: "HTTP clients: interim responses are bounded" |
 | `<keel/alloc_config.h>` | generated installed header; also `-DKL_ALLOC_ALIGNMENT=<n>` in `pkg-config --cflags keel` | | Breaking: "Allocation alignment is part of the allocator contract" |
 
 ## Changed struct layouts (ABI; recompile)
@@ -84,6 +91,12 @@ CHANGELOG references name the subsection of the `[4.0.0-rc.1]` section and the e
 | `KlHttp2ServerSession` | appended optional ops `submit_stream_response`, `resume_body`, `reset_stream`, `stream_activity`, `receiving_headers` | Changed: "Binary: ... have grown" (custom sessions must recompile: the vtable has no size field) |
 | `KlHttp2ServerCallbacks` | appended `read_body` | Changed: same entry |
 | `KlThreadPoolConfig` | appended `size_t stack_size` (16 to 24 bytes on 64-bit targets, 12 to 16 on 32-bit) | Added: "`KlThreadPoolConfig.stack_size`" (ABI) |
+
+Not counted above: `KlStream` is an opaque type whose layout is published only in the opt-in
+`stream_detail.h` (`docs/f2/type_classification.tsv`: `opt-in-unstable-layout`), so its layout is
+not part of the ABI. rc.2 adds an internal field (`int in_deliver`); its size is unchanged on 64-bit
+targets and grows on 32-bit ones (rc.2, Changed: "`KlStream` gains an internal field"). Code that
+embeds a `KlStream` through `stream_detail.h` must recompile, as for every candidate.
 
 ## Behaviour-contract changes with no declaration change
 
@@ -117,6 +130,13 @@ list (its "Incompatibility map" gives the entry for each).
 | NULL response | setters refuse a NULL response | Fixed: "Response setters refuse a NULL response" |
 | `peer_cert` | -1 when the certificate changed in the session | Fixed: "OpenSSL-family adapter: a returned `KlPeerCert.der` keeps its address ..." |
 | Apple cork | the POSIX provider does not cork on Apple | Fixed: "A file response's last bytes no longer wait on macOS" |
+| Request framing | a `Transfer-Encoding` that does not end in `chunked`, or has no coding, is refused and closed; HTTP/1.0 with `Transfer-Encoding` not kept alive | rc.2, Security: "HTTP/1.1 request smuggling through a Transfer-Encoding that does not end in `chunked`" |
+| Refused request head | answered `400 Bad Request` with `Connection: close` (before, closed without a response) | rc.2, Changed: "A request head the HTTP/1 parser refuses is answered `400 Bad Request`" |
+| mbedTLS `peer_cert` | `verified` is 1 only when verification ran and passed | rc.2, Security: "mbedTLS adapter: `KlPeerCert.verified` could report an unverified certificate as verified" |
+| HTTP clients | more than 16 interim responses fail with `KL_ERR_PARSE`; one async receive callback reads at most 128 KiB | rc.2, Fixed: "HTTP clients: interim responses are bounded", "Async HTTP client: a peer that kept sending could hold the event loop" |
+| `KlStream` read callback | a close begun in it fires `on_close` after the callback returns | rc.2, Fixed: "`KlStream`: closing from the read callback" |
+| Completion providers | `KL_COMP_READ` end of input: `ok` 1 with no bytes is a FIN, `ok` 0 a reset, error or cancel | rc.2, Fixed: "Completion backends report the end of a client's input the same way" |
+| WebSocket auto-ping | an interval behind queued output is answered only by that output moving | rc.2, Fixed: "WebSocket auto-ping: inbound frames no longer keep a stalled backlog alive" |
 
 ## Exported symbols: public, porting interfaces, private (`kl_internal_`)
 
@@ -134,9 +154,10 @@ symbols carry the `kl_internal_` prefix; the porting interfaces are inventoried"
   them itself no longer links. `make check-symbol-namespace` (with `-selftest` and `-freestanding`)
   holds the build to these categories.
 
-`nm -g` of the default macOS `libkeel.a` of the candidate (identical to main 65900914's counts):
+`nm -g` of the default macOS `libkeel.a` of the candidate (identical to main 65900914's counts; on
+rc.2, re-measured on 34a85fde, the same symbol set as v4.0.0-rc.1):
 
-| | v3.6.0 | 4.0.0-rc.1 |
+| | v3.6.0 | 4.0.0-rc.2 |
 |---|---|---|
 | external symbols | 804 | 883 |
 | `kl_` public (declared in a public header) | | 337 |

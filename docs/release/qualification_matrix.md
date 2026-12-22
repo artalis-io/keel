@@ -5,14 +5,16 @@ levels and the evidence each lane stands on are defined in
 [platform_support.md](../operations/platform_support.md); this page adds the release view: which lanes
 a 4.0 candidate must pass, which are local, and which platforms are not qualified at all.
 
-**State recorded:** the 4.0.0-rc.1 candidate (2026-12-21), cut from main b3e909f0. The candidate
-changes only version metadata and release documentation: its compiled objects are identical to
-b3e909f0's, on macOS and on Linux (default, pollcomp and io_uring builds), but for the version
-string and number in `kl_version()` / `kl_version_number()`. Its local lanes were re-run on the tip
-of its unsigned preparation branch; the hosted lanes are recorded on b3e909f0, whose pull request
-(#646) ran every one of them. A release candidate is qualified only by runs on its own exact signed
-commit: the hosted lanes and CodeQL must also pass on the signed head, with zero non-success jobs,
-before it is tagged ([rc_gate.md](rc_gate.md)).
+**State recorded:** the 4.0.0-rc.2 candidate (2026-12-22): 4.0.0-rc.1 (published 2026-12-21,
+f9d1598b) plus the audit corrections A1 to A7 ([rc_gate.md](rc_gate.md), section 1b), whose head is
+34a85fde (tree c8a060fb). The candidate's preparation branch changes only version metadata and
+release documentation on top of it: its compiled objects are 34a85fde's but for the version string
+in `kl_version()` (on macOS, 85 of the 86 library objects are byte-identical; `version.o` differs).
+The local lanes below ran on 34a85fde itself, on 2026-12-22. The hosted lanes in the first table are
+still those recorded for rc.1, on b3e909f0 (PR #646): they qualify rc.1's implementation, not
+rc.2's, and no hosted run on rc.2's implementation is recorded here. A release candidate is
+qualified only by runs on its own exact signed commit: the hosted lanes and CodeQL must pass on the
+signed rc.2 head, with zero non-success jobs, before it is tagged.
 
 Legend for "last qualified":
 
@@ -20,8 +22,8 @@ Legend for "last qualified":
   the change merged with them passing. The hosted results on the merged commit itself (a push to
   main) are not recorded here.
 - **local (PR tree)**: run by a maintainer on the exact tree of that change, before the merge.
-- **candidate (local)**: run by a maintainer on the tip of the candidate's preparation branch (its
-  tree is the signed candidate's tree; signing changes no tree).
+- **candidate (local)**: run by a maintainer on 34a85fde, the head of the rc.2 corrections (tree
+  c8a060fb), whose implementation the candidate's preparation commits do not change.
 - **not recorded**: no run on or near the recorded commit is on record.
 
 ## Standing CI lanes (`.github/workflows/ci.yml`, every pull request and push to main or a `release/**` branch)
@@ -52,25 +54,26 @@ Legend for "last qualified":
 Other workflows: `CodeQL` (every pull request and push to main, weekly), `TLA+ models`
 (`tla.yml`: gates and the subset on every change, the full tier when the scope requires it, nightly,
 on every `release/**` push and on dispatch), `soak.yml` (weekly), `benchmark.yml`, `scorecard.yml`.
-The TLA+ full tier (every config, negative controls included: 613) passed locally on the candidate
-and in hosted CI on PR #646 (b3e909f0); the hosted full tier on the signed head runs on its
-`release/**` push, or by a dispatch of `tla.yml` (tier `full`) on that commit. CodeQL passed on PR
-#646.
+The TLA+ full tier (every config, negative controls included: 616) passed locally for the
+candidate, on 2c5a9e40, whose specifications and configs are byte-identical to 34a85fde's; for rc.1
+(613 configs) it also passed in hosted CI on PR #646 (b3e909f0). The hosted full tier on the signed
+rc.2 head runs on its `release/**` push, or by a dispatch of `tla.yml` (tier `full`) on that
+commit. CodeQL passed on PR #646 (rc.1's implementation) and is open for rc.2.
 
 ## Local lanes (maintainer hosts, not standing CI)
 
 | Lane | Host | Last qualified |
 |------|------|----------------|
-| macOS kqueue, poll, pollcomp (unit suites, smokes); analyze; cppcheck; every structural gate; freestanding and UEFI PE gates; install and installed consumer; docs, site, bench; release artifacts; `file_tail` 100 consecutive runs on kqueue | macOS arm64 | candidate (local); ASan targets on Linux (see below) |
-| Linux epoll, poll, `KEEL_NO_COMPLETION`, pollcomp, io_uring (unit suites, smokes); ASan + UBSan: `debug-test`, `debug-pollcomp`, `debug-iouring`, the ASan smokes; libFuzzer build and a 60 s run of each target; fuzz corpus replay; every structural gate; `rc-validate`; release artifacts | Linux x86-64 | candidate (local) |
+| macOS kqueue, poll, pollcomp (unit suites, smokes); analyze; cppcheck; every structural gate; freestanding and UEFI PE gates; public headers and public coverage; install and installed consumer; docs, site, bench; release artifacts and the `release_reproduce.sh` self-test; `file_tail` 100 consecutive runs on kqueue | macOS arm64 (macOS 26.6.2, Apple clang 17) | candidate (local): 76 of 76 lanes rc=0, tracked tree clean after the run; ASan targets on Linux (see below) |
+| Linux epoll, poll, `KEEL_NO_COMPLETION`, pollcomp, io_uring (unit suites, smokes); ASan + UBSan: `debug-test`, `debug-pollcomp`, `debug-iouring`, the ASan smokes; libFuzzer build (with the local compiler adjustment below) and a 60 s run of each target; fuzz corpus replay; every structural gate; `rc-validate`; `make release` and release artifacts; `file_tail` 100 consecutive runs on epoll | Linux x86-64 (kernel 7.2.15, GCC 13.3) | candidate (local): 108 lanes, 106 rc=0, tracked tree clean after the run; the 2 others are host-harness failures, `build-i386-objects` (no 32-bit multilib on the host) and `fuzz-canonical` (`make fuzz CC=clang`: clang cannot link libstdc++ on the host), both required from hosted CI on the signed candidate (maintainer decision, 2026-12-22) |
 | TLS adapters with real libraries: mbedTLS 3.6.2 (e2e, `cn-canon`, `smoke-tls`, `relay-tls`), OpenSSL 3.0 (e2e), BoringSSL (e2e) | Linux x86-64 | candidate (local); LibreSSL (macOS) 271234e5 local (PR tree) |
 | nghttp2 1.70 (adapter test, the stream-control, stream-error, stream-fail and TLS e2e, ALPN interop); miniz 3.0.2 gzip-trailer test | Linux x86-64 | candidate (local); h2spec, h2load and the curl and nghttpd interop are hosted CI only |
 | lwIP 2.2.0: BSD sockets loopback, TLS loopback, raw NO_SYS (and ASan) | Linux x86-64 | candidate (local) |
 | UEFI mock-firmware harness, freestanding DNS harness (ASan, UBSan, LSan) | Linux x86-64 | candidate (local) |
-| Windows MinGW-w64 select() and IOCP (unit suites, smokes, install, symbol namespace, real-TLS nghttp2 e2e), the archive build | Windows | candidate (local), with the 7 known `unix_node_win` failures |
-| MSVC (`make CC=cl`, `test-msvc`, `check-msvc-consumer`, `check-msvc-no-mingw`, `check-msvc-headers`, both backends) | Windows | candidate (local), with the same 7 `unix_node_win` failures in the select() `test-msvc` set; the opt-in `audit-msvc-exclusions` has not been run |
-| TLA+ full tier, `check-tla-sync`, `check-tla-manifest`, `check-tla-selftest` | Linux x86-64 | candidate (local): 613 configs, COMPLETE-PASS |
-| i386 | Linux x86-64 | objects only (no 32-bit C library on the host); the runtime lane is hosted CI only |
+| Windows MinGW-w64 select() and IOCP (unit suites, smokes, install, symbol namespace, real-TLS nghttp2 e2e) | Windows (MSYS2, GCC 16.2) | candidate (local): 32 MinGW and MSVC lanes, 30 rc=0; `test-win` (166 suites) fails only the 7 known `unix_node_win` tests (`aa_native_trusted_chain_available`, `inherit_only_ace_does_not_reject`, `parent_pin_or_identity_keeps_teardown_safe`, `repeated_bind_rejected`, `safe_create_and_teardown`, `teardown_after_external_deletion`, `teardown_refuses_identity_mismatch`), the same set as rc.1; `test-win-iocp` passes |
+| MSVC (`make CC=cl`, `test-msvc`, `check-msvc-consumer`, `check-msvc-no-mingw`, `check-msvc-headers`, both backends) | Windows | candidate (local), with the same 7 `unix_node_win` failures in the select() `test-msvc` set (165 suites); the IOCP `test-msvc` passes; the opt-in `audit-msvc-exclusions` has not been run |
+| TLA+ full tier, `check-tla-sync`, `check-tla-manifest`, `check-tla-selftest` | Linux x86-64; macOS | candidate (local): the full tier 616 of 616 configs, COMPLETE-PASS, on 2c5a9e40 (specifications and configs byte-identical to 34a85fde's); `check-tla-sync`, its self-test and `check-tla-manifest` on 34a85fde on macOS and Linux, `check-tla-selftest` on Linux |
+| i386 | Linux x86-64 | not built locally for rc.2: the objects-only build failed on the host (no 32-bit multilib); the i386 lane is hosted CI only and required on the signed candidate |
 | aarch64 Linux (native) | Linux aarch64 hosts | not recorded for 4.0; not in CI and not listed in platform_support.md |
 | UEFI execution under QEMU/OVMF (`integrations/platform/uefi/tests/run_dgram_*.sh`) | Linux | not recorded for 4.0 |
 
@@ -127,14 +130,16 @@ Linux-host evidence for the Cosmopolitan build target does not qualify macOS or 
   taken, so it is not attributed to the ASan hang. It is an ASan target and runs on Linux (rtx),
   where it passes; it was not re-run on the Mac for the candidate.
 - **Linux fuzz compiler path (accepted local adjustment).** On rtx, clang selects a GCC
-  installation without `libstdc++.so`; `make fuzz` passed there with
-  `CC="clang --gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/13"`. This is accepted as a local
-  environment adjustment provided the canonical CI command (`make fuzz CC=clang`, job
-  `Fuzz Testing`) passes in hosted CI.
-- **Hosted CI only.** Cosmopolitan, musl and the i386 runtime (no local host has the toolchain or a
-  32-bit C library), and h2spec, h2load and the curl and nghttpd interop (the tools are not on the
-  local hosts). They passed on b3e909f0 (PR #646), which is implementation-equivalent to the
-  candidate, and run again on the signed head.
+  installation without `libstdc++.so`, so the canonical `make fuzz CC=clang` fails there (rc.2's
+  `fuzz-canonical` lane); `make fuzz` passed with
+  `CC="clang --gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/13"`, and each target then ran 60 s.
+  This is accepted as a local environment adjustment provided the canonical CI command (`make fuzz
+  CC=clang`, job `Fuzz Testing`) passes in hosted CI on the signed candidate (maintainer decision,
+  2026-12-22).
+- **Hosted CI only.** Cosmopolitan, musl and i386 (no local host has the toolchain or a 32-bit C
+  library; for rc.2 not even the i386 objects built locally), and h2spec, h2load and the curl and
+  nghttpd interop (the tools are not on the local hosts). They passed for rc.1's implementation on
+  b3e909f0 (PR #646); for rc.2 they are open until the signed head's run.
 
 ## Qualification items resolved
 
@@ -155,7 +160,8 @@ Linux-host evidence for the Cosmopolitan build target does not qualify macOS or 
 ## For the candidate
 
 The candidate's qualification is the full set above on its exact signed commit: every standing CI
-lane and CodeQL green with zero non-success jobs (its `release/**` push and its pull request, not merged before publication), the
-TLA+ full tier COMPLETE-PASS, the local lanes re-run on that tree, and each platform's category
-stated. For 4.0.0-rc.1 the local lanes, the local full tier and the categories are done on the
-candidate's tree; the hosted lanes, CodeQL and the hosted full tier on the signed head remain.
+lane and CodeQL green with zero non-success jobs (its `release/**` push and its pull request, not
+merged before publication), the TLA+ full tier COMPLETE-PASS, the local lanes re-run on that tree,
+and each platform's category stated. For 4.0.0-rc.2 the local lanes (on 34a85fde), the local full
+tier and the categories are done; the hosted lanes (the i386 lane and the canonical fuzz build
+included), CodeQL and the hosted full tier on the signed head remain.
