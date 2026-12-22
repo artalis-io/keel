@@ -21,6 +21,7 @@
 #include <netinet/tcp.h>       /* TCP_NODELAY */
 #endif
 #include "platform_thread.h"   /* Keel PAL threads: portable to MSVC */
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +43,25 @@ static void handle_echo(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
     kl_http_response_body_copy(res, body, (size_t)n);
 }
 
+/* Request-framing cases: how often each of these ran. Written on the server thread, read only after
+ * srv_stop has joined it. */
+static int g_post_runs;
+static int g_second_runs;
+
+static void handle_post(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)req; (void)ud;
+    g_post_runs++;
+    kl_http_response_status(res, 200);
+    kl_http_response_body_copy(res, "post", 4);
+}
+
+static void handle_second(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)req; (void)ud;
+    g_second_runs++;
+    kl_http_response_status(res, 200);
+    kl_http_response_body_copy(res, "second", 6);
+}
+
 static void server_thread_fn(void *arg) { kl_http_server_run((KlHttpServer *)arg); }
 
 typedef struct { KlHttpServer srv; KlPlatThread t; int port; } Srv;
@@ -57,6 +77,8 @@ static int srv_start(Srv *s, size_t max_header_size) {
     cfg.max_header_size = max_header_size;
     if (kl_http_server_init(&s->srv, &cfg) != 0) return -1;
     kl_http_server_route(&s->srv, "GET", "/echo", handle_echo, NULL, NULL);
+    kl_http_server_route(&s->srv, "POST", "/te", handle_post, NULL, NULL);
+    kl_http_server_route(&s->srv, "GET", "/second", handle_second, NULL, NULL);
     if (kl_plat_thread_create(&s->t, server_thread_fn, &s->srv) != 0) return -1;
     for (int i = 0; i < 300 && s->srv.bound_port == 0; i++) kl_test_sleep_ms(10);
     s->port = s->srv.bound_port;
@@ -303,6 +325,148 @@ UTEST(http_split_request, head_rejected_while_the_client_still_sends_gets_its_43
     ASSERT_EQ(status, 431);
     kl_test_closesock(fd);
     srv_stop(&s);
+}
+
+/* Read everything the server sends until it ends the connection (end of stream or a reset) or
+ * nothing arrives for `quiet_ms`. Returns the byte count (NUL-terminated in `buf`); *closed is 1
+ * only if the server ended the connection. */
+static size_t read_until_close(KlSocketHandle fd, char *buf, size_t cap, unsigned quiet_ms, int *closed) {
+    size_t len = 0;
+    *closed = 0;
+    for (;;) {
+        if (kl_test_poll1(fd, 0, (int)quiet_ms) <= 0) break;        /* still open, silent */
+        int k = (int)kl_test_sockread(fd, buf + len, cap - 1 - len);
+        if (k <= 0) { *closed = 1; break; }                        /* EOF or reset: closed */
+        len += (size_t)k;
+        if (len + 1 >= cap) break;
+    }
+    buf[len] = '\0';
+    return len;
+}
+
+static int count_responses(const char *buf) {
+    int n = 0;
+    for (const char *p = buf; (p = strstr(p, "HTTP/1.")) != NULL; p++) n++;
+    return n;
+}
+
+/* RFC 9112 6.3: a request whose Transfer-Encoding does not end in chunked cannot be framed. It is
+ * refused and the connection closed. Read as a body-less request and kept alive, its body (here, a
+ * second write after a pause, so a separate read) would be served as the next request. */
+static void te_not_chunked_case(int *utest_result, const char *coding) {
+#if !defined(_WIN32)
+    signal(SIGPIPE, SIG_IGN);                        /* the second write may follow the close */
+#endif
+    static Srv s;
+    g_post_runs = 0;
+    g_second_runs = 0;
+    ASSERT_EQ(srv_start(&s, 0), 0);
+    KlSocketHandle fd = connect_to(s.port);
+    ASSERT_TRUE(kl_handle_valid(fd));
+    char head[256];
+    int n = snprintf(head, sizeof head,
+                     "POST /te HTTP/1.1\r\n"
+                     "Host: localhost\r\n"
+                     "Transfer-Encoding: %s\r\n"
+                     "\r\n", coding);
+    ASSERT_EQ(send_all(fd, head, (size_t)n), 0);
+    kl_test_sleep_ms(100);
+    static const char smuggled[] = "GET /second HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    (void)send_all(fd, smuggled, sizeof smuggled - 1);   /* may fail once the server has closed */
+    static char resp[4096];
+    int closed = 0;
+    read_until_close(fd, resp, sizeof resp, 2500, &closed);
+    kl_test_closesock(fd);
+    srv_stop(&s);
+    EXPECT_LE(count_responses(resp), 1);                     /* at most the refusal */
+    if (resp[0]) EXPECT_EQ(strncmp(resp, "HTTP/1.1 4", 10), 0);   /* and an error if any */
+    EXPECT_EQ(closed, 1);
+    EXPECT_EQ(g_post_runs, 0);
+    EXPECT_EQ(g_second_runs, 0);
+}
+
+UTEST(http_split_request, te_gzip_is_refused_and_its_body_never_served) {
+    te_not_chunked_case(utest_result, "gzip");
+}
+
+UTEST(http_split_request, te_identity_is_refused_and_its_body_never_served) {
+    te_not_chunked_case(utest_result, "identity");
+}
+
+UTEST(http_split_request, te_xchunked_is_refused_and_its_body_never_served) {
+    te_not_chunked_case(utest_result, "xchunked");
+}
+
+UTEST(http_split_request, te_chunked_with_a_parameter_is_refused_and_its_body_never_served) {
+    te_not_chunked_case(utest_result, "chunked;foo");
+}
+
+/* A Transfer-Encoding field with no coding at all does not end in chunked either. */
+UTEST(http_split_request, te_empty_is_refused_and_its_body_never_served) {
+    te_not_chunked_case(utest_result, "");
+}
+
+UTEST(http_split_request, te_chunked_then_gzip_is_refused_and_its_body_never_served) {
+    te_not_chunked_case(utest_result, "chunked, gzip");
+}
+
+/* RFC 9112 6.1: an HTTP/1.0 request with Transfer-Encoding is answered, then the connection is
+ * closed even though it asked for keep-alive. */
+UTEST(http_split_request, http10_chunked_request_closes_after_its_answer) {
+    static Srv s;
+    g_post_runs = 0;
+    g_second_runs = 0;
+    ASSERT_EQ(srv_start(&s, 0), 0);
+    KlSocketHandle fd = connect_to(s.port);
+    ASSERT_TRUE(kl_handle_valid(fd));
+    static const char req[] =
+        "POST /te HTTP/1.0\r\n"
+        "Host: localhost\r\n"
+        "Connection: keep-alive\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "5\r\nhello\r\n0\r\n\r\n";
+    ASSERT_EQ(send_all(fd, req, sizeof req - 1), 0);
+    static char resp[4096];
+    int closed = 0;
+    read_until_close(fd, resp, sizeof resp, 2500, &closed);
+    kl_test_closesock(fd);
+    srv_stop(&s);
+    EXPECT_EQ(count_responses(resp), 1);
+    EXPECT_EQ(strncmp(resp, "HTTP/1.1 200 ", 13), 0);
+    EXPECT_EQ(closed, 1);
+    EXPECT_EQ(g_post_runs, 1);
+}
+
+/* A coding list that ends in chunked is framed by chunked: the request is served and the
+ * connection kept for the next one. */
+UTEST(http_split_request, te_gzip_then_chunked_is_served_and_kept_alive) {
+    static Srv s;
+    g_post_runs = 0;
+    g_second_runs = 0;
+    ASSERT_EQ(srv_start(&s, 0), 0);
+    KlSocketHandle fd = connect_to(s.port);
+    ASSERT_TRUE(kl_handle_valid(fd));
+    static const char req[] =
+        "POST /te HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "Transfer-Encoding: gzip, chunked\r\n"
+        "\r\n"
+        "5\r\nhello\r\n0\r\n\r\n";
+    ASSERT_EQ(send_all(fd, req, sizeof req - 1), 0);
+    int status = 0; char body[512];
+    ASSERT_GE(read_response(fd, &status, body, sizeof body), 0);
+    ASSERT_EQ(status, 200);
+    ASSERT_STREQ(body, "post");
+    static const char second[] = "GET /second HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    ASSERT_EQ(send_all(fd, second, sizeof second - 1), 0);
+    ASSERT_GE(read_response(fd, &status, body, sizeof body), 0);
+    ASSERT_EQ(status, 200);
+    ASSERT_STREQ(body, "second");
+    kl_test_closesock(fd);
+    srv_stop(&s);
+    EXPECT_EQ(g_post_runs, 1);
+    EXPECT_EQ(g_second_runs, 1);
 }
 
 UTEST_MAIN();
