@@ -28,6 +28,8 @@ subset MC_Buggy_CountDeferred 1 control: kl_internal_comp_post_recv counts a def
 subset MC_Buggy_DeferNoMark 1 control: kl_internal_comp_post_recv defers without kl_internal_http_conn_carry_mark: a connection waits for input with nothing posted and nothing marked
 subset MC_Buggy_DeferNoMarkDrain 3 control: the same mutation against F4's liveness: in a drain the keep-alive close cancels nothing on every sweep, and nothing ends the connection
 subset MC_Buggy_DrainPartQuiet 1 control: the drain's keep-alive close without kl_internal_http_conn_idle's read_len test: it ends quietly a kept-alive connection holding part of its next request
+subset MC_Buggy_EofAsFail 1 control: a backend that reports the client's FIN as a failed receive (ok=0): the read path closes at once, over the output still queued for the half-closed client
+subset MC_Buggy_EofClosesNow 1 control: comp_on_read closes at once on the client's orderly end with output queued (no kl_internal_comp_close_after_output): the output is cut off
 subset MC_Buggy_IdleSends408 1 control: the sweep without its idle close: an idle connection's timeout writes the 408 a request that never started is not owed
 subset MC_Buggy_IdleTlsKeepAliveNoMark 1 control: a kept-alive TLS connection posts its receive instead of being marked: the idle close ends it over a request its engine holds
 subset MC_Buggy_NoCarryGuard 1 control: site 2 without its !carry_due condition: it cancels a connection whose receive is deferred, with no op outstanding
@@ -56,6 +58,7 @@ full MC_Main_Deep_Tls 3 ok: every safety property with TLS, three connections wi
 subset MC_Main_Safety 2 ok: every safety property, plaintext, two connections in turn, every dispatch and resume outcome
 subset MC_Main_Safety_Tls 2 ok: every safety property with TLS: a pipelined request the engine holds, a kept-alive connection marked for the carry pass
 subset MC_Witness_ClosingWaits 1 witness: a release that finds an op posted marks the connection closing and waits for the op's completion
+subset MC_Witness_FinDelivers 1 witness: the client's FIN reaches a connection with output queued: it closes once the output is out
 subset MC_Witness_HeldCarried 1 witness: TLS: a pipelined request the engine holds after a kept-alive answer waits, marked, for the carry pass
 subset MC_Witness_IdleQuiet 1 witness: the idle close ends a connection whose receive is posted (release: comp_closing, the cancel, the completion returns the slot)
 subset MC_Witness_Part408 1 witness: a connection holding part of its request is answered 408 at its deadline, not closed quietly
@@ -77,6 +80,9 @@ subset MC_Witness_SlotReused 1 witness: the slot's next connection is served and
 #   Ends
 #     holds  subset: Hyp_UndrivenWs Live_Ends Live_Ends_Tls | full tier only: Live_EndsDeep_Tls
 #     fails  subset: Buggy_ClosingNeverReleases Limit_LoopStops Limit_NeverResumed Limit_NoTick | full tier only: -
+#   FinKeepsOutput
+#     holds  subset: Main_Safety Main_Safety_Tls | full tier only: Main_Deep Main_Deep_Tls
+#     fails  subset: Buggy_EofAsFail Buggy_EofClosesNow | full tier only: -
 #   IdleCloseHoldsNothing
 #     holds  subset: Main_Safety Main_Safety_Tls | full tier only: Main_Deep Main_Deep_Tls
 #     fails  subset: Buggy_IdleTlsKeepAliveNoMark | full tier only: -

@@ -34,7 +34,7 @@ Loop actions are one step of the loop thread each, atomic because the loop owns 
 released with no 408; a slot holding part of its request, or a body, gets the 408). A receive on a
 READING slot completes with a whole head (the dispatch) or only part of one (`part`, the receive
 posted again). Environment actions interleave anywhere: the provider's completions (`CompleteLive`,
-`CompleteCancelled`), the client (`ClientSend`, `ClientFin`), time (`Tick`), the drain (`Stop`), a
+`CompleteCancelled`), the client (`ClientSend`, `ClientFin`, `ClientReset`), time (`Tick`), the drain (`Stop`), a
 suspension's cancel (`Hangup`: the hang-up watch, its deadline, `kl_async_cancel`), and a producer that
 writes to a connection being released (`AppWrite`).
 
@@ -57,6 +57,7 @@ writes to a connection being released (`AppWrite`).
 | `IdleCloseHoldsNothing` | invariant | the idle close never ends a connection whose TLS engine holds a request (its carry mark keeps it from being idle) | `MC_Buggy_IdleTlsKeepAliveNoMark` | `MC_Witness_HeldCarried` |
 | `DrivenOnCompletion` | invariant | every connection a completion loop holds is driven by it (`comp_driven`) | `MC_Buggy_UndrivenAccept` | |
 | `WsHasOp` | invariant | a WebSocket connection that is not closing always has an op posted | `MC_Buggy_WsNoThenRecv` | |
+| `FinKeepsOutput` | invariant | the client's orderly end of input (its FIN, no reset) never cuts off, through the read path, the output still queued for it: `comp_on_read` closes once that output is out (`kl_internal_comp_close_after_output`); only a reset (`rfail`) or a cancel (`rcanc`) closes at once | `MC_Buggy_EofAsFail` (the provider reports the FIN as a failure), `MC_Buggy_EofClosesNow` (the driver closes at once on it) | `MC_Witness_FinDelivers` |
 | `Ends` | temporal | every connection the slot takes is released (`FairSpec`) | `MC_Buggy_ClosingNeverReleases`; Limits below | |
 | `DrainEndsIdle` | temporal | in a drain, an idle kept-alive connection (holding no part of a request) leaves READING (released, or its next request arrived, whole or in part) with no deadline ever passing (`DrainSpec`); one holding part of a request is not idle and is left to its deadline | `MC_Buggy_DeferNoMarkDrain`; Limit below | |
 
@@ -215,7 +216,8 @@ that the C code implements the mechanism.
 | A-M1-G3 | A cancel completes nothing: the op's own completion still comes | `AckWithoutRetirement`: every backend safety config; controls `MC_Buggy_ReclaimOnEnoent`, `MC_Buggy_ReclaimOnAck` | `Cancel` only marks; the sites never release on it (`MC_Buggy_Site2FreesSlot` is what treating it as the end does) |
 | A-M1-G4 | A cancelled op is eventually completed, conditionally | `CancelledRetires` (L2): `MC_Live_IOU_CancelRecv`, `MC_Live_IOU_CancelSend`, `MC_Live_IOCP_CancelRecv`, `MC_Live_IOCP_CancelPartial`, `MC_Live_PC_CancelRun`; under io_uring K3, K11, K17 and IOCP K8 (its Limits: `MC_Limit_IOU_CancelIgnoredRun`, `MC_Limit_IOU_RingUnenterableRun`, `MC_Limit_LaterBatchMiss`, `MC_Limit_IOCP_NoPacketRun`) | `CancelFair`; both liveness results inherit its conditions (`MC_Limit_CancelNeverRetires`) |
 | A-M1-G6 | A completion names the slot's stream of the connection that posted it | `IdentityAcrossReuse`: `MC_IOU_ReuseToken`, `MC_IOCP_ReuseToken`, `MC_PC_ReuseToken`, `MC_Witness_RecordAddressReused` | the op record belongs to the slot |
-| A-M1-RACE | A cancelled op may still complete with what it did before the cancel took (io_uring: -EALREADY, then the op's own result; IOCP: a read that completed before `CancelIoEx` reports success, completion_http_server.c:1336-1338); pollcomp's abort pass reports a cancelled op as failed | completion_retire's K2 and the IOCP cancel semantics; `MC_Witness_CancelRace`, `MC_Witness_EalreadyFirst` (io_uring) | `CompleteCancelled` may return the bytes; `DrainEndsIdle` then leaves READING by the dispatch |
+| A-M1-EOF | A receive reports how its input ended per the completion.h `KL_COMP_READ` contract: the client's FIN (with nothing unread) as an orderly end (ok=1, no bytes: `reof`), a reset or any other error as a failure (ok=0: `rfail`), a cancel as a failure (`rcanc`) | not modelled by completion_retire (it models op lifetime, not results): each backend's normalisation and its tests, `src/event_iouring.c` (`iou_complete`), `src/event_pollcomp.c` (`pc_complete`), `src/event_iocp.c` (the READ status), `integrations/platform/lwip/lwip_raw_glue.c` (`kl_lwr_next_readable`, `raw_eof_test`), `integrations/platform/uefi/event_efi.c` (the mock harness's FIN and reset cases); end to end, `test_completion_output` (`completion_output.a_half_close_while_*`) on the pollcomp, io_uring and IOCP lanes | `CompleteLive`'s `EndResult` (control `MC_Buggy_EofAsFail`); `FinKeepsOutput` |
+| A-M1-RACE | A cancelled op may still complete with what it did before the cancel took (io_uring: -EALREADY, then the op's own result; IOCP: a read that completed before `CancelIoEx` reports success, completion_http_server.c:1336-1338); pollcomp's abort pass reports a cancelled op as failed | completion_retire's K2 and the IOCP cancel semantics; `MC_Witness_CancelRace`, `MC_Witness_EalreadyFirst` (io_uring) | `CompleteCancelled` may return the bytes, or the client's end when the cancel lost the race to it (`reof` after a FIN, `rfail` after a reset); `DrainEndsIdle` then leaves READING by the dispatch |
 
 completion_retire's G5 (the pool is freed only after `kl_event_ctx_free`) is `server_teardown`'s and is
 not used here: this model has no server free.
@@ -303,7 +305,9 @@ the `server_integration.a_drain*` cases passed on both (5 of 5 each).
 
 ## Tiers and timing
 
-See [`tiers.txt`](tiers.txt): 36 configs in the subset, 4 more in the full tier (the deep bounds).
+See [`tiers.txt`](tiers.txt): 39 configs in the subset, 4 more in the full tier (the deep bounds).
+The end-of-input configs (two controls, one witness) and the client's reset as an action of its own
+(`ClientReset`) were added after the timings below.
 The idle-close configs (four controls, two witnesses) and the `part` outcome of a READING receive
 were added after the timings below; the full tier then ran in about 49 s on an Apple M-series host
 at 6 jobs (JDK 27), so the timings below are a lower bound.
@@ -341,4 +345,9 @@ slowest config is `MC_Live_EndsDeep_Tls` (about 8 s); none needs a `\* timeout:`
   `keepalive_lone_empty_line_is_still_idle`) and `tests/protocols/http/test_tls_integration.c`
   (`idle_keepalive_closes_without_a_response`, `a_partly_received_record_is_not_idle`), run on every
   loop (the completion loops through `BACKEND=pollcomp`, `iouring`, `iocp`).
+- `MC_Buggy_EofAsFail`, `MC_Buggy_EofClosesNow`, `MC_Witness_FinDelivers`:
+  `tests/protocols/http/test_completion_output.c`
+  (`a_half_close_while_the_answer_is_queued_delivers_it`,
+  `a_half_close_while_a_rejected_body_is_discarded_delivers_the_answer`), on the pollcomp, io_uring
+  and IOCP lanes; reverting a backend's end-of-input encoding (the FIN as ok=0) fails both.
 - The other controls have no dedicated test.

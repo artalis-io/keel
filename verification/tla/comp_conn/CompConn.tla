@@ -70,7 +70,8 @@
 \*                   refuses it (comp_closing, :481)
 \*   CompleteLive    the provider completes a posted op (completion_retire: its own completion)
 \*   CompleteCancelled  the provider completes a cancelled op (completion_retire L2: CancelledRetires)
-\*   ClientSend, ClientFin  the client's bytes, its FIN or reset
+\*   ClientSend, ClientFin, ClientReset  the client's bytes, its FIN (an orderly end of its input),
+\*                   its reset (after a FIN or not)
 \*   Tick            kl_monotonic_ms passes the slot's deadline (idle / header / body timeout, the
 \*                   drain deadline, the close-after-output timeout, the WebSocket close timeout)
 \*   Stop            kl_http_server_stop with a drain: s->draining set
@@ -98,17 +99,23 @@ CONSTANTS
   MaxTenants,   \* connections the slot serves in turn
   Outcomes,     \* what a dispatched request does: a subset of {"answer","close","suspend","body","ws"}
   ResumeTo,     \* what a resume leads to: a subset of {"answer","reading","body"}
-  Bugs          \* mutations (MC_Buggy_*); {} is the code at d15a0b23
+  Bugs          \* mutations (MC_Buggy_*); {} is the code at d15a0b23, with the end-of-input
+                \* encoding of the completion.h KL_COMP_READ contract (CompleteLive)
 
 Kinds   == {"recv", "send"}
-Results == {"rdata", "rdata2", "reof", "rfail", "sok", "sfail"}
+\* A receive's results: data (one request, or two pipelined), the orderly end of the client's input
+\* (its FIN: ok=1, bytes 0), a failure (a reset or another error: ok=0), and the failure a
+\* cancelled receive completes with (also ok=0; a separate value only so that FinKeepsOutput can
+\* tell it from the client's own end).
+Results == {"rdata", "rdata2", "reof", "rfail", "rcanc", "sok", "sfail"}
 OpVals  == {"none", "live", "canc"} \cup Results
 States  == {"FREE", "READING", "BODY", "SUSP", "SENDING", "DRAINING", "CLOSED", "WS"}
 Phases  == {"carry", "run", "sweep"}
 
 BugNames == {"CountDeferred", "DeferNoMark", "Site2FreesSlot", "ReleaseIgnoresOps", "PostIgnoresClosing",
              "NoCarryGuard", "TlsKeepAliveNoMark", "UndrivenAccept", "WsNoThenRecv",
-             "ClosingNeverReleases", "IdleSends408", "PartialQuiet", "DrainPartQuiet"}
+             "ClosingNeverReleases", "IdleSends408", "PartialQuiet", "DrainPartQuiet",
+             "EofAsFail", "EofClosesNow"}
 
 ASSUME Tls \in BOOLEAN /\ MaxReq \in Nat /\ MaxTenants \in Nat \ {0}
 ASSUME Outcomes \subseteq {"answer", "close", "suspend", "body", "ws"} /\ Outcomes # {}
@@ -144,19 +151,24 @@ vars == <<phase, draining, c>>
                      "canc" (cancelled, not complete), or its completion waiting to be reaped
      tenant          connections the slot has served (acquires so far)
      cin, inbox, fin the client: sends left, requests waiting in the socket (2: two pipelined,
-                     TLS only), its FIN or reset
+                     TLS only), its end (a FIN or a reset)
+     rst             the client's end is (or became) a reset: its receive fails, ok=0
      gRel gStale gPost gEmpty gHeld   ghosts of the safety properties
      gIdle408 gPartQuiet gIdleHeld   ghosts of the idle-close properties
+     gCut            ghost of FinKeepsOutput
      w1a w2a w2b     ghosts of the F4 witnesses
-     wIdle wPart408  ghosts of the idle-close witnesses *)
+     wIdle wPart408  ghosts of the idle-close witnesses
+     wFin            ghost of the end-of-input witness *)
 
 FreeRec == [state |-> "FREE", served |-> FALSE, driven |-> FALSE, ops |-> 0, rposted |-> FALSE,
             closing |-> FALSE, carry |-> FALSE, resumed |-> FALSE, held |-> FALSE, part |-> FALSE,
             thenClose |-> FALSE, thenRecv |-> FALSE, expired |-> FALSE,
             op |-> [k \in Kinds |-> "none"], tenant |-> 0, cin |-> 0, inbox |-> 0, fin |-> FALSE,
+            rst |-> FALSE,
             gRel |-> FALSE, gStale |-> FALSE, gPost |-> FALSE, gEmpty |-> FALSE, gHeld |-> FALSE,
-            gIdle408 |-> FALSE, gPartQuiet |-> FALSE, gIdleHeld |-> FALSE,
-            w1a |-> FALSE, w2a |-> FALSE, w2b |-> FALSE, wIdle |-> FALSE, wPart408 |-> FALSE]
+            gIdle408 |-> FALSE, gPartQuiet |-> FALSE, gIdleHeld |-> FALSE, gCut |-> FALSE,
+            w1a |-> FALSE, w2a |-> FALSE, w2b |-> FALSE, wIdle |-> FALSE, wPart408 |-> FALSE,
+            wFin |-> FALSE]
 
 NoOp(x)  == \A k \in Kinds : x.op[k] = "none"
 SendBusy(x) == x.op.send # "none"     \* !comp_tlsq_idle: a send in flight (its completion not yet reaped)
@@ -167,7 +179,7 @@ TypeOK ==
   /\ c.op \in [Kinds -> OpVals] /\ c.cin \in 0..MaxReq /\ c.inbox \in 0..2
   /\ c.served \in BOOLEAN /\ c.driven \in BOOLEAN /\ c.rposted \in BOOLEAN /\ c.closing \in BOOLEAN
   /\ c.carry \in BOOLEAN /\ c.resumed \in BOOLEAN /\ c.held \in BOOLEAN /\ c.expired \in BOOLEAN
-  /\ c.part \in BOOLEAN
+  /\ c.part \in BOOLEAN /\ c.fin \in BOOLEAN /\ c.rst \in BOOLEAN /\ (c.rst => c.fin)
 
 -----------------------------------------------------------------------------
 (* The code's helpers, each a function of the slot *)
@@ -251,12 +263,17 @@ DoneClosing(y) ==
 
 \* comp_on_read with result r; o: the dispatch's outcome; d: the drain's receive ended the drain;
 \* p: a READING slot's bytes are only part of a head (no dispatch: part, and the receive posted again).
+\* An end of input (reof) with output queued closes once the output is out; a failure (rfail,
+\* rcanc) closes now. gCut records the queued output cut off by a failed receive the client's
+\* orderly end caused (no reset, no cancel): what FinKeepsOutput forbids.
 OnRead(x, r, o, d, p) ==
   LET y == [x EXCEPT !.rposted = FALSE, !.ops = @ - 1, !.op.recv = "none"] IN
   IF y.closing THEN DoneClosing(y)
-  ELSE IF r \in {"reof", "rfail"} THEN
+  ELSE IF r \in {"reof", "rfail", "rcanc"} THEN
     LET z == IF y.state = "BODY" THEN [y EXCEPT !.state = "CLOSED"] ELSE y IN   \* kl_internal_http_conn_body_cut
-    IF r = "reof" /\ SendBusy(z) THEN CloseAfterOutput(z) ELSE Release(z)
+    IF r = "reof" /\ SendBusy(z) /\ "EofClosesNow" \notin Bugs
+    THEN CloseAfterOutput([z EXCEPT !.wFin = TRUE])
+    ELSE Release([z EXCEPT !.gCut = @ \/ (SendBusy(z) /\ r # "rcanc" /\ ~z.rst)])
   ELSE IF y.state = "CLOSED" THEN (IF y.thenClose THEN y ELSE Release(y))
   ELSE LET a == [y EXCEPT !.expired = FALSE] IN
   CASE a.state = "DRAINING" -> IF d THEN CloseAfterOutput(a) ELSE KlPostRecv(a)
@@ -356,7 +373,8 @@ Accept ==
                          !.closing = FALSE, !.carry = FALSE, !.resumed = FALSE, !.held = FALSE,
                          !.part = FALSE,
                          !.thenClose = FALSE, !.thenRecv = FALSE, !.expired = FALSE,
-                         !.tenant = @ + 1, !.cin = MaxReq, !.inbox = 0, !.fin = FALSE])
+                         !.tenant = @ + 1, !.cin = MaxReq, !.inbox = 0, !.fin = FALSE,
+                         !.rst = FALSE])
   /\ UNCHANGED <<phase, draining>>
 
 CarryPass ==
@@ -427,24 +445,31 @@ AppWrite ==
   /\ UNCHANGED <<phase, draining>>
 
 \* The provider: an op's own completion, once (completion_retire G1). A posted receive completes with
-\* the client's bytes, or with its end; a posted send once the client takes it, or fails on its end.
+\* the client's bytes, or with its end: the completion.h KL_COMP_READ contract, which every backend
+\* follows, reports an orderly end (the client's FIN) as reof and a reset as rfail
+\* (MC_Buggy_EofAsFail: a backend that reports the FIN as a failure too). A posted send completes
+\* once the client takes it, or fails on its end.
+EndResult == IF c.rst \/ "EofAsFail" \in Bugs THEN "rfail" ELSE "reof"
+
 CompleteLive(k) ==
   /\ c.op[k] = "live"
   /\ \E r \in (IF k = "recv"
                THEN (IF c.inbox = 1 THEN {"rdata"} ELSE {})
                     \cup (IF c.inbox = 2 THEN {"rdata2"} ELSE {})
-                    \cup (IF c.fin /\ c.inbox = 0 THEN {"reof", "rfail"} ELSE {})
+                    \cup (IF c.fin /\ c.inbox = 0 THEN {EndResult} ELSE {})
                ELSE {"sok"} \cup (IF c.fin THEN {"sfail"} ELSE {})) :
        c' = [c EXCEPT !.op[k] = r, !.inbox = IF r \in {"rdata", "rdata2"} THEN 0 ELSE @]
   /\ UNCHANGED <<phase, draining>>
 
 \* A cancelled op completes as cancelled, or with what it did before the cancel took (a lost race:
-\* -EALREADY, an IOCP success): never retired by the cancel itself (G3).
+\* -EALREADY, an IOCP success): never retired by the cancel itself (G3). A receive's lost race may
+\* be to the client's data or to its end (a FIN reported as reof, a reset as rfail: EndResult).
 CompleteCancelled(k) ==
   /\ c.op[k] = "canc"
   /\ \E r \in (IF k = "recv"
-               THEN {"rfail"} \cup (IF c.inbox = 1 THEN {"rdata"} ELSE {})
+               THEN {"rcanc"} \cup (IF c.inbox = 1 THEN {"rdata"} ELSE {})
                     \cup (IF c.inbox = 2 THEN {"rdata2"} ELSE {})
+                    \cup (IF c.fin /\ c.inbox = 0 THEN {EndResult} ELSE {})
                ELSE {"sfail", "sok"}) :
        c' = [c EXCEPT !.op[k] = r, !.inbox = IF r \in {"rdata", "rdata2"} THEN 0 ELSE @]
   /\ UNCHANGED <<phase, draining>>
@@ -455,9 +480,16 @@ ClientSend ==
        c' = [c EXCEPT !.inbox = n, !.cin = @ - n]
   /\ UNCHANGED <<phase, draining>>
 
+\* The client's FIN: an orderly end of its input (it may still read).
 ClientFin ==
   /\ c.state # "FREE" /\ ~c.fin
   /\ c' = [c EXCEPT !.fin = TRUE]
+  /\ UNCHANGED <<phase, draining>>
+
+\* The client's reset, with no FIN before it or after one (a client that closes over unread data).
+ClientReset ==
+  /\ c.state # "FREE" /\ ~c.rst
+  /\ c' = [c EXCEPT !.fin = TRUE, !.rst = TRUE]
   /\ UNCHANGED <<phase, draining>>
 
 Tick ==
@@ -474,7 +506,7 @@ Next ==
   \/ Accept \/ CarryPass \/ ReapRecv \/ ReapSend \/ Resume \/ EndRun \/ Sweep
   \/ Hangup \/ AppWrite
   \/ \E k \in Kinds : CompleteLive(k) \/ CompleteCancelled(k)
-  \/ ClientSend \/ ClientFin \/ Tick \/ Stop
+  \/ ClientSend \/ ClientFin \/ ClientReset \/ Tick \/ Stop
 
 Spec == Init /\ [][Next]_vars
 
@@ -547,6 +579,11 @@ PartialAnswered == ~c.gPartQuiet
 \* from being idle).
 IdleCloseHoldsNothing == ~c.gIdleHeld
 
+\* The completion.h KL_COMP_READ contract, end to end: the client's orderly end (a FIN, no reset)
+\* never cuts off the output queued for it through the read path; the connection closes once that
+\* output is out (kl_internal_comp_close_after_output). Only a reset or a cancel ends it at once.
+FinKeepsOutput == ~c.gCut
+
 \* Site 1's reachability: every connection a completion loop holds is driven by it.
 DrivenOnCompletion == c.state # "FREE" => c.driven
 
@@ -576,5 +613,6 @@ W_SlotReused    == ~(c.tenant = MaxTenants /\ MaxTenants > 1 /\ c.state = "READI
 W_HeldCarried   == ~(Tls /\ c.held /\ c.carry /\ c.state = "READING" /\ c.served /\ phase = "carry")
 W_IdleQuiet     == ~c.wIdle    \* the idle close ends a connection with its receive posted
 W_Part408       == ~c.wPart408 \* a slot holding part of its request is answered 408 at its deadline
+W_FinDelivers   == ~c.wFin     \* the client's FIN finds output queued: it closes after the output
 
 =============================================================================
