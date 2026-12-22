@@ -128,6 +128,25 @@ static int on_header_value_complete(llhttp_t *p) {
     return 0;
 }
 
+/* Whether the request head carries a Transfer-Encoding field, whatever its value. llhttp flags
+ * F_TRANSFER_ENCODING only once a coding appears, so an empty or whitespace-only field is found
+ * here. */
+static int has_transfer_encoding(const KlHttpRequest *req) {
+    static const char name[] = "transfer-encoding";
+    const size_t name_len = sizeof name - 1;
+    for (int i = 0; i < req->num_headers && i < KL_MAX_HEADERS; i++) {
+        if (req->headers[i].name_len != name_len || !req->headers[i].name) continue;
+        size_t j = 0;
+        for (; j < name_len; j++) {
+            char ch = req->headers[i].name[j];
+            if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+            if (ch != name[j]) break;
+        }
+        if (j == name_len) return 1;
+    }
+    return 0;
+}
+
 static int on_headers_complete(llhttp_t *p) {
     LlhttpParser *lp = p->data;
     KlHttpRequest *req = lp->current_req;
@@ -141,9 +160,22 @@ static int on_headers_complete(llhttp_t *p) {
     if (p->content_length > (uint64_t)SIZE_MAX)
         return -1;
 #endif
+    /* RFC 9112 6.3: a request whose Transfer-Encoding does not end in chunked has no determinable
+     * body length and is refused. llhttp itself refuses it only after this callback, and this
+     * callback pauses, so the refusal is made here: reported as body-less, the request's body
+     * would be parsed as the next request on the connection. A field with no coding at all (empty,
+     * or whitespace only) does not end in chunked either. */
+    if (!(p->flags & F_CHUNKED) &&
+        ((p->flags & F_TRANSFER_ENCODING) || has_transfer_encoding(req)))
+        return -1;
     req->content_length = (size_t)p->content_length;
     req->chunked = (p->flags & F_CHUNKED) ? 1 : 0;
     req->keep_alive = llhttp_should_keep_alive(p);
+    /* RFC 9112 6.1: an HTTP/1.0 request carrying Transfer-Encoding is answered and the connection
+     * then closed, whatever its Connection header asks for. */
+    if ((p->flags & F_TRANSFER_ENCODING) &&
+        (p->http_major < 1 || (p->http_major == 1 && p->http_minor == 0)))
+        req->keep_alive = 0;
 
     /* RFC 7230 §3.3.3: when Transfer-Encoding is present, ignore
      * Content-Length to prevent CL/TE request smuggling. */

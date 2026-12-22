@@ -2,6 +2,7 @@
 #include <keel/http1_parser.h>
 #include <keel/http_body_reader.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 UTEST(parser, create_and_destroy) {
@@ -250,6 +251,120 @@ UTEST(parser, content_length_wider_than_size_t_is_refused) {
         ASSERT_EQ(result, KL_HTTP1_PARSE_HEADERS_OK);
         ASSERT_EQ((uint64_t)req.content_length, UINT64_C(4294967296));
     }
+}
+
+/* Parse one request head in a single call; *req receives what the parser reported. */
+static KlHttp1ParseResult parse_head(const char *raw, KlHttpRequest *req) {
+    KlAllocator a = kl_allocator_default();
+    KlHttp1Parser *p = kl_http1_parser_llhttp(&a);
+    memset(req, 0, sizeof(*req));
+    size_t consumed = 0;
+    KlHttp1ParseResult result = p->parse(p, req, raw, strlen(raw), &consumed);
+    p->destroy(p);
+    return result;
+}
+
+/* RFC 9112 6.3: a request whose Transfer-Encoding does not end in chunked has no determinable
+ * body length. It is refused at the end of its head, never reported as a body-less request: the
+ * body would otherwise be parsed as the next request on the connection. */
+UTEST(parser, te_not_ending_in_chunked_is_refused) {
+    static const char *const codings[] = {
+        "gzip", "identity", "xchunked", "chunkedx", "chunked;foo", "gzip;q=1", ",",
+        "deflate, identity",
+        "chunked, gzip",   /* llhttp refuses this one while reading the field */
+    };
+    for (size_t i = 0; i < sizeof codings / sizeof codings[0]; i++) {
+        char raw[256];
+        snprintf(raw, sizeof raw,
+                 "POST /data HTTP/1.1\r\n"
+                 "Host: localhost\r\n"
+                 "Transfer-Encoding: %s\r\n"
+                 "\r\n", codings[i]);
+        KlHttpRequest req;
+        KlHttp1ParseResult result = parse_head(raw, &req);
+        if (result != KL_HTTP1_PARSE_ERROR)
+            printf("  Transfer-Encoding: %s parsed as %d (chunked=%d keep_alive=%d)\n",
+                   codings[i], (int)result, req.chunked, req.keep_alive);
+        EXPECT_EQ(result, KL_HTTP1_PARSE_ERROR);
+    }
+}
+
+/* A Transfer-Encoding field with no coding at all (empty, or whitespace only) does not end in
+ * chunked either: it is refused, never read as a request without a body or framed by a
+ * Content-Length beside it. */
+UTEST(parser, te_without_a_coding_is_refused) {
+    static const char *const fields[] = {
+        "Transfer-Encoding:\r\n",
+        "Transfer-Encoding: \r\n",
+        "Transfer-Encoding: \t  \t\r\n",
+        "transfer-encoding:\r\n",
+        "Transfer-Encoding:\r\nContent-Length: 5\r\n",
+        "Content-Length: 5\r\nTransfer-Encoding:\r\n",   /* llhttp refuses this order itself */
+    };
+    for (size_t i = 0; i < sizeof fields / sizeof fields[0]; i++) {
+        char raw[256];
+        snprintf(raw, sizeof raw,
+                 "POST /data HTTP/1.1\r\n"
+                 "Host: localhost\r\n"
+                 "%s"
+                 "\r\n", fields[i]);
+        KlHttpRequest req;
+        KlHttp1ParseResult result = parse_head(raw, &req);
+        if (result != KL_HTTP1_PARSE_ERROR)
+            printf("  field %zu parsed as %d (chunked=%d content_length=%zu keep_alive=%d)\n",
+                   i, (int)result, req.chunked, req.content_length, req.keep_alive);
+        EXPECT_EQ(result, KL_HTTP1_PARSE_ERROR);
+    }
+}
+
+/* The same rule across two Transfer-Encoding lines: the last coding listed is the final one. */
+UTEST(parser, te_split_over_two_lines_not_ending_in_chunked_is_refused) {
+    KlHttpRequest req;
+    KlHttp1ParseResult result = parse_head("POST /data HTTP/1.1\r\n"
+                                           "Host: localhost\r\n"
+                                           "Transfer-Encoding: chunked\r\n"
+                                           "Transfer-Encoding: gzip\r\n"
+                                           "\r\n", &req);
+    ASSERT_EQ(result, KL_HTTP1_PARSE_ERROR);
+}
+
+/* A coding list that ends in chunked is framed by chunked and accepted. */
+UTEST(parser, te_ending_in_chunked_is_accepted) {
+    KlHttpRequest req;
+    KlHttp1ParseResult result = parse_head("POST /data HTTP/1.1\r\n"
+                                           "Host: localhost\r\n"
+                                           "Transfer-Encoding: gzip, chunked\r\n"
+                                           "\r\n", &req);
+    ASSERT_EQ(result, KL_HTTP1_PARSE_HEADERS_OK);
+    ASSERT_EQ(req.chunked, 1);
+    ASSERT_EQ(req.keep_alive, 1);
+    ASSERT_EQ(req.content_length, (size_t)0);
+}
+
+/* RFC 9112 6.1: an HTTP/1.0 request with Transfer-Encoding is answered and the connection closed,
+ * whatever its Connection header asks for. */
+UTEST(parser, http10_chunked_request_is_not_kept_alive) {
+    KlHttpRequest req;
+    KlHttp1ParseResult result = parse_head("POST /data HTTP/1.0\r\n"
+                                           "Host: localhost\r\n"
+                                           "Connection: keep-alive\r\n"
+                                           "Transfer-Encoding: chunked\r\n"
+                                           "\r\n", &req);
+    ASSERT_EQ(result, KL_HTTP1_PARSE_HEADERS_OK);
+    ASSERT_EQ(req.chunked, 1);
+    ASSERT_EQ(req.keep_alive, 0);
+}
+
+/* An HTTP/1.0 request without Transfer-Encoding keeps the keep-alive it asks for. */
+UTEST(parser, http10_keep_alive_without_te_is_kept) {
+    KlHttpRequest req;
+    KlHttp1ParseResult result = parse_head("POST /data HTTP/1.0\r\n"
+                                           "Host: localhost\r\n"
+                                           "Connection: keep-alive\r\n"
+                                           "Content-Length: 0\r\n"
+                                           "\r\n", &req);
+    ASSERT_EQ(result, KL_HTTP1_PARSE_HEADERS_OK);
+    ASSERT_EQ(req.keep_alive, 1);
 }
 
 UTEST_MAIN();

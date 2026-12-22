@@ -296,6 +296,30 @@ UTEST(response_parser, finish_completes_close_delimited_body) {
     p->destroy(p);
 }
 
+/* RFC 9112 6.3: a response whose Transfer-Encoding does not end in chunked is delimited by the
+ * close, its Content-Length ignored. The whole stream up to the end is its body, and the
+ * connection is not reused. */
+UTEST(response_parser, te_not_ending_in_chunked_is_close_delimited) {
+    static const char *const raws[] = {
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nhello",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: identity\r\n\r\nhello",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: xchunked\r\n\r\nhello",
+    };
+    for (size_t i = 0; i < sizeof raws / sizeof raws[0]; i++) {
+        KlAllocator a = kl_allocator_default();
+        KlHttp1ResponseParser *p = kl_http1_response_parser_llhttp(0, &a);
+        KlHttpClientResponse resp;
+        memset(&resp, 0, sizeof(resp));
+        EXPECT_EQ(feed_then_finish(p, &resp, raws[i]), KL_HTTP1_PARSE_OK);
+        EXPECT_EQ(resp.status, 200);
+        EXPECT_EQ(resp.body_len, (size_t)5);
+        if (resp.body_len == 5) EXPECT_EQ(memcmp(resp.body, "hello", 5), 0);
+        EXPECT_EQ(resp.closes, 1);
+        free_client_response(&resp);
+        p->destroy(p);
+    }
+}
+
 UTEST(response_parser, finish_rejects_truncated_content_length_body) {
     KlAllocator a = kl_allocator_default();
     KlHttp1ResponseParser *p = kl_http1_response_parser_llhttp(0, &a);
