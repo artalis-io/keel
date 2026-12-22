@@ -795,57 +795,67 @@ KlHttpConnState kl_http_conn_on_handshake(KlHttpConn *c) {
     return c->state;
 }
 
+/* Receive exactly want bytes the caller already peeked (they are queued on the socket) into dst. */
+static int conn_proxy_consume(KlHttpConn *c, char *dst, size_t want) {
+    while (want > 0) {
+        kl_ssize_t rd = kl_stream_recv(&c->stream, dst, want);
+        if (rd < 0 && kl_stream_io_status(&c->stream) == KL_IO_INTERRUPTED) continue;
+        if (rd <= 0 || (size_t)rd > want) return -1;
+        dst += rd;
+        want -= (size_t)rd;
+    }
+    return 0;
+}
+
+/* Readiness PROXY-header phase. read_buf[0..read_len] holds the header bytes earlier ticks
+ * received; the socket holds the rest. The queued bytes are peeked onto the end of read_buf and the
+ * whole run is parsed by kl_http_conn_ingest_proxy (the completion path's parser), then
+ * exactly the header's bytes are received off the socket:
+ *   - incomplete: every peeked byte belongs to the header, so all of them are received into
+ *     read_buf (the socket is left empty, and READ fires again only when more bytes arrive);
+ *   - complete: only the rest of the header is received; what follows it stays queued on the
+ *     socket for the TLS handshake (which reads the socket) or the HTTP read, and read_buf is
+ *     emptied;
+ *   - not a PROXY header: nothing more is received. Bytes received by earlier ticks (a prefix of a
+ *     signature, "PRO" of "PROPFIND") stay in read_buf as the start of the HTTP head; on a TLS
+ *     connection such bytes cannot begin a handshake, and the connection closes.
+ * The run is bounded by KL_PROXY_HEADER_MAX (ingest_proxy rejects an incomplete header that long). */
 int kl_http_conn_read_proxy_header(KlHttpConn *c) {
-    uint8_t buf[KL_PROXY_HEADER_MAX];
+    size_t have = c->stream.read_len;
+    if (have >= KL_PROXY_HEADER_MAX || c->stream.read_cap < KL_PROXY_HEADER_MAX) return -1;
+    char *tail = c->stream.read_buf + have;
     kl_ssize_t n;
     do {
-        n = kl_stream_recv_peek(&c->stream, buf, sizeof(buf));
+        n = kl_stream_recv_peek(&c->stream, tail, KL_PROXY_HEADER_MAX - have);
     } while (n < 0 && kl_stream_io_status(&c->stream) == KL_IO_INTERRUPTED);
     if (n < 0)
         return (kl_stream_io_status(&c->stream) == KL_IO_WOULD_BLOCK) ? 0 : -1;
-    if (n == 0)
-        return -1;   /* peer closed before sending a header */
+    if (n == 0 || (size_t)n > KL_PROXY_HEADER_MAX - have)
+        return -1;   /* peer closed before completing a header */
 
-    KlSockAddr peer;
-    size_t consumed = 0;
-    const KlProxyHooks *ph = kl_proxy_hooks();
-    if (!ph || !ph->parse) return 1;   /* PROXY module not linked: treat as no header */
-    KlProxyResult r = ph->parse(buf, (size_t)n, &consumed, &peer);
-
-    switch (r) {
-        case KL_PROXY_NEED_MORE:
-            /* Full peek buffer and still incomplete → malformed / oversized. */
-            return ((size_t)n >= sizeof(buf)) ? -1 : 0;
-        case KL_PROXY_INVALID:
-            return -1;
-        case KL_PROXY_NONE:
-            return 1;   /* not a PROXY header; leave bytes for TLS/HTTP */
-        case KL_PROXY_OK:
-            break;
+    int r = kl_http_conn_ingest_proxy(c, have + (size_t)n);
+    if (r == -1)
+        return -1;                                     /* malformed / oversized */
+    if (r == -2) {                                     /* incomplete: take every byte queued */
+        if (conn_proxy_consume(c, tail, (size_t)n) < 0) return -1;
+        c->stream.read_len = have + (size_t)n;
+        return 0;
     }
-
-    /* Consume exactly the header bytes (they were only peeked). */
-    size_t left = consumed;
-    while (left > 0) {
-        size_t want = left < sizeof(buf) ? left : sizeof(buf);
-        kl_ssize_t rd;
-        rd = kl_stream_recv(&c->stream, buf, want);
-        if (rd <= 0)
-            return -1;
-        left -= (size_t)rd;
+    if (r == 0) {                                      /* not a PROXY header */
+        if (have > 0 && c->tls) return -1;
+        return 1;
     }
-
-    if (kl_sockaddr_family(&peer) != KL_AF_UNSPEC) {
-        c->stream.peer_addr = peer;
-        c->peer_source = KL_HTTP_PEER_PROXY;
-    }
-    /* LOCAL/UNKNOWN (KL_AF_UNSPEC): keep the socket address. */
+    /* A complete header: its first `have` bytes were received already (an incomplete header is
+     * longer than any run that parsed as incomplete). */
+    if ((size_t)r <= have || (size_t)r > have + (size_t)n) return -1;
+    if (conn_proxy_consume(c, tail, (size_t)r - have) < 0) return -1;
+    c->stream.read_len = 0;
     return 1;
 }
 
 /* Model-blind PROXY-header ingest for the completion path: parse a PROXY header from bytes
- * already received into read_buf[0..len] (an overlapped recv, not a socket peek; the readiness
- * counterpart above peeks + consumes on the socket). On a real header sets c->stream.peer_addr as
+ * already received into read_buf[0..len] (by an overlapped recv, or by the readiness counterpart
+ * above, which receives the header's bytes into read_buf as they arrive). On a real header sets c->stream.peer_addr as
  * KL_HTTP_PEER_PROXY. Returns the number of leading header bytes to consume (0 = not a PROXY header,
  * proceed with all bytes as HTTP/TLS), -1 on malformed/oversized, or -2 if more bytes are needed
  * (the caller posts another recv). */
