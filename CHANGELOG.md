@@ -5,6 +5,47 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ## [Unreleased]
 
+## [3.6.9]
+
+Patch release. Upgrade: rebuild against 3.6.9 (`libkeel.a`, the public headers and, if you build
+it, the mbedTLS adapter under `integrations/tls/mbedtls/`). No public type, signature or layout
+change: ABI-compatible with 3.6.0-3.6.8. No migration is needed. A security advisory will follow.
+2.x has been end-of-life since 2026-12-11 and receives no fix; 2.x users should upgrade to 3.6.9.
+
+### Fixed (security)
+
+- **A request whose Transfer-Encoding does not end in chunked is refused.** A request
+  with Transfer-Encoding that does not end in chunked (`gzip`, `identity`, `xchunked`,
+  `chunked;foo`, ...) was served as a request without a body and the connection kept alive, so its
+  body, arriving in a later read, was parsed and served as the next request on the connection. A
+  Transfer-Encoding field with no coding (empty or whitespace only) was read the same way, or
+  framed by a Content-Length that followed it. Such a request is now refused at the end of its head
+  (RFC 9112 6.3) and the connection closed without a response, as for every other request head parse
+  error; nothing after it on the connection is served. An HTTP/1.0 request carrying
+  Transfer-Encoding is no longer kept alive, whatever its Connection header asks for (RFC 9112
+  6.1). A Transfer-Encoding ending in chunked (`gzip, chunked`) is framed by chunked as before.
+  No public type, signature or layout change.
+
+- **mbedTLS: `KlPeerCert.verified` is 1 only when certificate verification ran and passed.** The
+  mbedTLS adapter (`integrations/tls/mbedtls`) set `verified` from mbedTLS's verify result alone.
+  With verification disabled (`MBEDTLS_SSL_VERIFY_NONE`) mbedTLS runs no verification and that
+  result still reads success, so a client from `kl_tls_mbedtls_client_ctx_create_insecure`
+  reported any server certificate, one under an untrusted CA for another name included, as
+  verified. `verified` is now 0 for a context that does not verify, matching the OpenSSL adapter.
+  Optional client authentication still reports a failed verification as 0. No public type,
+  signature or layout change.
+
+### Fixed
+
+- **A trusted peer that sends part of a PROXY protocol header and stalls no longer spins the loop
+  thread.** On a readiness loop (epoll, kqueue, poll, Windows select()) the PROXY-header phase only
+  peeked the socket, so the bytes of an incomplete header stayed queued, the socket stayed readable
+  and the loop thread woke for it continuously until the header deadline (about one CPU second per
+  second, per connection). The header's bytes are now received as they arrive, the bytes after a
+  complete header stay on the socket for the TLS handshake or the HTTP read, and the header deadline
+  closes a stalled sender as before. Only peers within `proxy_trusted_cidrs` reach this phase;
+  completion loops were not affected. No public type, signature or layout change.
+
 ## [3.6.8]
 
 Patch release. Upgrade: rebuild against 3.6.8 (`libkeel.a`, the public headers and, if you build
