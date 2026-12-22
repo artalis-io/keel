@@ -728,7 +728,7 @@ static int lwr_comp_drain(struct KlEventCtx *ctx, KlCompletionEvent *out, int ma
         memset(ev, 0, sizeof(*ev));
         ev->kind = KL_COMP_READ;
         ev->target = stream;
-        if (!closed) {
+        if (closed == KL_LWR_READ_DATA) {
             /* Raw recv: copy up to `recv_cap` retained bytes into the caller-chosen `recv_buf`
              * (the HTTP adapter picked it, plaintext read_buf slice or the TLS ciphertext
              * scratch). No TLS/state knowledge here; comp_on_read feeds the ciphertext to the
@@ -736,12 +736,15 @@ static int lwr_comp_drain(struct KlEventCtx *ctx, KlCompletionEvent *out, int ma
             size_t got = kl_lwr_take_staged(st->lwrctx, pcb, recv_buf, recv_cap);
             ev->ok = 1;
             ev->bytes = got;
-        } else {                       /* closed / dead with no pending data: failed READ */
-            ev->ok = 0;
+        } else {
+            /* No pending data. The KL_COMP_READ contract: the peer's FIN on a live conn is an
+             * orderly end (ok=1, bytes 0); an error, a reset or a dead conn fails (ok=0). The
+             * driver's comp_on_read closes on either (after any queued output, for the orderly
+             * end) → conn release (once its last posted op completed) → sock.close →
+             * kl_lwr_tcp_close, freeing the slot (for a dead slot just the slot, no UAF on the
+             * freed pcb). */
+            ev->ok = (closed == KL_LWR_READ_EOF) ? 1 : 0;
             ev->bytes = 0;
-            /* The driver's comp_on_read turns ok=0 into a close → conn release (once its last
-             * posted op completed) → sock.close → kl_lwr_tcp_close, freeing the slot (for a dead
-             * slot just the slot, no UAF on the freed pcb). */
         }
         kl_lwr_conn_disarm(st->lwrctx, pcb);   /* consumed the recv: exactly one READ per arm */
         count++;

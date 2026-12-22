@@ -669,8 +669,11 @@ static int el_drain(struct KlEventCtx *ctx, KlCompletionEvent *out, int max, int
             for (size_t b = 0; b < sizeof(*out); b++) ((unsigned char *)&out[count])[b] = 0;
             out[count].kind   = KL_COMP_READ;
             out[count].target = op->stream;
-            out[count].bytes  = (n > 0) ? (size_t)n : 0;  /* 0 / <0 → peer closed; driver closes */
-            out[count].ok     = (n > 0) ? 1 : 0;
+            /* The KL_COMP_READ contract: recv returns 0 only for the peer's FIN
+             * (EFI_CONNECTION_FIN), an orderly end (ok=1, bytes 0); -1 is a failed Receive (a
+             * reset, any other error), ok=0. */
+            out[count].bytes  = (n > 0) ? (size_t)n : 0;
+            out[count].ok     = (n >= 0) ? 1 : 0;
             count++;
             io_op_free(op);
             continue;

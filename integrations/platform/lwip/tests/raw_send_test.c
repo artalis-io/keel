@@ -24,6 +24,10 @@
  *          bounded transmit memory).
  *   B12 half-close mid-response (the client FINs while the response streams) -> the whole
  *          response arrives byte-exact, then the server sees EOF and closes.
+ *   Half-close with the answer queued: a streamed answer, ended, sits on the output queue while
+ *          the handler awaits the body; the client FINs on the first answer bytes. The FIN is the
+ *          orderly end of its input (completion.h KL_COMP_READ: ok=1, no bytes): the server closes
+ *          only once the queued answer is out, so every byte and the terminating chunk arrive.
  *
  * SINGLE-THREADED lwIP discipline (as in raw_recv_test.c): kl_http_server_run() blocks on a pthread
  * that owns the lwIP tick; every lwIP-touching client call is marshalled onto that thread via
@@ -809,6 +813,135 @@ static int run_half_close(void) {
     return atomic_load(&g_hc_fail) ? 1 : 0;
 }
 
+/* ═══════════════════ HALF-CLOSE WITH THE ANSWER QUEUED ═══════════════════════════ */
+/* The handler streams HQ_BODY bytes (each write accepted: 0; the output queue takes them all, far
+ * more than the transmit window sends at once) and ends the stream inside its frame, then
+ * awaits the body, so a receive is posted. The client sends the head of a body it never sends, and
+ * FINs as soon as the answer starts arriving: the receive completes with the orderly end of input
+ * while the answer is still going out. Every byte the handler wrote, and the terminating chunk,
+ * must arrive before the close. */
+#define HQ_PORT 7816
+#define HQ_BODY (4u * 1024u * 1024u)
+#define HQ_CHUNK 16384u
+static KlHttpServer g_hqs;
+static atomic_int g_hq_finished, g_hq_fail;
+static int g_hq_started, g_hq_deadline;
+static size_t g_hq_written;            /* payload bytes the handler's writes were accepted for */
+static const char g_hq_req[] = "POST /hq HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n";
+
+typedef struct { KlHttpBodyReader base; KlAllocator *alloc; } HqReader;
+static int hq_on_data(KlHttpBodyReader *r, const char *d, size_t n) { (void)r; (void)d; (void)n; return 0; }
+static void hq_noop(KlHttpBodyReader *r) { (void)r; }
+static void hq_destroy(KlHttpBodyReader *r) {
+    HqReader *h = (HqReader *)r;
+    kl_free(h->alloc, h, sizeof *h);
+}
+static KlHttpBodyReader *hq_factory(KlAllocator *alloc, const KlHttpRequest *req, void *ud) {
+    (void)req; (void)ud;
+    HqReader *h = kl_malloc(alloc, sizeof *h);
+    if (!h) return NULL;
+    memset(h, 0, sizeof *h);
+    h->base.on_data = hq_on_data;
+    h->base.on_complete = hq_noop;
+    h->base.on_error = hq_noop;
+    h->base.destroy = hq_destroy;
+    h->alloc = alloc;
+    return &h->base;
+}
+static void hq_handler(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)ud;
+    KlHttpResponseWriteFn w = NULL;
+    void *wc = NULL;
+    if (kl_http_response_begin_stream(res, 200, &w, &wc) < 0) return;
+    static unsigned char chunk[HQ_CHUNK];
+    g_hq_written = 0;
+    for (size_t off = 0; off < HQ_BODY; off += HQ_CHUNK) {
+        for (size_t i = 0; i < HQ_CHUNK; i++) chunk[i] = pat(off + i);
+        if (w(wc, (const char *)chunk, HQ_CHUNK) != 0) {
+            atomic_store(&g_hq_fail, 1);
+            printf("B FAIL (half-close, answer queued): a stream write was refused at %zu\n", off);
+            break;
+        }
+        g_hq_written += HQ_CHUNK;
+    }
+    (void)kl_http_response_end_stream(res);
+    (void)kl_http_request_await_body(req);
+}
+
+static void hq_finish(KlHttpServer *s, int failed) {
+    if (failed) atomic_store(&g_hq_fail, 1);
+    atomic_store(&g_hq_finished, 1);
+    kl_http_server_stop(s);
+}
+
+static void hq_poll(void *ud) {
+    KlHttpServer *s = ud;
+    if (!g_hq_started) {
+        g_hq_started = 1;
+        if (kl_lwr_client_start_halfclose(LO, HQ_PORT, g_hq_req, sizeof g_hq_req - 1,
+                                          HQ_BODY + 65536) != 0) {
+            printf("B FAIL (half-close, answer queued): client start\n");
+            hq_finish(s, 1); return;
+        }
+        g_hq_deadline = 4000;
+        kl_timer_add(&s->ev, 5, hq_poll, s);
+        return;
+    }
+    if (kl_lwr_client_closed()) {
+        size_t blen = kl_lwr_client_body(NULL, NULL, NULL);
+        unsigned char tail[5] = {0};
+        if (blen >= 5) (void)kl_lwr_client_body_peek(blen - 5, tail, 5);
+        int ended = g_hq_written == HQ_BODY && blen > HQ_BODY && memcmp(tail, "0\r\n\r\n", 5) == 0;
+        if (!kl_lwr_client_halfclosed()) {
+            printf("B FAIL (half-close, answer queued): the client never half-closed (%zu)\n", blen);
+            hq_finish(s, 1); return;
+        }
+        if (ended) {
+            printf("PASS B (half-close with the answer queued): %zu payload bytes written, %zu body "
+                   "bytes received, terminated, then closed\n", g_hq_written, blen);
+            hq_finish(s, 0); return;
+        }
+        printf("B FAIL (half-close, answer queued): the answer was cut off after the client's FIN: "
+               "%zu body bytes received; the whole answer (%zu payload bytes, framing and the "
+               "terminating chunk) is more\n", blen, g_hq_written);
+        hq_finish(s, 1); return;
+    }
+    if (--g_hq_deadline <= 0) {
+        printf("B FAIL (half-close, answer queued): timed out (%zu bytes, conn still open)\n",
+               kl_lwr_client_len());
+        hq_finish(s, 1); return;
+    }
+    kl_timer_add(&s->ev, 5, hq_poll, s);
+}
+
+static void *hq_thread(void *arg) {
+    (void)arg;
+    kl_timer_add(&g_hqs.ev, 20, hq_poll, &g_hqs);
+    kl_http_server_run(&g_hqs);
+    return NULL;
+}
+
+static int run_half_close_queued(void) {
+    KlHttpServerConfig cfg = { .port = HQ_PORT, .bind_addr = "127.0.0.1",
+                     .max_connections = 8,
+                     .event_provider = kl_event_provider_lwip_raw() };
+    if (kl_http_server_init(&g_hqs, &cfg) != 0) { printf("B FAIL: hq server_init\n"); return 1; }
+    kl_http_server_route_streaming_async(&g_hqs, "POST", "/hq", hq_handler, NULL, hq_factory);
+    atomic_store(&g_hq_finished, 0); atomic_store(&g_hq_fail, 0);
+    g_hq_started = 0;
+
+    pthread_t th;
+    if (pthread_create(&th, NULL, hq_thread, NULL) != 0) {
+        printf("B FAIL: hq pthread_create\n"); kl_http_server_free(&g_hqs); return 1;
+    }
+    int in_time = run_watchdog(&g_hq_finished, &g_hqs, 6000);
+    pthread_join(th, NULL);
+    kl_http_server_free(&g_hqs);
+    kl_lwr_client_release();
+    if (!in_time) { printf("B FAIL (half-close, answer queued): watchdog expired\n"); return 1; }
+    return atomic_load(&g_hq_fail) ? 1 : 0;
+}
+
 int main(void) {
     int fails = 0;
     printf("── Stage B send tests (lwIP-raw) ──\n");
@@ -816,6 +949,7 @@ int main(void) {
     fails += run_file_bounded();
     fails += run_lifetime();
     fails += run_half_close();
+    fails += run_half_close_queued();
     fails += run_file_error();
     fails += run_fail_alloc();
     if (fails) { printf("raw_send_test: %d FAILED\n", fails); return 1; }

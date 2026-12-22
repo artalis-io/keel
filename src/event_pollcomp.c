@@ -559,8 +559,9 @@ static int pc_complete(KlPcOp *op, KlCompletionEvent *ev) {
             return 0;
         ev->kind = KL_COMP_READ;
         ev->target = op->stream;               /* raw bytes landed in the caller's buffer */
+        if (n < 0) { ev->ok = 0; return 1; }   /* a reset or another error: failed */
         ev->ok = 1;
-        ev->bytes = (n > 0) ? (size_t)n : 0;   /* 0/-1 → peer closed; driver closes */
+        ev->bytes = (size_t)n;                 /* 0 = the peer's FIN, an orderly end */
         return 1;
     }
     case PC_WRITE: {
@@ -804,7 +805,8 @@ static int pc_comp_drain(struct KlEventCtx *ctx, KlCompletionEvent *out, int max
                     short re = pfds[k - 1].revents;
                     if (!re) continue;
                     /* POLLERR/POLLHUP without our event still lets the syscall report the
-                     * error/EOF; pc_complete surfaces ok=0 for TCP so the driver closes. */
+                     * error/EOF; pc_complete surfaces it per the KL_COMP_READ contract (a FIN as
+                     * ok=1 with no bytes, an error as ok=0), and the driver closes. */
                     int r = pc_complete(op, &out[count]);
                     if (r == 0) continue;                 /* partial/spurious: keep the op */
                     count++;                              /* r == 1 (done) or -1 (failed) */

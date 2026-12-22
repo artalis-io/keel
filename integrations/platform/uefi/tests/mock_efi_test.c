@@ -2084,6 +2084,53 @@ static void t_io_dead_conn_ops_complete(void) {
     kl_uefi_event_provider_reset();
 }
 
+/* A posted recv completes per the KL_COMP_READ contract (completion.h): a Receive that completes
+ * EFI_CONNECTION_FIN (the peer's FIN) is an orderly end, ok=1 with no bytes; one that completes
+ * EFI_CONNECTION_RESET (or any other error) is a failure, ok=0. The driver keeps sending queued output
+ * after the first and closes at once on the second. */
+static void io_recv_end_case(EFI_STATUS status, int want_ok, const char *what) {
+    reset_counters();
+    g_tcp_connect_mode = TOK_COMPLETE_OK; g_tcp_receive_mode = TOK_COMPLETE_ERR;
+    g_tcp_receive_err = status; g_tcp_close_mode = TOK_COMPLETE_OK;
+    kl_uefi_event_provider_reset();
+    const KlEventProvider *ep = kl_uefi_event_provider(&g_bs, (EFI_HANDLE)0x1);
+    const KlSocketProvider *p = fresh_provider();
+    KlEventCtx ev; memset(&ev, 0, sizeof ev); ev.sockets = p;
+    KlSockAddr a; mk_addr(&a);
+    KlSocketHandle fd = p->ops->socket(p->context, 2, 1, 0);
+    kl_uefi_socket_configure(fd, &a);
+    CHECK(kl_uefi_socket_connect_now(fd) == 0, "connected");
+
+    KlStream st; memset(&st, 0, sizeof st); st.fd = fd;
+    char rbuf[64];
+    CHECK(COMP(ep)->post_recv(&st, rbuf, sizeof rbuf) == 0, "post_recv queued");
+    KlCompletionEvent evs[8];
+    int dn = COMP(ep)->drain(&ev, evs, 8, 0);
+    int hits = 0, ok = -1;
+    size_t bytes = 1;
+    for (int i = 0; i < dn; i++) {
+        if (evs[i].kind != KL_COMP_READ || evs[i].target != &st) continue;
+        hits++; ok = evs[i].ok; bytes = evs[i].bytes;
+    }
+    CHECK(hits == 1, "the Receive's end yields exactly one READ");
+    CHECK(bytes == 0, "with no bytes");
+    CHECK(ok == want_ok, what);
+    dn = COMP(ep)->drain(&ev, evs, 8, 0);
+    CHECK(io_events(evs, dn, KL_COMP_READ, &st, NULL) == 0, "no second READ");
+
+    p->ops->close(p->context, fd);
+    kl_uefi_event_provider_reset();
+    g_tcp_receive_mode = TOK_COMPLETE_OK;
+}
+static void t_io_recv_fin_is_an_orderly_end(void) {
+    T_CASE("server io: a Receive ended by the peer's FIN is an orderly end (ok=1, no bytes)");
+    io_recv_end_case(EFI_CONNECTION_FIN, 1, "the FIN is ok=1 (an orderly end), not a failure");
+}
+static void t_io_recv_reset_is_a_failure(void) {
+    T_CASE("server io: a Receive ended by a reset is a failure (ok=0)");
+    io_recv_end_case(EFI_CONNECTION_RESET, 0, "the reset is ok=0 (a failure)");
+}
+
 /* ══════════════════════════════════════════════════════════════════════════════════
  * EFI_UDP4 datagram provider (socket_efi_udp4.c) state-machine tests
  * ══════════════════════════════════════════════════════════════════════════════════ */
@@ -3550,6 +3597,8 @@ int main(void) {
     t_io_close_completed_send_is_graceful();
     t_io_send_progress_advances();
     t_accept_cancel_fail_quarantine();   /* intentional permanent slot leak */
+    t_io_recv_fin_is_an_orderly_end();
+    t_io_recv_reset_is_a_failure();
     t_io_dead_conn_ops_complete();       /* intentional permanent slot leak */
 
     printf(g_fail ? "\nmock-EFI harness: FAIL\n" : "\nmock-EFI harness: PASS\n");

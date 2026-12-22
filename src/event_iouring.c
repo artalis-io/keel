@@ -1431,7 +1431,9 @@ static int iou_complete(KlIouState *st, KlIouOp *op, int res, KlCompletionEvent 
     case IOU_READ:
         ev->kind = KL_COMP_READ;
         ev->target = op->stream;               /* raw bytes landed in the caller's buffer */
-        if (op->aborted || res <= 0) { ev->ok = 0; return 1; }  /* EOF/error/abort → close */
+        /* The KL_COMP_READ contract: an error or a cancel fails (ok=0); res 0 on a live op is the
+         * peer's FIN, an orderly end (ok=1, bytes 0). */
+        if (op->aborted || res < 0) { ev->ok = 0; return 1; }
         ev->ok = 1;
         ev->bytes = (size_t)res;
         return 1;

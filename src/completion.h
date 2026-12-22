@@ -31,7 +31,15 @@
 /* Platform-independent completion op kinds. */
 typedef enum {
     KL_COMP_ACCEPT,                                /* TCP accept (server recovered from ctx) */
-    KL_COMP_READ, KL_COMP_WRITE,                   /* TCP conn (target = KlStream*) */
+    KL_COMP_READ, KL_COMP_WRITE,                   /* TCP conn (target = KlStream*). READ: ok=1 with
+                                                    * bytes > 0 = data landed in the posted buffer;
+                                                    * ok=1 with bytes == 0 = the orderly end of the
+                                                    * peer's input (its FIN; a half-close leaves the
+                                                    * send direction open); ok=0 = the receive failed
+                                                    * (a reset, any other error, a cancel), bytes 0.
+                                                    * Every backend reports these three alike, so the
+                                                    * driver can keep sending after a FIN and stop at
+                                                    * once on a failure. */
     KL_COMP_DGRAM_RECV, KL_COMP_DGRAM_SEND,            /* datagram (target = KlDgramCore*) */
     KL_COMP_CONNECT,  /* an outbound connect finished. The completion mirror of
                        * KL_COMP_ACCEPT for the OUTBOUND direction: pollcomp does a real
@@ -73,7 +81,8 @@ typedef struct KlCompletionEvent {
                                 * a KlHttpConn. UNUSED for UDP kinds; they carry `life` (below). */
     KlCompKind     kind;
     size_t         bytes;      /* transferred (READ / WRITE) */
-    int            ok;         /* 0 = failed / peer-closed */
+    int            ok;         /* 0 = failed (READ: reset / error / cancelled; an orderly end of
+                                * input is ok=1 with bytes 0, see KL_COMP_READ) */
     KlSocketHandle accepted_fd;              /* ACCEPT: the new socket */
     void          *buf;                      /* UDP_RECV: the datagram buffer */
     KlSockAddr     peer;                      /* ACCEPT peer / UDP_RECV source; family

@@ -29,6 +29,7 @@
 #include "../src/socket.h"          /* kl_sockdef_* default socket seam (KlSocketHandle-native) */
 #include "../src/completion.h"      /* kl_internal_comp_post_recv_raw/_send_raw, KlCompletionEvent, KL_COMP_* */
 #include "../src/event_caps.h"      /* kl_internal_event_caps */
+#include "../src/completion_io.h"   /* kl_internal_comp_cancel */
 #include "net_compat.h"             /* portable platform-socket include boundary → AF_INET/SOCK_STREAM */
 #include <string.h>
 
@@ -136,5 +137,82 @@ UTEST(stream_single_shot, one_completion_per_op) {
     kl_sockdef_close(end); kl_sockdef_close(peer);
     kl_event_ctx_free(&ctx);
 }
+
+/* ── How a posted receive reports the end of its input (completion.h, KL_COMP_READ) ──────────────
+ * The peer's FIN is an orderly end: ok=1 with no bytes. A reset is a failure: ok=0, and so is a
+ * receive cancelled before anything arrived (IOCP: CancelIoEx's STATUS_CANCELLED). Every completion
+ * backend reports the two alike; the HTTP driver relies on the difference (after a FIN it still sends
+ * what is queued, after a failure it closes at once). */
+static int    g_end_reads, g_end_ok;
+static size_t g_end_bytes;
+static void end_dispatch(struct KlEventCtx *ctx, const void *evp) {
+    (void)ctx;
+    const KlCompletionEvent *ev = evp;
+    if (ev->target != g_target || ev->kind != KL_COMP_READ) return;
+    g_end_reads++;
+    g_end_ok = ev->ok;
+    g_end_bytes = ev->bytes;
+}
+
+static void reset_close(KlSocketHandle h) {
+    struct linger lg;
+    lg.l_onoff = 1;
+    lg.l_linger = 0;
+#if defined(_WIN32)
+    (void)setsockopt((SOCKET)h, SOL_SOCKET, SO_LINGER, (const char *)&lg, sizeof lg);
+#else
+    (void)setsockopt((int)h, SOL_SOCKET, SO_LINGER, (const char *)&lg, sizeof lg);
+#endif
+    kl_sockdef_close(h);
+}
+
+/* how: 0 = the peer half-closes (FIN), 1 = the peer resets, 2 = the receive is cancelled. */
+static void end_case(int *utest_result, int how) {
+    KlAllocator a = kl_allocator_default();
+    KlEventCtx ctx;
+    ASSERT_EQ(kl_event_ctx_init(&ctx, &a), 0);
+    if (!(kl_internal_event_caps(&ctx.loop) & KL_EVENT_CAP_COMPLETION)) {
+        kl_event_ctx_free(&ctx);
+        UTEST_SKIP("readiness build: no posted receive");
+    }
+    ctx.comp_conn_dispatch = end_dispatch;
+    g_end_reads = 0; g_end_ok = -1; g_end_bytes = 1;
+
+    KlSocketHandle end, peer;
+    ASSERT_EQ(make_pair(&end, &peer), 0);
+    ASSERT_EQ(kl_sockdef_set_nonblocking(end), 0);
+    KlStream st; memset(&st, 0, sizeof(st));
+    st.fd = end; st.ctx = &ctx; st.alloc = &a;
+    g_target = &st;
+    ASSERT_EQ(kl_event_add(&ctx.loop, st.fd, KL_EVENT_READ, &st), 0);
+
+    char rbuf[64];
+    ASSERT_EQ(kl_internal_comp_post_recv_raw(&st, rbuf, sizeof(rbuf)), 0);
+    if (how == 1) {
+        reset_close(peer);
+        peer = KL_INVALID_SOCKET;
+    } else if (how == 2) {
+        kl_internal_comp_cancel(&ctx, st.fd);   /* the peer stays open and silent */
+    } else {
+        ASSERT_EQ(kl_sockdef_shutdown(peer, KL_SHUT_WR), 0);
+    }
+    for (int i = 0; i < 80 && g_end_reads == 0; i++)
+        ASSERT_TRUE(kl_event_ctx_run(&ctx, 16, 25) >= 0);
+    int reads = g_end_reads, ok = g_end_ok;
+    size_t bytes = g_end_bytes;
+
+    kl_event_del(&ctx.loop, st.fd);
+    kl_sockdef_close(end);
+    if (kl_handle_valid(peer)) kl_sockdef_close(peer);
+    kl_event_ctx_free(&ctx);
+
+    ASSERT_EQ(reads, 1);
+    ASSERT_EQ(bytes, (size_t)0);
+    ASSERT_EQ(ok, how ? 0 : 1);   /* the FIN: an orderly end; a reset or a cancel: a failure */
+}
+
+UTEST(stream_single_shot, a_fin_completes_the_receive_as_an_orderly_end) { end_case(utest_result, 0); }
+UTEST(stream_single_shot, a_reset_completes_the_receive_as_a_failure) { end_case(utest_result, 1); }
+UTEST(stream_single_shot, a_cancel_completes_the_receive_as_a_failure) { end_case(utest_result, 2); }
 
 UTEST_MAIN();

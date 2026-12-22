@@ -1321,24 +1321,25 @@ static void comp_on_read(struct KlHttpServer *s, const KlCompletionEvent *ev) {
         if (c->comp_ops == 0) { c->comp_closing = 0; kl_internal_http_server_conn_release(s, c); }
         return;
     }
-    /* The client finished sending while the answer to its rejected request is still going out:
-     * stop reading, keep sending (the drain after it then has nothing left to read). */
+    /* The client finished sending (its FIN: ok=1 with no bytes, on every backend, completion.h
+     * KL_COMP_READ) while the answer to its rejected request is still going out: stop reading,
+     * keep sending (the drain after it then has nothing left to read). */
     if (ev->ok && ev->bytes == 0 && c->state == KL_HTTP_CONN_SENDING && c->reject_discard) {
         c->reject_input_done = 1;
         c->reject_input_eof = 1;
         return;
     }
-    if (!ev->ok || ev->bytes == 0) {                           /* peer closed */
-        /* A body cut short by the client's end of input or reset (pollcomp reports the end as a
-         * success with no bytes, io_uring and IOCP as a failure): its reader ends with on_error, as
-         * on a readiness loop, once the connection is committed to closing (the destroy follows at
-         * release). */
+    if (!ev->ok || ev->bytes == 0) {                           /* input ended or failed */
+        /* A body cut short by the client's end of input (ok=1, no bytes) or by a failed receive (a
+         * reset, an error, a cancel: ok=0): its reader ends with on_error, as on a readiness loop,
+         * once the connection is committed to closing (the destroy follows at release). */
         if (c->state == KL_HTTP_CONN_READING_BODY) {
             c->state = KL_HTTP_CONN_CLOSED;
             kl_internal_http_conn_body_cut(c);
         }
-        /* A half-close (EOF) while a final response is still queued (a TLS 408 or 413): send it
-         * first. An error closes now. */
+        /* An orderly end (the client's FIN, a half-close) while output is still queued (a TLS 408
+         * or 413, a streamed answer, a linger's tail and close_notify, a GOAWAY, a Close frame):
+         * send it first. A failed receive closes now. */
         if (ev->ok && !comp_tlsq_idle(c)) { kl_internal_comp_close_after_output(s, c); return; }
         kl_internal_comp_close(s, c);
         return;

@@ -1659,12 +1659,17 @@ static int iocp_comp_drain(struct KlEventCtx *ctx, KlCompletionEvent *out, int m
         } else if (op->type == KL_IOCP_READ) {
             /* Raw bytes landed in the caller's buffer. For a TLS conn that buffer is the
              * HTTP adapter's per-conn ciphertext scratch; the adapter (comp_on_read) feeds
-             * it to the engine. The backend has no TLS knowledge. */
+             * it to the engine. The backend has no TLS knowledge. The receive's own status (the
+             * OVERLAPPED's Internal NTSTATUS, read without touching the socket) decides the
+             * KL_COMP_READ contract: a failed one (an NTSTATUS error: a reset, any other error,
+             * CancelIoEx's abort) is ok=0; a successful one with no bytes is the peer's FIN, an
+             * orderly end (ok=1, bytes 0). A success or informational status is not a failure. */
+            const int rfailed = (LONG)op->ov.Internal < 0;
             memset(&out[count], 0, sizeof(out[count]));
             out[count].kind = KL_COMP_READ;
             out[count].target = op->stream;
-            out[count].bytes = bytes;
-            out[count].ok = 1;
+            out[count].bytes = rfailed ? 0 : bytes;
+            out[count].ok = !rfailed;
             count++;
             iocp_op_free(op);
         } else if (op->type == KL_IOCP_WRITE) {

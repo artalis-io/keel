@@ -90,9 +90,9 @@ void kl_lwr_lwip_tick(void *loopif);
  *
  * Every posted op on an accepted connection completes exactly once, also when the connection
  * dies (peer reset, abort, cancel): a posted send with a WRITE (ok=0 if it could not finish), an
- * armed recv with a READ (ok=0 once the peer closed and nothing is left to deliver, or the conn
- * died). A connection with both posted gets both. Nothing completes for an op that was not
- * posted.
+ * armed recv with a READ (once nothing is left to deliver: an orderly end after the peer's FIN on
+ * a live conn, a failure when it errored or died). A connection with both posted gets both.
+ * Nothing completes for an op that was not posted.
  *
  * ── connection handles ──
  * Every connection is named by an opaque slot handle (index + generation), never by its pcb:
@@ -296,17 +296,21 @@ void  kl_lwr_set_owner(void *lwrctx, void *conn, void *owner);
 
 /* Arm a live connection for a single pending recv (the completion contract's one-in-flight
  * recv). Returns 0, or non-zero if the handle names no live connection (the backend then fails
- * the post and the driver closes it). Once armed, the recv completes exactly once: with data, or
- * failed when the peer closed or the connection died. */
+ * the post and the driver closes it). Once armed, the recv completes exactly once: with data, with
+ * the orderly end after the peer's FIN, or failed when the connection errored or died. */
 int   kl_lwr_conn_arm(void *lwrctx, void *conn, void *buf, size_t cap);
 /* Disarm a connection (its READ was surfaced). Idempotent. */
 void  kl_lwr_conn_disarm(void *lwrctx, void *conn);
 
+/* What an armed recv completes with (kl_lwr_next_readable's *closed). */
+#define KL_LWR_READ_DATA   0   /* retained bytes: take them (kl_lwr_take_staged) */
+#define KL_LWR_READ_FAILED 1   /* the connection errored, was reset or died: a failed READ */
+#define KL_LWR_READ_EOF    2   /* the peer's FIN, every byte before it delivered: an orderly end */
+
 /* Find the next ARMED connection whose recv can complete: data waiting, or the peer closed /
  * the connection died (starting the scan at slot index *cursor, which is advanced past the
- * returned slot). Returns 1 and fills *owner / *conn (the handle) / *closed for it, or 0 when
- * none remain this pass. *closed = 1 means a failed, zero-length READ. Bounded by conn_cap,
- * cannot lose a READ. */
+ * returned slot). Returns 1 and fills *owner / *conn (the handle) / *closed (a KL_LWR_READ_*
+ * value) for it, or 0 when none remain this pass. Bounded by conn_cap, cannot lose a READ. */
 int kl_lwr_next_readable(void *lwrctx, int *cursor, void **owner, void **conn,
                          void **recv_buf, size_t *recv_cap, int *closed);
 

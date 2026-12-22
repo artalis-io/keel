@@ -1803,6 +1803,121 @@ UTEST(completion_output, a_half_closed_paced_stream_completes_without_the_hangup
     half_close_case(utest_result, KL_HTTP_SUSPEND_HANGUP_OFF);
 }
 
+/* ── A client's half-close while the server's final output is still queued ──────────────────────
+ *
+ * Every completion backend reports a client's FIN as an orderly end of input (completion.h,
+ * KL_COMP_READ: ok=1 with no bytes) and a reset or other failure as ok=0. The driver relies on the
+ * difference: after an orderly end it still sends what is queued (a streamed answer, a linger's tail,
+ * a close_notify, a GOAWAY, a Close frame), after a failure it closes at once. A backend that reported
+ * the FIN as a failure would cut the queued output off. Two paths through comp_on_read:
+ *   - CUT:    the handler streams an answer larger than the sockets take, ends it, then awaits the
+ *             body; the client sends none, half-closes, and only then reads. The body is cut, the
+ *             connection closes once the queued answer is out (kl_internal_comp_close_after_output).
+ *   - REJECT: the same, but the client sends part of the body and the reader refuses it: the answer
+ *             (whose head is out) is finished while the rest of the body is discarded
+ *             (reject_discard). The client's FIN stops the reading, the answer goes on
+ *             (reject_input_eof).
+ * Either way the client must read the whole answer, its terminating chunk, then the close. */
+#define HC_CHUNKS 256                                      /* 16 MiB: more than both sockets take */
+static int g_hc_refuse;
+
+typedef struct { KlHttpBodyReader base; KlAllocator *alloc; } HcReader;
+static int hc_on_data(KlHttpBodyReader *r, const char *d, size_t n) {
+    (void)r; (void)d; (void)n;
+    return g_hc_refuse ? -1 : 0;
+}
+static void hc_noop(KlHttpBodyReader *r) { (void)r; }
+static void hc_destroy(KlHttpBodyReader *r) {
+    HcReader *h = (HcReader *)r;
+    kl_free(h->alloc, h, sizeof *h);
+}
+static KlHttpBodyReader *hc_factory(KlAllocator *alloc, const KlHttpRequest *req, void *ud) {
+    (void)req; (void)ud;
+    HcReader *h = kl_malloc(alloc, sizeof *h);
+    if (!h) return NULL;
+    memset(h, 0, sizeof *h);
+    h->base.on_data = hc_on_data;
+    h->base.on_complete = hc_noop;
+    h->base.on_error = hc_noop;
+    h->base.destroy = hc_destroy;
+    h->alloc = alloc;
+    return &h->base;
+}
+static void hc_stream_then_await(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
+    (void)ud;
+    KlHttpResponseWriteFn w = NULL;
+    void *wc = NULL;
+    if (kl_http_response_begin_stream(res, 200, &w, &wc) < 0) return;
+    memset(g_big_chunk, 'H', sizeof g_big_chunk);
+    for (int i = 0; i < HC_CHUNKS; i++) (void)w(wc, g_big_chunk, sizeof g_big_chunk);
+    (void)kl_http_response_end_stream(res);
+    (void)kl_http_request_await_body(req);
+}
+
+static void half_close_queued_case(int *utest_result, int refuse) {
+    KlHttpServer srv;
+    KlHttpServerConfig cfg = { .port = 0, .max_connections = 4, .read_timeout_ms = 10000,
+                               .body_timeout_ms = 60000, .header_timeout_ms = -1 };
+    ASSERT_EQ(0, kl_http_server_init(&srv, &cfg));
+    if (!(kl_internal_event_caps(&kl_http_server_event_ctx(&srv)->loop) & KL_EVENT_CAP_COMPLETION)) {
+        kl_http_server_free(&srv);
+        UTEST_SKIP("The completion driver's end-of-input handling");
+    }
+    g_hc_refuse = refuse;
+    kl_http_server_route_streaming_async(&srv, "POST", "/hc", hc_stream_then_await, NULL, hc_factory);
+    KlPlatThread tid;
+    kl_internal_plat_thread_create(&tid, server_thread_fn, &srv);
+    wait_for_bind(&srv);
+    int fd = connect_rcvbuf(kl_http_server_bound_port(&srv), 4096);
+    size_t got = 0;
+    int ended = 0, closed = 0;
+    if (fd >= 0) {
+        const char *rq = "POST /hc HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n";
+        (void)kl_test_sockwrite(fd, rq, strlen(rq));
+        kl_test_sleep_ms(300);                            /* the answer fills both sockets */
+        if (refuse) {
+            (void)kl_test_sockwrite(fd, "0123456789", 10);   /* refused: the rest is discarded */
+            kl_test_sleep_ms(200);
+        }
+#if defined(_WIN32)
+        (void)shutdown((SOCKET)fd, SD_SEND);              /* half-close; the answer is still queued */
+#else
+        (void)shutdown(fd, SHUT_WR);                      /* half-close; the answer is still queued */
+#endif
+        kl_test_sleep_ms(300);                            /* the server sees the FIN first */
+        static char buf[64 * 1024];
+        char tail[8] = {0};
+        uint64_t start = kl_monotonic_ms();
+        while (kl_monotonic_ms() - start < 20000) {
+            if (kl_test_poll1(fd, 0, 200) <= 0) continue;
+            kl_ssize_t n = kl_test_sockread(fd, buf, sizeof buf);
+            if (n == 0) { closed = 1; break; }
+            if (n < 0) break;
+            got += (size_t)n;
+            size_t keep = (size_t)n < 5 ? (size_t)n : 5;      /* the last 5 bytes seen: "0\r\n\r\n" */
+            memmove(tail, tail + keep, 5 - keep);
+            memcpy(tail + 5 - keep, buf + n - keep, keep);
+            if (memcmp(tail, "0\r\n\r\n", 5) == 0) ended = 1;
+        }
+        kl_test_closesock(fd);
+    }
+    kl_http_server_stop(&srv);
+    kl_internal_plat_thread_join(&tid);
+    kl_http_server_free(&srv);
+    printf("  half-close with queued output (%s): %zu bytes read, ended %d, closed %d\n",
+           refuse ? "rejected body" : "cut body", got, ended, closed);
+    ASSERT_TRUE(fd >= 0);
+    ASSERT_TRUE(got > (size_t)HC_CHUNKS * BIG_CHUNK);     /* every byte of the answer, plus framing */
+    ASSERT_TRUE(ended);                                   /* and its terminating chunk */
+    ASSERT_TRUE(closed);                                  /* then the server's orderly close */
+}
+UTEST(completion_output, a_half_close_while_the_answer_is_queued_delivers_it) {
+    half_close_queued_case(utest_result, 0);
+}
+UTEST(completion_output, a_half_close_while_a_rejected_body_is_discarded_delivers_the_answer) {
+    half_close_queued_case(utest_result, 1);
+}
+
 /* ── A buffered response larger than the backend's send_max ──────────────────────────────────────
  *
  * A completion backend may cap one post_send (KlCompletionOps.send_max): EFI copies a send into a

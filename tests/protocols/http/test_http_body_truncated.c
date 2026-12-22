@@ -9,9 +9,9 @@
  * on_error, on every loop today: the timeout cases pin that, so changing it is a deliberate act.
  *
  * The loops learn of an end of input differently: a readiness loop reads zero bytes (or fails the
- * read on a reset), the pollcomp double completes a posted receive with success and no bytes, and
- * the io_uring and IOCP engines complete it as a failure. Each must still end the reader with
- * on_error before its destroy.
+ * read on a reset), and a completion loop's posted receive completes with success and no bytes for
+ * the end of input, and as a failure for a reset (completion.h, KL_COMP_READ). Each must still end
+ * the reader with on_error before its destroy.
  *
  * Scenarios, each with a reader that counts its callbacks:
  *   - fin:          Content-Length body, part sent, then the client half-closes (FIN);

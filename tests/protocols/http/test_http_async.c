@@ -4573,13 +4573,9 @@ UTEST(async, a_stale_await_body_on_a_draining_connection_is_refused) {
  * and its request still names it. A stale call in that window must leave it CLOSED, and the sweep
  * then releases it once, when the client that never reads times out. Here the output is a streamed
  * answer larger than the socket takes, sent before the handler parks on the body, and the client
- * half-closes without reading it. pollcomp enters that window. io_uring ends the connection the other
- * way, a release deferred until its posted send completes (comp_closing: the state and the request
- * pointer are kept); a stale call there may move the state, which is harmless, because the last
- * completion releases the slot whatever its state. On io_uring only, a cancel may retire the send at
- * once, and the slot is already released by the time of the stale call: the pool must prove it
- * (nothing active, the whole free list), and the call must be refused. Every way, released exactly
- * once. Elsewhere an early release is a failure: it would mean the queued output was dropped. */
+ * half-closes without reading it. Every completion backend reports that half-close as an orderly end
+ * of input (completion.h, KL_COMP_READ), so every one enters that window; an early release would
+ * mean the queued output was dropped. Released exactly once. */
 static char g_st_big[65536];
 static void st_big_then_await(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
     (void)ud;
@@ -4616,7 +4612,6 @@ UTEST(async, a_stale_call_while_closing_after_output_is_refused) {
     int p = -1, closing_state = -1, closing_then_close = -1, closing_deferred = -1;
     int state_after = -1, rc1 = -9, rc2 = -9;
     int free_len = -1, cyclic = -1, active = -1, slot_state = -1;
-    int closing_free = -1, closing_active = -1, closing_cyclic = -1;
     int self_released = 0;
     long long release_age = -1;
     unsigned long long progress = 0, release_progress = 0;
@@ -4636,7 +4631,6 @@ UTEST(async, a_stale_call_while_closing_after_output_is_refused) {
         closing_then_close = g_st_then_close;
         closing_deferred = g_st_comp_closing;
         progress = g_st_progress;
-        closing_free = g_st_free_len; closing_active = g_st_active; closing_cyclic = g_st_cyclic;
         g_st_writer = ST_BOTH;
         p |= st_probe_do(ST_STALE);
         state_after = g_st_state_after;
@@ -4679,20 +4673,13 @@ UTEST(async, a_stale_call_while_closing_after_output_is_refused) {
     ASSERT_TRUE(fd >= 0 || fd == -2);
     ASSERT_EQ(p, 0);
     const int in_window = closing_state == (int)KL_HTTP_CONN_CLOSED && closing_then_close == 1;
-#if defined(KEEL_TEST_BACKEND_IOURING)
-    const int released = closing_state == (int)KL_HTTP_CONN_CLOSED && closing_then_close == 0 &&
-                         closing_deferred == 0 && closing_active == 0 && closing_free == 4 &&
-                         closing_cyclic == 0;
-#else
-    const int released = 0;
-    (void)closing_free; (void)closing_active; (void)closing_cyclic;
-#endif
-    ASSERT_TRUE(in_window || closing_deferred == 1 || released);
-    if (in_window || released) {
-        EXPECT_EQ(state_after, (int)KL_HTTP_CONN_CLOSED);  /* was (guard accepting CLOSED): moved */
-        EXPECT_EQ(rc1, -1);                                /* refused: CLOSED */
-        EXPECT_EQ(rc2, -1);
-    }
+    if (!in_window)
+        fprintf(stderr, "closing window not entered: state=%d then_close=%d deferred=%d\n",
+                closing_state, closing_then_close, closing_deferred);
+    ASSERT_TRUE(in_window);
+    EXPECT_EQ(state_after, (int)KL_HTTP_CONN_CLOSED);      /* was (guard accepting CLOSED): moved */
+    EXPECT_EQ(rc1, -1);                                    /* refused: CLOSED */
+    EXPECT_EQ(rc2, -1);
     EXPECT_EQ(self_released, 1);                           /* with no probe to wake the loop */
     /* The timeout, one tick, scheduling. With no byte moved since the first look, that look and the
      * stale call woke the loop, so the next tick falls early and the release is due sooner. */

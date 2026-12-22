@@ -210,7 +210,10 @@ typedef struct {
                                  * conn died, whatever else happens to the conn */
     void           *recv_buf;   /* armed recv: caller-chosen destination buffer (raw bytes) */
     size_t          recv_cap;   /* armed recv: destination capacity */
-    int             closed;     /* peer closed / errored: an armed recv fails after rx drains */
+    int             closed;     /* peer closed / errored: an armed recv ends after rx drains */
+    int             fin;        /* the close was the peer's FIN (an orderly end of its input), not
+                                 * an error: an armed recv ends as an orderly end, unless the
+                                 * conn has died since (dead) */
     int             dead;       /* pcb freed (tcp_err / abort): ->pcb is NULL; the slot stays
                                  * reserved, so its handle still names it, until its close */
 
@@ -753,7 +756,10 @@ static err_t lwr_srv_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t
     if (err != ERR_OK || p == NULL) {
         if (p) pbuf_free(p);
         if (cs) {
-            cs->closed = 1;              /* an armed recv fails once rx drains (next_readable) */
+            /* p == NULL with ERR_OK is the peer's FIN: an orderly end, unless an error came first.
+             * An armed recv ends once rx drains (next_readable). */
+            cs->fin = (err == ERR_OK && !cs->closed);
+            cs->closed = 1;
             if (err != ERR_OK && cs->send_active)
                 lwr_fail_send(cs);       /* drop the in-flight send; its WRITE fails */
         }
@@ -1544,7 +1550,8 @@ int kl_lwr_next_readable(void *lwrctx, int *cursor, void **owner, void **conn,
         KlLwrConn *c = &ctx->conns[i];
         if (c->owner == NULL || !c->armed || c->is_client) continue;
         /* An armed recv completes with data, or (the peer closed and every retained byte was
-         * delivered, or the conn died) as a failed READ. One READ per armed recv: the backend
+         * delivered, or the conn died) as a zero-length READ: an orderly end after the peer's FIN
+         * on a live conn, a failed one otherwise. One READ per armed recv: the backend
          * disarms on delivery, so nothing is reported twice, and nothing else (a failed WRITE,
          * a cancel) can stop the armed recv from completing. */
         int has_data = (!c->dead && c->rx_queued > 0);
@@ -1555,7 +1562,8 @@ int kl_lwr_next_readable(void *lwrctx, int *cursor, void **owner, void **conn,
         if (conn)     *conn     = lwr_handle_of(ctx, c);
         if (recv_buf) *recv_buf = c->recv_buf;   /* the driver-chosen raw destination */
         if (recv_cap) *recv_cap = c->recv_cap;
-        if (closed)   *closed   = has_data ? 0 : 1;
+        if (closed)   *closed   = has_data ? KL_LWR_READ_DATA
+                                  : (c->fin && !c->dead) ? KL_LWR_READ_EOF : KL_LWR_READ_FAILED;
         return 1;
     }
     *cursor = ctx->conn_cap;
