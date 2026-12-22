@@ -5,8 +5,24 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ## [Unreleased]
 
-Corrections found by the C and architecture audits of 4.0.0-rc.1. Each is a separate commit with its
-own regression tests.
+## [4.0.0-rc.2] - 2026-12-22
+
+Second release candidate of Keel 4.0, prepared on 2026-12-22; the tag and the prerelease are a
+separately authorized step. It is 4.0.0-rc.1 plus the corrections found by the C and architecture
+audits of rc.1, each a separate commit with its own regression tests and an independent review: a
+request smuggling defect in the HTTP/1.1 server (a security advisory will follow), the mbedTLS
+adapter's `KlPeerCert.verified`, the async client's read budget and an interim-response bound, a
+close begun from a `KlStream` read callback, one end-of-input encoding on every completion backend,
+the WebSocket auto-ping under a stalled backlog, a partial PROXY header on readiness loops, and a
+`400 Bad Request` for a request head the parser refuses. These are substantive implementation
+corrections, so the 14-day candidate exposure restarts on this candidate's publication.
+
+Upgrade: from 4.0.0-rc.1, no prototype changed; one public macro was added
+(`KL_HTTP_CLIENT_MAX_INTERIM_RESPONSES`, `http_client.h`) and `KlStream` gained an internal field
+(`stream_detail.h`, its layout opt-in and not part of the ABI). Recompile, as for every candidate.
+From 3.6, the migration guide `docs/migrations/3.6-to-4.0.md` applies unchanged, with the behaviour
+changes below in its "Further behaviour changes"; the release notes are
+`docs/release/notes/4.0.0-rc.2.md`.
 
 ### Security
 
@@ -15,8 +31,9 @@ own regression tests.
   `xchunked`) was served as a request without a body and its connection kept alive, so a body that
   arrived in a later read was parsed as the next request on the connection. Such a request is now
   refused and the connection closed (RFC 9112 6.3); `Transfer-Encoding: gzip, chunked` is unaffected.
-  A `Transfer-Encoding` field with no coding (empty or whitespace only) is refused the same way. An HTTP/1.0 request carrying `Transfer-Encoding` is no longer kept alive (RFC 9112 6.1). Every
-  release before this one is affected; see the advisory.
+  A `Transfer-Encoding` field with no coding (empty or whitespace only) is refused the same way. An
+  HTTP/1.0 request carrying `Transfer-Encoding` is no longer kept alive (RFC 9112 6.1). Every
+  release before this one is affected; a security advisory will follow.
 - **mbedTLS adapter: `KlPeerCert.verified` could report an unverified certificate as verified.** On
   a client context created with `kl_tls_mbedtls_client_ctx_create_insecure`, `peer_cert` set
   `verified = 1` for any server certificate, because mbedTLS leaves its verify result at 0 when no
