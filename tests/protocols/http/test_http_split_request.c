@@ -461,8 +461,8 @@ static int count_responses(const char *buf) {
 }
 
 /* RFC 9112 6.3: a request whose Transfer-Encoding does not end in chunked cannot be framed. It is
- * refused and the connection closed. Read as a body-less request and kept alive, its body (here, a
- * second write after a pause, so a separate read) would be served as the next request. */
+ * answered 400 and the connection closed. Read as a body-less request and kept alive, its body
+ * (here, a second write after a pause, so a separate read) would be served as the next request. */
 static void te_not_chunked_case(int *utest_result, const char *coding) {
 #if !defined(_WIN32)
     signal(SIGPIPE, SIG_IGN);                        /* the second write may follow the close */
@@ -488,8 +488,8 @@ static void te_not_chunked_case(int *utest_result, const char *coding) {
     read_until_close(fd, resp, sizeof resp, 2500, &closed);
     kl_test_closesock(fd);
     srv_stop(&s);
-    EXPECT_LE(count_responses(resp), 1);                     /* at most the refusal */
-    if (resp[0]) EXPECT_EQ(strncmp(resp, "HTTP/1.1 4", 10), 0);   /* and an error if any */
+    EXPECT_EQ(count_responses(resp), 1);
+    EXPECT_EQ(strncmp(resp, "HTTP/1.1 400 ", 13), 0);
     EXPECT_EQ(closed, 1);
     EXPECT_EQ(g_post_runs, 0);
     EXPECT_EQ(g_second_runs, 0);

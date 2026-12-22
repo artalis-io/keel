@@ -235,6 +235,15 @@ static inline void best_effort_conn_write(KlHttpConn *c, const void *buf, size_t
     "Connection: close\r\n" \
     "\r\n"
 
+/* 400 Bad Request: sent best-effort before closing a connection whose request head the parser
+ * refused (malformed, or framing it cannot determine: RFC 9112 6.3 requires the 400 and the
+ * close), on both the readiness and the completion path. */
+#define KL_HTTP_400_RESPONSE \
+    "HTTP/1.1 400 Bad Request\r\n" \
+    "Content-Length: 0\r\n" \
+    "Connection: close\r\n" \
+    "\r\n"
+
 /* Release a connection and resume listening if paused (defined in http_server.c) */
 void kl_internal_http_server_conn_release(KlHttpServer *s, KlHttpConn *c);
 

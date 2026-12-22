@@ -925,9 +925,9 @@ UTEST(access_log, raw_rejections_and_idle_connections_are_not_logged) {
     snprintf(big_rq, sizeof big_rq, "GET /buf HTTP/1.1\r\nHost: x\r\nX-Pad: %03000d", 0);
     one(port, big_rq, g_wire, sizeof g_wire);
     EXPECT_TRUE(strncmp(g_wire, "HTTP/1.1 431", 12) == 0);
-    /* A malformed head: the connection closes with no response at all. */
+    /* 400: a malformed head. */
     one(port, "GET / HTTP/1.1\r\nHost x\r\nBad Header\r\n\r\n", g_wire, sizeof g_wire);
-    EXPECT_EQ('\0', g_wire[0]);
+    EXPECT_TRUE(strncmp(g_wire, "HTTP/1.1 400", 12) == 0);
     /* 408: a head that never completes. */
     KlSocketHandle fd = cl_connect(port, 0);
     ASSERT_TRUE(fd != KL_INVALID_SOCKET);
@@ -942,7 +942,7 @@ UTEST(access_log, raw_rejections_and_idle_connections_are_not_logged) {
     kl_test_closesock(fd);
     kl_test_sleep_ms(100);
     al_stop();
-    al_print("413, 431, malformed head, 408, idle");
+    al_print("413, 431, 400, 408, idle");
     EXPECT_EQ(0, al_count());
 }
 

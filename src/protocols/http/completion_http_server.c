@@ -877,7 +877,11 @@ static int comp_try_reading(struct KlHttpServer *s, KlHttpConn *c) {
         }
         return 1;
     }
-    if (pr == KL_HTTP1_PARSE_ERROR) { kl_internal_comp_close(s, c); return 0; }
+    if (pr == KL_HTTP1_PARSE_ERROR) {
+        if (c->state != KL_HTTP_CONN_READING) { kl_internal_comp_close(s, c); return 0; }
+        comp_after_state(s, c, kl_internal_http_conn_reject_head(c, KL_HTTP_400_RESPONSE, sizeof(KL_HTTP_400_RESPONSE) - 1));
+        return 0;
+    }
 
     c->comp_drive_head = 1;      /* this drive's one head (comp_tls_drive) */
     KlHttpConnState st = (pr == KL_HTTP1_PARSE_HEADERS_OK)

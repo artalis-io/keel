@@ -233,12 +233,12 @@ typedef struct KlHttpServerConfig {
     /* Post-rejection drain (see docs: early-response teardown). When the server answers a request
      * EARLY, while the client is still uploading, the request body is left unread. Closing a socket
      * with unread received data makes TCP send RST, and the peer then discards the response it had
-     * already buffered, so the client sees a reset instead of the 413/431/415/500/408 explaining
-     * why. After the response is fully flushed the connection therefore half-closes its send side
-     * and drains inbound bytes, bounded BOTH ways so a slow or hostile uploader cannot pin the
-     * single-threaded loop. Draining is asynchronous: one bounded read per loop progression, never
-     * a blocking read-until-empty. Successful keep-alive responses never enter it (their body is
-     * already consumed).
+     * already buffered, so the client sees a reset instead of the 400/413/431/415/500/408
+     * explaining why. After the response is fully flushed the connection therefore half-closes its
+     * send side and drains inbound bytes, bounded BOTH ways so a slow or hostile uploader cannot
+     * pin the single-threaded loop. Draining is asynchronous: one bounded read per loop
+     * progression, never a blocking read-until-empty. Successful keep-alive responses never enter
+     * it (their body is already consumed).
      *
      * Each field is INDEPENDENT and a zero value selects that field's default, per this struct's rule
      * that every member is optional: 0/0 is 64 KiB + 500 ms, 128 KiB/0 is 128 KiB + the default

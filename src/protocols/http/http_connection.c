@@ -1614,10 +1614,8 @@ read_more_headers: ;
                 goto read_more_headers;
             return KL_HTTP_CONN_READING;
         }
-        if (pr == KL_HTTP1_PARSE_ERROR) {
-            c->state = KL_HTTP_CONN_CLOSED;
-            return c->state;
-        }
+        if (pr == KL_HTTP1_PARSE_ERROR)
+            return kl_internal_http_conn_reject_head(c, KL_HTTP_400_RESPONSE, sizeof(KL_HTTP_400_RESPONSE) - 1);
 
         if (pr == KL_HTTP1_PARSE_HEADERS_OK) {
             KlHttpConnState st = conn_dispatch_request(c, router, rest, rest_len);
