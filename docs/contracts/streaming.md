@@ -319,7 +319,12 @@ There is **one** writable/drain notification: the drain empties → the producer
 producer that still owns the stream: see "Producing later" below). On
 the completion axis the bytes go onto the connection's output queue (the one TLS, WebSocket and HTTP/2
 output use), which keeps ≤1 send in flight and moves a producer's backlog onto the queue from the WRITE
-completion (`comp_tls_on_write`); nothing is ever sent synchronously on the loop thread. On readiness
+completion (`comp_tls_on_write`); nothing is ever sent synchronously on the loop thread. A write made
+inside the handler that began the stream is the exception to the bound: while the handler runs nothing
+can drain, so on a completion loop such writes are queued whole and are not refused as queue-full
+(`KL_COMP_STREAM_QUEUE_MAX`, 1 MiB, applies once the handler has returned). What the handler writes
+before it returns is therefore held in full; a producer that must stay bounded writes from later
+callbacks (see "Producing later"). On readiness
 it flushes on writability, including while the connection is suspended: a suspended connection whose
 stream output is waiting has its fd watched for writability (on the same watcher as the hang-up watch)
 until the drain empties, so a producer that stops at a high-water mark and resumes from `on_drain`
