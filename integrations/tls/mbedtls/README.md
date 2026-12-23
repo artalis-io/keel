@@ -24,9 +24,18 @@ If `MBEDTLS_DIR` is unset, the compiler's default search paths are used
 
 | mbedTLS | Status | Notes |
 |---------|--------|-------|
-| 3.6.x (LTS) | Supported | Primary target; validated via `smoke-tls`. |
-| 3.5.x | Expected to work | Same 3.x `mbedtls_pk_parse_key` signature. |
+| 3.6.1 and later 3.6.x (LTS) | Supported | Primary target; validated via `smoke-tls`. |
+| 3.6.0 | Not supported | A TLS 1.3 client read fails when the server sends a session ticket (see below). |
+| 3.5.x | Expected to work, except as for 3.6.0 | Same 3.x `mbedtls_pk_parse_key` signature. |
 | 2.x | Unsupported | Pre-3.0 API differs (`mbedtls_pk_parse_key` arg count, PSA). |
+
+> mbedTLS releases before 3.6.1 report a TLS 1.3 session ticket from the
+> server to the reading application by default
+> (`MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET`); the adapter treats that code
+> as fatal, so an HTTPS client request to a TLS 1.3 server that sends tickets
+> fails (the connection closes; nothing insecure is accepted). 3.6.1 turned
+> that signal off by default (mbedTLS issue 8749). The adapter does not refuse
+> to build against older releases; this table states what is supported.
 
 > The mbedTLS 3.x → 2.x break in `mbedtls_pk_parse_key` is exactly why the
 > adapter is BYO-version and kept out of CI: distros ship incompatible majors.

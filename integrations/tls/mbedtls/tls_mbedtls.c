@@ -297,9 +297,9 @@ static kl_ssize_t tls_write(KlTls *self, KlSocketHandle fd, const void *buf, siz
      * for reading or writing (mbedtls_ssl_write). The other codes it lists as retryable
      * (ASYNC_IN_PROGRESS, CRYPTO_IN_PROGRESS, RECEIVED_NEW_SESSION_TICKET, RECEIVED_EARLY_DATA)
      * need a feature this adapter never enables (an async private key, restartable ECC, server early
-     * data), or, for the ticket signal, one that is off by default from mbedTLS 3.6.2 on
+     * data), or, for the ticket signal, one that is off by default from mbedTLS 3.6.1 on
      * (mbedtls_ssl_conf_tls13_enable_signal_new_session_tickets, a TLS 1.3 client setting). Releases
-     * before 3.6.2 may signal tickets without it; that reaches the read and handshake paths, which
+     * before 3.6.1 may signal tickets without it; that reaches the read and handshake paths, which
      * do not use this latch. mbedTLS itself does not latch it: a transport send that
      * failed part way through a record leaves the rest of it in out_left, and the next
      * mbedtls_ssl_write, with any buffer, flushes that rest and returns its own length for bytes it
