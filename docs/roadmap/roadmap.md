@@ -492,6 +492,54 @@ lifecycle change.
   the hand-written correspondence.
 - TODO: a model with a hand-off thread, or keep execution transfer explicitly test-only.
 
+### R10 to R14: improvements found by the 4.0.0-rc.1 code review (priority: low, 4.1+)
+
+These are architectural and hardening improvements, not 4.0 defects; none changes a 4.0 contract.
+Listing them is not a commitment to implement them or to a release.
+
+### R10: allocate the HTTP/2 stream table on demand (priority: low)
+
+The server allocates a connection's whole stream table, `max_concurrent_streams` entries (128 by
+default, about 3.6 KiB each), as soon as the connection becomes HTTP/2. That is about 464 KiB per
+connection before its first stream, bounded by `max_connections` and configurable through
+`max_concurrent_streams`.
+
+- TODO: grow the table on demand up to `max_concurrent_streams` (or start from a small slab).
+- FIXME (docs): state the per-connection figure next to `max_concurrent_streams`.
+
+### R11: stronger boundary gates (priority: low)
+
+The axis gates (`check-sockaddr-neutral`, G1 to G3) match include text and, for the sockaddr gate, a
+fixed file list, so a header that pulls in the platform socket API indirectly is not caught.
+
+- TODO: derive the sockaddr gate's file set default-deny, as the Tier-1 gate does.
+- TODO: symbol-level checks on protocol objects (no `socket`, `recv`, `send` and similar imports).
+- TODO: a neutral address helper for the PROXY protocol parser in place of `sockcompat.h`.
+
+### R12: wait for writability instead of spinning on a full send buffer (priority: low)
+
+Without an enabled drain, the readiness write helpers retry a would-block send up to 256 times and
+then fail the write, instead of waiting for writability.
+
+- TODO: on would-block, keep the remainder and arm for write (the drain's mechanism).
+- TODO: until then, count interrupted and zero-progress iterations against the same bound.
+
+### R13: stricter chunked trailer syntax (priority: low; behaviour change)
+
+Chunked trailer lines are checked for allowed bytes and strict CRLF framing, then discarded; their
+`name: value` form is not checked. Framing is unaffected.
+
+- TODO: refuse a trailer line that does not start with a field name and a colon (and obs-fold), with
+  400.
+
+### R14: stricter DNS answer validation (priority: low)
+
+The built-in resolver binds each response to its query (question section, transaction ID, 0x20
+case, cookies) but takes any A or AAAA answer of the right length, whatever its owner name or class.
+
+- TODO: require class IN, and accept an address record only for the query name or the target of a
+  CNAME chain that starts at it.
+
 ## Phase A: Optional ABI modernization
 
 This phase carries forward the former R7 item as a separately reviewed compatibility decision.
@@ -549,7 +597,7 @@ P1    platform-layout inventory
 P2-P3 optional platform moves and platform-owned tests
 E1    unified conformance harness
 E2-E3 stress campaign and confidence publication
-R1-R9 4.0 release-review follow-ups (R1, R8 first)
+R1-R14 4.0 release-review follow-ups (R1, R8 first)
 A1-A2 optional KlEventLoop.fd modernization
 B     independently scoped new capabilities
 ```
