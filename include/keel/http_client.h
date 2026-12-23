@@ -225,6 +225,13 @@ typedef struct {
  * Connects, optionally performs TLS handshake, sends request, receives
  * and parses response. Blocks until complete, error, or timeout.
  *
+ * The synchronous client waits for its socket with the host's poll() on the handle
+ * value the provider returns (cfg->sockets). It therefore needs a provider whose
+ * handles are host OS descriptors: a provider whose handles are indices into another
+ * stack (for example lwIP's BSD socket layer, even though it advertises
+ * KL_SOCK_CAP_NATIVE_FD for its own loop) is not supported by the synchronous client;
+ * use the async client on that stack's event provider instead.
+ *
  * @param alloc       Allocator for response data.
  * @param cfg         Client config (timeouts, TLS, limits). May be NULL for defaults.
  * @param method      HTTP method ("GET", "POST", etc.).
