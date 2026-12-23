@@ -392,10 +392,12 @@ jobs:
       - name: Build full core (IOCP link gate)
         run: make OS=windows BACKEND=iocp CC=gcc
 
-      # 41 suites build and run here, so this needs more headroom than the single-suite
-      # step it replaces: ~1 min cold (build + run) on a dev box, and CI runners are slower.
+      # 41 suites build and run here: ~1 min cold (build + run) on a dev box, and CI runners are
+      # slower. Over 40 hosted runs (to 2026-12-22) the step took 11.1 to 15.1 minutes, median 14.2;
+      # three of them reached the old 15-minute bound with every suite still passing. 25 minutes is
+      # about 65% above the longest run.
       - name: Run the IOCP unit + integration suite
-        timeout-minutes: 15
+        timeout-minutes: 25
         run: make OS=windows BACKEND=iocp CC=gcc test-win-iocp
 
       - name: Symbol-namespace gate (IOCP archive)
