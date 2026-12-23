@@ -141,7 +141,7 @@ int  kl_event_wait(KlEventLoop *loop, KlEvent *out, int max, int timeout_ms);
 void kl_event_close(KlEventLoop *loop);
 ```
 
-The kqueue, epoll, and io_uring backends use **edge-triggered** semantics: the event fires once when a fd becomes ready, not continuously while it's ready. This means fewer syscalls under load but requires draining the fd completely on each notification. The poll backend uses **level-triggered** semantics (standard POSIX `poll(2)` behavior).
+The kqueue, epoll, and io_uring backends use **edge-triggered** semantics: the event fires once when a fd becomes ready, not continuously while it's ready. This means fewer syscalls under load. A consumer need not drain the fd on each notification: Keel reads or accepts a bounded amount per report and re-arms with `kl_event_mod`, which on these backends reports a condition that still holds (the provider requirement on `kl_event_mod` in `event.h`). The poll backend uses **level-triggered** semantics (standard POSIX `poll(2)` behavior).
 
 | Backend | Platform | Mechanism |
 |---------|----------|-----------|

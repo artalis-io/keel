@@ -143,6 +143,14 @@ int  kl_event_add(KlEventLoop *loop, KlSocketHandle fd, KlEventMask mask, void *
 /**
  * @brief Modify the event mask for a registered fd.
  *
+ * Provider requirement (KlEventOps.mod), which the in-tree consumers rely on: a successful mod
+ * reports, at a following wait, a condition in the new mask that already holds when the call is
+ * made (a readable descriptor with unread data, a writable one), even on an edge-triggered
+ * backend where no new edge occurs. The shipped backends meet it (EPOLL_CTL_MOD and kqueue EV_ADD
+ * re-evaluate readiness; poll is level-triggered). Keel's HTTP listener, WebSocket and HTTP/2
+ * connections read or accept a bounded amount per report and re-arm with a mod, so a provider
+ * that reports only new edges stalls them.
+ *
  * Provider requirement (KlEventOps.mod), which kl_watcher_mod and the kl_watcher_add upsert rely on:
  * a call that fails leaves the registration of @p fd as it was (its interest and udata, armed or
  * not). A completion backend may accept a change it cannot arm yet and arm it later (io_uring, when
