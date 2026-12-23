@@ -150,7 +150,7 @@ jobs:
     needs: gates
     if: needs.gates.outputs.tier == 'subset'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 95
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Run directory (this run's own temporary directory)
@@ -164,8 +164,12 @@ jobs:
         # The subset holds http1_reuse's MC_Main_NoNestedDrive and _NoNestedReuse (about 21 minutes
         # each on the runner, their cfgs' `\* timeout:` allowances 40). Scheduled from the per-config
         # times of PR #589's full-tier run, 4 jobs take about 33 minutes (22 with those two cut off at
-        # 10 minutes, already past the old 20).
-        timeout-minutes: 55
+        # 10 minutes, already past the old 20). The runners' three speed classes (see the full tier)
+        # stretch that: over 10 hosted runs (to 2026-12-22) the step took 30.1 to 48.5 minutes, and
+        # one timed out at 55 with 469 of 518 configs verified and none failed (about 61 minutes
+        # projected). 90 minutes is about 45% above that, the full tier's rule; the job's timeout
+        # stays above the step's so the verdict step still reports an overrun INCOMPLETE.
+        timeout-minutes: 90
         shell: bash
         run: sh tools/check_tla.sh --tier subset 2>&1 | tee "$TLA_RUN/tlc.out"
       - name: Verdict (COMPLETE-PASS / FAILED / INCOMPLETE)
