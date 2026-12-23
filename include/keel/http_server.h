@@ -335,7 +335,17 @@ typedef struct KlHttpServerConfig {
     const KlSocketProvider *sockets; /**< custom socket provider (bring-your-own stack);
                                       *   NULL = built-in POSIX/Winsock default. Must advertise
                                       *   KL_SOCK_CAP_NATIVE_FD: the readiness event loop needs a
-                                      *   pollable OS descriptor (rejected at init otherwise). */
+                                      *   pollable OS descriptor (rejected at init otherwise).
+                                      *
+                                      *   ON A COMPLETION LOOP (io_uring, IOCP) the server uses
+                                      *   the backend's own (overlapped) provider, so a completion
+                                      *   backend stays a drop-in: this provider is REPLACED at
+                                      *   init, not used, unless it is that provider. A custom
+                                      *   provider cannot take its place (the overlapped
+                                      *   capability is Keel-internal; see <keel/socket.h>), so a
+                                      *   readiness-shaped decorator is silently not consulted
+                                      *   there. Only a pairing that cannot be repaired that way is
+                                      *   rejected (kl_http_server_init returns -1). */
     const KlEventProvider *event_provider; /**< custom event backend (bring-your-own readiness
                                       *   loop, e.g. lwIP); NULL = compiled-in default. Pair it
                                       *   with a `sockets` provider whose handles it can poll. */
