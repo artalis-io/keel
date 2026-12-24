@@ -5,6 +5,36 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ## [Unreleased]
 
+### Documentation
+
+Corrections after 4.0.0-rc.2 that change comments and documentation only: every compiled object is
+byte-identical to rc.2's, so they do not restart the candidate exposure.
+
+- **`KlHttpServerConfig.sockets` on a completion loop.** `http_server.h` now says that on io_uring and
+  IOCP an incompatible provider is replaced at init by the backend's own, as the client already
+  documented.
+- **The synchronous HTTP client needs a provider whose handles the host can poll.**
+  `kl_http_client_request` waits with the host's `poll()`, so an lwIP BSD-style provider is not
+  supported there; `http_client.h` says so.
+- **`kl_event_mod` reports a condition that already holds.** `event.h` states that a successful mod
+  reports at the following wait a condition that already holds; `docs/architecture/overview.md` no
+  longer says a consumer must drain the descriptor completely.
+- **mbedTLS 3.6.1 is the minimum supported 3.6 release.** The adapter's README and comment now name
+  3.6.1 (the TLS 1.3 session-ticket signal is off by default from it, Mbed TLS issue 8749). No
+  build-time check is added.
+- **Streaming on a completion loop.** `docs/contracts/streaming.md` says that writes made inside the
+  handler that began a stream are queued whole, and that `KL_COMP_STREAM_QUEUE_MAX` (1 MiB) applies
+  after the handler returns.
+- **`KlPeerCert` on both sides.** `tls.h` now says that `peer_cert` fills the server's certificate on
+  a client as well as the client certificate on a server (mTLS); that `verified` is 1 only when the
+  session's context verifies peers and the certificate passed, so an insecure client context
+  reports every server certificate with `verified` 0; and that `verified` covers a hostname only when
+  `set_hostname` named one, as Keel's own clients always do.
+- **The `KlStream` read calls are a last touch.** `stream.h` now says that `kl_stream_read_start`,
+  `kl_stream_on_recv` and `kl_stream_resume` can finish a close begun by a delivery before they
+  return, so the stream may already be freed by its owner's `on_close`; the caller must not touch it
+  afterwards.
+
 ## [4.0.0-rc.2] - 2026-12-22
 
 Second release candidate of Keel 4.0, prepared on 2026-12-22; the tag and the prerelease are a

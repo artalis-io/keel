@@ -139,7 +139,8 @@ Linux-host evidence for the Cosmopolitan build target does not qualify macOS or 
 - **Hosted CI only.** Cosmopolitan, musl and i386 (no local host has the toolchain or a 32-bit C
   library; for rc.2 not even the i386 objects built locally), and h2spec, h2load and the curl and
   nghttpd interop (the tools are not on the local hosts). They passed for rc.1's implementation on
-  b3e909f0 (PR #646); for rc.2 they are open until the signed head's run.
+  b3e909f0 (PR #646), and for rc.2 on its signed head 3e4a8a64 (the `release/4.0.0-rc.2` push run
+  51089814975 and pull request run 51089861337, every job success).
 
 ## Qualification items resolved
 
@@ -154,8 +155,8 @@ Linux-host evidence for the Cosmopolitan build target does not qualify macOS or 
 
 ## Not recorded here
 
-- Hosted results on main: the record above is PR checks and local runs; the push runs on main and
-  the signed candidate's own hosted runs are not recorded here.
+- Hosted results on main: the record above is PR checks and local runs. The signed rc.2 candidate's
+  own hosted runs, and main's since, are recorded in [rc_gate.md](rc_gate.md) (sections 5 and 7).
 
 ## For the candidate
 
@@ -165,3 +166,16 @@ merged before publication), the TLA+ full tier COMPLETE-PASS, the local lanes re
 and each platform's category stated. For 4.0.0-rc.2 the local lanes (on 34a85fde), the local full
 tier and the categories are done; the hosted lanes (the i386 lane and the canonical fuzz build
 included), CodeQL and the hosted full tier on the signed head remain.
+
+Done on the signed rc.2 head 3e4a8a64 (recorded 2026-12-24): every standing CI lane green with zero
+non-success jobs in its `release/**` push run (51089814975) and its pull request's run (51089861337),
+25 of 25 jobs each on attempt 2, the i386 lane and the canonical fuzz build included; CodeQL green on
+both; the hosted TLA+ full tier passed (51089815059, 51089861316). Attempt 2 re-ran only the jobs
+that did not pass on attempt 1: two macOS jobs that got no hosted runner, and the push run's
+`Windows (IOCP)`, whose suite step reached its 15-minute limit with every suite passing so far.
+
+For 4.0.0: the release differs from rc.2 only in version metadata and release documentation
+([rc_gate.md](rc_gate.md), section 7). Its own hosted runs on the signed release commit are required
+as for a candidate. When a hosted macOS job gets no runner, the maintainer decides whether a local
+Mac run of that job's steps on the exact tree stands in, and the job is then recorded as missing,
+not passed.

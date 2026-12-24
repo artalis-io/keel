@@ -110,6 +110,14 @@ Each is an entry of [limitations_and_deferrals.md](limitations_and_deferrals.md)
 
 ## Reconciliation for a candidate
 
+After 4.0.0-rc.2 (recorded 2026-12-24): the hosted full tier passed on the signed head 3e4a8a64
+(`release/4.0.0-rc.2` push 51089815059, pull request 51089861316, and again on main). The
+documentation corrections on main since rc.2 changed two modelled headers in comments only
+(`include/keel/http_server.h` for `completion_retire`, `include/keel/event.h` for
+`watcher_lifecycle`); each re-record carries its correspondence note, no specification or config
+changed, and the hosted full tier passed again on main 3c14c97e. `tls.h` and `stream.h`, corrected
+after that, are not modelled files. The live count stays 616.
+
 Done on 4.0.0-rc.2: the corrections change modelled files, and each changed file carries its
 correspondence note (the re-records of 0cb64f7c; `check-tla-sync` passes). `comp_conn` gained the
 client's reset as an action and the property `FinKeepsOutput` with two controls and a witness
