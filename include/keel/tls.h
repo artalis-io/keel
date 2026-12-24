@@ -35,13 +35,23 @@ typedef struct KlTls KlTls;
 struct KlSocketProvider;
 
 /**
- * @brief Verified peer (client) certificate identity from an mTLS handshake.
+ * @brief Peer certificate identity from a completed handshake.
  *
- * Filled by the optional KlTls::peer_cert method. `verified` reports whether
- * the certificate passed CA-chain validation: a certificate can be *present*
- * (client sent one) yet *unverified* (chain/expiry/hostname failure) when the
- * server is configured for optional client auth. Always check `verified` before
- * trusting the identity fields.
+ * Filled by the optional KlTls::peer_cert method, on either side: on a server
+ * it is the client certificate of an mTLS handshake; on a client it is the
+ * server's certificate. `verified` is 1 only when the session's context
+ * verifies peers and the certificate passed that verification. It is 0 when
+ * the certificate is present but failed (chain, expiry, or a hostname set with
+ * set_hostname) and the handshake completed anyway, as a server with optional
+ * client authentication allows. It is also 0 whenever the context verifies
+ * nothing: an insecure client context reports every server certificate with
+ * `verified` 0. Always check `verified` before trusting the identity fields.
+ *
+ * `verified` covers a hostname only when set_hostname named one before the
+ * handshake. Without it, a 1 means only that the chain passed: it does not say
+ * the certificate belongs to the host you meant to reach. Keel's HTTP, HTTP/2
+ * and WebSocket clients always call set_hostname with the URL's host and refuse
+ * to connect when it fails, so this concerns a KlTls session driven directly.
  *
  * String fields are always NUL-terminated (empty string when the field is
  * absent from the certificate). On success, `der` points to backend-owned
@@ -52,7 +62,7 @@ struct KlSocketProvider;
  * peer_cert() returns -1.
  */
 typedef struct {
-    int      verified;               /**< 1 = passed CA verification, 0 = present but not verified */
+    int      verified;               /**< 1 = verified and passed, 0 = not verified or failed (see above) */
     char     subject_cn[256];        /**< Subject CommonName, or "" */
     char     san[512];               /**< Comma-separated DNS/IP SANs, or "" */
     char     issuer_cn[256];         /**< Issuer CommonName, or "" */
@@ -174,11 +184,13 @@ struct KlTls {
     int (*set_hostname)(KlTls *self, const char *hostname);
 
     /**
-     * @brief Extract the verified peer (client) certificate identity.
+     * @brief Extract the peer certificate identity.
      *
-     * Server-side mTLS: fills `*out` with the client certificate presented
-     * during the handshake. Optional: set to NULL if the backend does not
-     * support client-certificate extraction.
+     * Fills `*out` with the certificate the peer presented during the
+     * handshake: the client certificate on a server (mTLS), the server
+     * certificate on a client. Check `out->verified` before trusting it (see
+     * KlPeerCert). Optional: set to NULL if the backend does not support
+     * certificate extraction.
      *
      * On success, `out->der` points to backend-owned bytes. Its address and
      * contents remain valid and unchanged until the next reset() or destroy()
