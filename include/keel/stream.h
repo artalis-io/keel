@@ -136,7 +136,8 @@ int kl_stream_write_free(KlStream *s);
 /** Deliver a completed receive. `ok`=1: `len` bytes in `buf` (the stream's stable read_buf).
  *  `ok`=0: terminal EOF/error (len 0). MUST NOT free/reuse the stream (reuse only after on_close).
  *  May begin a close (kl_stream_close_begin / kl_stream_cancel): any detachment it causes is deferred
- *  until the callback returns, so on_close never fires inside it. */
+ *  until the callback returns, so on_close never fires inside it. It may fire before the read call
+ *  that delivered (kl_stream_read_start, kl_stream_on_recv, kl_stream_resume) returns: see there. */
 typedef void (*KlStreamReadDeliverFn)(void *ctx, const char *buf, size_t len, int ok);
 /** Arm/post the next receive. Readiness: add READ interest. Completion: post_recv. 0 ok, -1 fail. */
 typedef int  (*KlStreamReadArmFn)(void *ctx);
@@ -148,14 +149,21 @@ typedef void (*KlStreamReadDisarmFn)(void *ctx);
 int  kl_stream_read_init(KlStream *s, int completion_mode,
                          KlStreamReadDeliverFn deliver, KlStreamReadArmFn arm,
                          KlStreamReadDisarmFn disarm, void *ctx);
-/** Begin reading: arm the first receive. Returns 0, or -1 if arming failed. */
+/* LAST TOUCH: kl_stream_read_start, kl_stream_on_recv and kl_stream_resume may deliver (an arm can
+ * complete inline). If a delivery began a close, these calls finish it as their last action: the
+ * stream may be detached, on_close may run, and its owner may free it there, all before the call
+ * returns. After any of the three returns, do not touch the stream (not even to check its state)
+ * unless its owner's on_close cannot have freed it. The return value is valid either way. */
+
+/** Begin reading: arm the first receive. Returns 0, or -1 if arming failed. See LAST TOUCH. */
 int  kl_stream_read_start(KlStream *s);
 /** The transport completed a receive: `len` bytes in read_buf, `ok`=1 data / 0 EOF-error. Returns
- *  0, or -1 on a re-arm failure or an oversized completion (fails closed). */
+ *  0, or -1 on a re-arm failure or an oversized completion (fails closed). See LAST TOUCH. */
 int  kl_stream_on_recv(KlStream *s, size_t len, int ok);
 /** STRICT pause: no further delivery/accumulation. Idempotent. */
 void kl_stream_pause(KlStream *s);
-/** Resume: deliver a held completion exactly once (if any) then re-arm. Idempotent. Returns 0/-1. */
+/** Resume: deliver a held completion exactly once (if any) then re-arm. Idempotent. Returns 0/-1.
+ *  See LAST TOUCH. */
 int  kl_stream_resume(KlStream *s);
 /** Logically close the read side (discard any held completion). Idempotent. */
 void kl_stream_read_close(KlStream *s);
