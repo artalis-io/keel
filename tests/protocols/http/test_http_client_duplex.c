@@ -510,3 +510,148 @@ static void exercise_raw_pool(int *utest_result, int early, int fail_wrap) {
 UTEST(http_client_duplex, raw_pooled_session_services_input_during_upload) { exercise_raw_pool(utest_result, 0, 0); }
 UTEST(http_client_duplex, raw_pooled_session_observes_early_final_before_body) { exercise_raw_pool(utest_result, 1, 0); }
 UTEST(http_client_duplex, raw_pooled_session_wrap_allocation_failure_retires_once) { exercise_raw_pool(utest_result, 0, 1); }
+
+/* A buffered provider can expose one small record at a time. Transport input
+ * must not grow merely because each successful read returned few plaintext bytes. */
+typedef struct {
+    int pair[2], ready, destroyed, closes, overflows, bad;
+    size_t sent, peak, request_len;
+    char request[1024], response[32768 + 128];
+    size_t response_len;
+} InputCreditPeer;
+typedef struct {
+    KlTls base;
+    KlAllocator alloc;
+    InputCreditPeer *peer;
+    const KlSocketProvider *sockets;
+    unsigned char input[8192], output[1024];
+    size_t input_off, input_len, output_len;
+    int memory;
+} InputCreditTls;
+static KlSocketHandle credit_socket(void *ctx, int domain, int type, int protocol) {
+    InputCreditPeer *p = ctx;
+    (void)domain; (void)type; (void)protocol;
+    return kl_test_socketpair(p->pair) == 0 ? p->pair[0] : KL_INVALID_SOCKET;
+}
+static int credit_close(void *ctx, KlSocketHandle fd) {
+    InputCreditPeer *p = ctx;
+    int result = kl_test_closesock(fd);
+    p->pair[0] = -1;
+    if (p->pair[1] >= 0) { kl_test_closesock(p->pair[1]); p->pair[1] = -1; }
+    ++p->closes;
+    return result;
+}
+static kl_ssize_t credit_send(void *ctx, KlSocketHandle fd, const void *buf, size_t len) {
+    InputCreditPeer *p = ctx;
+    (void)fd;
+    if (len >= sizeof(p->request) - p->request_len) return -1;
+    memcpy(p->request + p->request_len, buf, len);
+    p->request_len += len; p->request[p->request_len] = 0;
+    if (!p->ready && strstr(p->request, "\r\n\r\n")) {
+        p->ready = 1;
+        if (kl_sockdef_send(p->pair[1], "N", 1) != 1) return -1;
+    }
+    return (kl_ssize_t)len;
+}
+static kl_ssize_t credit_recv(void *ctx, KlSocketHandle fd, void *buf, size_t cap) {
+    InputCreditPeer *p = ctx;
+    if (!p->ready || p->sent == p->response_len) return -1;
+    size_t n = p->response_len - p->sent;
+    if (n > cap) n = cap;
+    memcpy(buf, p->response + p->sent, n); p->sent += n;
+    if (p->sent == p->response_len) {
+        char notification;
+        if (kl_sockdef_recv(fd, &notification, 1) != 1) p->bad = 1;
+    }
+    return (kl_ssize_t)n;
+}
+static const KlSocketOps credit_ops = {
+    .set_nonblocking = dp_nonblock, .socket = credit_socket, .connect = dp_connect,
+    .close = credit_close, .send = credit_send, .recv = credit_recv,
+    .recv_peek = dp_peek, .io_status = dp_status
+};
+static KlTlsResult credit_handshake(KlTls *self, KlSocketHandle fd) {
+    (void)self; (void)fd; return KL_TLS_OK;
+}
+static kl_ssize_t credit_write(KlTls *self, KlSocketHandle fd, const void *buf, size_t len) {
+    InputCreditTls *t = (InputCreditTls *)self;
+    if (!t->memory) return kl_sock_send(t->sockets, fd, buf, len);
+    if (len > sizeof(t->output) - t->output_len) return 0;
+    memcpy(t->output + t->output_len, buf, len); t->output_len += len;
+    return (kl_ssize_t)len;
+}
+static kl_ssize_t credit_read(KlTls *self, KlSocketHandle fd, void *buf, size_t cap) {
+    InputCreditTls *t = (InputCreditTls *)self;
+    if (!cap) return 0;
+    if (!t->memory) {
+        kl_ssize_t n = kl_sock_recv(t->sockets, fd, buf, 1);
+        return n < 0 ? 0 : n;
+    }
+    if (t->input_off == t->input_len) return 0;
+    *(unsigned char *)buf = t->input[t->input_off++];
+    return 1;
+}
+static int credit_feed(KlTls *self, const void *buf, size_t len) {
+    InputCreditTls *t = (InputCreditTls *)self;
+    t->memory = 1;
+    if (t->input_off) {
+        memmove(t->input, t->input + t->input_off, t->input_len - t->input_off);
+        t->input_len -= t->input_off; t->input_off = 0;
+    }
+    if (len > sizeof(t->input) - t->input_len) { ++t->peer->overflows; return -1; }
+    if (len) memcpy(t->input + t->input_len, buf, len);
+    t->input_len += len;
+    if (t->input_len > t->peer->peak) t->peer->peak = t->input_len;
+    return 0;
+}
+static kl_ssize_t credit_drain(KlTls *self, void *buf, size_t cap) {
+    InputCreditTls *t = (InputCreditTls *)self;
+    size_t n = t->output_len < cap ? t->output_len : cap;
+    if (n) memcpy(buf, t->output, n);
+    memmove(t->output, t->output + n, t->output_len - n); t->output_len -= n;
+    return (kl_ssize_t)n;
+}
+static void credit_reset(KlTls *self) { (void)self; }
+static KlTlsResult credit_shutdown(KlTls *self, KlSocketHandle fd) {
+    (void)self; (void)fd; return KL_TLS_OK;
+}
+static void credit_destroy(KlTls *self) {
+    InputCreditTls *t = (InputCreditTls *)self;
+    ++t->peer->destroyed; kl_free(&t->alloc, t, sizeof(*t));
+}
+static void credit_sockets(KlTls *self, const KlSocketProvider *sp) {
+    ((InputCreditTls *)self)->sockets = sp;
+}
+static KlTls *credit_factory(KlTlsCtx *ctx, KlAllocator *a) {
+    InputCreditTls *t = kl_malloc(a, sizeof(*t));
+    if (!t) return NULL;
+    memset(t, 0, sizeof(*t)); t->alloc = *a; t->peer = (InputCreditPeer *)ctx;
+    t->base = (KlTls){ .handshake = credit_handshake, .read = credit_read, .write = credit_write,
+        .shutdown = credit_shutdown, .pending = dt_pending, .reset = credit_reset,
+        .destroy = credit_destroy, .feed_input = credit_feed, .drain_output = credit_drain,
+        .set_socket_provider = credit_sockets, .set_hostname = dt_hostname };
+    return &t->base;
+}
+UTEST(http_client_duplex, small_plaintext_records_do_not_overfill_provider_input) {
+    InputCreditPeer p = { .pair = {-1, -1} };
+    const char *header = "HTTP/1.1 200 OK\r\nContent-Length: 32768\r\nConnection: close\r\n\r\n";
+    size_t head = strlen(header);
+    memcpy(p.response, header, head); memset(p.response + head, 'B', 32768);
+    p.response_len = head + 32768;
+    KlSocketProvider sp = { .ops = &credit_ops, .context = &p, .capabilities = KL_SOCK_CAP_NATIVE_FD };
+    KlTlsConfig tls = { .ctx = (KlTlsCtx *)&p, .factory = credit_factory };
+    KlHttpClientConfig cfg = { .sockets = &sp, .tls = &tls, .timeout_ms = 1000 };
+    KlAllocator a = kl_allocator_default(); KlHttpClientResponse response = {0};
+    int result = kl_http_client_request(&a, &cfg, "GET", "https://127.0.0.1/", NULL, 0, NULL, 0, &response);
+    fprintf(stderr, "input credit: result=%d error=%d peak=%zu overflows=%d bytes=%zu\n",
+            result, response.error, p.peak, p.overflows, response.body_len);
+    EXPECT_EQ(result, 0); EXPECT_EQ(response.status, 200);
+    EXPECT_EQ(response.body_len, (size_t)32768);
+    int bad = 0;
+    if (response.body) {
+        for (size_t i = 0; i < response.body_len; ++i) if (response.body[i] != 'B') bad = 1;
+    } else bad = 1;
+    EXPECT_EQ(bad, 0); EXPECT_EQ(p.overflows, 0); EXPECT_LE(p.peak, (size_t)8192);
+    kl_http_client_response_free(&response);
+    EXPECT_EQ(p.destroyed, 1); EXPECT_EQ(p.closes, 1); EXPECT_EQ(p.bad, 0);
+}

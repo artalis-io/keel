@@ -210,9 +210,7 @@ static int sync_tls_stage(SyncTls *t) {
     return 0;
 }
 
-/* A bounded nonblocking step. Feeding ciphertext invokes no TLS operation, so it
- * is allowed while an earlier provider write still needs its exact retry. */
-static int sync_tls_pump(SyncTls *t, KlSocketHandle fd) {
+static int sync_tls_output_step(SyncTls *t, KlSocketHandle fd) {
     if (sync_tls_stage(t) < 0) return -1;
     if (!t->send_dead && t->wire_off < t->wire_len) {
         kl_ssize_t n = kl_sock_send(t->sockets, fd, t->wire + t->wire_off,
@@ -227,6 +225,10 @@ static int sync_tls_pump(SyncTls *t, KlSocketHandle fd) {
             if (st != KL_IO_WOULD_BLOCK && st != KL_IO_INTERRUPTED) t->send_dead = 1;
         }
     }
+    return 0;
+}
+
+static int sync_tls_input_step(SyncTls *t, KlSocketHandle fd) {
     if (!t->transport_eof) {
         unsigned char input[SYNC_TLS_FEED_CAP];
         kl_ssize_t n = kl_sock_recv(t->sockets, fd, input, sizeof(input));
@@ -245,6 +247,12 @@ static int sync_tls_pump(SyncTls *t, KlSocketHandle fd) {
         }
     }
     return 0;
+}
+
+/* A bounded nonblocking step. Feeding ciphertext invokes no TLS operation, so it
+ * is allowed while an earlier provider write still needs its exact retry. */
+static int sync_tls_pump(SyncTls *t, KlSocketHandle fd) {
+    return sync_tls_output_step(t, fd) < 0 ? -1 : sync_tls_input_step(t, fd);
 }
 
 static int sync_tls_interest(SyncTls *t) {
@@ -294,9 +302,21 @@ static kl_ssize_t sync_tls_read(KlTls *self, KlSocketHandle fd, void *buf, size_
         return n;
     }
     if (!len) return 0;
-    if (sync_tls_pump(t, fd) < 0) return -1;
-    if (t->write_pending) return 0; /* only the pending write may invoke the provider */
+    if (sync_tls_output_step(t, fd) < 0) return -1;
+    if (t->write_pending) {
+        /* Feeding input is allowed; only the exact pending write can call the engine. */
+        if (sync_tls_input_step(t, fd) < 0) return -1;
+        return 0;
+    }
     kl_ssize_t n = t->inner->read(t->inner, fd, buf, len);
+    if (n == 0) {
+        uint64_t before_input = t->progress;
+        if (sync_tls_input_step(t, fd) < 0) return -1;
+        /* One retry after newly fed ciphertext keeps an ordinary async pool
+         * handoff from waiting on an OS edge for bytes already inside TLS. */
+        if (!t->transport_eof && t->progress != before_input)
+            n = t->inner->read(t->inner, fd, buf, len);
+    }
     if (n > 0 && (size_t)n > len) { t->fatal = 1; return -1; }
     if (n < 0) {
         t->read_ended = 1;
@@ -304,7 +324,9 @@ static kl_ssize_t sync_tls_read(KlTls *self, KlSocketHandle fd, void *buf, size_
         return -1;
     }
     if (n > 0) ++t->progress;
-    if (sync_tls_pump(t, fd) < 0) return -1;
+    /* A small successful plaintext read does not grant another ciphertext
+     * window. Further protocol progress remains owned by the caller's budget. */
+    if (sync_tls_output_step(t, fd) < 0) return -1;
     if (!n && t->transport_eof) { t->fatal = 1; return -1; }
     return n;
 }
