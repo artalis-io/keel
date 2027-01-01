@@ -304,22 +304,71 @@ static int nonblock(int fd) {
     return fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 }
 
-/* Drive both sessions' handshakes to completion over the two fds. Returns 0. */
+/* These fixtures send no application bytes until both peers are ready.
+ * A finished peer must still consume control records (e.g. TLS 1.3 tickets)
+ * while the other endpoint is blocked writing its final flight. Fail on
+ * unexpected plaintext instead of silently consuming it. */
 static int drive_handshake(KlTls *cli, int cfd, KlTls *srv, int sfd) {
-    int cdone = 0, sdone = 0;
-    for (int iter = 0; iter < 200 && (!cdone || !sdone); iter++) {
-        if (!cdone) {
-            KlTlsResult r = cli->handshake(cli, cfd);
-            if (r == KL_TLS_OK) cdone = 1;
-            else if (r == KL_TLS_ERROR) { fprintf(stderr, "client hs error\n"); return -1; }
+    KlTls *peer[] = {cli, srv};
+    const int fd[] = {cfd, sfd};
+    KlTlsResult state[] = {KL_TLS_WANT_WRITE, KL_TLS_WANT_READ};
+    for (int iter = 0; iter < 200; iter++) {
+        for (int i = 0; i < 2; i++) {
+            if (state[i] == KL_TLS_OK) continue;
+            state[i] = peer[i]->handshake(peer[i], fd[i]);
+            if (state[i] == KL_TLS_ERROR) return -1;
         }
-        if (!sdone) {
-            KlTlsResult r = srv->handshake(srv, sfd);
-            if (r == KL_TLS_OK) sdone = 1;
-            else if (r == KL_TLS_ERROR) { fprintf(stderr, "server hs error\n"); return -1; }
+        if (state[0] == KL_TLS_OK && state[1] == KL_TLS_OK) return 0;
+        for (int i = 0; i < 2; i++) {
+            if (state[i] == KL_TLS_OK && state[1 - i] == KL_TLS_WANT_WRITE) {
+                unsigned char byte;
+                if (peer[i]->read(peer[i], fd[i], &byte, 1) != 0) return -1;
+            }
         }
     }
-    return (cdone && sdone) ? 0 : -1;
+    fprintf(stderr, "handshake exhausted 200 turns: client=%d server=%d\n",
+            (int)state[0], (int)state[1]);
+    return -1;
+}
+
+/* Model a final flight larger than the socket queue deterministically,
+ * independent of OS buffer minima, provider defaults and ticket sizes. */
+typedef struct {
+    KlTls base;
+    int *pending;
+    int calls, writer;
+} Flight;
+
+static KlTlsResult flight_step(KlTls *self, KlSocketHandle fd) {
+    Flight *f = (Flight *)self;
+    (void)fd;
+    f->calls++;
+    return f->writer && *f->pending ? KL_TLS_WANT_WRITE : KL_TLS_OK;
+}
+
+static kl_ssize_t flight_read(KlTls *self, KlSocketHandle fd, void *buf, size_t len) {
+    Flight *f = (Flight *)self;
+    (void)fd;
+    (void)buf;
+    (void)len;
+    assert(!f->writer && *f->pending > 0);
+    (*f->pending)--;
+    return 0;
+}
+
+static void test_final_flight(void) {
+    for (int reverse = 0; reverse < 2; reverse++) {
+        int pending = 3;
+        Flight pair[2] = {0};
+        for (int i = 0; i < 2; i++) {
+            pair[i].base.handshake = flight_step;
+            pair[i].base.read = flight_read;
+            pair[i].pending = &pending;
+            pair[i].writer = i;
+        }
+        assert(drive_handshake(&pair[reverse].base, -1, &pair[1 - reverse].base, -1) == 0);
+        assert(pair[0].calls == 1 && pair[1].calls == 4 && pending == 0);
+    }
 }
 
 /* Write `msg` from `w` (on wfd), read it back on `r` (on rfd), assert equal. */
@@ -2924,6 +2973,7 @@ int main(void) {
     /* Before any OpenSSL allocation: the hook test_reset_alloc_failure arms (a pass-through). */
     g_oom_hooked = CRYPTO_set_mem_functions(oom_malloc, oom_realloc, oom_free);
 #endif
+    test_final_flight();
     srand(1234);
     KlAllocator alloc = kl_allocator_default();
 
