@@ -879,7 +879,7 @@ static int observed_tls_eof(KlTls *self) {
 }
 KlTls *kl_internal_tls_observer_wrap(KlTls *inner, const KlSocketProvider *base, KlAllocator *alloc) {
     if (!inner || !inner->set_socket_provider) return inner;
-    ObservedTlsOwner *existing = observed_tls_owner(inner);
+    const ObservedTlsOwner *existing = observed_tls_owner(inner);
     if (existing) {
         if (!existing->unobserved_rebinding && existing->io.base == base) return inner;
         inner->destroy(inner);

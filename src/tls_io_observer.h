@@ -32,72 +32,74 @@ static inline void tls_observe_result(KlTlsIoObservation *o, kl_ssize_t n,
     if (n > 0 && direction == KL_EVENT_READ && consumed && (size_t)n <= SIZE_MAX-o->input)
         o->input += (size_t)n;
 }
+/* SPI callbacks keep their mutable context signature; pure forwarders recover
+ * that concrete context type before borrowing it through a read-only alias. */
 static inline int tls_observe_set_nonblocking(void *ctx, KlSocketHandle fd) {
-    KlTlsIoObservation *o = ctx;
+    const KlTlsIoObservation *o = (KlTlsIoObservation *)ctx;
     return kl_sock_set_nonblocking(o->base, fd);
 }
 static inline int tls_observe_set_blocking(void *ctx, KlSocketHandle fd) {
-    KlTlsIoObservation *o = ctx;
+    const KlTlsIoObservation *o = (KlTlsIoObservation *)ctx;
     return kl_sock_set_blocking(o->base, fd);
 }
 static inline void tls_observe_set_cloexec(void *ctx, KlSocketHandle fd) {
-    KlTlsIoObservation *o = ctx;
+    const KlTlsIoObservation *o = (KlTlsIoObservation *)ctx;
     kl_sock_set_cloexec(o->base, fd);
 }
 static inline void tls_observe_set_nosigpipe(void *ctx, KlSocketHandle fd) {
-    KlTlsIoObservation *o = ctx;
+    const KlTlsIoObservation *o = (KlTlsIoObservation *)ctx;
     kl_sock_set_nosigpipe(o->base, fd);
 }
 static inline int tls_observe_set_reuseaddr(void *ctx, KlSocketHandle fd, int on) {
-    KlTlsIoObservation *o = ctx;
+    const KlTlsIoObservation *o = (KlTlsIoObservation *)ctx;
     return kl_sock_set_reuseaddr(o->base, fd, on);
 }
 static inline int tls_observe_set_reuseport(void *ctx, KlSocketHandle fd, int on) {
-    KlTlsIoObservation *o = ctx;
+    const KlTlsIoObservation *o = (KlTlsIoObservation *)ctx;
     return kl_sock_set_reuseport(o->base, fd, on);
 }
 static inline int tls_observe_set_ipv6only(void *ctx, KlSocketHandle fd, int on) {
-    KlTlsIoObservation *o = ctx;
+    const KlTlsIoObservation *o = (KlTlsIoObservation *)ctx;
     return kl_sock_set_ipv6only(o->base, fd, on);
 }
 static inline int tls_observe_set_tcp_nodelay(void *ctx, KlSocketHandle fd, int on) {
-    KlTlsIoObservation *o = ctx;
+    const KlTlsIoObservation *o = (KlTlsIoObservation *)ctx;
     return kl_sock_set_tcp_nodelay(o->base, fd, on);
 }
 static inline int tls_observe_set_cork(void *ctx, KlSocketHandle fd, int on) {
-    KlTlsIoObservation *o = ctx;
+    const KlTlsIoObservation *o = (KlTlsIoObservation *)ctx;
     return kl_sock_set_cork(o->base, fd, on);
 }
 static inline KlSocketHandle tls_observe_socket(void *ctx, int domain, int type, int protocol) {
-    KlTlsIoObservation *o = ctx;
+    const KlTlsIoObservation *o = (KlTlsIoObservation *)ctx;
     return kl_sock_socket(o->base, domain, type, protocol);
 }
 static inline int tls_observe_connect(void *ctx, KlSocketHandle fd, const KlSockAddr *addr) {
-    KlTlsIoObservation *o = ctx;
+    const KlTlsIoObservation *o = (KlTlsIoObservation *)ctx;
     return kl_sock_connect(o->base, fd, addr);
 }
 static inline int tls_observe_bind(void *ctx, KlSocketHandle fd, const KlSockAddr *addr) {
-    KlTlsIoObservation *o = ctx;
+    const KlTlsIoObservation *o = (KlTlsIoObservation *)ctx;
     return kl_sock_bind(o->base, fd, addr);
 }
 static inline int tls_observe_listen(void *ctx, KlSocketHandle fd, int backlog) {
-    KlTlsIoObservation *o = ctx;
+    const KlTlsIoObservation *o = (KlTlsIoObservation *)ctx;
     return kl_sock_listen(o->base, fd, backlog);
 }
 static inline KlSocketHandle tls_observe_accept(void *ctx, KlSocketHandle fd, KlSockAddr *peer) {
-    KlTlsIoObservation *o = ctx;
+    const KlTlsIoObservation *o = (KlTlsIoObservation *)ctx;
     return kl_sock_accept(o->base, fd, peer);
 }
 static inline int tls_observe_close(void *ctx, KlSocketHandle fd) {
-    KlTlsIoObservation *o = ctx;
+    const KlTlsIoObservation *o = (KlTlsIoObservation *)ctx;
     return kl_sock_close(o->base, fd);
 }
 static inline int tls_observe_get_local_addr(void *ctx, KlSocketHandle fd, KlSockAddr *addr) {
-    KlTlsIoObservation *o = ctx;
+    const KlTlsIoObservation *o = (KlTlsIoObservation *)ctx;
     return kl_sock_get_local_addr(o->base, fd, addr);
 }
 static inline int tls_observe_get_so_error(void *ctx, KlSocketHandle fd, int *out_err) {
-    KlTlsIoObservation *o = ctx;
+    const KlTlsIoObservation *o = (KlTlsIoObservation *)ctx;
     return kl_sock_get_so_error(o->base, fd, out_err);
 }
 static inline kl_ssize_t tls_observe_recv_peek(void *ctx, KlSocketHandle fd, void *buf, size_t len) {
@@ -124,7 +126,7 @@ static inline kl_ssize_t tls_observe_sendfile(void *ctx, KlSocketHandle fd, int 
     return n;
 }
 static inline int tls_observe_shutdown(void *ctx, KlSocketHandle fd, KlShutdownHow how) {
-    KlTlsIoObservation *o = ctx;
+    const KlTlsIoObservation *o = (KlTlsIoObservation *)ctx;
     return kl_sock_shutdown(o->base, fd, how);
 }
 static inline kl_ssize_t tls_observe_dgram_send(void *ctx, KlSocketHandle fd, const void *data, size_t len, const KlSockAddr *dest, const KlSockAddr *src, int tos) {
