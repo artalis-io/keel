@@ -999,7 +999,15 @@ static void comp_tls_drive_once(struct KlHttpServer *s, KlHttpConn *c) {
     if (c->state == KL_HTTP_CONN_TLS_HANDSHAKE) {
         KlHttpConnState st = kl_internal_http_conn_on_handshake(c);      /* reads fed ciphertext */
         if (kl_internal_comp_tls_flush(c) < 0) { kl_internal_comp_close(s, c); return; }   /* push HS records */
-        if (st == KL_HTTP_CONN_TLS_HANDSHAKE) {             /* still handshaking: read more */
+        if (st == KL_HTTP_CONN_TLS_HANDSHAKE) {
+            /* A full memory BIO can block halfway through a flight. The peer may need the
+             * remainder before it can reply. Let the send completion retry the handshake,
+             * without feeding another receive. An empty queue has no writable event to wait
+             * for, so fail a provider that cannot make progress instead of spinning. */
+            if (c->tls_want == KL_EVENT_WRITE) {
+                if (comp_tlsq_idle(c)) kl_internal_comp_close(s, c);
+                return;
+            }
             if (kl_internal_comp_post_recv(c) < 0) kl_internal_comp_close(s, c);
             return;
         }
@@ -1556,6 +1564,13 @@ static void comp_tls_on_write(struct KlHttpServer *s, KlHttpConn *c) {
         if (c->tls && comp_tlsq_absorb_ring(c) < 0) { kl_internal_comp_close(s, c); return; }
     }
     if (comp_tlsq_kick(c) < 0) { kl_internal_comp_close(s, c); return; }   /* anything queued since */
+    /* One retry per drained flight. A short backend post leaves the next send in flight.
+     * comp_tls_drive can close or dispatch the connection, so do not touch it afterwards. */
+    if (c->state == KL_HTTP_CONN_TLS_HANDSHAKE && c->tls_want == KL_EVENT_WRITE &&
+        comp_tlsq_idle(c)) {
+        comp_tls_drive(s, c);
+        return;
+    }
     /* A streamed response that is SENDING: what its producer wrote since the end mark was set (from
      * the on_drain above, which may also have ended the stream) is this response's too. Its end is
      * everything appended so far, and while the outbound buffer still holds bytes it is not over:
