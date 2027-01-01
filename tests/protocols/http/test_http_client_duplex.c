@@ -28,6 +28,7 @@ struct DuplexPeer {
     int early, retry, stall, bad_read, callbacks, delivered, write_calls;
     int close_records, recv_calls, send_calls, control_on_empty, generated_control, extra_wire, extra_read;
     int restart_handshake, handshake_calls, released_pending, abandon_at, abandon_advances;
+    int raw_signals, ticket_signal, response_signal;
     unsigned pending_checksum;
     size_t retried_len;
     size_t partial;
@@ -65,7 +66,13 @@ static kl_ssize_t dp_send(void *ctx, KlSocketHandle fd, const void *buf, size_t 
     (void)fd;
     ++p->send_calls;
     if (len == 1 && *(const char *)buf == 'K') { p->extra_wire = 1; return 1; }
-    if (!p->ticket) return -1;
+    if (!p->ticket) {
+        if (p->raw_signals && !p->ticket_signal) {
+            if (kl_sockdef_send(p->pair[1], "T", 1) != 1) return -1;
+            p->ticket_signal = 1;
+        }
+        return -1;
+    }
     if (len == 1 && *(const char *)buf == '!') { ++p->close_records; return 1; }
     size_t n = len;
     if (p->partial && n > p->partial) n = p->partial;
@@ -73,6 +80,10 @@ static kl_ssize_t dp_send(void *ctx, KlSocketHandle fd, const void *buf, size_t 
     memcpy(p->request + p->request_len, buf, n);
     p->request_len += n;
     p->request[p->request_len] = 0;
+    if (p->raw_signals && !p->response_signal && strstr(p->request, "\r\n\r\n")) {
+        if (kl_sockdef_send(p->pair[1], "R", 1) != 1) return -1;
+        p->response_signal = 1;
+    }
     return (kl_ssize_t)n;
 }
 static kl_ssize_t dp_recv(void *ctx, KlSocketHandle fd, void *buf, size_t len) {
@@ -84,7 +95,13 @@ static kl_ssize_t dp_recv(void *ctx, KlSocketHandle fd, void *buf, size_t len) {
         *(char *)buf = 'H'; return 1;
     }
     if (p->extra_wire) { p->extra_wire = 0; *(char *)buf = 'E'; return 1; }
-    if (!p->ticket) { p->ticket = 1; *(char *)buf = 'T'; return 1; }
+    if (!p->ticket) {
+        if (p->raw_signals) {
+            char marker;
+            if (!p->ticket_signal || kl_sockdef_recv(fd, &marker, 1) != 1 || marker != 'T') return -1;
+        }
+        p->ticket = 1; *(char *)buf = 'T'; return 1;
+    }
     if (p->session && p->session->pending_write && !p->retry_input && !p->stall) {
         p->retry_input = 1; *(char *)buf = 'I'; return 1;
     }
@@ -93,6 +110,10 @@ static kl_ssize_t dp_recv(void *ctx, KlSocketHandle fd, void *buf, size_t len) {
         size_t body = p->request_len - (size_t)(end + 4 - p->request);
         int chunked = strstr(p->request, "Transfer-Encoding: chunked") != NULL;
         if (p->early || (chunked ? strstr(end + 4, "0\r\n\r\n") != NULL : body >= 6)) {
+            if (p->raw_signals) {
+                char marker;
+                if (kl_sockdef_recv(fd, &marker, 1) != 1 || marker != 'R') return -1;
+            }
             *(char *)buf = 'R'; return 1;
         }
     }
@@ -403,3 +424,89 @@ UTEST(http_client_duplex, quiescent_session_hands_transport_to_explicit_buffer_c
 UTEST_MAIN();
 
 UTEST(http_client_duplex, explicit_buffer_handoff_is_not_reclaimed_from_pool) { exercise_duplex(utest_result, 0, 0, 0, 6, 0); }
+
+/* A reusable session need not originate in the synchronous client. Simulate an
+ * authenticated async/external owner, returning its readiness-mode provider
+ * session through the public keyed pool API. */
+typedef struct { KlAllocator base; int fail_next, live; } RawPoolAllocator;
+static void *raw_pool_malloc(void *ctx, size_t n) {
+    RawPoolAllocator *a = ctx;
+    if (a->fail_next) { a->fail_next = 0; return NULL; }
+    void *p = kl_malloc(&a->base, n);
+    if (p) ++a->live;
+    return p;
+}
+static void *raw_pool_realloc(void *ctx, void *p, size_t old, size_t n) {
+    RawPoolAllocator *a = ctx;
+    if (a->fail_next) { a->fail_next = 0; return NULL; }
+    void *q = kl_realloc(&a->base, p, old, n);
+    if (!p && q) ++a->live;
+    return q;
+}
+static void raw_pool_free(void *ctx, void *p, size_t n) {
+    RawPoolAllocator *a = ctx;
+    if (p) --a->live;
+    kl_free(&a->base, p, n);
+}
+static void exercise_raw_pool(int *utest_result, int early, int fail_wrap) {
+    DuplexPeer p = { .pair = {-1, -1}, .early = early, .ticket = early, .partial = 3, .raw_signals = 1 };
+    KlSocketProvider sockets = { .ops = &dp_ops, .context = &p, .capabilities = KL_SOCK_CAP_NATIVE_FD };
+    RawPoolAllocator accounting = { .base = kl_allocator_default() };
+    KlAllocator alloc = { raw_pool_malloc, raw_pool_realloc, raw_pool_free, &accounting };
+    KlTlsConfig tls = { .ctx = (KlTlsCtx *)&p, .factory = dt_factory };
+    KlHttpClientConfig cfg = { .tls = &tls, .sockets = &sockets, .timeout_ms = 25 };
+    KlEventCtx ev;
+    int initialized = kl_event_ctx_init(&ev, &alloc) == 0;
+    EXPECT_TRUE(initialized);
+    if (!initialized) return;
+    ev.sockets = &sockets; /* public pool API uses its context's provider identity */
+    KlHttpClientPool pool;
+    int pooled = kl_http_client_pool_init(&pool, NULL, &alloc, &ev) == 0;
+    EXPECT_TRUE(pooled);
+    if (!pooled) { kl_event_ctx_free(&ev); return; }
+    KlHttpClientPoolConn conn = { .fd = dp_socket(&p, 0, 0, 0) };
+    conn.tls = dt_factory(tls.ctx, &alloc);
+    EXPECT_TRUE(kl_handle_valid(conn.fd) && conn.tls);
+    if (kl_handle_valid(conn.fd) && conn.tls) {
+        conn.tls->set_socket_provider(conn.tls, &sockets);
+        EXPECT_EQ(conn.tls->set_hostname(conn.tls, "127.0.0.1"), 0);
+        EXPECT_EQ(conn.tls->handshake(conn.tls, conn.fd), KL_TLS_OK);
+        EXPECT_EQ(p.session->memory, 0);
+        EXPECT_EQ(kl_http_client_pool_release_tls(&pool, &conn, "127.0.0.1", 443, &tls, NULL, 0), 0);
+        KlHttpClientResponse response = {0};
+        accounting.fail_next = fail_wrap;
+        int result = kl_http_client_request_pooled(&pool, &alloc, &cfg, "POST",
+                                    "https://127.0.0.1/", NULL, 0, "hello!", 6, &response);
+        if (fail_wrap) {
+            EXPECT_EQ(result, -1);
+            EXPECT_EQ(response.error, KL_ERR_TLS_HANDSHAKE);
+            EXPECT_EQ(accounting.fail_next, 0);
+            EXPECT_EQ(p.shutdowns, 0);
+            EXPECT_EQ(p.request_len, (size_t)0);
+            EXPECT_EQ(kl_http_client_pool_idle_count(&pool), 0);
+        } else {
+        EXPECT_EQ(result, 0);
+        EXPECT_EQ(response.status, early ? 417 : 200);
+        EXPECT_EQ(response.body_len, (size_t)3);
+        if (response.body) EXPECT_EQ(memcmp(response.body, "yes", 3), 0);
+        EXPECT_EQ(p.sockets, 1); /* preserve the actual pooled connection */
+        EXPECT_EQ(p.delivered, 1);
+        EXPECT_EQ(p.bad_read, 0);
+        if (early) {
+            char *end = strstr(p.request, "\r\n\r\n");
+            EXPECT_TRUE(end && p.request_len == (size_t)(end + 4 - p.request));
+            EXPECT_EQ(kl_http_client_pool_idle_count(&pool), 0);
+        } else EXPECT_EQ(kl_http_client_pool_idle_count(&pool), 1);
+        }
+        kl_http_client_response_free(&response);
+    }
+    kl_internal_http_client_pool_discard_sp(&sockets, &conn);
+    kl_http_client_pool_free(&pool);
+    kl_event_ctx_free(&ev);
+    EXPECT_EQ(p.destroyed, 1);
+    EXPECT_EQ(p.closes, 1);
+    EXPECT_EQ(accounting.live, 0);
+}
+UTEST(http_client_duplex, raw_pooled_session_services_input_during_upload) { exercise_raw_pool(utest_result, 0, 0); }
+UTEST(http_client_duplex, raw_pooled_session_observes_early_final_before_body) { exercise_raw_pool(utest_result, 1, 0); }
+UTEST(http_client_duplex, raw_pooled_session_wrap_allocation_failure_retires_once) { exercise_raw_pool(utest_result, 0, 1); }

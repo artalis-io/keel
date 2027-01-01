@@ -1401,6 +1401,19 @@ int kl_http_client_request_pooled(KlHttpClientPool *pool,
         /* Pool hit: reuse connection. It is non-blocking, as every connection of this client is. */
         fd = pconn.fd;
         tls = pconn.tls;
+        if (tls && !sync_tls_session(tls)) {
+            /* An async client or external owner may have created this session.
+             * Adopt its idle transport using the same bounded duplex machinery
+             * as a fresh synchronous handshake. wrap consumes inner on failure. */
+            pconn.tls = NULL;
+            tls = sync_tls_wrap(tls, alloc, sockets, fd);
+            pconn.tls = tls;
+            if (!tls) {
+                resp->error = step_error(deadline, KL_ERR_TLS_HANDSHAKE);
+                kl_internal_http_client_pool_discard_sp(sockets, &pconn);
+                return -1;
+            }
+        }
     } else {
         /* Pool miss: connect fresh */
         KlError conn_err = KL_ERR_NONE;
