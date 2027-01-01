@@ -213,6 +213,13 @@ static KlTls *waiting_tls_create(KlTlsCtx *ctx, KlAllocator *alloc) {
 }
 static KlTlsConfig g_waiting_tls = { .ctx = NULL, .factory = waiting_tls_create };
 static KlTlsConfig g_mock_tls = { .ctx = NULL, .factory = mock_tls_create };
+/* This fixture exercises the socket-BIO split-record knob specifically. */
+static KlTls *socket_mock_tls_create(KlTlsCtx *ctx, KlAllocator *alloc) {
+    KlTls *tls = mock_tls_create(ctx, alloc);
+    if (tls) { tls->feed_input = NULL; tls->drain_output = NULL; }
+    return tls;
+}
+static KlTlsConfig g_socket_mock_tls = { .ctx = NULL, .factory = socket_mock_tls_create };
 
 enum { TIMEOUT_MS = 300, WATCHDOG_MS = 2500, BOUND_MS = 1500 };
 
@@ -255,10 +262,27 @@ UTEST(client_deadline, sync_tls_partial_record_times_out) {
     p.mode = PEER_PARTIAL;
     static Run r;
     run_init(&r, "https", p.port, TIMEOUT_MS);
-    r.cfg.tls = &g_mock_tls;
+    r.cfg.tls = &g_socket_mock_tls;
     kl_atomic_store_int(&mock_tls_split_record, (int)(64));      /* the 3 bytes sent are part of a 64-byte record */
     long took = run_watched(&r, &p, WATCHDOG_MS);
     kl_atomic_store_int(&mock_tls_split_record, (int)(0));
+    ASSERT_GE(took, 0);
+    ASSERT_LT(took, (long)BOUND_MS);
+    ASSERT_EQ(r.rc, -1);
+    ASSERT_EQ(r.err, KL_ERR_TIMEOUT);
+}
+
+UTEST(client_deadline, sync_buffer_tls_partial_record_times_out) {
+    static Peer p;
+    memset(&p, 0, sizeof p);
+    ASSERT_EQ(peer_listen(&p), 0);
+    p.mode = PEER_PARTIAL;
+    static Run r;
+    run_init(&r, "https", p.port, TIMEOUT_MS);
+    r.cfg.tls = &g_mock_tls;
+    mock_tls_comp_record = 64;              /* the same incomplete record in buffer mode */
+    long took = run_watched(&r, &p, WATCHDOG_MS);
+    mock_tls_comp_record = 0;
     ASSERT_GE(took, 0);
     ASSERT_LT(took, (long)BOUND_MS);
     ASSERT_EQ(r.rc, -1);
