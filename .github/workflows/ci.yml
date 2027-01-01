@@ -19,6 +19,7 @@ on:
           - c2af6f4f5ecd2e58aa21b99e2aec578308a034e4
           - 58c7e9ce1f32b8f1d49e78e39af88824c93f5161
           - f4084e28fe48f5833604af4728e68c26c7fdd083
+          - 6403ccb803d45e7aada66ff8d13723bf8d66c129
   push:
     branches: [main, 'release/**']
   pull_request:
@@ -46,7 +47,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$QUALIFICATION_COMMIT" in
-            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083) ;;
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129) ;;
             *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
           esac
           test "$(git rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
@@ -111,7 +112,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$QUALIFICATION_COMMIT" in
-            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083) ;;
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129) ;;
             *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
           esac
           test "$(git rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
@@ -172,7 +173,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$QUALIFICATION_COMMIT" in
-            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083) ;;
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129) ;;
             *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
           esac
           test "$(git rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
@@ -262,7 +263,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$QUALIFICATION_COMMIT" in
-            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083) ;;
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129) ;;
             *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
           esac
           test "$(git rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
@@ -316,7 +317,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$QUALIFICATION_COMMIT" in
-            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083) ;;
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129) ;;
             *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
           esac
           test "$(git rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
@@ -355,7 +356,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$QUALIFICATION_COMMIT" in
-            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083) ;;
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129) ;;
             *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
           esac
           test "$(git rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
@@ -456,7 +457,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$QUALIFICATION_COMMIT" in
-            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083) ;;
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129) ;;
             *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
           esac
           test "$(git rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
@@ -540,7 +541,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$QUALIFICATION_COMMIT" in
-            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083) ;;
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129) ;;
             *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
           esac
           test "$(git rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
@@ -633,7 +634,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$QUALIFICATION_COMMIT" in
-            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083) ;;
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129) ;;
             *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
           esac
           test "$(git rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
@@ -679,7 +680,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$QUALIFICATION_COMMIT" in
-            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083) ;;
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129) ;;
             *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
           esac
           test "$(git rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
@@ -731,7 +732,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$QUALIFICATION_COMMIT" in
-            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083) ;;
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129) ;;
             *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
           esac
           test "$(git rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
@@ -773,7 +774,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$QUALIFICATION_COMMIT" in
-            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083) ;;
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129) ;;
             *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
           esac
           test "$(git rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
@@ -809,7 +810,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$QUALIFICATION_COMMIT" in
-            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083) ;;
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129) ;;
             *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
           esac
           test "$(git rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
@@ -869,7 +870,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$QUALIFICATION_COMMIT" in
-            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083) ;;
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129) ;;
             *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
           esac
           test "$(git rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
@@ -1079,7 +1080,7 @@ jobs:
         run: |
           set -eu
           case "$QUALIFICATION_COMMIT" in
-            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083) ;;
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129) ;;
             *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
           esac
           # checkout's safe-directory setting uses its temporary HOME; trust only this workspace here.
@@ -1119,7 +1120,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$QUALIFICATION_COMMIT" in
-            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083) ;;
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129) ;;
             *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
           esac
           test "$(git rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
@@ -1178,7 +1179,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$QUALIFICATION_COMMIT" in
-            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083) ;;
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129) ;;
             *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
           esac
           test "$(git rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
@@ -1293,7 +1294,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$QUALIFICATION_COMMIT" in
-            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083) ;;
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129) ;;
             *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
           esac
           test "$(git rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
@@ -1391,7 +1392,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$QUALIFICATION_COMMIT" in
-            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083) ;;
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129) ;;
             *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
           esac
           test "$(git rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
