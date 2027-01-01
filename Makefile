@@ -1845,6 +1845,7 @@ check-tla-record:
 
 check-tla-selftest:
 	@sh tools/check_tla.sh --selftest
+	@python3 tools/check_tla_shards.py selftest
 	@sh tools/tla_scope.sh --selftest
 
 TLA_BASE ?= origin/main

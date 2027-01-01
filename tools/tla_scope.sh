@@ -44,7 +44,7 @@
 #                  only the full tier checks the claim over every config.
 #   R5 verification  any other file under verification/ that is not *.md: an input to TLC or to the
 #                  tooling the rules above do not name. Unknown, so treated as a model change.
-#   R6 tooling     tools/check_tla*.sh, tools/tla_scope.sh, tools/tla_fixtures/**,
+#   R6 tooling     tools/check_tla*.sh and *.py, tools/tla_scope.sh, tools/tla_fixtures/**, tools/tla_shard_fixtures/**,
 #                  .github/workflows/tla.yml, or a Makefile change touching a TLA line: the runner,
 #                  the gates, the tier definitions in code, this decision and the workflow. A change to
 #                  how verification runs is qualified by running all of it.
@@ -136,7 +136,7 @@ decide() {
                 done
             fi ;;
         verification/*) reason "R5 verification input changed (not documentation): $p" ;;
-        tools/check_tla*.sh|tools/tla_scope.sh|tools/tla_fixtures/*|.github/workflows/tla.yml)
+        tools/check_tla*.sh|tools/check_tla*.py|tools/tla_scope.sh|tools/tla_fixtures/*|tools/tla_shard_fixtures/*|.github/workflows/tla.yml)
             reason "R6 verification tooling or workflow changed: $p" ;;
         Makefile) [ "$mkfile_tla" = no ] || reason "R6 Makefile change touches the TLA+ targets" ;;
         *)
@@ -275,7 +275,7 @@ selftest() {
     check 'a model-sync record'               full 'R4 model-sync record' ''
     inputs 'verification/tla/m/notes.txt' ''
     check 'another verification input'        full 'R5 verification input' ''
-    for f in tools/check_tla.sh tools/check_tla_sync.sh tools/tla_scope.sh tools/tla_fixtures/order/Order.tla .github/workflows/tla.yml; do
+    for f in tools/check_tla.sh tools/check_tla_sync.sh tools/check_tla_shards.py tools/check_tla_shards_test.py tools/tla_scope.sh tools/tla_fixtures/order/Order.tla tools/tla_shard_fixtures/small/Small.tla .github/workflows/tla.yml; do
         inputs "$f" ''
         check "tooling: $f"                   full 'R6 verification tooling' ''
     done

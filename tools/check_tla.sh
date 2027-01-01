@@ -59,6 +59,9 @@
 # Usage: tools/check_tla.sh [--tier subset|full] [--jobs N] [--model <dir>]... [--list | --record | --check-manifest]
 #        tools/check_tla.sh --selftest
 #   --jobs N   TLC processes at a time (else $TLC_JOBS, else the default below)
+#   --config-list FILE  partial execution, one exact tier config ID per line; its marker
+#              is <tier>-partial and cannot qualify the tier with --verdict
+#   KEEL_TLA_EVIDENCE  exclusive new directory for per-config verdict TSVs and raw TLC logs
 #   --model    restrict to verification/tla/<dir> (repeatable)
 #   --list     validate, print the selected configs; no TLC, no JDK needed
 #   --check-manifest  validate only, and print the size of each tier (no TLC, no JDK needed)
@@ -128,6 +131,7 @@ KEEL_TLA_LOGS=${KEEL_TLA_LOGS:-}
 KEEL_TLA_SCHEDLOG=${KEEL_TLA_SCHEDLOG:-}
 KEEL_TLA_COVERAGE_BASE=${KEEL_TLA_COVERAGE_BASE:-}
 KEEL_TLA_DONE=${KEEL_TLA_DONE:-}
+KEEL_TLA_EVIDENCE=${KEEL_TLA_EVIDENCE:-}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 MODELS=${KEEL_TLA_MODELS:-$ROOT/verification/tla}
 COVERAGE="$MODELS/coverage.tsv"
@@ -481,10 +485,12 @@ tier=full
 models=""
 allmodels=1
 mode=run
+config_list=""
 while [ $# -gt 0 ]; do
     case "$1" in
     --tier) tier=${2:-}; shift 2 ;;
     --jobs) TLC_JOBS=${2:-}; shift 2 ;;
+    --config-list) config_list=${2:-}; shift 2 ;;
     --model) models="$models ${2:-}"; allmodels=0; shift 2 ;;
     --list) mode=list; shift ;;
     --record) mode=record; shift ;;
@@ -493,6 +499,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 case "$tier" in subset|full) ;; *) echo "check-tla: --tier must be subset or full"; exit 2 ;; esac
+[ -z "$config_list" ] || [ "$mode" = run ] || { echo "check-tla: --config-list is only valid for a run"; exit 2; }
 # A marker from an earlier run must not vouch for this one (see "Completion marker" above).
 if [ "$mode" = run ] && [ -n "$KEEL_TLA_DONE" ]; then
     rm -f "$KEEL_TLA_DONE" "$KEEL_TLA_DONE.tmp"
@@ -874,6 +881,44 @@ if [ "$mode" = list ]; then
     exit 0
 fi
 
+# A shard is a partial execution of an already validated tier, never a full-tier
+# completion marker. The outer shard aggregate must account for the whole tier.
+marker_tier=$tier
+if [ -n "$config_list" ]; then
+    [ "$mode" = run ] && [ -f "$config_list" ] && [ -s "$config_list" ] || {
+        echo "check-tla: FAILED: --config-list needs a nonempty file in run mode"; exit 1;
+    }
+    awk 'NF != 1 || $0 !~ /^[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+$/ || seen[$0]++ { bad = 1 }
+         END { exit bad }' "$config_list" || {
+        echo "check-tla: FAILED: malformed or duplicate config-list ID"; exit 1;
+    }
+    : > "$work/canonical"
+    i=1
+    while [ "$i" -le "$n" ]; do
+        { read -r model; read -r name; } < "$work/run/$i/.task"
+        printf '%s\t%s/%s\n' "$i" "$model" "$name" >> "$work/canonical"
+        i=$((i + 1))
+    done
+    mkdir "$work/selected"
+    selected=0
+    while IFS= read -r id || [ -n "$id" ]; do
+        index=$(awk -F '\t' -v id="$id" '$2 == id { print $1 }' "$work/canonical")
+        [ -n "$index" ] || { echo "check-tla: FAILED: config-list ID $id is not in the $tier tier"; exit 1; }
+        selected=$((selected + 1))
+        mv "$work/run/$index" "$work/selected/$selected"
+    done < "$config_list"
+    rm -rf "$work/run"
+    mv "$work/selected" "$work/run"
+    n=$selected
+    marker_tier="$tier-partial"
+    tdesc="partial execution of $tier ($n selected configs; not a tier qualification)"
+fi
+if [ -n "$KEEL_TLA_EVIDENCE" ]; then
+    # Exclusive directory creation prevents a stale verdict from another attempt.
+    mkdir "$KEEL_TLA_EVIDENCE" || { echo "check-tla: FAILED: evidence directory already exists or cannot be created"; exit 1; }
+    KEEL_TLA_EVIDENCE=$(cd "$KEEL_TLA_EVIDENCE" && pwd)
+fi
+
 sha256_of() {
     if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'
     else shasum -a 256 "$1" | awk '{print $1}'; fi
@@ -1097,6 +1142,18 @@ run_one() {
         } > "$work/res/$i.tmp"
     fi
     mv "$work/res/$i.tmp" "$work/res/$i"
+    if [ -n "$KEEL_TLA_EVIDENCE" ]; then
+        verdict=ok
+        [ -z "$why" ] || verdict=FAIL
+        # Each worker owns one numbered record. Publish the log before the record;
+        # interruption leaves no complete record, which the aggregate rejects.
+        if cp "$log" "$KEEL_TLA_EVIDENCE/$i.log.tmp"; then
+            mv "$KEEL_TLA_EVIDENCE/$i.log.tmp" "$KEEL_TLA_EVIDENCE/$i.log"
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+                "$model/$name" "$verdict" "$rc" "$secs" "$expect" "$trace" "$states" > "$KEEL_TLA_EVIDENCE/$i.tsv.tmp"
+            mv "$KEEL_TLA_EVIDENCE/$i.tsv.tmp" "$KEEL_TLA_EVIDENCE/$i.tsv"
+        fi
+    fi
 }
 
 # A worker claims the next unclaimed config until none is left. It runs without errexit: a step that
@@ -1163,7 +1220,7 @@ fi
 if [ -n "$KEEL_TLA_DONE" ] && [ "$nnov" -eq 0 ]; then
     if [ $bad -ne 0 ]; then result=FAILED; else result=OK; fi
     printf 'tier %s\nconfigs %s\nverdicts %s\nfailed %s\nresult %s\nelapsed %s\n' \
-        "$tier" "$n" "$n" "$nbad" "$result" "$elapsed" > "$KEEL_TLA_DONE.tmp"
+        "$marker_tier" "$n" "$n" "$nbad" "$result" "$elapsed" > "$KEEL_TLA_DONE.tmp"
     mv "$KEEL_TLA_DONE.tmp" "$KEEL_TLA_DONE"
 fi
 if [ $bad -ne 0 ]; then echo "check-tla: FAILED ($nbad of $n configs in the $tdesc; ${elapsed}s with $jobs jobs)"; exit 1; fi

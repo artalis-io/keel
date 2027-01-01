@@ -469,3 +469,55 @@ holds no request, and accepts it again for the slot's next request (an ABA), so 
 a later request is excluded only by the caller obligation, while token paths stay safe without it.
 Properties, configs, the API table and the assume-guarantee entries are in
 [slot_pool/README.md](slot_pool/README.md).
+
+## Complete-tier CI sharding
+
+The full tier uses `tools/check_tla_shards.py`: three deterministic shards, at
+most two hosted shard jobs concurrently, then one complete-tier aggregate. The
+subset policy and the independent source-correspondence, coverage and scope
+gates are unchanged. Only `TLA+ verdict` remains the required branch check.
+No config, bound, negative control, witness or per-config timeout is removed.
+The existing 100-minute TLC step and 110-minute job allowances remain per shard.
+
+Planning first asks the existing checker for the complete validated tier.
+Scheduling weights do not select coverage. Configs are assigned longest first
+to the lowest-weight shard, with config ID and shard index breaking ties. The
+pinned timing identities in `timing-weights.json` include config and module
+hashes. Unmatched identities use their explicit timeout allowance (at least the
+600-second default) as a conservative scheduling weight and are still assigned.
+Changing a model therefore cannot silently reuse an unrelated timing identity.
+
+The 624-config reference campaign took 10,368.8 seconds with two TLC processes,
+with 20,283.9 summed per-config seconds and a longest config of 2,630.1 seconds.
+Its eight `tls_handshake` configs are not on the current main inventory, which
+has 616 configs; the planner always follows the actual validated inventory.
+Three shards with four workers per runner and two concurrent runners replay
+that timing set at approximately 58.6 minutes elapsed and 102.4 runner-minutes.
+These are scheduling estimates, not measured hosted qualification or a runtime
+guarantee. Keep the existing memory-aware worker/heap defaults. The separate
+59-config CompConn campaign is pinned by its different exact module identity.
+
+Each plan binds the source commit, Git trees, tracked working bytes, model and
+coverage identities, expected outcomes and trace steps. Each shard preserves
+its expected IDs, actual completion records, runtimes and raw TLC logs. The
+existing checker still validates exact named outcomes and required trace steps;
+the aggregate rechecks those logs against the plan. A partial runner marker is
+labelled `<tier>-partial`, so the ordinary full-tier verdict rejects it.
+The aggregate requires every canonical ID exactly once and rejects missing,
+duplicate, incomplete, failed, cancelled or mixed-source shards. A timeout is
+incomplete evidence, never a successful qualification.
+
+Local reproduction (Python 3, Git, the existing JDK/TLC prerequisites):
+
+```sh
+python3 tools/check_tla_shards.py plan --tier full --shards 3 --output /tmp/plan.json
+python3 tools/check_tla_shards.py run --plan /tmp/plan.json --index 0 --output /tmp/results/shard-0
+# Run indices 1 and 2, each into a fresh output directory, then:
+python3 tools/check_tla_shards.py aggregate --plan /tmp/plan.json --results /tmp/results --output /tmp/full.json
+python3 tools/check_tla_shards.py selftest
+```
+
+The self-test runs actual small TLC shards with positive, negative and witness
+configs, then rejects deliberately incomplete or altered aggregates. It never
+runs the production full tier. A complete production full-tier campaign remains
+required by the existing scope and release policy.
