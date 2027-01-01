@@ -129,12 +129,26 @@ ssize_t kl_sockdef_recv_peek(KlSocketHandle f, void *b, size_t n) { (void)f;(voi
 /* Every link: the async HTTP client marks the sockets it creates close-on-exec (kl_sock_set_cloexec),
  * as the datagram core does. */
 void kl_sockdef_set_cloexec(KlSocketHandle f) { (void)f; }
+/* The observer preserves the complete socket seam; firmware supplies its provider.
+ * These default operations remain fail-closed when no provider implements them. */
+int kl_sockdef_set_blocking(KlSocketHandle f) { (void)f; return -1; }
+int kl_sockdef_set_reuseaddr(KlSocketHandle f, int on) { (void)f; (void)on; return -1; }
+int kl_sockdef_set_reuseport(KlSocketHandle f, int on) { (void)f; (void)on; return -1; }
+int kl_sockdef_set_ipv6only(KlSocketHandle f, int on) { (void)f; (void)on; return -1; }
+int kl_sockdef_set_tcp_nodelay(KlSocketHandle f, int on) { (void)f; (void)on; return -1; }
+int kl_sockdef_set_cork(KlSocketHandle f, int on) { (void)f; (void)on; return -1; }
+int kl_sockdef_bind(KlSocketHandle f, const KlSockAddr *a) { (void)f; (void)a; return -1; }
+int kl_sockdef_listen(KlSocketHandle f, int backlog) { (void)f; (void)backlog; return -1; }
+int kl_sockdef_get_local_addr(KlSocketHandle f, KlSockAddr *a) { (void)f; (void)a; return -1; }
+int kl_sockdef_shutdown(KlSocketHandle f, KlShutdownHow how) { (void)f; (void)how; return -1; }
+kl_ssize_t kl_sockdef_writev(KlSocketHandle f, const KlIoVec *iov, int count) {
+    (void)f; (void)iov; (void)count; return -1;
+}
+kl_ssize_t kl_sockdef_sendfile(KlSocketHandle out, int in, uint64_t *offset, size_t count) {
+    (void)out; (void)in; (void)offset; (void)count; return -1;
+}
+KlSocketHandle kl_sockdef_accept(KlSocketHandle f, KlSockAddr *peer) { (void)f; (void)peer; return KL_INVALID_SOCKET; }
 #if defined(KEEL_FS_LINK_DGRAM) || defined(KEEL_FS_LINK_DNS)
-/* Datagram-path socket seams referenced by the datagram core (a client-only link never binds / reads
- * the local addr / needs the datagram data-plane, so these live under the composition-probe guard). The
- * DNS layer rides KlDatagram, so its probe needs them too. */
-int  kl_sockdef_bind(KlSocketHandle f, const KlSockAddr *a) { (void)f;(void)a; return -1; }
-int  kl_sockdef_get_local_addr(KlSocketHandle f, KlSockAddr *a) { (void)f;(void)a; return -1; }
 const struct KlDatagramOps *kl_sockdef_dgram(void) { return NULL; }
 int  kl_sockdef_dgram_send_dropped(void) { return 0; }
 #endif

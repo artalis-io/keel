@@ -276,11 +276,26 @@ no replacement timer. Timer-allocation failure ends the request cleanly; success
 cancellation and free cancel owned receive/resume timers before retirement. This provides a bounded
 continuation, not recursive retry or an unconditional polling loop.
 
+**Asynchronous writes.** A zero application write leaves its exact buffer, remaining length and
+serialization cursor pending. The request sender and each chunk phase wait for the current
+observed READ/WRITE dependency before retrying; they do not call the TLS read operation while that
+write is pending. Every outer provider write resets the observation, so a no-I/O zero cannot inherit
+a stale READ hint. An opaque zero retains the historical WRITE fallback, which cannot establish
+progress for arbitrary hidden provider state. Watcher-update failure uses ordinary terminal I/O
+cleanup, and the original request deadline remains in force. No retry timer, extra buffer or
+unconditional local continuation is added by write-direction selection.
+
+The separate bounded [ClientWriteDirection model](../../verification/tla/client_write_direction/README.md)
+covers five serialization phases, exact retry ownership, finite transport, fresh observations,
+cancellation and deadlines. Its old-selector controls detect redundant input-blocked calls while
+also preserving the defective implementation's possible eventual recovery. Neither this model nor
+the receive model proves every provider operation or unconditional production liveness.
+
 **Verification boundary and provider policy.** The maintained tests distinguish socket and buffer
 transports, opaque/no-hook providers and actual native backends. If a provider hides a necessary
 retry direction without observable socket I/O or owned buffered output, the client retains its
 legacy READ fallback on the receive path; this observer cannot prove progress for that hidden
-state. Asynchronous write retry direction remains a separate qualification obligation. Applications and
+state. Applications and
 providers still select and enforce cryptographic policy. No mandatory provider, public ABI change,
 verification bypass or broad post-quantum security guarantee is introduced.
 

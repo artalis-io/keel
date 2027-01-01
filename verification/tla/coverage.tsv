@@ -52,6 +52,25 @@ client_read_output	MC_Witness_CancelledTimer	subset	invariant W_CancelledTimer	S
 client_read_output	MC_Witness_OutputWithoutInput	subset	invariant W_OutputOnlyContinuation	Spec	-	W_OutputOnlyContinuation	-	PeerSend Read
 client_read_output	MC_Witness_Partial	subset	invariant W_Partial	Spec	-	W_Partial	-	Read
 client_read_output	MC_Witness_TimerAllocationFailure	subset	invariant W_AllocationFailure	Spec	-	W_AllocationFailure	-	Read
+client_write_direction	MC_Buggy_ChangedRetryArgs	subset	invariant ExactRetry	Spec	-	ExactRetry	-	WriteNeedRead
+client_write_direction	MC_Buggy_OriginalSelector_Interest	subset	invariant ReadHasInterest	Spec	-	ReadHasInterest	-	WriteNeedRead
+client_write_direction	MC_Buggy_OriginalSelector_Retries	subset	invariant NoSpuriousRetry	Spec	-	NoSpuriousRetry	-	WriteNeedRead Signal
+client_write_direction	MC_Buggy_RetireBeforeDestroy	subset	invariant BorrowLivesThroughDestroy	Spec	-	BorrowLivesThroughDestroy	-	WriteNeedRead Cancel Retire
+client_write_direction	MC_Buggy_StaleOpaque	subset	invariant FreshOpaque	Spec	-	FreshOpaque	-	WriteNeedRead PeerInput Signal WriteOpaqueZero
+client_write_direction	MC_OriginalSelector_Recovery	subset	ok	FairSpec	-	Delivered	-	-
+client_write_direction	MC_Progress_N1_Opaque0	subset	ok	FairSpec	-	Delivered	-	-
+client_write_direction	MC_Progress_N1_Opaque1	subset	ok	FairSpec	-	Delivered	-	-
+client_write_direction	MC_Progress_N2_Opaque0	subset	ok	FairSpec	-	Delivered	-	-
+client_write_direction	MC_Progress_N2_Opaque1	subset	ok	FairSpec	-	Delivered	-	-
+client_write_direction	MC_Safety_N1_Opaque0	subset	ok	Spec	-	BorrowLivesThroughDestroy Bounded CancelHasNoCallback Conserved ExactRetry FreshOpaque NoFalseDelivery NoSpuriousRetry ReadHasInterest RetiredHasNoOwners TerminalMonotone TerminalStable TypeOK	-	-
+client_write_direction	MC_Safety_N1_Opaque1	subset	ok	Spec	-	BorrowLivesThroughDestroy Bounded CancelHasNoCallback Conserved ExactRetry FreshOpaque NoFalseDelivery NoSpuriousRetry ReadHasInterest RetiredHasNoOwners TerminalMonotone TerminalStable TypeOK	-	-
+client_write_direction	MC_Safety_N2_Opaque0	subset	ok	Spec	-	BorrowLivesThroughDestroy Bounded CancelHasNoCallback Conserved ExactRetry FreshOpaque NoFalseDelivery NoSpuriousRetry ReadHasInterest RetiredHasNoOwners TerminalMonotone TerminalStable TypeOK	-	-
+client_write_direction	MC_Safety_N2_Opaque1	subset	ok	Spec	-	BorrowLivesThroughDestroy Bounded CancelHasNoCallback Conserved ExactRetry FreshOpaque NoFalseDelivery NoSpuriousRetry ReadHasInterest RetiredHasNoOwners TerminalMonotone TerminalStable TypeOK	-	-
+client_write_direction	MC_Witness_CancelPending	subset	invariant W_CancelPending	Spec	-	W_CancelPending	-	WriteNeedRead Cancel DestroyProvider Retire
+client_write_direction	MC_Witness_Opaque	subset	invariant W_Opaque	Spec	-	W_Opaque	-	WriteNeedRead PeerInput Signal WriteOpaqueZero
+client_write_direction	MC_Witness_PartialWire	subset	invariant W_PartialWire	Spec	-	W_PartialWire	-	WritePositive PeerDrain
+client_write_direction	MC_Witness_RepeatedRead	subset	invariant W_RepeatedRead	Spec	-	W_RepeatedRead	-	PeerInput WriteNeedRead
+client_write_direction	MC_Witness_WriteFullAfterRead	subset	invariant W_WriteFullAfterRead	Spec	-	W_WriteFullAfterRead	-	WritePositive WriteNeedRead PeerInput Signal WriteNeedWrite
 comp_conn	MC_Buggy_ClosingNeverReleases	subset	temporal Ends	FairSpec	Tls=FALSE	Ends	-	ReapRecv SweepRest
 comp_conn	MC_Buggy_CountDeferred	subset	invariant OpsAccounted	Spec	Tls=FALSE	OpsAccounted	-	Resume
 comp_conn	MC_Buggy_DeferNoMark	subset	invariant NoOrphanRead	Spec	Tls=FALSE	NoOrphanRead	-	Resume

@@ -169,3 +169,4 @@ tests/test_version.c
 tests/test_wakeup.c
 tests/test_watcher_aba.c
 tests/test_watcher_failure.c
+tests/protocols/http/test_http_client_write_direction.c

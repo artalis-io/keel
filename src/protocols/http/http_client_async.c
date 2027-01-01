@@ -814,14 +814,27 @@ static void async_handle_tls_handshake(KlHttpClient *c)
 
 /* ── State: SENDING ──────────────────────────────────────────────── */
 
+/* A TLS write can need input before accepting any application bytes. Keep
+ * the exact write arguments pending, and wait on the observed dependency.
+ * Opaque providers retain the historical writable fallback. */
+static void cli_wait_tls_write(KlHttpClient *c)
+{
+    KlEventMask want = kl_internal_tls_observer_want(c->tls);
+    if (!want) want = KL_EVENT_WRITE;
+    if (kl_watcher_mod(c->ev_ctx, c->fd, want) < 0) {
+        c->error = KL_ERR_IO;
+        async_complete_error(c);
+    }
+}
+
 static void async_handle_sending(KlHttpClient *c)
 {
     while (c->request_sent < c->request_len) {
         kl_ssize_t w = kl_internal_http_client_io_write(c->sockets, c->fd, c->tls,
                               c->request_buf + c->request_sent,
                               c->request_len - c->request_sent);
-        if (w == 0 && c->tls) {   /* TLS WANT_WRITE: the send buffer is full; wait for writable */
-            kl_watcher_rearm(c->ev_ctx, c->fd);
+        if (w == 0 && c->tls) {
+            cli_wait_tls_write(c);
             return;
         }
         if (w < 0) {
@@ -899,7 +912,7 @@ static void async_handle_sending_stream(KlHttpClient *c)
                 kl_ssize_t w = kl_internal_http_client_io_write(c->sockets, c->fd, c->tls,
                                       c->chunk_hdr + c->chunk_hdr_sent,
                                       c->chunk_hdr_len - c->chunk_hdr_sent);
-                if (w == 0 && c->tls) { kl_watcher_rearm(c->ev_ctx, c->fd); return; }   /* WANT_WRITE */
+                if (w == 0 && c->tls) { cli_wait_tls_write(c); return; }
                 if (w < 0) {
                     if (!c->tls && kl_sock_io_status(c->sockets) == KL_IO_WOULD_BLOCK) {
                         kl_watcher_rearm(c->ev_ctx, c->fd);
@@ -920,7 +933,7 @@ static void async_handle_sending_stream(KlHttpClient *c)
                 kl_ssize_t w = kl_internal_http_client_io_write(c->sockets, c->fd, c->tls,
                                       c->chunk_buf + c->chunk_sent,
                                       c->chunk_len - c->chunk_sent);
-                if (w == 0 && c->tls) { kl_watcher_rearm(c->ev_ctx, c->fd); return; }   /* WANT_WRITE */
+                if (w == 0 && c->tls) { cli_wait_tls_write(c); return; }
                 if (w < 0) {
                     if (!c->tls && kl_sock_io_status(c->sockets) == KL_IO_WOULD_BLOCK) {
                         kl_watcher_rearm(c->ev_ctx, c->fd);
@@ -946,7 +959,7 @@ static void async_handle_sending_stream(KlHttpClient *c)
                 kl_ssize_t w = kl_internal_http_client_io_write(c->sockets, c->fd, c->tls,
                                       c->chunk_hdr + c->chunk_hdr_sent,
                                       c->chunk_hdr_len - c->chunk_hdr_sent);
-                if (w == 0 && c->tls) { kl_watcher_rearm(c->ev_ctx, c->fd); return; }   /* WANT_WRITE */
+                if (w == 0 && c->tls) { cli_wait_tls_write(c); return; }
                 if (w < 0) {
                     if (!c->tls && kl_sock_io_status(c->sockets) == KL_IO_WOULD_BLOCK) {
                         kl_watcher_rearm(c->ev_ctx, c->fd);
@@ -968,7 +981,7 @@ static void async_handle_sending_stream(KlHttpClient *c)
                 kl_ssize_t w = kl_internal_http_client_io_write(c->sockets, c->fd, c->tls,
                                       c->chunk_hdr + c->chunk_hdr_sent,
                                       c->chunk_hdr_len - c->chunk_hdr_sent);
-                if (w == 0 && c->tls) { kl_watcher_rearm(c->ev_ctx, c->fd); return; }   /* WANT_WRITE */
+                if (w == 0 && c->tls) { cli_wait_tls_write(c); return; }
                 if (w < 0) {
                     if (!c->tls && kl_sock_io_status(c->sockets) == KL_IO_WOULD_BLOCK) {
                         kl_watcher_rearm(c->ev_ctx, c->fd);

@@ -1,0 +1,3 @@
+spec ClientWriteDirection.tla 2632612129-6458
+file src/protocols/http/http_client_async.c 30997144-94568 initial
+file src/protocols/http/http_client_common.c 2859902573-38403 model unchanged: model unchanged: Const-only qualification of existing in kl_internal_tls_observer_wrap. This local alias only reads unobserved_rebinding and io.base before the existing return/destroy paths; allocation, provider mutation, calls, state transitions and ownership remain unchanged.
