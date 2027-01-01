@@ -191,66 +191,116 @@ jobs:
             !${{ env.TLA_RUN }}/tmp
           if-no-files-found: warn
 
-  # The full tier: required when the scope says so, nightly, on release/** pushes and on a full
-  # dispatch. The TLC step's timeout is below the job's, so a run that overruns fails its step and
-  # the verdict step still runs and reports it INCOMPLETE; a cancelled job reports the same.
-  full:
-    name: TLA+ full tier (every config, negative controls included)
+  # Complete coverage is planned from the validated tier, never from timing data.
+  # Three LPT shards, at most two hosted runners concurrently. Existing per-config
+  # and per-job allowances stay unchanged; model bounds and controls are untouched.
+  full-plan:
+    name: TLA+ complete full-tier shard plan
     needs: gates
     if: needs.gates.outputs.tier == 'full'
     runs-on: ubuntu-latest
-    timeout-minutes: 110
+    timeout-minutes: 20
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Run directory (this run's own temporary directory) and the exact tree
+      - name: Validate full inventory and produce deterministic exact-source plan
+        id: plan
         run: |
-          run="$RUNNER_TEMP/tla-full-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          mkdir -p "$run/tmp"
-          { echo "TLA_RUN=$run"; echo "TMPDIR=$run/tmp"; echo "KEEL_TLA_LOGS=$run/failed"; echo "KEEL_TLA_DONE=$run/complete"; } >> "$GITHUB_ENV"
-          echo "commit $(git rev-parse HEAD) tree $(git rev-parse 'HEAD^{tree}')" | tee "$run/tree"
-          # The runner's CPU model: the hosted runners differ in speed (see the TLC step's timeout).
-          { grep -m1 '^model name' /proc/cpuinfo || echo 'model name: unknown'; } | tee "$run/cpu"
-      # One job, the configs spread over the runner's CPUs: TLC_JOBS defaults to one TLC process per
-      # CPU, each with a heap sized so the processes fit in the RAM (verification/tla/README.md,
-      # "Running TLC in parallel"). The opening lines of the step's output show the tier, the job
-      # count, the heap, and the TLC and JDK versions. The runner itself, not a make target, so that a
-      # Makefile edit cannot narrow what CI runs.
-      - name: TLC full tier (every config; pinned tla2tools v1.7.4, SHA-256 verified)
-        id: tlc
-        # The hosted 4-CPU runners come in three speed classes. Over 31 runs of the 523-config tier
-        # (2026-12-11 to 12-13) the summed per-config time was about 9.5k, 12.6k or 16.1k CPU-seconds,
-        # every config slowed alike, and the step took about 40, 54 or 69 minutes (at most 4183 s on
-        # the slowest class, at 97% scheduling efficiency): one run in three ended within four
-        # minutes of the old 70-minute bound, and one timed out at 501 of 523. 100 minutes is 43%
-        # above the slowest class's longest run: room for about three more models the size of
-        # slot_pool before the tier must be split across jobs. The job's timeout stays above the
-        # step's, so the verdict step still runs and reports an overrun INCOMPLETE.
-        timeout-minutes: 100
-        shell: bash
-        run: sh tools/check_tla.sh --tier full 2>&1 | tee "$TLA_RUN/tlc.out"
-      - name: Verdict (COMPLETE-PASS / FAILED / INCOMPLETE)
-        if: always()
+          python3 tools/check_tla_shards.py plan --tier full --shards 3 --output "$RUNNER_TEMP/plan.json"
+          python3 - "$RUNNER_TEMP/plan.json" >> "$GITHUB_OUTPUT" <<'PYTHON'
+          import json, sys
+          plan = json.load(open(sys.argv[1]))
+          print('shards=' + json.dumps([s['index'] for s in plan['shards']]))
+          PYTHON
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: tla-full-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/plan.json
+          if-no-files-found: error
+
+  full-shards:
+    name: TLA+ full tier shard ${{ matrix.shard }}
+    needs: [gates, full-plan]
+    if: needs.gates.outputs.tier == 'full' && needs['full-plan'].result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        shard: ${{ fromJSON(needs['full-plan'].outputs.shards) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: tla-full-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/tla-plan
+      - name: This attempt's exclusive run directory
         env:
-          OUTCOME: ${{ steps.tlc.outcome }}
+          SHARD: ${{ matrix.shard }}
+        run: echo "TLA_RUN=$RUNNER_TEMP/tla-full-shard-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$SHARD" >> "$GITHUB_ENV"
+      - name: TLC shard (same pinned TLC and strict named outcomes)
+        id: tlc
+        timeout-minutes: 100
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: python3 tools/check_tla_shards.py run --plan "$RUNNER_TEMP/tla-plan/plan.json" --index "$SHARD" --output "$TLA_RUN"
+      - name: Report shard completion without promoting a partial tier
+        if: always()
         run: |
-          v=$(sh tools/check_tla.sh --verdict "$KEEL_TLA_DONE" full "$OUTCOME") && rc=0 || rc=$?
-          echo "$v"
-          ctl=$(awk -F '\t' '!/^#/ && $1 != "model" && $3 != "dropped" && $4 != "ok"' verification/tla/coverage.tsv | wc -l)
-          {
-            echo "### TLA+ full tier: $v"
-            echo
-            echo "$(cat "$TLA_RUN/tree" 2>/dev/null || echo 'tree unknown'); $ctl configs expect a violation (negative controls and witnesses)."
-            [ "$rc" -eq 0 ] || echo "A run without COMPLETE-PASS does not qualify this tree."
-          } >> "$GITHUB_STEP_SUMMARY"
-          exit "$rc"
-      - name: Keep the run directory (output, completion marker, failing configs' logs and traces)
+          python3 - "$TLA_RUN/result.json" >> "$GITHUB_STEP_SUMMARY" <<'PYTHON'
+          import json, pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          if p.exists():
+              r = json.loads(p.read_text())
+              print('### TLA+ shard: ' + r['status'])
+              print(str(len(r['records'])) + '/' + str(len(r['expected_ids'])) + ' completed config records')
+          else:
+              print('### TLA+ shard: INCOMPLETE (no final report)')
+          PYTHON
+      - name: Preserve expected IDs, completion evidence, timings and raw logs
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: tla-full-${{ github.run_id }}-${{ github.run_attempt }}
+          name: tla-full-shard-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ env.TLA_RUN }}
             !${{ env.TLA_RUN }}/tmp
+          if-no-files-found: warn
+
+  # Preserve the existing full job key and single downstream required check.
+  # Missing artifacts, a failed shard, or mixed source/plan IDs cannot qualify full.
+  full:
+    name: TLA+ full tier (complete shard aggregate)
+    needs: [gates, full-plan, full-shards]
+    if: always() && needs.gates.outputs.tier == 'full'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        continue-on-error: true
+        with:
+          name: tla-full-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/tla-plan
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        continue-on-error: true
+        with:
+          pattern: tla-full-shard-*-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/tla-results
+      - name: Require each complete-tier config exactly once on this source
+        env:
+          SHARDS: ${{ needs['full-shards'].result }}
+        run: |
+          python3 tools/check_tla_shards.py aggregate --tier full --plan "$RUNNER_TEMP/tla-plan/plan.json" --results "$RUNNER_TEMP/tla-results" --jobs-result "$SHARDS" --output "$RUNNER_TEMP/full-verdict.json"
+          echo '### TLA+ full tier: COMPLETE-PASS (every config exactly once)' >> "$GITHUB_STEP_SUMMARY"
+      - name: Preserve exact-source aggregate verdict
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: tla-full-verdict-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/full-verdict.json
           if-no-files-found: warn
 
   # The single required check. It runs whatever happened before it (a failed or cancelled job
