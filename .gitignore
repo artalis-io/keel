@@ -24,6 +24,7 @@ integrations/http2/nghttp2/tests/interop_server
 integrations/http2/nghttp2/tests/client_probe
 integrations/http2/nghttp2/tests/alpn_server
 integrations/http2/nghttp2/tests/alpn_client
+integrations/http2/nghttp2/tests/pq_wire
 integrations/http2/nghttp2/tests/test_client_interim
 integrations/http2/nghttp2/tests/test_destroy_open_streams
 integrations/http2/nghttp2/tests/test_rst_after_response
@@ -44,6 +45,7 @@ integrations/http2/nghttp2/tests/e2e_h2_header_limit
 integrations/http2/nghttp2/tests/test_request_timeout
 integrations/http2/nghttp2/tests/*.exe
 integrations/tls/openssl/tests/tls_e2e
+integrations/tls/openssl/tests/pq
 integrations/tls/mbedtls/tests/tls_e2e
 integrations/tls/libressl/tests/e2e_libressl
 integrations/tls/boringssl/tests/e2e_boringssl

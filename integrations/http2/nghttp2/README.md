@@ -210,3 +210,32 @@ container run --rm -v "$PWD:/src" ubuntu:24.04 bash -c '
 
 Source + static-relink only. The adapters track the public `KlHttp2ClientSession` /
 `KlHttp2ServerSession` vtables in `include/keel/`.
+
+## Authenticated hybrid TLS over loopback
+
+The opt-in POSIX `pq-wire` target links both Keel clients, the Keel server and the nghttp2
+session adapters to the core archive built in the root. Use a clean build for each backend
+and provider. Provide nghttp2 as above and an OpenSSL prefix containing the CLI, headers
+and libraries. Select that prefix at runtime too if it is outside the loader search path.
+
+```sh
+make BACKEND=poll
+make -C integrations/http2/nghttp2 pq-wire OPENSSL_DIR="$OPENSSL_PREFIX" NGHTTP2_DIR="$NGHTTP2_PREFIX"
+make -C integrations/http2/nghttp2 pq-wire OPENSSL_DIR="$OPENSSL_PREFIX" NGHTTP2_DIR="$NGHTTP2_PREFIX" WIRE_AUTH=ML-DSA-65
+```
+
+The first invocation generates disposable P-256 credentials. The second requires ML-DSA-65
+for the CA and both endpoints, including provider support for TLS authentication. The test
+generates a fresh trust store, checks client and server purposes and the server IP SAN, and
+requires mTLS. Only this test includes the OpenSSL adapter source to configure and observe
+the private contexts. Both peers must report TLS 1.3, X25519MLKEM768, the expected leaf
+key type, verified peers and the selected ALPN. Unsupported profiles fail this dedicated
+target. The executable has a 30-second alarm. Bound the entire CI job separately to cover
+compilation, CLI calls and sanitizer startup.
+
+Success requires two pooled HTTP/1.1 POSTs on one TLS session, verified client identity in
+the HTTP/1.1 handler, a WSS binary echo on a separate upgraded connection and two concurrent
+HTTP/2 streams with distinct IDs and checked responses. Payloads span multiple TLS records.
+Treat only a zero exit and the final JSON pass record as evidence. A failed loopback bind,
+certificate creation alone or h2 selection alone leaves protocol qualification open.
+The target does not cover proxying, TLS resumption or drain with active connections.

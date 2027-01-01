@@ -269,7 +269,7 @@ e2e-stream-control: $(LIB)
 clean:
 	rm -f $(LIB) $(OBJ) http2_nghttp2_client.d http2_nghttp2_server.d \
 	      tests/test_roundtrip tests/test_destroy_open_streams tests/test_rst_after_response tests/test_h2_limits tests/e2e_socket tests/e2e_idle tests/e2e_h2c_upgrade tests/interop_server tests/client_probe \
-	      tests/alpn_server tests/alpn_client tests/test_client_interim \
+	      tests/alpn_server tests/alpn_client tests/pq_wire tests/test_client_interim \
 	      tests/e2e_h2_drain_linger tests/e2e_h2_drain_linger_tls \
 	      tests/e2e_h2_stream_flow tests/e2e_h2_stream_control tests/e2e_h2_stream_fail \
 	      tests/e2e_h2_stream_error_notify \
@@ -281,3 +281,12 @@ clean:
 # The adapter objects follow the archive's value: a rebuild of libkeel.a with another value rewrites
 # keel_alloc.mk, which rebuilds them.
 $(OBJ): $(KEEL_ROOT)/keel_alloc.mk
+
+# POSIX loopback, real client/server, generated short-lived test CA.
+WIRE_AUTH ?= EC
+WIRE_SSL_FLAGS = $(if $(OPENSSL_DIR),-I$(OPENSSL_DIR)/include -L$(OPENSSL_DIR)/lib,)
+.PHONY: pq-wire
+pq-wire: $(LIB)
+	$(CC) $(CFLAGS) -I$(KEEL_ROOT)/src $(WIRE_SSL_FLAGS) -o tests/pq_wire tests/pq_wire.c \
+	    $(LIB) $(NGHTTP2_LIBS) -L$(KEEL_ROOT) -lkeel -lssl -lcrypto -lpthread
+	sh tests/pq_wire.sh "$(if $(OPENSSL_DIR),$(OPENSSL_DIR)/bin/openssl,openssl)" "$(WIRE_AUTH)"

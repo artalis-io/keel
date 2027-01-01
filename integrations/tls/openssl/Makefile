@@ -74,7 +74,7 @@ e2e: $(OBJ)
 	./tests/tls_e2e
 
 clean:
-	rm -f $(LIB) $(OBJ) tls_openssl.d tests/link_smoke tests/tls_e2e
+	rm -f $(LIB) $(OBJ) tls_openssl.d tests/link_smoke tests/tls_e2e tests/pq
 	rm -rf tests/*.dSYM
 
 .PHONY: all test e2e clean
@@ -82,3 +82,9 @@ clean:
 # The adapter objects follow the archive's value: a rebuild of libkeel.a with another value rewrites
 # keel_alloc.mk, which rebuilds them.
 $(OBJ): $(KEEL_ROOT)/keel_alloc.mk
+
+# OpenSSL only. The optional profile probe includes the adapter privately.
+.PHONY: pq-build
+pq-build:
+	$(CC) $(CFLAGS) $(PQ_FLAGS) -o tests/pq tests/pq.c \
+	  -L$(KEEL_ROOT) -lkeel $(OPENSSL_LDPATH) -lssl -lcrypto -lpthread
