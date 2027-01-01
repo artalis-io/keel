@@ -11,9 +11,34 @@
 /* ═══════════════════════════════════════════════════════════════════
  * Event backend tests
  *
- * Uses pipe pairs as test FDs. Platform-independent: works on all
- * backends (epoll, kqueue, io_uring, poll).
+ * Uses socketpairs as test FDs. Raw registration and wait cases require
+ * readiness. Initialization and close cases also run on completion backends.
  * ═══════════════════════════════════════════════════════════════════ */
+
+/* Fixture teardown also runs when a test assertion or capability skip returns early.
+ * Retire backend operations before closing their descriptors. */
+struct event {
+    KlEventLoop loop;
+    KlAllocator alloc;
+    int pairs[3][2];
+};
+
+UTEST_F_SETUP(event) {
+    utest_fixture->alloc = kl_allocator_default();
+    utest_fixture->loop.alloc = &utest_fixture->alloc;
+    for (int i = 0; i < 3; i++)
+        utest_fixture->pairs[i][0] = utest_fixture->pairs[i][1] = -1;
+    ASSERT_EQ(kl_event_init(&utest_fixture->loop), 0);
+}
+
+UTEST_F_TEARDOWN(event) {
+    kl_event_close(&utest_fixture->loop);
+    EXPECT_TRUE(utest_fixture->loop._backend == NULL);
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 2; j++)
+            if (utest_fixture->pairs[i][j] >= 0)
+                EXPECT_EQ(kl_test_closesock(utest_fixture->pairs[i][j]), 0);
+}
 
 UTEST(event, init_and_close) {
     KlEventLoop loop;
@@ -25,19 +50,17 @@ UTEST(event, init_and_close) {
     kl_event_close(&loop);
 }
 
-UTEST(event, add_and_wait) {
-    KlEventLoop loop;
-    memset(&loop, 0, sizeof(loop));
-    KlAllocator alloc = kl_allocator_default();
-    loop.alloc = &alloc;
-    ASSERT_EQ(kl_event_init(&loop), 0);
+UTEST_F(event, add_and_wait) {
+    KlEventLoop *loop = &utest_fixture->loop;
+    if (!(kl_internal_event_caps(loop) & KL_EVENT_CAP_READINESS))
+        UTEST_SKIP("raw event registration and wait require readiness");
 
-    int fds[2];
+    int *fds = utest_fixture->pairs[0];
     ASSERT_EQ(kl_test_socketpair(fds), 0);
 
     /* Register read end */
     int marker = 42;
-    ASSERT_EQ(kl_event_add(&loop, fds[0], KL_EVENT_READ, &marker), 0);
+    ASSERT_EQ(kl_event_add(loop, fds[0], KL_EVENT_READ, &marker), 0);
 
     /* Write to trigger readability */
     char c = 'x';
@@ -45,7 +68,7 @@ UTEST(event, add_and_wait) {
 
     /* Wait for event */
     KlEvent events[4];
-    int n = kl_event_wait(&loop, events, 4, 500);
+    int n = kl_event_wait(loop, events, 4, 500);
     ASSERT_GE(n, 1);
 
     /* Verify the event */
@@ -58,28 +81,23 @@ UTEST(event, add_and_wait) {
     }
     ASSERT_TRUE(found);
 
-    kl_event_del(&loop, fds[0]);
-    kl_test_closesock(fds[0]);
-    kl_test_closesock(fds[1]);
-    kl_event_close(&loop);
+    kl_event_del(loop, fds[0]);
 }
 
-UTEST(event, del_fd) {
-    KlEventLoop loop;
-    memset(&loop, 0, sizeof(loop));
-    KlAllocator alloc = kl_allocator_default();
-    loop.alloc = &alloc;
-    ASSERT_EQ(kl_event_init(&loop), 0);
+UTEST_F(event, del_fd) {
+    KlEventLoop *loop = &utest_fixture->loop;
+    if (!(kl_internal_event_caps(loop) & KL_EVENT_CAP_READINESS))
+        UTEST_SKIP("raw event registration and wait require readiness");
 
-    int fds[2];
+    int *fds = utest_fixture->pairs[0];
     ASSERT_EQ(kl_test_socketpair(fds), 0);
 
     int marker = 1;
-    ASSERT_EQ(kl_event_add(&loop, fds[0], KL_EVENT_READ, &marker), 0);
+    ASSERT_EQ(kl_event_add(loop, fds[0], KL_EVENT_READ, &marker), 0);
 
     /* Remove fd (return value is backend-dependent: kqueue may return -1
      * when deleting a filter that was never registered, e.g. EVFILT_WRITE) */
-    kl_event_del(&loop, fds[0]);
+    kl_event_del(loop, fds[0]);
 
     /* Write data */
     char c = 'x';
@@ -87,7 +105,7 @@ UTEST(event, del_fd) {
 
     /* Wait: should timeout, no events for removed fd */
     KlEvent events[4];
-    int n = kl_event_wait(&loop, events, 4, 50);
+    int n = kl_event_wait(loop, events, 4, 50);
     /* n should be 0 (timeout) since we removed the fd */
     int found = 0;
     for (int i = 0; i < n; i++) {
@@ -95,27 +113,24 @@ UTEST(event, del_fd) {
     }
     ASSERT_FALSE(found);
 
-    kl_test_closesock(fds[0]);
-    kl_test_closesock(fds[1]);
-    kl_event_close(&loop);
 }
 
-UTEST(event, multiple_fds) {
-    KlEventLoop loop;
-    memset(&loop, 0, sizeof(loop));
-    KlAllocator alloc = kl_allocator_default();
-    loop.alloc = &alloc;
-    ASSERT_EQ(kl_event_init(&loop), 0);
+UTEST_F(event, multiple_fds) {
+    KlEventLoop *loop = &utest_fixture->loop;
+    if (!(kl_internal_event_caps(loop) & KL_EVENT_CAP_READINESS))
+        UTEST_SKIP("raw event registration and wait require readiness");
 
-    int pipe1[2], pipe2[2], pipe3[2];
+    int *pipe1 = utest_fixture->pairs[0];
+    int *pipe2 = utest_fixture->pairs[1];
+    int *pipe3 = utest_fixture->pairs[2];
     ASSERT_EQ(kl_test_socketpair(pipe1), 0);
     ASSERT_EQ(kl_test_socketpair(pipe2), 0);
     ASSERT_EQ(kl_test_socketpair(pipe3), 0);
 
     int m1 = 1, m2 = 2, m3 = 3;
-    ASSERT_EQ(kl_event_add(&loop, pipe1[0], KL_EVENT_READ, &m1), 0);
-    ASSERT_EQ(kl_event_add(&loop, pipe2[0], KL_EVENT_READ, &m2), 0);
-    ASSERT_EQ(kl_event_add(&loop, pipe3[0], KL_EVENT_READ, &m3), 0);
+    ASSERT_EQ(kl_event_add(loop, pipe1[0], KL_EVENT_READ, &m1), 0);
+    ASSERT_EQ(kl_event_add(loop, pipe2[0], KL_EVENT_READ, &m2), 0);
+    ASSERT_EQ(kl_event_add(loop, pipe3[0], KL_EVENT_READ, &m3), 0);
 
     /* Write to pipe1 and pipe3 only */
     char c = 'x';
@@ -124,7 +139,7 @@ UTEST(event, multiple_fds) {
 
     /* Wait for events */
     KlEvent events[8];
-    int n = kl_event_wait(&loop, events, 8, 500);
+    int n = kl_event_wait(loop, events, 8, 500);
     ASSERT_GE(n, 2);
 
     int found1 = 0, found3 = 0;
@@ -135,26 +150,19 @@ UTEST(event, multiple_fds) {
     ASSERT_TRUE(found1);
     ASSERT_TRUE(found3);
 
-    kl_event_del(&loop, pipe1[0]);
-    kl_event_del(&loop, pipe2[0]);
-    kl_event_del(&loop, pipe3[0]);
-    kl_test_closesock(pipe1[0]); kl_test_closesock(pipe1[1]);
-    kl_test_closesock(pipe2[0]); kl_test_closesock(pipe2[1]);
-    kl_test_closesock(pipe3[0]); kl_test_closesock(pipe3[1]);
-    kl_event_close(&loop);
+    kl_event_del(loop, pipe1[0]);
+    kl_event_del(loop, pipe2[0]);
+    kl_event_del(loop, pipe3[0]);
 }
 
-UTEST(event, invalid_fd) {
-    KlEventLoop loop;
-    memset(&loop, 0, sizeof(loop));
-    KlAllocator alloc = kl_allocator_default();
-    loop.alloc = &alloc;
-    ASSERT_EQ(kl_event_init(&loop), 0);
+UTEST_F(event, invalid_fd) {
+    KlEventLoop *loop = &utest_fixture->loop;
+    if (!(kl_internal_event_caps(loop) & KL_EVENT_CAP_READINESS))
+        UTEST_SKIP("raw event registration and wait require readiness");
 
-    /* Negative fd must be rejected on all backends */
-    ASSERT_NE(kl_event_add(&loop, -1, KL_EVENT_READ, NULL), 0);
+    /* Negative fd must be rejected on readiness backends. */
+    ASSERT_NE(kl_event_add(loop, -1, KL_EVENT_READ, NULL), 0);
 
-    kl_event_close(&loop);
 }
 
 UTEST(event, timeout_no_events) {
@@ -172,31 +180,26 @@ UTEST(event, timeout_no_events) {
     kl_event_close(&loop);
 }
 
-UTEST(event, mod_mask) {
-    KlEventLoop loop;
-    memset(&loop, 0, sizeof(loop));
-    KlAllocator alloc = kl_allocator_default();
-    loop.alloc = &alloc;
-    ASSERT_EQ(kl_event_init(&loop), 0);
+UTEST_F(event, mod_mask) {
+    KlEventLoop *loop = &utest_fixture->loop;
+    if (!(kl_internal_event_caps(loop) & KL_EVENT_CAP_READINESS))
+        UTEST_SKIP("raw event registration and wait require readiness");
 
-    int fds[2];
+    int *fds = utest_fixture->pairs[0];
     ASSERT_EQ(kl_test_socketpair(fds), 0);
 
     int marker = 99;
     /* Register for READ */
-    ASSERT_EQ(kl_event_add(&loop, fds[0], KL_EVENT_READ, &marker), 0);
+    ASSERT_EQ(kl_event_add(loop, fds[0], KL_EVENT_READ, &marker), 0);
 
     /* Modify to WRITE: verify kl_event_mod doesn't crash/error */
-    ASSERT_EQ(kl_event_mod(&loop, fds[0], KL_EVENT_WRITE, &marker), 0);
+    ASSERT_EQ(kl_event_mod(loop, fds[0], KL_EVENT_WRITE, &marker), 0);
 
     /* Note: mask enforcement after mod is backend-dependent.
-     * epoll/kqueue correctly filter to WRITE-only; poll and io_uring
-     * may still report READ. We only assert mod returns 0. */
+     * the readiness backends may report READ already present in a captured batch.
+     * Here we only assert mod returns 0. */
 
-    kl_event_del(&loop, fds[0]);
-    kl_test_closesock(fds[0]);
-    kl_test_closesock(fds[1]);
-    kl_event_close(&loop);
+    kl_event_del(loop, fds[0]);
 }
 
 UTEST(event, double_close) {
