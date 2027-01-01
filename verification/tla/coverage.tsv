@@ -24,6 +24,34 @@ async_op	MC_Witness_W_Resuspend	subset	invariant W_Resuspend	Spec	-	W_Resuspend	
 async_op	MC_Witness_W_SlotReused	subset	invariant W_SlotReused	Spec	-	W_SlotReused	-	Suspend Accept
 async_op	MC_Witness_W_StaleAfterReuse	subset	invariant W_StaleAfterReuse	Spec	-	W_StaleAfterReuse	-	Suspend (DoneFn|ExtraTerminal)
 async_op	MC_Witness_W_SweepCancel	subset	invariant W_SweepCancel	Spec	-	W_SweepCancel	-	Suspend Deadline
+client_read_output	MC_Buggy_CancelRetainsTimer	subset	invariant NoCallbackAfterRetirement	Spec	-	NoCallbackAfterRetirement	-	Read Cancel Free TimerFire
+client_read_output	MC_Buggy_DeadlineRetainsTimer	subset	invariant NoCallbackAfterRetirement	Spec	-	NoCallbackAfterRetirement	-	Read Deadline Free TimerFire
+client_read_output	MC_Buggy_FakeOutput_QuietLoop	subset	temporal Quiesces	FairSpec	-	Quiesces	-	Read TimerFire
+client_read_output	MC_Buggy_FakeOutput_Scheduling	subset	invariant NoFalseScheduling	Spec	-	NoFalseScheduling	-	Read
+client_read_output	MC_Buggy_LostContinuation_Owner	subset	invariant ProgressOwner	Spec	-	ProgressOwner	-	PeerSend Read
+client_read_output	MC_Buggy_LostContinuation_Progress	subset	temporal Delivered	FairSpec	-	Delivered	-	PeerSend Read
+client_read_output	MC_Buggy_PreFed_LostContinuation	subset	temporal Delivered	FairSpec	-	Delivered	-	Read
+client_read_output	MC_Progress_F0_C1	subset	ok	FairSpec	-	Delivered	-	-
+client_read_output	MC_Progress_F0_C2	subset	ok	FairSpec	-	Delivered	-	-
+client_read_output	MC_Progress_F2_C1	subset	ok	FairSpec	-	Delivered	-	-
+client_read_output	MC_Progress_F2_C2	subset	ok	FairSpec	-	Delivered	-	-
+client_read_output	MC_Progress_F4_C1	subset	ok	FairSpec	-	Delivered	-	-
+client_read_output	MC_Progress_F4_C2	subset	ok	FairSpec	-	Delivered	-	-
+client_read_output	MC_Progress_PreFed_F2	subset	ok	FairSpec	-	Delivered NoFutureInput	-	-
+client_read_output	MC_Progress_PreFed_F4	subset	ok	FairSpec	-	Delivered NoFutureInput	-	-
+client_read_output	MC_Quiet_Quiesces	subset	ok	FairSpec	-	Quiesces	-	-
+client_read_output	MC_Safety_C1_W1_Alloc0	subset	ok	Spec	-	ApplicationConserved Bounded ControlConserved ExactlyOnce NoCallbackAfterRetirement NoFalseScheduling OneOwnedContinuation ProgressOwner TerminalMonotone TypeOK	-	-
+client_read_output	MC_Safety_C1_W1_Alloc1	subset	ok	Spec	-	ApplicationConserved Bounded ControlConserved ExactlyOnce NoCallbackAfterRetirement NoFalseScheduling OneOwnedContinuation ProgressOwner TerminalMonotone TypeOK	-	-
+client_read_output	MC_Safety_C1_W2_Alloc0	subset	ok	Spec	-	ApplicationConserved Bounded ControlConserved ExactlyOnce NoCallbackAfterRetirement NoFalseScheduling OneOwnedContinuation ProgressOwner TerminalMonotone TypeOK	-	-
+client_read_output	MC_Safety_C1_W2_Alloc1	subset	ok	Spec	-	ApplicationConserved Bounded ControlConserved ExactlyOnce NoCallbackAfterRetirement NoFalseScheduling OneOwnedContinuation ProgressOwner TerminalMonotone TypeOK	-	-
+client_read_output	MC_Safety_C2_W1_Alloc0	subset	ok	Spec	-	ApplicationConserved Bounded ControlConserved ExactlyOnce NoCallbackAfterRetirement NoFalseScheduling OneOwnedContinuation ProgressOwner TerminalMonotone TypeOK	-	-
+client_read_output	MC_Safety_C2_W1_Alloc1	subset	ok	Spec	-	ApplicationConserved Bounded ControlConserved ExactlyOnce NoCallbackAfterRetirement NoFalseScheduling OneOwnedContinuation ProgressOwner TerminalMonotone TypeOK	-	-
+client_read_output	MC_Safety_C2_W2_Alloc0	subset	ok	Spec	-	ApplicationConserved Bounded ControlConserved ExactlyOnce NoCallbackAfterRetirement NoFalseScheduling OneOwnedContinuation ProgressOwner TerminalMonotone TypeOK	-	-
+client_read_output	MC_Safety_C2_W2_Alloc1	subset	ok	Spec	-	ApplicationConserved Bounded ControlConserved ExactlyOnce NoCallbackAfterRetirement NoFalseScheduling OneOwnedContinuation ProgressOwner TerminalMonotone TypeOK	-	-
+client_read_output	MC_Witness_CancelledTimer	subset	invariant W_CancelledTimer	Spec	-	W_CancelledTimer	-	Cancel Free
+client_read_output	MC_Witness_OutputWithoutInput	subset	invariant W_OutputOnlyContinuation	Spec	-	W_OutputOnlyContinuation	-	PeerSend Read
+client_read_output	MC_Witness_Partial	subset	invariant W_Partial	Spec	-	W_Partial	-	Read
+client_read_output	MC_Witness_TimerAllocationFailure	subset	invariant W_AllocationFailure	Spec	-	W_AllocationFailure	-	Read
 comp_conn	MC_Buggy_ClosingNeverReleases	subset	temporal Ends	FairSpec	Tls=FALSE	Ends	-	ReapRecv SweepRest
 comp_conn	MC_Buggy_CountDeferred	subset	invariant OpsAccounted	Spec	Tls=FALSE	OpsAccounted	-	Resume
 comp_conn	MC_Buggy_DeferNoMark	subset	invariant NoOrphanRead	Spec	Tls=FALSE	NoOrphanRead	-	Resume

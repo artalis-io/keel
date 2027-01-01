@@ -1,0 +1,5 @@
+spec ClientReadOutput.tla 394277901-6752
+file src/protocols/http/http_client_async.c 938268021-94286 model unchanged: Only cold raw-pool admission changed after the output-continuation review at0f6d3176: kl_http_client_start_pooled retires an unowned raw session before watcher/connect setup. This is outside the authenticated RECEIVING Init state; async_handle_receiving, cli_recv_yield, cli_recv_continue, cli_cancel_recv_timers, kl_http_client_cancel and kl_http_client_free are unchanged. No model or config bounds change; provider admission/authentication are not proved.
+file src/protocols/http/http_client_common.c 422488856-38397 initial
+file src/protocols/http/http_client_sync.c 2836509940-64489 initial
+file src/tls_io_observer.h 3718368427-13009 initial

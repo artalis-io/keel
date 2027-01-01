@@ -228,3 +228,67 @@ would-block result from the streaming write, so a producer can stop and resume r
 is fully written, and waits for writability in between. What is missing is a way for `body_read` to say
 "no data yet": it can return only >0, 0 (EOF) or -1. A future extension would add a would-block return
 plus a `kl_http_client_upload_resume()` to re-arm the pull.
+
+## 7. TLS transport progress and ownership
+
+A TLS read returning zero delivers no application bytes. It does not establish that the provider
+made no protocol progress: it may have consumed ciphertext, generated control records or sent an
+entire control flight before returning. It is not EOF. While asynchronously receiving, the client preserves the provider's observed READ/WRITE
+requirements through the existing socket-provider seam; it does not infer a new WRITE requirement
+merely from a zero result.
+
+**Durable borrowed routing.** The private observer owns one immutable socket-provider facade and
+forwards operations, context and capabilities to the connection's base provider. The facade and its
+original route remain alive until after the inner TLS transport is destroyed, including if that
+transport retained earlier bindings for cleanup. The measured owner is 552 bytes on the arm64 ABI; its private layout is platform-dependent and
+checked against allocator alignment. Allocation is in
+connection setup/adoption, not each read. Reusing an already owned session retains the same owner.
+Later explicit external bindings remain caller-owned; an unobserved routing history cannot be made
+reusable merely by resetting or restoring the original route.
+
+An asynchronous fresh session receives its facade before handshake. The synchronous buffer
+transport can instead keep the engine's original borrowed route and route its own I/O through the
+facade; it does not require the authenticated engine to accept a new binding. No third-party hook is
+required to support live rebinding beyond the existing pre-handshake/idempotence contract. Async
+pool acquisition retires an unowned raw TLS session with a setter, without protocol advancement or
+shutdown, and destroys it while its original route remains alive before closing its descriptor.
+The ordinary factory/connect path then installs routing before the new handshake, under the single
+whole-request deadline. Framework-owned sessions retain reuse. A raw session without a setter keeps
+its legacy route; opaque-provider limitations below still apply. Synchronous private transport
+adoption is a separate path and does not rebind the engine.
+
+**Bounded synchronous transport.** The private buffer-mode session holds a fixed 16 KiB ciphertext
+staging area and an 8 KiB plaintext lookahead area, plus metadata. These are Keel-owned buffers, not a
+bound on provider-owned certificate, record or cryptographic storage. Input is admitted after the
+provider stalls; a small successful plaintext read does not grant another ciphertext window. While
+a provider write requires an exact retry, the original attempted prefix/length and caller-owned
+bytes remain valid: input may be fed, but a different engine read, write or shutdown is not used to
+replace that pending write. Partial ciphertext sends retain the unsent tail. A completed response is
+not a reusable connection while known control output or an external transport handoff remains.
+
+**One output-owned continuation.** Each observed read starts with fresh transport counters; an
+optional pending lookahead may add owned wire without resetting that observation. After a zero
+application read, only positive bytes actually sent to the transport in that operation
+can request the existing one-shot receive timer. Staging bytes or WOULD_BLOCK alone do not qualify.
+The client retains real blocked interests as well. A timer clears its ownership before invoking the
+receive driver, which keeps the existing sixteen-read callback budget. A no-output retry schedules
+no replacement timer. Timer-allocation failure ends the request cleanly; success, error,
+cancellation and free cancel owned receive/resume timers before retirement. This provides a bounded
+continuation, not recursive retry or an unconditional polling loop.
+
+**Verification boundary and provider policy.** The maintained tests distinguish socket and buffer
+transports, opaque/no-hook providers and actual native backends. If a provider hides a necessary
+retry direction without observable socket I/O or owned buffered output, the client retains its
+legacy READ fallback on the receive path; this observer cannot prove progress for that hidden
+state. Asynchronous write retry direction remains a separate qualification obligation. Applications and
+providers still select and enforce cryptographic policy. No mandatory provider, public ABI change,
+verification bypass or broad post-quantum security guarantee is introduced.
+
+The bounded [ClientReadOutput model](../../verification/tla/client_read_output/README.md) starts after
+authentication/upload with no pending application write retry. Its safety, progress, negative
+controls and witnesses cover the output-owned receive timer at explicit bounds and fairness
+assumptions. They do not prove cold provider admission, all HTTP framing, arbitrary provider
+behavior, physical scheduling latency or every backend lifetime. The separate completion-retirement
+model's client correspondence is limited to deleting a connecting descriptor's watcher before
+closing it; it does not claim that receive timers are kernel completion records. Native,
+real-provider, sanitizer and protocol qualification remain distinct evidence.

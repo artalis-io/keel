@@ -13,6 +13,7 @@
  * All allocation through KlAllocator. No Hull dependencies.
  */
 
+#include "tls_io_observer.h"
 #include <keel/http_client.h>
 #include <keel/http_client_pool.h>
 #include <keel/decompress.h>
@@ -194,9 +195,11 @@ typedef struct {
     uint64_t progress, retry_at;
     int managed, write_pending, fatal, send_dead, transport_eof, read_ended, handshake_done;
 } SyncTls;
+KL_STATIC_ASSERT_ALLOC_ALIGN(SyncTls);
 
 static void sync_tls_destroy(KlTls *self);
 static SyncTls *sync_tls_session(KlTls *tls) {
+    tls = kl_internal_tls_observer_inner(tls);
     return tls && tls->destroy == sync_tls_destroy ? (SyncTls *)tls : NULL;
 }
 
@@ -305,7 +308,9 @@ static kl_ssize_t sync_tls_read(KlTls *self, KlSocketHandle fd, void *buf, size_
     if (sync_tls_output_step(t, fd) < 0) return -1;
     if (t->write_pending) {
         /* Feeding input is allowed; only the exact pending write can call the engine. */
-        if (sync_tls_input_step(t, fd) < 0) return -1;
+        if (sync_tls_input_step(t, fd) < 0 || sync_tls_stage(t) < 0) return -1;
+        if (!t->send_dead && t->wire_off < t->wire_len)
+            kl_internal_tls_observer_pending_output(t->sockets);
         return 0;
     }
     kl_ssize_t n = t->inner->read(t->inner, fd, buf, len);
@@ -328,6 +333,12 @@ static kl_ssize_t sync_tls_read(KlTls *self, KlSocketHandle fd, void *buf, size_
      * window. Further protocol progress remains owned by the caller's budget. */
     if (sync_tls_output_step(t, fd) < 0) return -1;
     if (!n && t->transport_eof) { t->fatal = 1; return -1; }
+    if (!n) {
+        /* Stage only already-generated wire; do not advance the TLS engine. */
+        if (sync_tls_stage(t) < 0) return -1;
+        if (!t->send_dead && t->wire_off < t->wire_len)
+            kl_internal_tls_observer_pending_output(t->sockets);
+    }
     return n;
 }
 
@@ -397,6 +408,13 @@ static size_t sync_tls_pending(KlTls *self) {
         }
     }
     if (t->fatal) return 0;
+    if (t->managed) {
+        /* Existing bounded lookahead above may generate control output. Stage
+         * and hint it without invoking a second engine operation. */
+        if (sync_tls_stage(t) < 0) return 0;
+        if (!t->send_dead && t->wire_off < t->wire_len)
+            kl_internal_tls_observer_pending_output(t->sockets);
+    }
     if (t->write_pending) return cached;
     size_t ready = t->inner->pending(t->inner);
     return ready > SIZE_MAX - cached ? SIZE_MAX : cached + ready;
@@ -444,8 +462,9 @@ static kl_ssize_t sync_tls_drain(KlTls *self, void *buf, size_t cap) {
 }
 static void sync_tls_sockets(KlTls *self, const KlSocketProvider *sockets) {
     SyncTls *t = (SyncTls *)self;
+    /* The inner engine is already in buffer mode. Its earlier borrowed routing
+     * remains valid, while this owned transport alone routes socket I/O. */
     t->sockets = sockets;
-    t->inner->set_socket_provider(t->inner, sockets);
 }
 static int sync_tls_eof(KlTls *self) {
     SyncTls *t = (SyncTls *)self;
@@ -455,23 +474,39 @@ static int sync_tls_eof(KlTls *self) {
 static KlTls *sync_tls_wrap(KlTls *inner, KlAllocator *alloc,
                             const KlSocketProvider *sockets, KlSocketHandle fd) {
     if (!inner->feed_input || !inner->drain_output) return inner;
+    KlTls *observer = kl_internal_tls_observer_is(inner) ? inner : NULL;
+    KlTls *engine = observer ? kl_internal_tls_observer_take_inner(observer) : inner;
+    const KlSocketProvider *transport = observer ?
+        kl_internal_tls_observer_provider(observer) : sockets;
     SyncTls *t = kl_malloc(alloc, sizeof(*t));
-    if (!t) { inner->destroy(inner); return NULL; }
+    if (!t) {
+        engine->destroy(engine);
+        if (observer) observer->destroy(observer);
+        return NULL;
+    }
     memset(t, 0, sizeof(*t));
-    t->inner = inner; t->alloc = *alloc; t->sockets = sockets; t->fd = fd;
+    t->inner = engine; t->alloc = *alloc; t->sockets = transport; t->fd = fd;
     t->base.handshake = sync_tls_handshake; t->base.read = sync_tls_read;
     t->base.write = sync_tls_write; t->base.shutdown = sync_tls_shutdown;
     t->base.pending = sync_tls_pending; t->base.reset = sync_tls_reset;
     t->base.destroy = sync_tls_destroy;
-    t->base.alpn_protocol = inner->alpn_protocol ? sync_tls_alpn : NULL;
-    t->base.set_hostname = inner->set_hostname ? sync_tls_hostname : NULL;
-    t->base.peer_cert = inner->peer_cert ? sync_tls_peer : NULL;
+    t->base.alpn_protocol = engine->alpn_protocol ? sync_tls_alpn : NULL;
+    t->base.set_hostname = engine->set_hostname ? sync_tls_hostname : NULL;
+    t->base.peer_cert = engine->peer_cert ? sync_tls_peer : NULL;
     t->base.feed_input = sync_tls_feed; t->base.drain_output = sync_tls_drain;
-    t->base.set_socket_provider = inner->set_socket_provider ? sync_tls_sockets : NULL;
-    t->base.at_eof = inner->at_eof ? sync_tls_eof : NULL;
-    if (inner->feed_input(inner, NULL, 0) < 0) { sync_tls_destroy(&t->base); return NULL; }
+    t->base.set_socket_provider = sync_tls_sockets;
+    t->base.at_eof = engine->at_eof ? sync_tls_eof : NULL;
+    if (engine->feed_input(engine, NULL, 0) < 0) {
+        sync_tls_destroy(&t->base);
+        if (observer) observer->destroy(observer);
+        return NULL;
+    }
     t->managed = t->handshake_done = 1;
-    return &t->base;
+    if (observer) {
+        kl_internal_tls_observer_replace_inner(observer, &t->base);
+        return observer;
+    }
+    return kl_internal_tls_observer_wrap(&t->base, sockets, alloc);
 }
 
 /* ── TLS handshake (sync) ────────────────────────────────────────── */
@@ -1400,6 +1435,12 @@ int kl_http_client_request_pooled(KlHttpClientPool *pool,
     pconn.fd = -1;
     int acq = kl_internal_http_client_pool_acquire_sp(pool, sockets, host_buf, parsed.port, tls_cfg,
                                              NULL, 0, &pconn);
+    if (acq == 0 && !kl_internal_tls_observer_reusable(pconn.tls, sockets)) {
+        pconn.tls->destroy(pconn.tls);
+        pconn.tls = NULL;
+        kl_internal_http_client_pool_discard_sp(sockets, &pconn);
+        acq = 1;
+    }
     SyncTls *pooled_tls = acq == 0 ? sync_tls_session(pconn.tls) : NULL;
     if (pooled_tls && !pooled_tls->managed) {
         /* An explicit buffer-transport handoff transferred progress ownership.
