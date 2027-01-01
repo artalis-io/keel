@@ -11,6 +11,10 @@
  * All allocation through KlAllocator. No Hull dependencies.
  */
 
+/* Private immutable diagnostic name for lifetime-owned I/O facades.
+ * Callback identity, not this descriptive name, identifies private observations. */
+const char kl_internal_tls_observer_identity[] = "keel-private-tls-io-observation";
+
 #include <keel/http_client.h>
 #include <keel/decompress.h>
 #include "../../decompress_internal.h"   /* kl_decompress_vtable_valid: required-subset gate */
@@ -21,6 +25,7 @@
 #include <stddef.h>
 #include <sys/types.h>
 
+#include "tls_io_observer.h"
 #include "socket.h"     /* seam: kl_sock_* + KlSockAddr (no direct sockaddr) */
 #include "http_client_internal.h"
 #include "kl_cstr.h"    /* locale-free append builders + ASCII case compare */
@@ -758,3 +763,184 @@ void kl_http_client_response_free(KlHttpClientResponse *resp)
 
 /* Every object type this file places in memory obtained from a KlAllocator. */
 KL_STATIC_ASSERT_ALLOC_ALIGN(KlHttpClientHeader);
+
+/* Compare the callback installed by this TU, not a copied descriptive name.
+ * Other TUs must not compare their own static-inline callback addresses. */
+void kl_internal_tls_observer_pending_output(const KlSocketProvider *provider) {
+    if (provider && provider->ops && provider->ops->io_status == tls_observe_status)
+        ((KlTlsIoObservation *)provider->context)->blocked |= KL_EVENT_WRITE;
+}
+
+/* One immutable private facade survives through final inner retirement. Later
+ * external bindings remain caller-owned; the original route never changes. */
+typedef struct {
+    KlTls base;
+    KlTls *inner;
+    KlAllocator alloc;
+    KlTlsIoObservation io; /* immutable provider/ops/base addresses until destroy */
+    const KlSocketProvider *current_base;
+    int unobserved_rebinding;
+} ObservedTlsOwner;
+KL_STATIC_ASSERT_ALLOC_ALIGN(ObservedTlsOwner);
+
+static void observed_tls_destroy(KlTls *self);
+static ObservedTlsOwner *observed_tls_owner(KlTls *tls) {
+    return tls && tls->destroy == observed_tls_destroy ? (ObservedTlsOwner *)tls : NULL;
+}
+int kl_internal_tls_observer_is(const KlTls *tls) {
+    return tls && tls->destroy == observed_tls_destroy;
+}
+static void observed_tls_begin(ObservedTlsOwner *t) {
+    t->io.blocked = t->io.failed = 0;
+    t->io.input = t->io.output = 0;
+    t->io.calls = 0;
+}
+static KlTlsResult observed_tls_handshake(KlTls *self, KlSocketHandle fd) {
+    ObservedTlsOwner *t = (ObservedTlsOwner *)self;
+    if (!t->inner) return KL_TLS_ERROR;
+    observed_tls_begin(t);
+    return t->inner->handshake(t->inner, fd);
+}
+static kl_ssize_t observed_tls_read(KlTls *self, KlSocketHandle fd, void *buf, size_t len) {
+    ObservedTlsOwner *t = (ObservedTlsOwner *)self;
+    if (!t->inner) return -1;
+    observed_tls_begin(t);
+    return t->inner->read(t->inner, fd, buf, len);
+}
+static kl_ssize_t observed_tls_write(KlTls *self, KlSocketHandle fd, const void *buf, size_t len) {
+    ObservedTlsOwner *t = (ObservedTlsOwner *)self;
+    if (!t->inner) return -1;
+    observed_tls_begin(t);
+    return t->inner->write(t->inner, fd, buf, len);
+}
+static KlTlsResult observed_tls_shutdown(KlTls *self, KlSocketHandle fd) {
+    ObservedTlsOwner *t = (ObservedTlsOwner *)self;
+    if (!t->inner) return KL_TLS_ERROR;
+    observed_tls_begin(t);
+    return t->inner->shutdown(t->inner, fd);
+}
+static size_t observed_tls_pending(KlTls *self) {
+    ObservedTlsOwner *t = (ObservedTlsOwner *)self;
+    if (!t->inner) return 0;
+    /* pending is part of the current read/completion observation. A private
+     * bounded lookahead can add owned wire without discarding earlier needs. */
+    return t->inner->pending(t->inner);
+}
+static void observed_tls_reset(KlTls *self) {
+    ObservedTlsOwner *t = (ObservedTlsOwner *)self;
+    if (t->inner) t->inner->reset(t->inner);
+    observed_tls_begin(t);
+    /* Retained borrows can survive reset. An unobserved routing history cannot
+     * become observable merely because the protocol state was reset. */
+}
+static void observed_tls_destroy(KlTls *self) {
+    ObservedTlsOwner *t = (ObservedTlsOwner *)self;
+    KlAllocator alloc = t->alloc;
+    if (t->inner) t->inner->destroy(t->inner);
+    kl_free(&alloc, t, sizeof(*t));
+}
+static void observed_tls_provider(KlTls *self, const KlSocketProvider *base) {
+    ObservedTlsOwner *t = (ObservedTlsOwner *)self;
+    if (!t->inner || base == t->current_base) return;
+    t->current_base = base;
+    if (base == t->io.base) {
+        t->inner->set_socket_provider(t->inner, &t->io.provider);
+    } else {
+        /* Preserve legitimate external setter semantics without mutating an
+         * earlier retained facade or allocating an unbounded binding registry.
+         * Framework reuse will retire/reconnect this unobservable history. */
+        t->unobserved_rebinding = 1;
+        t->inner->set_socket_provider(t->inner, base);
+    }
+}
+static const char *observed_tls_alpn(KlTls *self) {
+    ObservedTlsOwner *t = (ObservedTlsOwner *)self;
+    return t->inner->alpn_protocol(t->inner);
+}
+static int observed_tls_hostname(KlTls *self, const char *name) {
+    ObservedTlsOwner *t = (ObservedTlsOwner *)self;
+    return t->inner->set_hostname(t->inner, name);
+}
+static int observed_tls_peer(KlTls *self, KlPeerCert *out) {
+    ObservedTlsOwner *t = (ObservedTlsOwner *)self;
+    return t->inner->peer_cert(t->inner, out);
+}
+static int observed_tls_feed(KlTls *self, const void *buf, size_t len) {
+    ObservedTlsOwner *t = (ObservedTlsOwner *)self;
+    return t->inner->feed_input(t->inner, buf, len);
+}
+static kl_ssize_t observed_tls_drain(KlTls *self, void *buf, size_t len) {
+    ObservedTlsOwner *t = (ObservedTlsOwner *)self;
+    return t->inner->drain_output(t->inner, buf, len);
+}
+static int observed_tls_eof(KlTls *self) {
+    ObservedTlsOwner *t = (ObservedTlsOwner *)self;
+    return t->inner->at_eof(t->inner);
+}
+KlTls *kl_internal_tls_observer_wrap(KlTls *inner, const KlSocketProvider *base, KlAllocator *alloc) {
+    if (!inner || !inner->set_socket_provider) return inner;
+    ObservedTlsOwner *existing = observed_tls_owner(inner);
+    if (existing) {
+        if (!existing->unobserved_rebinding && existing->io.base == base) return inner;
+        inner->destroy(inner);
+        return NULL;
+    }
+    ObservedTlsOwner *t = kl_malloc(alloc, sizeof(*t));
+    if (!t) { inner->destroy(inner); return NULL; }
+    memset(t, 0, sizeof(*t));
+    t->inner = inner; t->alloc = *alloc;
+    tls_observe_init(&t->io, base);
+    t->current_base = base;
+    t->base.handshake = observed_tls_handshake;
+    t->base.read = observed_tls_read; t->base.write = observed_tls_write;
+    t->base.shutdown = observed_tls_shutdown; t->base.pending = observed_tls_pending;
+    t->base.reset = observed_tls_reset; t->base.destroy = observed_tls_destroy;
+    t->base.set_socket_provider = observed_tls_provider;
+    t->base.alpn_protocol = inner->alpn_protocol ? observed_tls_alpn : NULL;
+    t->base.set_hostname = inner->set_hostname ? observed_tls_hostname : NULL;
+    t->base.peer_cert = inner->peer_cert ? observed_tls_peer : NULL;
+    t->base.feed_input = inner->feed_input ? observed_tls_feed : NULL;
+    t->base.drain_output = inner->drain_output ? observed_tls_drain : NULL;
+    t->base.at_eof = inner->at_eof ? observed_tls_eof : NULL;
+    inner->set_socket_provider(inner, &t->io.provider);
+    return &t->base;
+}
+KlTls *kl_internal_tls_observer_inner(KlTls *tls) {
+    ObservedTlsOwner *t = observed_tls_owner(tls);
+    return t ? t->inner : tls;
+}
+KlTls *kl_internal_tls_observer_take_inner(KlTls *tls) {
+    ObservedTlsOwner *t = observed_tls_owner(tls);
+    if (!t) return tls;
+    KlTls *inner = t->inner; t->inner = NULL; return inner;
+}
+void kl_internal_tls_observer_replace_inner(KlTls *tls, KlTls *inner) {
+    ObservedTlsOwner *t = observed_tls_owner(tls);
+    if (t) { t->inner = inner; observed_tls_begin(t); }
+}
+const KlSocketProvider *kl_internal_tls_observer_provider(KlTls *tls) {
+    ObservedTlsOwner *t = observed_tls_owner(tls);
+    return t ? &t->io.provider : NULL;
+}
+int kl_internal_tls_observer_reusable(KlTls *tls, const KlSocketProvider *base) {
+    ObservedTlsOwner *t = observed_tls_owner(tls);
+    return !t || (!t->unobserved_rebinding && t->io.base == base);
+}
+KlEventMask kl_internal_tls_observer_want(KlTls *tls) {
+    ObservedTlsOwner *t = observed_tls_owner(tls);
+    return t && !t->unobserved_rebinding ? t->io.blocked : 0;
+}
+
+size_t kl_internal_tls_observer_output(KlTls *tls) {
+    ObservedTlsOwner *t = observed_tls_owner(tls);
+    return t && !t->unobserved_rebinding ? t->io.output : 0;
+}
+
+kl_ssize_t kl_internal_tls_observed_read(KlTls *tls, const KlSocketProvider *base,
+                          KlSocketHandle fd, void *buf, size_t len, KlEventMask *want) {
+    (void)base;
+    kl_ssize_t n = tls->read(tls, fd, buf, len);
+    KlEventMask observed = kl_internal_tls_observer_want(tls);
+    *want = n == 0 && observed ? observed : KL_EVENT_READ;
+    return n;
+}

@@ -11,6 +11,7 @@
  * All allocation through KlAllocator. No Hull dependencies.
  */
 
+#include "tls_io_observer.h"
 #include <keel/http_client.h>
 #include <keel/http_client_pool.h>
 #include <keel/decompress.h>
@@ -632,8 +633,12 @@ static void he_proceed_after_connect(KlHttpClient *c)
         }
 
         /* Route the TLS socket-BIO through the client's socket provider (e.g. lwIP). */
-        if (c->tls->set_socket_provider)
-            c->tls->set_socket_provider(c->tls, c->sockets);
+        c->tls = kl_internal_tls_observer_wrap(c->tls, c->sockets, c->alloc);
+        if (!c->tls) {
+            c->error = KL_ERR_TLS_INIT;
+            async_complete_error(c);
+            return;
+        }
         /* FAIL CLOSED on set_hostname failure: without hostname verification a
          * cert for the wrong host would verify against the CA chain alone.
          * async_complete_error owns c->tls teardown (incl. the pool-discard path). */
@@ -764,8 +769,12 @@ static void async_handle_proxy_handshake(KlHttpClient *c)
         }
 
         /* Route the TLS socket-BIO through the client's socket provider (e.g. lwIP). */
-        if (c->tls->set_socket_provider)
-            c->tls->set_socket_provider(c->tls, c->sockets);
+        c->tls = kl_internal_tls_observer_wrap(c->tls, c->sockets, c->alloc);
+        if (!c->tls) {
+            c->error = KL_ERR_TLS_INIT;
+            async_complete_error(c);
+            return;
+        }
         /* FAIL CLOSED on set_hostname failure (see the direct-connect path);
          * async_complete_error owns c->tls teardown. */
         if (c->host_buf[0] &&
@@ -1089,8 +1098,12 @@ static void async_handle_receiving(KlHttpClient *c)
                 reads = 0;
             }
             reads++;
-            kl_ssize_t nread = kl_internal_http_client_io_read(c->sockets, c->fd, c->tls, buf,
-                                                      KL_HTTP_CLIENT_RECV_BUF_SIZE);
+            KlEventMask tls_want = KL_EVENT_READ;
+            kl_ssize_t nread = c->tls ?
+                kl_internal_tls_observed_read(c->tls, c->sockets, c->fd, buf,
+                                             KL_HTTP_CLIENT_RECV_BUF_SIZE, &tls_want) :
+                kl_internal_http_client_io_read(c->sockets, c->fd, NULL, buf,
+                                               KL_HTTP_CLIENT_RECV_BUF_SIZE);
             if (nread < 0) {
                 /* A TLS -1 is an error or a close (WANT_READ is 0, below): never consult a stale errno. */
                 if (!c->tls && kl_sock_io_status(c->sockets) == KL_IO_WOULD_BLOCK) {
@@ -1115,7 +1128,24 @@ static void async_handle_receiving(KlHttpClient *c)
                      * returned would-block mid-record. Re-arm and wait for more ciphertext.
                      * A real TLS EOF arrives via read()==-1 + at_eof() (handled above),
                      * never via 0. */
-                    (void)cli_wait_readable(c);
+                    int armed = c->watch_parked ?
+                        kl_watcher_add(c->ev_ctx, c->fd, tls_want, async_on_event, c) :
+                        kl_watcher_mod(c->ev_ctx, c->fd, tls_want);
+                    if (armed < 0) {
+                        c->error = KL_ERR_IO;
+                        async_complete_error(c);
+                    } else {
+                        c->watch_parked = 0;
+                        /* A completed output flight can make the engine readable
+                         * without a new socket edge. Yield once after actual
+                         * transport progress; an all-would-block retry creates no
+                         * further continuation. Keep the provider's blocked IO
+                         * interest as well. */
+                        if (kl_internal_tls_observer_output(c->tls) > 0 && cli_recv_yield(c) < 0) {
+                            c->error = KL_ERR_ALLOC;
+                            async_complete_error(c);
+                        }
+                    }
                     return;
                 }
             eof:
@@ -1169,7 +1199,11 @@ static void async_handle_receiving(KlHttpClient *c)
              * the start of its response. Such a connection is not reused. */
             c->conn_reusable = c->resp.status != 101 &&   /* the connection now speaks another protocol */
                                consumed == n &&
-                               !(c->tls && c->tls->pending && c->tls->pending(c->tls) > 0);
+                               !(c->tls && c->tls->pending && c->tls->pending(c->tls) > 0) &&
+                               /* A bounded pending lookahead may generate wire.
+                                * No idle service owns it after completion: retire
+                                * this connection rather than silently pooling it. */
+                               !(c->tls && (kl_internal_tls_observer_want(c->tls) & KL_EVENT_WRITE));
             cli_response_done(c);
             return;
         }
@@ -2059,12 +2093,28 @@ KlHttpClient *kl_http_client_start_pooled(KlHttpClientPool *pool,
     int acq = kl_internal_http_client_pool_acquire_sp(pool, c->sockets, host_buf, parsed.port, tls_cfg,
                                              NULL, 0, &pconn);
 
+    /* An externally authenticated transport only promises provider setup before
+     * handshake. Retire a raw session rather than install a new borrowed facade
+     * after authentication. Framework-owned observers were bound before their
+     * handshake and may be reused; a raw provider without a setter keeps its
+     * legacy route. Destruction precedes close and never retries unknown TLS IO. */
+    if (acq == 0 && (!kl_internal_tls_observer_reusable(pconn.tls, c->sockets) ||
+        (pconn.tls && pconn.tls->set_socket_provider && !kl_internal_tls_observer_is(pconn.tls)))) {
+        pconn.tls->destroy(pconn.tls);
+        pconn.tls = NULL;
+        kl_internal_http_client_pool_discard_sp(c->sockets, &pconn);
+        acq = 1;
+    }
     if (acq == 0) {
         /* Pool hit: skip connect + TLS, go straight to sending */
         c->fd = pconn.fd;
         c->tls = pconn.tls;
         c->pool_conn = pconn;
         c->state = KL_HTTP_CLIENT_SENDING;
+        c->tls = kl_internal_tls_observer_wrap(c->tls, c->sockets, c->alloc);
+        c->pool_conn.tls = c->tls;
+        pconn.tls = c->tls;
+        if (c->pool_is_tls && !c->tls) { kl_http_client_free(c); return NULL; }
 
         if (kl_watcher_add(ev_ctx, c->fd, KL_EVENT_WRITE, async_on_event, c) != 0) {
             c->fd = KL_INVALID_SOCKET;
