@@ -5,6 +5,13 @@ Keel follows Semantic Versioning (the compatibility contract is in `docs/contrac
 
 ## [Unreleased]
 
+### Fixed
+
+- Freestanding client and UEFI self-test link fixtures now provide the complete
+  existing stream socket default hook set used by TLS I/O observation. Ports with
+  partial fallback shims must supply the remaining documented hooks; unsupported
+  operations still fail closed and no hosted libc dependency is added.
+
 ### Documentation
 
 Corrections after 4.0.0-rc.2 that change comments and documentation only: every compiled object is

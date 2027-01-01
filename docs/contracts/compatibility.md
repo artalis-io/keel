@@ -107,6 +107,14 @@ the `kl_` prefix. Functions local to one translation unit stay `static` and are 
   | `kl_ssize_t kl_sockdef_writev(KlSocketHandle fd, const KlIoVec *iov, int iovcnt)`, `kl_ssize_t kl_sockdef_sendfile(KlSocketHandle out_fd, int in_fd, uint64_t *offset, size_t count)` | define | `src/socket.h` |
   | `const struct KlDatagramOps *kl_sockdef_dgram(void)`, `KlIoStatus kl_sockdef_io_status(void)`, `int kl_sockdef_dgram_send_dropped(void)` | define | `src/socket.h` |
 
+The private TLS I/O observer forwards the complete stream socket interface, so an
+observer-enabled freestanding client references the full documented stream
+`kl_sockdef_*` default hook set. A port that previously supplied only the subset
+selected by the linker must also supply the remaining defaults; unsupported
+operations may continue to fail closed. The UEFI test stubs provide a complete
+stream default set without introducing hosted system calls. Completing those
+stubs does not implement unsupported firmware operations or qualify firmware TLS.
+
 ## May evolve without a major bump (minor)
 
 - **Appending a trailing field** to a caller-allocated struct. Callers that

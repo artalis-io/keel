@@ -60,6 +60,25 @@ ssize_t kl_sockdef_recv_peek(KlSocketHandle f, void *b, size_t n) { (void)f;(voi
  * (server-only), which the client self-tests do not link. Servers link u1+s4 → still exactly one definition. */
 KlSocketHandle kl_sockdef_accept(KlSocketHandle f, KlSockAddr *peer) { (void)f;(void)peer; return KL_INVALID_SOCKET; }
 
+/* The observer preserves the complete socket seam; firmware supplies its provider.
+ * These default operations remain fail-closed when no provider implements them. */
+int kl_sockdef_set_blocking(KlSocketHandle f) { (void)f; return -1; }
+int kl_sockdef_set_reuseaddr(KlSocketHandle f, int on) { (void)f; (void)on; return -1; }
+int kl_sockdef_set_reuseport(KlSocketHandle f, int on) { (void)f; (void)on; return -1; }
+int kl_sockdef_set_ipv6only(KlSocketHandle f, int on) { (void)f; (void)on; return -1; }
+int kl_sockdef_set_tcp_nodelay(KlSocketHandle f, int on) { (void)f; (void)on; return -1; }
+int kl_sockdef_set_cork(KlSocketHandle f, int on) { (void)f; (void)on; return -1; }
+int kl_sockdef_bind(KlSocketHandle f, const KlSockAddr *a) { (void)f; (void)a; return -1; }
+int kl_sockdef_listen(KlSocketHandle f, int backlog) { (void)f; (void)backlog; return -1; }
+int kl_sockdef_get_local_addr(KlSocketHandle f, KlSockAddr *a) { (void)f; (void)a; return -1; }
+int kl_sockdef_shutdown(KlSocketHandle f, KlShutdownHow how) { (void)f; (void)how; return -1; }
+kl_ssize_t kl_sockdef_writev(KlSocketHandle f, const KlIoVec *iov, int count) {
+    (void)f; (void)iov; (void)count; return -1;
+}
+kl_ssize_t kl_sockdef_sendfile(KlSocketHandle out, int in, uint64_t *offset, size_t count) {
+    (void)out; (void)in; (void)offset; (void)count; return -1;
+}
+
 /* ── event / completion builtins: never reached; fail-closed ─────────────── */
 int  kl_event_init_builtin(KlEventLoop *loop) { (void)loop; return -1; }
 int  kl_event_add_builtin(KlEventLoop *loop, KlSocketHandle fd, KlEventMask mask, void *udata) {
