@@ -90,6 +90,7 @@ typedef struct {
     int                 wfail;     /* a write failed (not WANT_*): every later write fails and
                                     * shutdown sends nothing (the KlTls write contract; cleared by
                                     * reset) */
+    int                 write_retry; /* nonempty write awaits its exact retry; reset abandons it */
     int                 allow_truncation;  /* inherited from ctx (strict EOF policy) */
     /* Completion (memory-BIO) mode. Active once feed_input() is first called:
      * the BIO reads ciphertext from in_buf (fed by the caller) and appends
@@ -393,12 +394,16 @@ static kl_ssize_t tls_write(KlTls *self, KlSocketHandle fd, const void *buf, siz
     ERR_clear_error();   /* empty the error queue before the op (see tls_handshake) */
     int want = len > INT_MAX ? INT_MAX : (int)len;
     int ret = SSL_write(t->ssl, buf, want);
-    if (ret > 0)
+    if (ret > 0) {
+        t->write_retry = 0;
         return ret;
+    }
 
     int err = SSL_get_error(t->ssl, ret);
-    if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)
-        return 0;   /* retry */
+    if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+        t->write_retry = 1;
+        return 0;   /* retain write ownership; shutdown must not replace its retry */
+    }
     /* Anything else is fatal: after SSL_ERROR_SYSCALL or SSL_ERROR_SSL the library documents that
      * no further I/O may be performed on the connection and SSL_shutdown must not be called
      * (SSL_get_error(3)). The remaining retryable codes (WANT_X509_LOOKUP, WANT_ASYNC,
@@ -420,7 +425,7 @@ static KlTlsResult tls_shutdown(KlTls *self, KlSocketHandle fd)
     KlOpensslTls *t = (KlOpensslTls *)self;
     t->fd = fd;
 
-    if (t->wfail)        /* a failed session: SSL_shutdown must not be called (see tls_write) */
+    if (t->wfail || t->write_retry) /* abort/reset instead of advancing an incomplete write */
         return KL_TLS_ERROR;
 
     ERR_clear_error();   /* empty the error queue before the op (see tls_handshake) */
@@ -551,6 +556,7 @@ static void tls_reset(KlTls *self)
     t->handshake_done = 0;
     t->eof_seen = 0;
     t->wfail = 0;
+    t->write_retry = 0;
     t->fd = KL_INVALID_SOCKET;
     /* Drop buffered ciphertext; keep transport mode + allocated rings. */
     t->in_len = t->in_pos = t->out_len = 0;

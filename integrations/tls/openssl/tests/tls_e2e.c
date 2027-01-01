@@ -1653,11 +1653,22 @@ static void test_comp_large_write(KlAllocator *alloc, PemPair *ca, PemPair *serv
     assert(src && got);
     for (size_t i = 0; i < total; i++) src[i] = (unsigned char)(i * 7 + (i >> 11));
     size_t off = 0, glen = 0;
-    int failed = 0;
+    int failed = 0, retry_observed = 0;
     for (int iter = 0; iter < 100000 && glen < total && !failed; iter++) {
         if (off < total) {
             kl_ssize_t n = srv->write(srv, KL_INVALID_SOCKET, src + off, total - off);
             if (n < 0) { failed = 1; break; }
+            if (n == 0) {
+                retry_observed++;
+                A18_CHECK(srv->write(srv, KL_INVALID_SOCKET, "", 0) == 0,
+                          "empty write changed an incomplete application write");
+                /* A retryable application write owns the next provider operation.
+                 * shutdown must decline without starting SSL I/O; drain and the
+                 * exact write retry below must remain usable. This is a real
+                 * finite-ring WANT_WRITE, not an injected provider outcome. */
+                A18_CHECK(srv->shutdown(srv, KL_INVALID_SOCKET) == KL_TLS_ERROR,
+                          "shutdown did not reject an incomplete application write");
+            }
             off += (size_t)n;                             /* 0 = WANT_WRITE: move the ring, retry */
         }
         pump(srv, cli);
@@ -1669,11 +1680,74 @@ static void test_comp_large_write(KlAllocator *alloc, PemPair *ca, PemPair *serv
     printf("  wrote %zu, read %zu, failed=%d\n", off, glen, failed);
     A18_CHECK(!failed, "a completion write past the ring failed (I2)");   /* was: -1 */
     A18_CHECK(glen == total && memcmp(got, src, total) == 0, "the data did not all arrive (I2)");
+    A18_CHECK(retry_observed > 0, "finite-ring control did not exercise a zero write");
+    if (!failed && off == total && glen == total) {
+        A18_CHECK(srv->shutdown(srv, KL_INVALID_SOCKET) == KL_TLS_OK,
+                  "shutdown stayed disabled after the exact retry completed");
+        pump(srv, cli);
+        unsigned char eof_byte;
+        A18_CHECK(cli->read(cli, KL_INVALID_SOCKET, &eof_byte, 1) == -1 &&
+                  cli->at_eof(cli), "peer did not receive clean shutdown after retry completion");
+    }
     printf("  PASS: 600 KiB through a 256 KiB ring\n");
     free(src); free(got);
     cli->destroy(cli); srv->destroy(srv);
     kl_tls_openssl_ctx_destroy(sctx);
     kl_tls_openssl_ctx_destroy(cctx);
+}
+
+/* Reset/destroy explicitly abandon a pending application write without
+ * substituting SSL_shutdown I/O. Reset sessions remain reusable. */
+static void test_comp_pending_write_abandon(KlAllocator *alloc, PemPair *ca, PemPair *server)
+{
+    printf("== Pending write: terminal reset and destroy ==\n");
+    KlTlsCtx *sctx = kl_tls_openssl_ctx_create_from_buf(
+        (const unsigned char *)server->cert_pem, strlen(server->cert_pem),
+        (const unsigned char *)server->key_pem, strlen(server->key_pem),
+        NULL, 0, KL_MTLS_NONE, alloc);
+    KlTlsCtx *cctx = kl_tls_openssl_client_ctx_create_from_buf(
+        (const unsigned char *)ca->cert_pem, strlen(ca->cert_pem), alloc);
+    assert(sctx && cctx);
+    const size_t total = 600 * 1024;
+    unsigned char *src = malloc(total);
+    assert(src);
+    memset(src, 'A', total);
+    for (int reset = 0; reset < 2; ++reset) {
+        KlTls *srv, *cli;
+        mem_handshake(alloc, sctx, cctx, "server.local", &srv, &cli);
+        kl_ssize_t n = srv->write(srv, KL_INVALID_SOCKET, src, total);
+        A18_CHECK(n == 0, "abandon control did not encounter finite-ring WANT_WRITE");
+        if (reset) {
+            srv->reset(srv); cli->reset(cli);
+            assert(kl_tls_openssl_set_hostname(cli, "server.local") == 0);
+            int cdone = 0, sdone = 0, failed = 0;
+            for (int iter = 0; iter < 200 && (!cdone || !sdone); ++iter) {
+                if (!cdone) {
+                    KlTlsResult r = cli->handshake(cli, KL_INVALID_SOCKET);
+                    if (r == KL_TLS_OK) cdone = 1;
+                    else if (r == KL_TLS_ERROR) { failed = 1; break; }
+                }
+                if (!sdone) {
+                    KlTlsResult r = srv->handshake(srv, KL_INVALID_SOCKET);
+                    if (r == KL_TLS_OK) sdone = 1;
+                    else if (r == KL_TLS_ERROR) { failed = 1; break; }
+                }
+                pump(cli, srv); pump(srv, cli);
+            }
+            A18_CHECK(!failed && cdone && sdone, "reset pending session did not rehandshake");
+            if (!failed && cdone && sdone) {
+                A18_CHECK(srv->shutdown(srv, KL_INVALID_SOCKET) == KL_TLS_OK,
+                          "reset did not clear pending-write shutdown guard");
+                pump(srv, cli);
+                unsigned char byte;
+                A18_CHECK(cli->read(cli, KL_INVALID_SOCKET, &byte, 1) == -1 && cli->at_eof(cli),
+                          "reused reset session did not deliver clean shutdown");
+            }
+        }
+        cli->destroy(cli); srv->destroy(srv);
+    }
+    free(src);
+    kl_tls_openssl_ctx_destroy(sctx); kl_tls_openssl_ctx_destroy(cctx);
 }
 
 /* ── Audit 18 I3: a TLS write retried the way KlDrain retries it ─────────────────────────────
@@ -2966,6 +3040,7 @@ int main(void) {
     test_overlong_cn_omitted(&alloc, ca_key, ca_crt, &ca, &server);
     test_error_queue_discipline(&alloc, &ca, &server);
     test_comp_large_write(&alloc, &ca, &server);
+    test_comp_pending_write_abandon(&alloc, &ca, &server);
     test_drain_style_retry(&alloc, &ca, &server);
     test_provider_io_status_classifies(&alloc, &ca, &server);
     test_write_failure_is_terminal(&alloc, &ca, &server);
