@@ -1,6 +1,7 @@
 #include "utest.h"
 #include <keel/keel.h>
 #include "net_compat.h"
+#include "../src/watcher_internal.h" /* tagged detached watcher for direct dispatch */
 
 /* ── Helpers ─────────────────────────────────────────────────────── */
 
@@ -21,36 +22,47 @@ static void test_watcher_cb(KlSocketHandle fd, KlEventMask ready, void *user_dat
     ctx->got_mask = ready;
 }
 
+struct event_ctx {
+    KlEventCtx ev;
+    KlAllocator alloc;
+    int fds[2];
+};
+
+UTEST_F_SETUP(event_ctx) {
+    utest_fixture->alloc = kl_allocator_default();
+    utest_fixture->fds[0] = utest_fixture->fds[1] = -1;
+    ASSERT_EQ(kl_event_ctx_init(&utest_fixture->ev, &utest_fixture->alloc), 0);
+}
+
+UTEST_F_TEARDOWN(event_ctx) {
+    kl_event_ctx_free(&utest_fixture->ev);
+    EXPECT_TRUE(utest_fixture->ev.loop._backend == NULL);
+    for (int i = 0; i < 2; i++)
+        if (utest_fixture->fds[i] >= 0)
+            EXPECT_EQ(kl_test_closesock(utest_fixture->fds[i]), 0);
+}
+
 /* ── kl_event_dispatch tests ─────────────────────────────────────── */
 
-UTEST(event_ctx, dispatch_watcher_returns_1) {
-    KlAllocator alloc = kl_allocator_default();
-    KlEventCtx ev;
-    ASSERT_EQ(kl_event_ctx_init(&ev, &alloc), 0);
-
-    int fds[2];
+UTEST_F(event_ctx, dispatch_watcher_returns_1) {
+    KlEventCtx *ev = &utest_fixture->ev;
+    int *fds = utest_fixture->fds;
     ASSERT_EQ(kl_test_socketpair(fds), 0);
     set_nonblocking(fds[0]);
     set_nonblocking(fds[1]);
 
     WatcherCtx ctx = {0};
-    ASSERT_EQ(kl_watcher_add(&ev, fds[0], KL_EVENT_READ, test_watcher_cb, &ctx), 0);
-
-    (void)kl_test_sockwrite(fds[1], "x", 1);
-
-    KlEvent events[4];
-    int n = kl_event_wait(&ev.loop, events, 4, 100);
-    ASSERT_TRUE(n > 0);
-
-    int dispatched = kl_event_dispatch(&ev, &events[0]);
+    /* Direct dispatch is independent of backend waiting. The live watcher test below
+     * exercises readiness or completion through kl_event_ctx_run. */
+    void *tag = kl_internal_watcher_add_detached(ev, fds[0], test_watcher_cb, &ctx);
+    ASSERT_TRUE(tag != NULL);
+    KlEvent ready = { .ready = KL_EVENT_READ, .udata = tag };
+    int dispatched = kl_event_dispatch(ev, &ready);
     ASSERT_EQ(dispatched, 1);
     ASSERT_EQ(ctx.called, 1);
     ASSERT_EQ(ctx.got_fd, fds[0]);
 
-    kl_watcher_del(&ev, fds[0]);
-    kl_test_closesock(fds[0]);
-    kl_test_closesock(fds[1]);
-    kl_event_ctx_free(&ev);
+    kl_watcher_del(ev, fds[0]);
 }
 
 UTEST(event_ctx, dispatch_non_watcher_returns_0) {
@@ -81,31 +93,25 @@ UTEST(event_ctx, dispatch_connection_ptr_returns_0) {
 
 /* ── kl_event_ctx_run tests ──────────────────────────────────────── */
 
-UTEST(event_ctx, run_dispatches_watcher) {
-    KlAllocator alloc = kl_allocator_default();
-    KlEventCtx ev;
-    ASSERT_EQ(kl_event_ctx_init(&ev, &alloc), 0);
-
-    int fds[2];
+UTEST_F(event_ctx, run_dispatches_watcher) {
+    KlEventCtx *ev = &utest_fixture->ev;
+    int *fds = utest_fixture->fds;
     ASSERT_EQ(kl_test_socketpair(fds), 0);
     set_nonblocking(fds[0]);
     set_nonblocking(fds[1]);
 
     WatcherCtx ctx = {0};
-    ASSERT_EQ(kl_watcher_add(&ev, fds[0], KL_EVENT_READ, test_watcher_cb, &ctx), 0);
+    ASSERT_EQ(kl_watcher_add(ev, fds[0], KL_EVENT_READ, test_watcher_cb, &ctx), 0);
 
     (void)kl_test_sockwrite(fds[1], "hello", 5);
 
-    int n = kl_event_ctx_run(&ev, 8, 100);
+    int n = kl_event_ctx_run(ev, 8, 100);
     ASSERT_TRUE(n > 0);
     ASSERT_EQ(ctx.called, 1);
     ASSERT_EQ(ctx.got_fd, fds[0]);
     ASSERT_TRUE(ctx.got_mask & KL_EVENT_READ);
 
-    kl_watcher_del(&ev, fds[0]);
-    kl_test_closesock(fds[0]);
-    kl_test_closesock(fds[1]);
-    kl_event_ctx_free(&ev);
+    kl_watcher_del(ev, fds[0]);
 }
 
 UTEST(event_ctx, run_returns_0_on_timeout) {
