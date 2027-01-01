@@ -163,7 +163,8 @@ dynamically loaded.
 | Area | Core contract (built in) | Adapter | Level |
 |------|--------------------------|---------|-------|
 | TLS | `KlTls` vtable (`keel/tls.h`), mTLS peer-cert hook | mbedTLS (`integrations/tls/mbedtls/`) | BYO with standing CI (job `Integrations (mbedTLS + nghttp2)`: peer-cert unit tests, real handshake, ALPN e2e) |
-| TLS | same | OpenSSL, BoringSSL, LibreSSL (`integrations/tls/{openssl,boringssl,libressl}/`) | BYO without standing CI (OpenSSL also appears only as an interop peer in the ALPN e2e, not as the Keel adapter under test) |
+| TLS | same | OpenSSL (`integrations/tls/openssl/`) | BYO with standing CI (adapter e2e under ASan+UBSan). See [provider and firmware qualification](pq_providers.md). |
+| TLS | same | BoringSSL, LibreSSL (`integrations/tls/{boringssl,libressl}/`) | BYO without standing CI |
 | HTTP/2 | `KlHttp2ClientSession` / `KlHttp2ServerSession` vtables | nghttp2 (`integrations/http2/nghttp2/`) | BYO with standing CI (h2spec conformance, h2load, curl/nghttpd interop) |
 | Compression | `KlCompress` / `KlDecompress` vtables (`keel/http_compress.h`, `keel/decompress.h`) | miniz (`integrations/codec/miniz/`) | BYO with standing CI (gzip-trailer integrity regression under ASan+UBSan) |
 | DNS resolution | `KlResolver` vtable (`keel/resolver.h`) plus a built-in async resolver over `KlDatagram` (`keel/dns_resolver.h`) | caller-supplied resolvers | Built-in resolver: Standing-CI tested (unit suites; the freestanding DNS truncation harness under ASan+UBSan+LSan). Custom resolvers: BYO |
