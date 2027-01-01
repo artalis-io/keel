@@ -629,6 +629,14 @@ slot_pool	MC_Witness_SlotReused	subset	invariant W_SlotReused	Spec	Model=R	W_Slo
 slot_pool	MC_Witness_StaleEventSkipped	subset	invariant W_StaleEventSkipped	Spec	Model=R	W_StaleEventSkipped	-	Poll DispatchConn DispatchListen
 slot_pool	MC_Witness_TenantABA	subset	invariant W_TenantABA	Spec	Model=R	W_TenantABA	-	DispatchListen HolderRaw
 slot_pool	MC_Witness_TokenRefusedAfterReuse	subset	invariant W_TokenRefusedAfterReuse	Spec	Model=R	W_TokenRefusedAfterReuse	-	Hangup HolderTok
+tls_handshake	MC_Buggy_AwaitInput	subset	invariant ProgressSource	Spec	-	ProgressSource	-	ReapRead ReapWrite
+tls_handshake	MC_Buggy_CancelOnly	subset	invariant NoLateDrive	Spec	-	NoLateDrive	-	Expire ReapRead
+tls_handshake	MC_Buggy_ProxyGap	subset	invariant NoLateDrive	Spec	-	NoLateDrive	-	Expire ReapRead
+tls_handshake	MC_Deep	subset	ok	Spec	-	Conserved Ends NoLateDrive Ownership ProgressSource SingleDispatch Terminal TypeOK	-	-
+tls_handshake	MC_Main	subset	ok	Spec	-	Conserved Ends NoLateDrive Ownership ProgressSource SingleDispatch Terminal TypeOK	-	-
+tls_handshake	MC_Witness_Append	subset	invariant W_Append	Spec	-	W_Append	-	ReapRead ReapWrite
+tls_handshake	MC_Witness_Cross	subset	invariant W_Cross	Spec	-	W_Cross	-	ReapRead Expire NotifyWrite NotifyRead
+tls_handshake	MC_Witness_Retry	subset	invariant W_Retry	Spec	-	W_Retry	-	ReapRead ReapWrite
 watcher_lifecycle	MC_Buggy_AddFailLeak	subset	invariant NoStaleWatcherDispatch	Spec	Backend=Detach	NoStaleWatcherDispatch	-	AddFail Add Fire Drain Dispatch
 watcher_lifecycle	MC_Buggy_IgnoreRemoved	subset	invariant NoStaleWatcherDispatch	Spec	Backend=Suppress	NoStaleWatcherDispatch	-	Del Add Fire Drain Dispatch
 watcher_lifecycle	MC_Buggy_IgnoreRemovedAddFail	subset	invariant NoStaleWatcherDispatch	Spec	Backend=Suppress	NoStaleWatcherDispatch	-	AddFail Fire Add Drain Dispatch

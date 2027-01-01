@@ -442,6 +442,11 @@ the controls that drop it are the review mutants M2 and M3. The connect a comple
 on a watcher stays in `completion_retire`. Identity, modes, assume-guarantee, configs and the
 composition with `completion_retire` are in [watcher_lifecycle/README.md](watcher_lifecycle/README.md).
 
+## tls_handshake
+
+The [completion TLS prelude](tls_handshake/README.md) checks send drainage,
+handshake retries and expiry across the optional PROXY header.
+
 ## comp_conn: the completion driver's connection lifecycle
 
 `comp_conn/CompConn.tla` models one pooled connection slot of the completion-axis HTTP server, from

@@ -1160,7 +1160,13 @@ void kl_internal_http_server_sweep_conn_timeouts(KlHttpServer *s, uint64_t now, 
                     continue;
                 }
             }
-            if (completion_loop && tc->comp_ops > 0) {
+            if (completion_loop && (tc->state == KL_HTTP_CONN_TLS_HANDSHAKE ||
+                                    tc->state == KL_HTTP_CONN_PROXY_HEADER)) {
+                /* A successful packet may already be queued when cancellation reaches the
+                 * backend. Commit the timeout before cancelling: the last completion releases
+                 * the slot. A late PROXY header must not start a new handshake either. */
+                kl_internal_http_server_conn_release(s, tc);
+            } else if (completion_loop && tc->comp_ops > 0) {
                 kl_internal_comp_cancel(&s->ev, tc->stream.fd);   /* abort op → release via its completion */
             } else if (completion_loop) {
                 kl_internal_http_server_conn_release(s, tc);      /* nothing posted: no completion will */

@@ -481,4 +481,119 @@ UTEST(tls, pool_free_calls_shutdown_and_destroy) {
 }
 #endif /* !_WIN32 */
 
+#ifndef KEEL_NO_COMPLETION
+#include "completion_http.h"
+#include "http_internal.h"
+
+/* A successful receive packet can already be on the port at cancellation. The deadline
+ * still owns the outcome. Never feed that input to a timed-out handshake or re-post. */
+static int late_cancels, late_feeds, late_steps;
+static void late_cancel(KlEventCtx *ctx, KlSocketHandle fd) {
+    (void)ctx; (void)fd;
+    late_cancels++;
+}
+static int late_recv(KlStream *st, void *p, size_t n) {
+    (void)st; (void)p; (void)n;
+    return 0;
+}
+static int late_feed(KlTls *t, const void *buf, size_t n) {
+    (void)t; (void)buf; (void)n;
+    late_feeds++;
+    return 0;
+}
+static KlTlsResult late_step(KlTls *t, KlSocketHandle fd) {
+    late_steps++;
+    return mock_handshake(t, fd);
+}
+static int late_send(KlStream *st, const KlIoVec *v, int count, size_t n) {
+    (void)st;
+    return count == 1 && n == 1 && v->len == 1 ? 0 : -1;
+}
+static kl_ssize_t late_drain(KlTls *t, void *p, size_t cap) {
+    MockTls *m = (MockTls *)t;
+    if (!m->write_len || !cap) return 0;
+    --m->write_len;
+    *(char *)p = 'T';
+    return 1;
+}
+
+/* Cancel only records the request. Backend packets may already be ready,
+ * including successful ones, but cannot re-enter the cancelling callback. */
+UTEST(tls, expired_handshake_retires_a_successful_receive_crossing_cancel) {
+    uint32_t seed = 0x4b4c2026u;
+    for (int run = 0; run < 1024; run++) {
+        seed = 1664525u * seed + 1013904223u;
+        int proxy = run % 5 == 1;
+        int rx = proxy || run % 5 == 0 || run % 5 == 3;
+        int tx = run % 5 == 2 || run % 5 == 3;
+        int count = rx + tx;
+        static const KlCompletionOps ops = { .post_recv = late_recv, .post_send = late_send,
+                                             .cancel = late_cancel, .send_max = 1 };
+        static const KlEventOps evops = { .completion = &ops };
+        KlHttpServer s = {0};
+        s.ev.loop.ops = &evops;
+        s.accept_setup_done = 1;
+        ASSERT_EQ(0, kl_internal_http_comp_accept_setup(&s));
+        s.config.read_timeout_ms = 100;
+        s.config.header_timeout_ms = 10;
+        KlAllocator a = kl_allocator_default();
+        MockTls m;
+        mock_tls_init(&m);
+        m.base.handshake = late_step;
+        m.base.feed_input = late_feed;
+        m.base.drain_output = late_drain;
+        char cipher = 'C', buf[32] = { 'C' };
+        KlHttpConn c = {0};
+        c.stream.ctx = &s.ev;
+        c.stream.alloc = &a;
+        c.stream.fd = KL_INVALID_SOCKET;
+        c.stream.read_buf = buf;
+        c.stream.read_cap = sizeof buf;
+        c.comp_cipher = &cipher;
+        c.comp_cipher_cap = 1;
+        c.comp_driven = 1;
+        c.tls = &m.base;
+        c.state = proxy ? KL_HTTP_CONN_PROXY_HEADER : KL_HTTP_CONN_TLS_HANDSHAKE;
+        c.hdr_start_ms = 10;
+        c.last_active_ms = 19;
+        s.pool.capacity = s.pool.active_count = 1;
+        s.pool.conns = &c;
+        c.tls_want = rx ? KL_EVENT_READ : KL_EVENT_WRITE;
+        late_cancels = late_feeds = late_steps = 0;
+        if (tx) {
+            m.write_len = 2;  /* a queued tail must not be posted after the timeout */
+            ASSERT_EQ(0, kl_internal_comp_tls_flush(&c));
+        }
+        if (rx) ASSERT_EQ(0, kl_internal_comp_post_recv(&c));
+        ASSERT_EQ(count, c.comp_ops);
+        kl_internal_http_server_sweep_conn_timeouts(&s, 19, 1);
+        ASSERT_EQ(0, late_cancels);
+        kl_internal_http_server_sweep_conn_timeouts(&s, 21, 1);
+        kl_internal_http_server_sweep_conn_timeouts(&s, 22, 1);
+        ASSERT_EQ(count != 0, late_cancels);
+        for (int i = 0; i < count; i++) {
+            ASSERT_EQ(1, s.pool.active_count);
+            ASSERT_EQ(count - i, c.comp_ops);
+            ASSERT_TRUE(c.comp_closing);
+            ASSERT_TRUE(s.pool.free_list == NULL);
+            ASSERT_EQ(-1, kl_internal_comp_post_recv(&c));
+            int read_first = rx && (!tx || (seed & 0x10000u));
+            int ok = run < 2 || ((seed >> (20 + i)) & 1);
+            KlCompletionEvent ev = { .target = &c.stream,
+                .kind = (i == 0) == read_first ? KL_COMP_READ : KL_COMP_WRITE,
+                .ok = ok, .bytes = ok ? 1 : 0 };
+            s.ev.comp_conn_dispatch(&s.ev, &ev);
+        }
+        ASSERT_EQ(0, late_steps);
+        ASSERT_TRUE(c.comp_tlsq == NULL && c.comp_tlsq_old == NULL);
+        ASSERT_TRUE(c.next_free == NULL);
+        ASSERT_EQ(0, late_feeds);
+        ASSERT_EQ(0, c.comp_ops);
+        ASSERT_EQ(0, s.pool.active_count);
+        ASSERT_TRUE(s.pool.free_list == &c);
+        ASSERT_EQ(KL_HTTP_CONN_CLOSED, c.state);
+    }
+}
+#endif
+
 UTEST_MAIN();
