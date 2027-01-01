@@ -17,3 +17,6 @@ publication, which stay separate, explicit steps ([releasing.md](../operations/r
 
 The consolidated migration guide for applications is `docs/migrations/3.6-to-4.0.md`; the change
 record is [CHANGELOG.md](../../CHANGELOG.md).
+
+[Shared artifact authentication proposal](artifact_authentication_proposal.md) is a separate
+design for review. The current release gates and signing procedure remain in force.
