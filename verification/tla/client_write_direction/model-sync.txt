@@ -1,0 +1,3 @@
+spec ClientWriteDirection.tla 2632612129-6458
+file src/protocols/http/http_client_async.c 30997144-94568 initial
+file src/protocols/http/http_client_common.c 422488856-38397 initial
