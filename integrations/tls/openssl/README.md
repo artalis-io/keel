@@ -151,3 +151,8 @@ proves:
 Source + static-relink only: the adapter tracks the public `KlTls` vtable in
 `include/keel/tls.h`. No OpenSSL/BoringSSL type ever appears in a Keel core
 public header.
+
+## TLS profile qualification
+
+See [the transport qualification guide](../../../docs/operations/pq_transport.md)
+for the optional OpenSSL probe, required-profile checks, and measurement limits.

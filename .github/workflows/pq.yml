@@ -1,0 +1,82 @@
+name: TLS profile qualification
+on:
+  schedule:
+    - cron: '27 4 * * 4'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tls-profiles-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  profiles:
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            backend: epoll
+            version: 3.6.3
+            digest: 243a86649cf6f23eeb6a2ff2456e09e5d77dd9018a54d3d96b0c6bdd6ba6c7f1
+          - os: macos-15
+            backend: kqueue
+            version: 4.1.1
+            digest: cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
+    runs-on: ${{ matrix.os }}
+    env:
+      CC: clang
+      BACKEND: ${{ matrix.backend }}
+      VERSION_TLS: ${{ matrix.version }}
+      TLS_SHA: ${{ matrix.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build private static dependencies from verified release archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/evidence"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 "https://github.com/openssl/openssl/releases/download/openssl-$VERSION_TLS/openssl-$VERSION_TLS.tar.gz" -o tls.tar.gz
+          echo "$TLS_SHA  tls.tar.gz" | shasum -a 256 -c -
+          tar xzf tls.tar.gz
+          cd "openssl-$VERSION_TLS"
+          ./Configure --prefix="$RUNNER_TEMP/ssl" --openssldir="$RUNNER_TEMP/ssl/ssl" --libdir=lib no-shared no-tests
+          make -j3 >build.log
+          make install_sw install_ssldirs >install.log
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/nghttp2/nghttp2/releases/download/v1.71.0/nghttp2-1.71.0.tar.gz -o h2.tar.gz
+          echo '0cdd35ecec77919b4b7b245f87fe8d2216e3d62da854eb0838c594ff058042fc  h2.tar.gz' | shasum -a 256 -c -
+          tar xzf h2.tar.gz
+          cd nghttp2-1.71.0
+          ./configure --prefix="$RUNNER_TEMP/h2" --enable-lib-only --disable-shared
+          make -j3 >build.log
+          make install >install.log
+          echo "OPENSSL_DIR=$RUNNER_TEMP/ssl" >> "$GITHUB_ENV"
+          echo "NGHTTP2_DIR=$RUNNER_TEMP/h2" >> "$GITHUB_ENV"
+      - name: Require classical, hybrid and ML-DSA-65 mutual authentication
+        run: |
+          make -j3
+          make -C integrations/tls/openssl pq-build
+          python3 integrations/tls/openssl/tests/qualify.py --require combined --repeat 5 > "$RUNNER_TEMP/evidence/profiles.json"
+      - name: Repeat with ASan and UBSan on the adapter and probe
+        run: |
+          make -C integrations/tls/openssl pq-build PQ_FLAGS="-g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all"
+          python3 integrations/tls/openssl/tests/qualify.py --require combined > "$RUNNER_TEMP/evidence/sanitized.json"
+      - name: Loopback protocols
+        shell: bash
+        run: |
+          set -euo pipefail
+          for auth in EC ML-DSA-65; do
+            make -C integrations/http2/nghttp2 pq-wire WIRE_AUTH="$auth" 2>&1 | tee "$RUNNER_TEMP/evidence/$BACKEND-$auth.log"
+          done
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: tls-${{ matrix.backend }}-${{ matrix.version }}-${{ github.sha }}
+          path: ${{ runner.temp }}/evidence/
