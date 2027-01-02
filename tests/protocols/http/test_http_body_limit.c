@@ -242,7 +242,11 @@ static void bl_exchange(const char *head, const char *body, size_t body_len, int
 static size_t bl_chunked(char *dst, size_t chunk, int n) {
     size_t o = 0;
     for (int i = 0; i < n; i++) {
-        o += (size_t)sprintf(dst + o, "%zx\r\n", chunk);
+        char line[2 * sizeof(size_t) + 3];
+        int written = snprintf(line, sizeof line, "%zx\r\n", chunk);
+        if (written < 0 || (size_t)written >= sizeof line) return 0;
+        memcpy(dst + o, line, (size_t)written);
+        o += (size_t)written;
         memset(dst + o, 'c', chunk);
         o += chunk;
         memcpy(dst + o, "\r\n", 2); o += 2;
