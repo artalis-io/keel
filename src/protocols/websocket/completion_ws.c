@@ -25,6 +25,9 @@
 void kl_internal_comp_ws_drive(struct KlHttpServer *s, KlHttpConn *c) {
     if (c->tls) {
         for (;;) {
+            /* An application callback may have latched a fatal TLS write.
+             * Raw output extraction does not make another protocol read safe. */
+            if (c->tls_failed) { kl_internal_comp_close(s, c); return; }
             kl_ssize_t p = c->tls->read(c->tls, c->stream.fd, c->stream.read_buf, c->stream.read_cap);
             if (p < 0) { kl_internal_comp_close(s, c); return; }
             if (p == 0) {                              /* WANT_READ: need the network */
