@@ -925,7 +925,9 @@ void kl_internal_http_server_sweep_conn_timeouts(KlHttpServer *s, uint64_t now, 
         if (completion_loop) (void)kl_internal_http_conn_comp_note_progress(tc, now);
         /* Completion: a connection closing once its queued TLS output is out stays in the pool
          * until that output goes; a client that never reads must not hold the slot for good. */
-        if (completion_loop && tc->state == KL_HTTP_CONN_CLOSED && tc->comp_tlsq_then_close &&
+        if (completion_loop &&
+            (tc->state == KL_HTTP_CONN_CLOSED || tc->state == KL_HTTP_CONN_WEBSOCKET) &&
+            tc->comp_tlsq_then_close &&
             !tc->comp_closing && now - tc->last_active_ms > timeout) {
             kl_internal_http_server_conn_release(s, tc);   /* cancels the send; its completion releases */
             continue;
@@ -971,6 +973,9 @@ void kl_internal_http_server_sweep_conn_timeouts(KlHttpServer *s, uint64_t now, 
         /* WebSocket: exempt from HTTP idle timeout, check close deadline (seam). (Send progress,
          * HTTP/2's included, was counted at the top of the loop.) */
         if (tc->state == KL_HTTP_CONN_WEBSOCKET) {
+            /* A terminal output fence already uses the close-after-output idle
+             * window above; a WS handshake timer must not retire its held reply. */
+            if (completion_loop && tc->comp_tlsq_then_close) continue;
             const KlWsServerHooks *wsh = kl_internal_ws_server_hooks();
             if (wsh) {
                 if (wsh->auto_ping) wsh->auto_ping(tc, now, timeout);
@@ -1076,6 +1081,12 @@ void kl_internal_http_server_sweep_conn_timeouts(KlHttpServer *s, uint64_t now, 
             timed_out = 1;
         }
         if (timed_out) {
+            if (completion_loop && tc->comp_tls_control_pending) {
+                /* A queued success can cross cancellation. The provider owns a paused
+                 * control flight, so commit expiry before a late send can resume it. */
+                kl_internal_http_server_conn_release(s, tc);
+                continue;
+            }
             /* Idle expiration, not a request timing out: no byte of a request has arrived since the
              * accept or the previous response (kl_internal_http_conn_idle), so nothing is outstanding and no
              * response is owed. Closed quietly, a FIN and no bytes, as the drain above closes it: an
@@ -1378,7 +1389,8 @@ size_t kl_internal_http_conn_write_window(const KlHttpConn *c, size_t len) {
 }
 
 int kl_internal_http_conn_out_would_block(const KlHttpConn *c, size_t add) {
-    return c->comp_driven && (kl_internal_comp_ws_queue_full(c, add) || kl_internal_comp_http2_queue_full(c, add));
+    return c->comp_driven && (c->comp_tls_control_pending ||
+                              kl_internal_comp_ws_queue_full(c, add) || kl_internal_comp_http2_queue_full(c, add));
 }
 
 KlEventMask kl_internal_http_server_drain_mask(const KlHttpServer *s, const KlHttpConn *c) {

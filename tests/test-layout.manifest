@@ -168,3 +168,8 @@ tests/test_version.c
 tests/test_wakeup.c
 tests/test_watcher_aba.c
 tests/test_watcher_failure.c
+tests/protocols/http/test_http_tls_positive_control.c
+tests/protocols/websocket/test_ws_tls_positive_control.c
+tests/protocols/http/test_http_tls_positive_discard.c
+tests/protocols/http2/test_http2_tls_positive_control.c
+tests/protocols/websocket/test_ws_tls_terminal_clock.c

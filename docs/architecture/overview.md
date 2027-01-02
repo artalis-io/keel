@@ -470,6 +470,9 @@ The response builds headers into a growable buffer (initial capacity 512 bytes).
 
 ## TLS Transport Layer
 
+Completion-mode read-generated output, bounds and response fences are described in
+[TLS control output](tls_control_output.md).
+
 KEEL provides a pluggable TLS vtable (`KlTls`) so users can bring any TLS backend (BearSSL, LibreSSL, OpenSSL, rustls-ffi) without vendoring dependencies.
 
 ### Vtable interface

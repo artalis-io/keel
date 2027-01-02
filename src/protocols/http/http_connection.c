@@ -146,6 +146,8 @@ static void conn_comp_tlsq_reset(KlHttpConn *c) {
     c->comp_tlsq_inflight = 0;
     c->comp_tlsq_appended = c->comp_tlsq_sent = c->comp_tlsq_resp_mark = 0;
     c->comp_tlsq_resp_pending = c->comp_tlsq_then_recv = 0;
+    c->comp_tls_control_pending = 0;
+    c->comp_tls_control_input = 0;
     c->comp_tlsq_then_shutwr = c->comp_tlsq_then_close = 0;
     c->comp_tlsq_then_send = c->comp_stream_flushing = 0;
     c->comp_ops = c->comp_closing = 0;
@@ -330,7 +332,9 @@ void kl_internal_http_conn_release(KlHttpConnPool *pool, KlHttpConn *c) {
     if (c->tls && kl_handle_valid(c->stream.fd)) {
         /* A drain sent it already, before its half-close; one a full socket refused (pending, the
          * send side still open) is retried here. */
-        if (!c->tls_shutdown_sent || c->tls_shutdown_pending) {
+        /* A retired control continuation is abandoned by reset, not shutdown IO. */
+        if (!c->comp_tls_control_pending &&
+            (!c->tls_shutdown_sent || c->tls_shutdown_pending)) {
             KlTlsResult sr = c->tls->shutdown(c->tls, c->stream.fd);
             for (int i = 0; sr == KL_TLS_WANT_WRITE && i < 4; i++)
                 sr = c->tls->shutdown(c->tls, c->stream.fd);
@@ -409,9 +413,12 @@ void kl_internal_http_conn_pool_free(KlHttpConnPool *pool) {
          * every session before it freed the event context. */
         kl_internal_http_conn_pool_end_sessions(pool);
         for (int i = 0; i < pool->capacity; i++) {
+            /* Queue reset below clears the logical owner before TLS teardown. */
+            int control_pending = pool->conns[i].comp_tls_control_pending;
             conn_cleanup_body_reader(&pool->conns[i]);   /* the reader and the head copy */
             conn_comp_tlsq_reset(&pool->conns[i]);
             if (pool->conns[i].tls && pool->conns[i].tls->shutdown &&
+                !control_pending &&
                 (!pool->conns[i].tls_shutdown_sent ||     /* a drain sent it already, unless */
                  pool->conns[i].tls_shutdown_pending) &&  /* a full socket refused it */
                 kl_handle_valid(pool->conns[i].stream.fd)) {

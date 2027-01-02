@@ -51,6 +51,7 @@
 
 /* Stack chunk for draining the TLS engine's outgoing ciphertext to the socket. */
 #define KL_TLS_FLUSH_CHUNK 16384
+#define KL_COMP_STREAM_QUEUE_MAX (1u << 20)
 
 /* Plaintext file bytes read + encrypted per overlapped send for a TLS file body. */
 #define KL_COMP_TLS_FILE_CHUNK 16384
@@ -99,6 +100,7 @@ static int comp_post_recv_buf(KlHttpConn *c) {
  * to the last one). A closing connection posts nothing new. */
 int kl_internal_comp_post_recv(KlHttpConn *c) {
     if (c->comp_closing) return -1;
+    if (c->comp_tls_control_pending) return 0; /* its send completion owns the continuation */
     /* A request or body resumed in this iteration: a receive posted now could complete in this
      * iteration's batch and feed it there. Its input is the next iteration's: mark it, and the carry
      * drive posts the receive. */
@@ -387,6 +389,36 @@ static int comp_tlsq_kick(KlHttpConn *c) {
     return 0;
 }
 
+/* A read may owe a control flight. Drain a bounded amount and leave the
+ * remainder in the provider. Existing application output may already exceed the
+ * admission bound; it continues unchanged while this read waits for send progress.
+ * Returns 1 while backpressured, 0 when drained, -1 on allocation/provider/post error. */
+int kl_internal_comp_tls_control_flush(KlHttpConn *c) {
+    c->comp_tls_control_pending = 1;
+    /* At most one normal send's worth of full-size drain calls per continuation.
+     * Even a provider yielding tiny fragments must yield after actual send progress. */
+    for (unsigned calls = 0; calls < KL_COMP_QUEUE_POST_MAX / KL_TLS_FLUSH_CHUNK; calls++) {
+        uint64_t queued = c->comp_tlsq_appended - c->comp_tlsq_sent;
+        if (queued >= KL_COMP_STREAM_QUEUE_MAX) {
+            if (comp_tlsq_kick(c) < 0) return -1;
+            return 1;
+        }
+        size_t cap = KL_COMP_STREAM_QUEUE_MAX - (size_t)queued;
+        if (cap > KL_TLS_FLUSH_CHUNK) cap = KL_TLS_FLUSH_CHUNK;
+        if (comp_tlsq_reserve(c, cap) < 0) return -1;
+        kl_ssize_t n = c->tls->drain_output(c->tls, c->comp_tlsq + c->comp_tlsq_len, cap);
+        if (n < 0 || (size_t)n > cap) return -1;
+        if (n == 0) {
+            c->comp_tls_control_pending = 0;
+            return comp_tlsq_kick(c);
+        }
+        c->comp_tlsq_len += (size_t)n;
+        c->comp_tlsq_appended += (uint64_t)n;
+    }
+    if (comp_tlsq_kick(c) < 0) return -1;
+    return 1;
+}
+
 static int comp_tlsq_idle(const KlHttpConn *c) {
     return !c->comp_tlsq_inflight && comp_tlsq_unposted(c) == 0;
 }
@@ -409,13 +441,31 @@ static void comp_tlsq_shrink_idle(KlHttpConn *c) {
 /* Run what waits for an empty queue: the drain's half-close, the deferred recv, a close, a plaintext
  * response held back behind interim output. Returns 1 if the connection was closed (the caller must
  * not touch it), else 0. */
+static void comp_after_state(struct KlHttpServer *s, KlHttpConn *c, KlHttpConnState st);
+
 static int comp_tlsq_settle(struct KlHttpServer *s, KlHttpConn *c) {
-    if (!comp_tlsq_idle(c)) return 0;
-    if (c->comp_tlsq_then_close) { kl_internal_comp_close(s, c); return 1; }
+    if (!comp_tlsq_idle(c) || c->comp_tls_control_pending) return 0;
+    if (c->comp_tlsq_then_close) {
+        /* A parsed WS Close may still hold its reply behind read-generated
+         * control. Its protocol fence flushes that drain before final close. */
+        if (c->state == KL_HTTP_CONN_WEBSOCKET) {
+            const KlWsServerHooks *ws = kl_internal_ws_server_hooks();
+            if (ws && ws->drain_pending && ws->drain_pending(c)) return 0;
+        }
+        kl_internal_comp_close(s, c);
+        return 1;
+    }
     if (c->comp_tlsq_then_send) {
         /* Posted directly (a file body goes out zero-copy), so only once the queue is idle: two
          * sends in flight could reorder, and their completions could not be told apart. */
         c->comp_tlsq_then_send = 0;
+        if (c->tls) {
+            /* A control flight deferred this response before encryption. Keep it
+             * on the TLS path rather than posting application bytes directly. */
+            unsigned gen = c->comp_gen;
+            comp_after_state(s, c, KL_HTTP_CONN_SENDING);
+            return c->comp_gen != gen || c->comp_closing;
+        }
         if (comp_send_response(c) < 0) { kl_internal_comp_close(s, c); return 1; }
         return 0;
     }
@@ -437,6 +487,7 @@ static int comp_tlsq_settle(struct KlHttpServer *s, KlHttpConn *c) {
 /* Queue whatever the TLS engine has produced and start sending it. Never blocks. Exported
  * (completion_internal.h): the h2/ws drives call it after feeding their session. 0 or -1. */
 int kl_internal_comp_tls_flush(KlHttpConn *c) {
+    if (c->comp_tls_control_pending) return comp_tlsq_kick(c); /* its send completion owns the provider */
     if (c->tls && comp_tlsq_absorb_ring(c) < 0) return -1;
     return comp_tlsq_kick(c);
 }
@@ -445,8 +496,6 @@ int kl_internal_comp_tls_flush(KlHttpConn *c) {
  * stream producer (outside the handler; its writes then stay in the response's outbound buffer,
  * which bounds them) and a WebSocket connection (its frames, sent at any time, would otherwise pile
  * up for a client that stops reading: the connection is exempt from the idle sweep). */
-#define KL_COMP_STREAM_QUEUE_MAX (1u << 20)
-
 /* A producer write must fit in the remaining allowance. Checking only whether the queue is already
  * full lets one large write jump arbitrarily far past the bound before backpressure starts. */
 static int comp_stream_queue_full(const KlHttpConn *c, size_t add) {
@@ -555,6 +604,10 @@ static KlHttpConn *comp_stream_tls_conn(KlHttpResponse *res) {
  * buffers it, itself bounded, and then the producer is told. Each send that completes moves the
  * drain on (comp_tls_on_write). */
 int kl_internal_http_comp_stream_tls_full(KlHttpResponse *res) {
+    if (res->stream_inflight) {
+        const KlHttpConn *owner = (const KlHttpConn *)((const char *)res - offsetof(KlHttpConn, res));
+        if (owner->comp_driven && owner->comp_tls_control_pending) return 1;
+    }
     const KlHttpConn *c = comp_stream_tls_conn(res);
     return c && c->state != KL_HTTP_CONN_PROCESSING &&
            comp_tlsq_unposted(c) >= KL_COMP_STREAM_QUEUE_MAX;
@@ -571,12 +624,24 @@ int kl_internal_http_comp_stream_tls_flush(KlHttpResponse *res) {
 /* Close once the queued output is out (a Close frame, an alert, a final response), or now when
  * nothing is queued. Exported (completion_internal.h). */
 void kl_internal_comp_close_after_output(struct KlHttpServer *s, KlHttpConn *c) {
+    /* A WS Close held in the protocol drain is still accepted output. Keep
+     * only its output driver alive, never a failed or shut-down TLS session. */
+    int ws_fence = c->state == KL_HTTP_CONN_WEBSOCKET && c->comp_tlsq_then_close;
+    if (c->tls && c->state == KL_HTTP_CONN_WEBSOCKET && !c->tls_failed &&
+        !c->tls_shutdown_sent && !c->comp_closing) {
+        const KlWsServerHooks *ws = kl_internal_ws_server_hooks();
+        if (ws && ws->drain_pending && ws->drain_pending(c)) {
+            if (!c->comp_tlsq_then_close) c->last_active_ms = kl_monotonic_ms();
+            c->comp_tlsq_then_close = 1;
+            return;
+        }
+    }
     if (!comp_tlsq_idle(c)) {
         /* CLOSED, so the idle sweep times it out if the client never reads; and the idle clock starts
          * now, so output just queued (after a long suspension, say) gets its full timeout. */
         c->state = KL_HTTP_CONN_CLOSED;
         c->comp_tlsq_then_close = 1;
-        c->last_active_ms = kl_monotonic_ms();
+        if (!ws_fence) c->last_active_ms = kl_monotonic_ms();
         return;
     }
     kl_internal_comp_close(s, c);
@@ -767,6 +832,12 @@ static void comp_tls_send_stream(struct KlHttpServer *s, KlHttpConn *c) {
 static void comp_after_state(struct KlHttpServer *s, KlHttpConn *c, KlHttpConnState st) {
     switch (st) {
     case KL_HTTP_CONN_SENDING:
+        if (c->tls && c->comp_tls_control_pending) {
+            /* The bounded control drain owns the provider until its flight has
+             * been admitted. Its SEND continuation resumes this response. */
+            c->comp_tlsq_then_send = 1;
+            return;
+        }
         /* The answer to a rejected request: discard the rest of its body meanwhile (one receive). */
         if (c->reject_discard && !c->reject_input_done && !c->comp_recv_posted) {
             c->stream.read_len = 0;
@@ -963,6 +1034,7 @@ static void comp_tls_drive_once(struct KlHttpServer *s, KlHttpConn *c);
  * running drive then honours by looping, on the state it left, instead of a nested drive working on
  * state the outer one still holds. Stops once the connection was released or is closing. */
 static void comp_tls_drive(struct KlHttpServer *s, KlHttpConn *c) {
+    if (c->comp_tls_control_pending) return; /* its send completion drains before provider retry */
     if (c->comp_tls_driving) { c->comp_tls_redrive = 1; return; }
     unsigned gen = c->comp_gen;
     c->comp_tls_driving = 1;
@@ -1050,18 +1122,33 @@ static void comp_tls_drive_once(struct KlHttpServer *s, KlHttpConn *c) {
                 kl_internal_comp_tls_read_failed(s, c);
                 return;
             }
-            if (p == 0) {                              /* WANT_READ: need the network */
+            if (p == 0) {
+                int output = kl_internal_comp_tls_control_flush(c);
+                if (output < 0) { kl_internal_comp_close(s, c); return; }
+                if (output > 0) return;                              /* WANT_READ: need the network */
                 if (kl_internal_comp_post_recv(c) < 0) kl_internal_comp_close(s, c);
                 return;
             }
-            c->stream.read_len = (size_t)p;
+            /* A successful read can also generate a control flight. Give its
+             * output a bounded transport owner before on_data can pause or
+             * suspend application delivery. The plaintext is still delivered
+             * exactly once, even when that owner prevents the next TLS read. */
+            unsigned gen = c->comp_gen;
+            size_t plaintext = (size_t)p;
+            c->stream.read_len = plaintext;
+            int output = kl_internal_comp_tls_control_flush(c);
+            if (output < 0) { kl_internal_comp_close(s, c); return; }
+            if (c->comp_gen != gen || c->comp_closing) return;
 #ifdef KEEL_DEBUG
             assert(c->body_kept == 0 && "a TLS body read over kept body bytes still unfed");
 #endif
+            c->stream.read_len = plaintext;
             c->comp_in_body_drive = 1;
-            KlHttpConnState st = kl_internal_http_conn_ingest_body(c, c->stream.read_len);
+            KlHttpConnState st = kl_internal_http_conn_ingest_body(c, plaintext);
+            if (c->comp_gen != gen || c->comp_closing) return;
             c->comp_in_body_drive = 0;
             if (st != KL_HTTP_CONN_READING_BODY) { comp_after_state(s, c, st); return; }
+            if (c->comp_tls_control_pending) return;
             /* paused by on_data, or complete: the loop's head stops, posting nothing */
             /* Read again rather than ask pending(), which misses whole records still held as
              * ciphertext: the read decrypts the next one, or says WANT_READ (posting the recv). */
@@ -1080,13 +1167,25 @@ static void comp_tls_drive_once(struct KlHttpServer *s, KlHttpConn *c) {
         }
         kl_ssize_t p = c->tls->read(c->tls, c->stream.fd, c->stream.read_buf + off, c->stream.read_cap - off);
         if (p < 0) { kl_internal_comp_tls_read_failed(s, c); return; }   /* its close_notify, or a failure */
-        if (p == 0) {                                  /* WANT_READ: need the network */
+        if (p == 0) {
+            int output = kl_internal_comp_tls_control_flush(c);
+            if (output < 0) { kl_internal_comp_close(s, c); return; }
+            if (output > 0) return;                                  /* WANT_READ: need the network */
             if (c->comp_recv_posted) return;           /* one receive at a time */
             if (kl_internal_comp_post_recv(c) < 0) kl_internal_comp_close(s, c);
             return;
         }
-        c->stream.read_len += (size_t)p;
+        /* Preserve the decrypted head while admitting read-generated control
+         * output, before dispatch can suspend its application. */
+        unsigned gen = c->comp_gen;
+        size_t plaintext = off + (size_t)p;
+        c->stream.read_len = plaintext;
+        int output = kl_internal_comp_tls_control_flush(c);
+        if (output < 0) { kl_internal_comp_close(s, c); return; }
+        if (c->comp_gen != gen || c->comp_closing) return;
+        c->stream.read_len = plaintext;
         if (comp_try_reading(s, c) == 0) return;       /* dispatched / acted / closed */
+        if (c->comp_gen != gen || c->comp_closing || c->comp_tls_control_pending) return;
         /* More headers needed: read again (as above, not pending(), which misses whole records
          * held as ciphertext); WANT_READ posts the recv. */
     }
@@ -1321,6 +1420,8 @@ static void comp_drain_ingest_closed(struct KlHttpServer *s, KlHttpConn *c, uint
     else kl_internal_comp_close_after_output(s, c);
 }
 
+static void comp_on_read_data(struct KlHttpServer *s, KlHttpConn *c, const KlCompletionEvent *ev);
+
 static void comp_on_read(struct KlHttpServer *s, const KlCompletionEvent *ev) {
     KlHttpConn *c = conn_of_stream(ev->target);
     c->comp_recv_posted = 0;
@@ -1359,24 +1460,59 @@ static void comp_on_read(struct KlHttpServer *s, const KlCompletionEvent *ev) {
         if (!c->comp_tlsq_then_close) kl_internal_comp_close(s, c);
         return;
     }
-    c->last_active_ms = kl_monotonic_ms();      /* progress: an active transfer is not idle */
+    /* A terminal WS output fence has the CLOSED-path idle policy: late input
+     * may unblock its retained write, but only output progress renews its clock. */
+    if (!(c->state == KL_HTTP_CONN_WEBSOCKET && c->comp_tlsq_then_close))
+        c->last_active_ms = kl_monotonic_ms();
     kl_internal_http_conn_note_head_bytes(c, c->last_active_ms);   /* a new request's bytes start its deadline */
+    c->comp_tls_control_input = ev->bytes;
+    /* PROXY input is plaintext until that prelude transitions to TLS. */
+    if (c->tls && c->state != KL_HTTP_CONN_PROXY_HEADER) {
+        if (c->tls_failed) { kl_internal_comp_close(s, c); return; }
+        if (c->tls->feed_input(c->tls, c->comp_cipher, ev->bytes) < 0) {
+            if (c->state == KL_HTTP_CONN_READING_BODY) {
+                c->state = KL_HTTP_CONN_CLOSED;
+                kl_internal_http_conn_body_cut(c);
+            }
+            kl_internal_comp_close(s, c);
+            return;
+        }
+        if (c->comp_tls_control_pending) return;
+    }
+    comp_on_read_data(s, c, ev);
+}
+
+/* The ciphertext has already been fed by its receive, or this is a provider retry
+ * after output progress. Neither case submits or retires a receive here. */
+static void comp_on_read_data(struct KlHttpServer *s, KlHttpConn *c, const KlCompletionEvent *ev) {
     /* The rest of a rejected request's body, read while its streamed answer is sent: discard it
      * within the drain's bounds, then read on. TLS: ciphertext in comp_cipher, decrypted to read_buf
      * as the drain below does. */
     if (c->state == KL_HTTP_CONN_SENDING && c->reject_discard) {
+        /* A control SEND can resume this drive after the discard reached its
+         * cap. Its remaining input belongs to the later linger, not this pass. */
+        if (c->reject_input_done) return;
         KlHttpConnState st = KL_HTTP_CONN_SENDING;
         /* No read on a failed session. A defensive second guard: a marked connection is closed
          * before it discards a rejected body on every path a test reaches. */
         if (c->tls && c->tls_failed) { kl_internal_comp_close(s, c); return; }
         if (c->tls) {
-            if (c->tls->feed_input(c->tls, c->comp_cipher, ev->bytes) < 0) { kl_internal_comp_close(s, c); return; }
             for (;;) {
                 kl_ssize_t p = c->tls->read(c->tls, c->stream.fd, c->stream.read_buf, c->stream.read_cap);
                 if (p < 0) { kl_internal_comp_close(s, c); return; }
-                if (p == 0) break;                     /* WANT_READ */
+                if (p == 0) {
+                    int output = kl_internal_comp_tls_control_flush(c);
+                    if (output < 0) { kl_internal_comp_close(s, c); return; }
+                    if (output > 0) return;
+                    break;
+                }                     /* WANT_READ */
+                unsigned gen = c->comp_gen;
+                int output = kl_internal_comp_tls_control_flush(c);
+                if (output < 0) { kl_internal_comp_close(s, c); return; }
+                if (c->comp_gen != gen || c->comp_closing) return;
                 st = kl_internal_http_conn_discard_ingest(c, (size_t)p, kl_monotonic_ms());
                 if (st != KL_HTTP_CONN_SENDING || c->reject_input_done) break;
+                if (c->comp_tls_control_pending) return;
             }
         } else {
             st = kl_internal_http_conn_discard_ingest(c, ev->bytes, kl_monotonic_ms());
@@ -1384,7 +1520,7 @@ static void comp_on_read(struct KlHttpServer *s, const KlCompletionEvent *ev) {
         c->stream.read_len = 0;
         (void)st;   /* SENDING: a bound reached only stops the reading (reject_input_done) */
         if (c->reject_input_done) return;              /* the answer goes on; no more receives */
-        if (kl_internal_comp_post_recv(c) < 0) kl_internal_comp_close(s, c);
+        if (!c->comp_recv_posted && kl_internal_comp_post_recv(c) < 0) kl_internal_comp_close(s, c);
         return;
     }
     /* Post-rejection drain (#278): the bytes that just arrived are leftover request body after a
@@ -1398,18 +1534,21 @@ static void comp_on_read(struct KlHttpServer *s, const KlCompletionEvent *ev) {
     if (c->state == KL_HTTP_CONN_DRAINING && c->tls) {
         /* TLS: the bytes are ciphertext in comp_cipher. Decrypt into read_buf and drain the
          * plaintext, so the framing (a terminal chunk) is seen as on any other transport. */
-        if (c->tls->feed_input(c->tls, c->comp_cipher, ev->bytes) < 0) { kl_internal_comp_close(s, c); return; }
         for (;;) {
             kl_ssize_t p = c->tls->read(c->tls, c->stream.fd, c->stream.read_buf, c->stream.read_cap);
             if (p < 0) { kl_internal_comp_tls_read_failed(s, c); return; }   /* its close_notify, or a failure */
-            if (p == 0) break;                         /* WANT_READ */
+            if (p == 0) {
+                int output = kl_internal_comp_tls_control_flush(c);
+                if (output < 0) { kl_internal_comp_close(s, c); return; }
+                if (output > 0) return;
+                break;
+            }
             uint64_t now = kl_monotonic_ms();
             KlHttpConnState st = kl_internal_http_conn_drain_ingest(c, (size_t)p, now);
             c->stream.read_len = 0;
             if (st == KL_HTTP_CONN_CLOSED) { comp_drain_ingest_closed(s, c, now); return; }
             if (c->answer_linger_stopped) break;   /* past the linger's cap */
         }
-        if (kl_internal_comp_tls_flush(c) < 0) { kl_internal_comp_close(s, c); return; }
         if (comp_tlsq_settle(s, c)) return;
         /* Past the linger's cap: no more receives; the idle sweep closes it at the deadline. */
         if (c->answer_linger_stopped) return;
@@ -1420,7 +1559,7 @@ static void comp_on_read(struct KlHttpServer *s, const KlCompletionEvent *ev) {
             kl_internal_comp_close_after_output(s, c);
             return;
         }
-        if (kl_internal_comp_post_recv(c) < 0) kl_internal_comp_close(s, c);
+        if (!c->comp_recv_posted && kl_internal_comp_post_recv(c) < 0) kl_internal_comp_close(s, c);
         return;
     }
     if (c->state == KL_HTTP_CONN_DRAINING) {
@@ -1437,7 +1576,7 @@ static void comp_on_read(struct KlHttpServer *s, const KlCompletionEvent *ev) {
             kl_internal_comp_close_after_output(s, c);
             return;
         }
-        if (kl_internal_comp_post_recv(c) < 0) kl_internal_comp_close(s, c);
+        if (!c->comp_recv_posted && kl_internal_comp_post_recv(c) < 0) kl_internal_comp_close(s, c);
         return;
     }
 
@@ -1453,16 +1592,6 @@ static void comp_on_read(struct KlHttpServer *s, const KlCompletionEvent *ev) {
      * it to the engine HERE (the backend does raw I/O only and no longer knows about TLS) then
      * handshake / decrypt. read_buf holds plaintext and is written by comp_tls_drive, not here. */
     if (c->tls) {
-        if (c->tls->feed_input(c->tls, c->comp_cipher, ev->bytes) < 0) {
-            /* The engine refused the input: a body being read is cut, as a failed read cuts it on a
-             * readiness loop. Committed to the close first, then the reader is told. */
-            if (c->state == KL_HTTP_CONN_READING_BODY) {
-                c->state = KL_HTTP_CONN_CLOSED;
-                kl_internal_http_conn_body_cut(c);
-            }
-            kl_internal_comp_close(s, c);
-            return;
-        }
         comp_tls_drive(s, c);
         return;
     }
@@ -1492,6 +1621,18 @@ static void comp_on_read(struct KlHttpServer *s, const KlCompletionEvent *ev) {
 static void comp_tls_on_write(struct KlHttpServer *s, KlHttpConn *c) {
     c->comp_tlsq_sent += c->comp_tlsq_inflight_len;
     comp_tlsq_retire(c);
+    if (c->comp_tls_control_pending) {
+        int output = kl_internal_comp_tls_control_flush(c);
+        if (output < 0) { kl_internal_comp_close(s, c); return; }
+        if (output > 0) return; /* a posted send owns the next bounded drain */
+        {
+            unsigned gen = c->comp_gen;
+            KlCompletionEvent input = { .bytes = c->comp_tls_control_input };
+            comp_on_read_data(s, c, &input);
+            if (c->comp_gen != gen || c->comp_closing) return;
+            if (c->comp_tls_control_pending) return;
+        }
+    }
     /* A streamed response's backlog (what an async producer wrote while the queue was full, in the
      * response's drain and, with TLS, in the engine's ring): move it onto the queue now there is
      * room, which also tells the producer it may write more. */
@@ -1592,7 +1733,8 @@ static void comp_tls_on_write(struct KlHttpServer *s, KlHttpConn *c) {
         }
         c->comp_tlsq_resp_mark = c->comp_tlsq_appended;
     }
-    if (c->comp_tlsq_resp_pending && c->comp_tlsq_sent >= c->comp_tlsq_resp_mark &&
+    if (!c->comp_tls_control_pending && c->comp_tlsq_resp_pending &&
+        c->comp_tlsq_sent >= c->comp_tlsq_resp_mark &&
         !(c->res.body_mode == KL_HTTP_BODY_STREAM && c->res.drain_enabled &&
           kl_drain_pending(&c->res.drain))) {
         c->comp_tlsq_resp_pending = 0;

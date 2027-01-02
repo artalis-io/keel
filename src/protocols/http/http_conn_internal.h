@@ -224,6 +224,8 @@ struct KlHttpConn {
     uint64_t       comp_tlsq_appended, comp_tlsq_sent;
     uint64_t       comp_tlsq_resp_mark;    /* the response is fully out once this many bytes are sent */
     int            comp_tlsq_resp_pending;
+    int            comp_tls_control_pending; /* a zero read paused its output drain at the queue bound */
+    size_t         comp_tls_control_input;   /* last real receive size, for drain short-input accounting */
     int            comp_tlsq_then_recv;    /* post the next recv once the queue drains (h2 backpressure) */
     int            comp_tlsq_then_shutwr;  /* half-close once the queue drains (the rejection drain) */
     int            comp_tlsq_then_close;   /* close once the queue drains */

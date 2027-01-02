@@ -736,7 +736,7 @@ test: $(TEST_BIN)
 # covered here meanwhile by smoke-dns.
 # (The real mbedTLS backend is validated separately by `make KEEL_TLS=mbedtls smoke-tls`;
 # mbedTLS is BYO and stays out of CI.)
-WIN_TEST_SUITES = allocator allocator_validate alpn anon_pipe async atomic_lock_free cloexec completion_output ctrl_handler_win http_stream_relay stream_termination stream_fail platform_random fd_type_convention compress compress_bounded compress_vtable connect_op cross_module \
+WIN_TEST_SUITES = allocator allocator_validate alpn anon_pipe async atomic_lock_free cloexec completion_output http2_tls_positive_control http_tls_positive_discard ctrl_handler_win http_stream_relay stream_termination stream_fail platform_random fd_type_convention compress compress_bounded compress_vtable connect_op cross_module \
                    datagram_batch completion_life datagram_multicast datagram_open datagram_ops_vtable \
                    datagram_public datagram_socket decompress dgram_close dgram_core dgram_recv \
                    dgram_recv_classify dgram_send dgram_slots drain error event_hangup event event_caps event_ctx event_fairness \
@@ -747,12 +747,12 @@ WIN_TEST_SUITES = allocator allocator_validate alpn anon_pipe async atomic_lock_
                    http_client_alloc_sizes http_client_deadline http_client_backpressure http_client_eof http_client_proxy http_client_stream http_connection http_cors http_integration \
                    http_multipart_stream http_overflow http_proto_hooks http_redirect http_request \
                    http_response http_router http_router_sealed http_server_integration http_server_state http_server_stats \
-                   http_split_request http_body_complete http_request_frame http_body_truncated http_dispatch_carry http_end_keepalive http_sse http_suspend_hangup http_stream_begin_suspended http_response_commit http_access_log http_response_headers http2_response_headers http_tls io_status kl_cstr kl_cstr_builtin listener loop_teardown peer_addr peer_cert pipe_stream \
+                   http_split_request http_body_complete http_request_frame http_body_truncated http_dispatch_carry http_end_keepalive http_sse http_suspend_hangup http_stream_begin_suspended http_response_commit http_access_log http_response_headers http2_response_headers http_tls http_tls_positive_control io_status kl_cstr kl_cstr_builtin listener loop_teardown peer_addr peer_cert pipe_stream \
                    dns_ns_select proxy_protocol read_flow_control reject_drain resolver_cache resolver_vtable sockaddr \
                    socket_provider socket_provider_vtable socket_runtime socket_runtime_first_use stream stream_close stream_close_live stream_read stream_transport stream_writable \
                    thread_pool timeout timer tls tls_client_split tls_integration tls_vtable transport_public \
                    unix_socket_node_win url version wakeup watcher_aba watcher_failure websocket websocket_client \
-                   websocket_client_hostname_fail websocket_overflow websocket_client_peer websocket_split_frames ws_server_close
+                   websocket_client_hostname_fail websocket_overflow websocket_client_peer websocket_split_frames ws_tls_positive_control ws_tls_terminal_clock ws_server_close
 WIN_TEST_BIN = $(foreach s,$(WIN_TEST_SUITES),$(call test_bin_for,$(s)))
 
 # Windows IOCP backend (BACKEND=iocp) test subset. Mirrors the Completion (io_uring) unit-suite
@@ -775,7 +775,7 @@ WIN_TEST_BIN = $(foreach s,$(WIN_TEST_SUITES),$(call test_bin_for,$(s)))
 #                     than broken. Enrolling the suite today would buy two cases of coverage at the
 #                     price of a ~37% flaky CI job. Tracked separately; enrol when that clears.
 # Enrol each as its fix lands, rather than widening the list past what actually passes.
-WIN_IOCP_TEST_SUITES = allocator allocator_validate alpn anon_pipe async atomic_lock_free cloexec completion_output ctrl_handler_win http_stream_relay stream_termination stream_fail platform_random fd_type_convention compress compress_bounded compress_vtable connect_op \
+WIN_IOCP_TEST_SUITES = allocator allocator_validate alpn anon_pipe async atomic_lock_free cloexec completion_output http2_tls_positive_control http_tls_positive_discard ctrl_handler_win http_stream_relay stream_termination stream_fail platform_random fd_type_convention compress compress_bounded compress_vtable connect_op \
                         cross_module datagram_batch completion_life datagram_multicast datagram_open \
                         datagram_ops_vtable datagram_public datagram_socket decompress dgram_close \
                         dgram_core dgram_recv dgram_recv_classify dgram_send dgram_slots drain error event_fairness event_hangup \
@@ -786,12 +786,12 @@ WIN_IOCP_TEST_SUITES = allocator allocator_validate alpn anon_pipe async atomic_
                         http_client_hostname_fail http_client_pool http_client_alloc_sizes http_client_deadline http_client_backpressure http_client_eof http_client_proxy http_client_stream \
                         http_connection http_cors http_multipart_stream http_overflow http_proto_hooks \
                         http_redirect http_request http_response http_router http_router_sealed http_server_integration \
-                        http_server_state http_server_stats http_split_request http_body_complete http_request_frame http_body_truncated http_dispatch_carry http_end_keepalive http_sse http_suspend_hangup http_stream_begin_suspended http_response_commit http_access_log http_response_headers http2_response_headers http_tls io_status iocp_engine kl_cstr \
+                        http_server_state http_server_stats http_split_request http_body_complete http_request_frame http_body_truncated http_dispatch_carry http_end_keepalive http_sse http_suspend_hangup http_stream_begin_suspended http_response_commit http_access_log http_response_headers http2_response_headers http_tls http_tls_positive_control io_status iocp_engine kl_cstr \
                         kl_cstr_builtin listener loop_teardown peer_addr peer_cert pipe_stream proxy_protocol read_flow_control \
                         reject_drain resolver_cache resolver_vtable sockaddr socket_provider_vtable socket_runtime socket_runtime_first_use stream \
                         stream_close stream_close_live stream_read stream_single_shot stream_writable thread_pool timeout timer tls \
                         tls_integration tls_vtable transport_public url version wakeup watcher_aba watcher_failure websocket \
-                        websocket_client websocket_client_hostname_fail websocket_overflow websocket_client_peer websocket_split_frames ws_server_close
+                        websocket_client websocket_client_hostname_fail websocket_overflow websocket_client_peer websocket_split_frames ws_tls_positive_control ws_tls_terminal_clock ws_server_close
 WIN_IOCP_TEST_BIN = $(foreach s,$(WIN_IOCP_TEST_SUITES),$(call test_bin_for,$(s)))
 
 # The MSVC suite set is DERIVED from WIN_TEST_SUITES minus documented exclusions, not curated
@@ -1166,18 +1166,18 @@ $(SMOKE_IOURING_CLIENT_BIN): tests/smoke_iouring_client.c $(KEEL_LIB)
 # → +1 (watcher_aba): its batch-reclamation cases run on mock loops, and its connect cases (a connect
 # posted on a watcher that is then deleted, its control, a refused post) need the compiled-in
 # completion backend, so they run here and on pollcomp and IOCP (the WIN_IOCP list already has it).
-IOURING_TEST_SUITES = allocator alpn anon_pipe async cloexec completion_output http_stream_relay stream_termination stream_fail compress compress_bounded cross_module datagram_batch completion_life datagram_live loop_teardown \
+IOURING_TEST_SUITES = allocator alpn anon_pipe async cloexec completion_output http2_tls_positive_control http_tls_positive_discard http_stream_relay stream_termination stream_fail compress compress_bounded cross_module datagram_batch completion_life datagram_live loop_teardown \
                           datagram_multicast datagram_public datagram_socket decompress dgram_close dgram_core \
                           dgram_recv dgram_recv_classify dgram_send dgram_slots dns_resolver drain error event_fairness event_hangup \
                           event_provider file_io http1_chunked http1_parser http1_response_parser http2 http2_client \
                           http2_overflow http_async http_body_limit http_server_body_limit http_body_reader http_client http_client_free_in_done http_client_happy_eyeballs \
                           http_client_pool http_client_alloc_sizes http_client_backpressure http_client_eof http_client_proxy http_client_stream http_connection http_cors \
                           http_integration http_multipart_stream http_overflow http_redirect http_request \
-                          http_response http_router http_router_sealed http_server_integration http_server_stats http_split_request http_body_complete http_request_frame http_body_truncated http_dispatch_carry http_end_keepalive http_sse http_suspend_hangup http_stream_begin_suspended http_response_commit http_access_log http_tls \
+                          http_response http_router http_router_sealed http_server_integration http_server_stats http_split_request http_body_complete http_request_frame http_body_truncated http_dispatch_carry http_end_keepalive http_sse http_suspend_hangup http_stream_begin_suspended http_response_commit http_access_log http_tls http_tls_positive_control \
                           iouring_retire iouring_sqe_fail peer_addr peer_cert proxy_protocol read_flow_control reject_drain \
                           resolver_cache sockaddr stream_single_shot stream_transport thread_pool timeout timer tls \
                           tls_integration udp_cmsg unix_socket url version wakeup watcher_aba watcher_failure websocket websocket_client \
-                          websocket_overflow websocket_client_peer websocket_split_frames
+                          websocket_overflow websocket_client_peer websocket_split_frames ws_tls_positive_control ws_tls_terminal_clock
 IOURING_TEST_BIN = $(foreach s,$(IOURING_TEST_SUITES),$(call test_bin_for,$(s)))
 # Suites that need a FRESH PROCESS PER TEST rather than sharing one (#307).
 #
@@ -1221,7 +1221,7 @@ COMPLETION_EXCLUDE ?=
 #   make print-pollcomp-suites
 # The derived eligible set, before exclusions. POLLCOMP_TEST_SUITES below is this minus
 # COMPLETION_EXCLUDE, which is what the lanes actually run.
-POLLCOMP_ELIGIBLE ?= allocator alpn anon_pipe async cloexec completion_output http_stream_relay stream_termination stream_fail compress compress_bounded cross_module datagram_batch completion_life loop_teardown \
+POLLCOMP_ELIGIBLE ?= allocator alpn anon_pipe async cloexec completion_output http2_tls_positive_control http_tls_positive_discard http_stream_relay stream_termination stream_fail compress compress_bounded cross_module datagram_batch completion_life loop_teardown \
                         datagram_multicast datagram_public datagram_socket decompress dgram_close \
                         dgram_core dgram_recv dgram_recv_classify dgram_send dgram_slots drain error event_fairness event_hangup \
                         event_provider file_io http1_chunked http1_parser http1_response_parser http2 \
@@ -1229,10 +1229,10 @@ POLLCOMP_ELIGIBLE ?= allocator alpn anon_pipe async cloexec completion_output ht
                         http_client_free_in_done http_client_happy_eyeballs http_client_pool http_client_alloc_sizes http_client_backpressure http_client_eof http_client_proxy http_client_stream \
                         http_connection http_cors http_multipart_stream http_overflow http_redirect \
                         http_request http_response http_router http_router_sealed http_server_integration http_server_stats \
-                        http_split_request http_body_complete http_request_frame http_body_truncated http_dispatch_carry http_end_keepalive http_sse http_suspend_hangup http_stream_begin_suspended http_response_commit http_access_log http_tls peer_addr peer_cert proxy_protocol read_flow_control \
+                        http_split_request http_body_complete http_request_frame http_body_truncated http_dispatch_carry http_end_keepalive http_sse http_suspend_hangup http_stream_begin_suspended http_response_commit http_access_log http_tls http_tls_positive_control peer_addr peer_cert proxy_protocol read_flow_control \
                         reject_drain resolver_cache sockaddr stream_single_shot thread_pool timeout \
                         timer tls tls_integration url version wakeup watcher_aba watcher_failure websocket websocket_client \
-                        websocket_overflow websocket_client_peer websocket_split_frames
+                        websocket_overflow websocket_client_peer websocket_split_frames ws_tls_positive_control ws_tls_terminal_clock
 POLLCOMP_TEST_SUITES = $(filter-out $(COMPLETION_EXCLUDE),$(POLLCOMP_ELIGIBLE))
 POLLCOMP_TEST_BIN = $(foreach s,$(POLLCOMP_TEST_SUITES),$(call test_bin_for,$(s)))
 

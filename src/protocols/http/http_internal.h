@@ -70,6 +70,7 @@ static inline kl_ssize_t conn_write(KlHttpConn *c, const void *buf, size_t len) 
         /* A session that failed a write takes nothing more (a WebSocket close frame, an HTTP/2
          * GOAWAY, a rejection answer): the core does not rely on the adapter's own latch. */
         if (c->tls_failed) return -1;
+        if (c->comp_driven && c->comp_tls_control_pending) return 0;
         /* A completion loop: the engine's output goes onto the queue at once (below), so it never
          * fills; a WebSocket is held to the queue's producer bound here instead. */
         if (c->comp_driven && kl_internal_comp_ws_queue_full(c, len)) {

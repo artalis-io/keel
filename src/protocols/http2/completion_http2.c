@@ -30,7 +30,14 @@ void kl_internal_comp_http2_drive(struct KlHttpServer *s, KlHttpConn *c) {
             kl_ssize_t p = c->tls->read(c->tls, c->stream.fd, c->stream.read_buf, c->stream.read_cap);
             if (p < 0) { kl_internal_comp_tls_read_failed(s, c); return; }   /* its close_notify keeps the queue */
             if (p == 0) break;                         /* WANT_READ, batch done */
+            /* Preserve the plaintext once while giving read-generated control
+             * output its bounded admission before the session emits replies. */
+            unsigned gen = c->comp_gen;
+            int output = kl_internal_comp_tls_control_flush(c);
+            if (output < 0) { kl_internal_comp_close(s, c); return; }
+            if (c->comp_gen != gen || c->comp_closing) return;
             KlHttpConnState st = kl_internal_http2_server_feed(c, c->stream.read_buf, (size_t)p);
+            if (c->comp_gen != gen || c->comp_closing) return;
             if (st == KL_HTTP_CONN_DRAINING) {         /* done: the linger (later records discarded) */
                 kl_internal_http_comp_linger(s, c);
                 return;
@@ -40,9 +47,12 @@ void kl_internal_comp_http2_drive(struct KlHttpServer *s, KlHttpConn *c) {
                 kl_internal_comp_close_after_output(s, c);
                 return;
             }
+            if (c->comp_tls_control_pending) return;
             /* Read again until WANT_READ: pending() misses whole records held as ciphertext. */
         }
-        if (kl_internal_comp_tls_flush(c) < 0) { kl_internal_comp_close(s, c); return; }
+        int output = kl_internal_comp_tls_control_flush(c);
+        if (output < 0) { kl_internal_comp_close(s, c); return; }
+        if (output > 0) return; /* accepted send owns the next bounded drain */
         kl_internal_comp_recv_alongside_output(s, c);
         return;
     }
