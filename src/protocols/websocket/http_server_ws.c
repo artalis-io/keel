@@ -708,6 +708,9 @@ int kl_internal_ws_server_on_readable(KlHttpConn *c) {
     uint8_t buf[KL_HTTP_CONN_READ_BUF_SIZE];
     int drains = 0;
 read_more: ;
+    /* A message callback may have failed a TLS write. Buffered plaintext
+     * does not make that terminal session usable for another read. */
+    if (c->tls && c->tls_failed) return KL_HTTP_CONN_CLOSED;
     kl_ssize_t nr = conn_read(c, buf, sizeof(buf));
     if (nr == 0 && c->tls)
         return KL_HTTP_CONN_WEBSOCKET;   /* TLS WANT_READ: part of a record arrived; wait for it */
