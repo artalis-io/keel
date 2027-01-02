@@ -1756,6 +1756,198 @@ static void test_comp_pending_write_abandon(KlAllocator *alloc, PemPair *ca, Pem
  * write-retry contract under that (OpenSSL: a moved buffer is a fatal BAD_WRITE_RETRY unless allowed;
  * mbedTLS: a larger retry length was acknowledged although only the pending record was sent). The
  * reader must get every byte, in order. */
+/* KlTls accepts a moved same-prefix retry with an appended tail. Keep that
+ * virtual contract separate from OpenSSL's exact retry arguments, and permit a
+ * read call without invoking forbidden underlying SSL_read after WANT_WRITE. */
+static void test_comp_pending_retry_contract(KlAllocator *alloc, PemPair *ca, PemPair *server)
+{
+    printf("== completion pending-write virtual contract ==\n");
+    KlTlsCtx *sctx = kl_tls_openssl_ctx_create_from_buf(
+        (const unsigned char *)server->cert_pem, strlen(server->cert_pem),
+        (const unsigned char *)server->key_pem, strlen(server->key_pem), NULL, 0,
+        KL_MTLS_NONE, alloc);
+    KlTlsCtx *cctx = kl_tls_openssl_client_ctx_create_from_buf(
+        (const unsigned char *)ca->cert_pem, strlen(ca->cert_pem), alloc);
+    assert(sctx && cctx);
+    KlTls *srv, *cli;
+    mem_handshake(alloc, sctx, cctx, "server.local", &srv, &cli);
+    const size_t blocked = 512u * 1024u, extra = 17;
+    unsigned char *original = malloc(blocked), *moved = malloc(blocked + extra),
+                  *got = malloc(blocked + extra);
+    assert(original && moved && got);
+    for (size_t i = 0; i < blocked + extra; i++) {
+        moved[i] = (unsigned char)((i * 29u + 17u) % 251u);
+        if (i < blocked) original[i] = moved[i];
+    }
+    unsigned char byte = 0;
+    assert(cli->read(cli, KL_INVALID_SOCKET, &byte, 1) == 0); /* remaining tickets */
+    kl_ssize_t n = srv->write(srv, KL_INVALID_SOCKET, original, blocked);
+    assert(n == 0); /* real finite output-ring backpressure */
+    assert(srv->write(srv, KL_INVALID_SOCKET, original, 0) == 0);
+    assert(srv->read(srv, KL_INVALID_SOCKET, &byte, 0) == 0);
+    const unsigned char incoming = 'C';
+    assert(cli->write(cli, KL_INVALID_SOCKET, &incoming, 1) == 1);
+    pump(cli, srv);
+    poison_error_queue();
+    unsigned long queued = ERR_peek_last_error();
+    n = srv->read(srv, KL_INVALID_SOCKET, &byte, 1);
+    A18_CHECK(n == 0, "virtual read did not defer the incomplete WANT_WRITE");
+    A18_CHECK(ERR_peek_last_error() == queued,
+              "deferred virtual read entered the OpenSSL operation path");
+    ERR_clear_error();
+    size_t glen = 0;
+    int failed = 0;
+    for (unsigned turn = 0; turn < 32; turn++) {
+        pump(srv, cli);
+        for (unsigned k = 0; k < 64 && glen < blocked + extra; k++) {
+            kl_ssize_t r = cli->read(cli, KL_INVALID_SOCKET, got + glen, blocked + extra - glen);
+            if (r <= 0) break;
+            glen += (size_t)r;
+        }
+        n = srv->write(srv, KL_INVALID_SOCKET, moved, blocked + extra);
+        if (n < 0) { failed = 1; break; }
+        if (n > 0) break;
+    }
+    pump(srv, cli);
+    for (unsigned k = 0; k < 64 && glen < blocked + extra; k++) {
+        kl_ssize_t r = cli->read(cli, KL_INVALID_SOCKET, got + glen, blocked + extra - glen);
+        if (r <= 0) break;
+        glen += (size_t)r;
+    }
+    printf("  pending %zu, offered %zu, acknowledged %zd, received %zu\n",
+           blocked, blocked + extra, (ssize_t)n, glen);
+    A18_CHECK(!failed && n == (kl_ssize_t)blocked,
+              "retry acknowledged bytes beyond the original blocked length");
+    A18_CHECK(glen == blocked && !memcmp(got, original, blocked),
+              "retry did not preserve the original-prefix boundary");
+    if (!failed && n == (kl_ssize_t)blocked && glen == blocked) {
+        assert(srv->write(srv, KL_INVALID_SOCKET, moved + blocked, extra) == (kl_ssize_t)extra);
+        pump(srv, cli);
+        kl_ssize_t r = cli->read(cli, KL_INVALID_SOCKET, got + glen, extra);
+        A18_CHECK(r == (kl_ssize_t)extra && !memcmp(got, moved, blocked + extra),
+                  "fresh appended tail was lost or reordered");
+        r = srv->read(srv, KL_INVALID_SOCKET, &byte, 1);
+        A18_CHECK(r == 1 && byte == incoming, "deferred incoming plaintext was lost");
+        A18_CHECK(srv->read(srv, KL_INVALID_SOCKET, &byte, 1) == 0,
+                  "deferred incoming plaintext was delivered twice");
+    }
+    srv->destroy(srv); cli->destroy(cli);
+
+    /* A short retry is terminal without new SSL I/O; zero-length calls above
+     * were no-ops. Reset abandons both ownership and failure for a new session. */
+    mem_handshake(alloc, sctx, cctx, "server.local", &srv, &cli);
+    assert(srv->write(srv, KL_INVALID_SOCKET, original, blocked) == 0);
+    poison_error_queue(); queued = ERR_peek_last_error();
+    A18_CHECK(srv->write(srv, KL_INVALID_SOCKET, moved, blocked - 1) == -1,
+              "short retry was not rejected");
+    A18_CHECK(ERR_peek_last_error() == queued, "short retry entered OpenSSL I/O");
+    A18_CHECK(srv->write(srv, KL_INVALID_SOCKET, original, blocked) == -1,
+              "short retry failure was not terminal");
+    A18_CHECK(srv->read(srv, KL_INVALID_SOCKET, &byte, 1) == -1,
+              "read after failed write did not remain terminal");
+    A18_CHECK(ERR_peek_last_error() == queued, "failed read entered OpenSSL I/O");
+    ERR_clear_error();
+    srv->reset(srv); cli->reset(cli);
+    int sd = 0, cd = 0;
+    for (unsigned turn = 0; turn < 200 && (!sd || !cd); turn++) {
+        if (!sd) { KlTlsResult r = srv->handshake(srv, KL_INVALID_SOCKET);
+            assert(r != KL_TLS_ERROR); sd = r == KL_TLS_OK; }
+        pump(srv, cli);
+        if (!cd) { KlTlsResult r = cli->handshake(cli, KL_INVALID_SOCKET);
+            assert(r != KL_TLS_ERROR); cd = r == KL_TLS_OK; }
+        pump(cli, srv);
+    }
+    assert(sd && cd);
+    A18_CHECK(srv->write(srv, KL_INVALID_SOCKET, &incoming, 1) == 1,
+              "reset retained the old pending-write owner");
+    pump(srv, cli);
+    A18_CHECK(cli->read(cli, KL_INVALID_SOCKET, &byte, 1) == 1 && byte == incoming,
+              "reset session did not deliver fresh plaintext");
+    A18_CHECK(srv->shutdown(srv, KL_INVALID_SOCKET) == KL_TLS_OK,
+              "reset retained a shutdown guard after the fresh write");
+    pump(srv, cli);
+    A18_CHECK(cli->read(cli, KL_INVALID_SOCKET, &byte, 1) == -1 && cli->at_eof(cli),
+              "reset session did not deliver clean shutdown");
+    srv->destroy(srv); cli->destroy(cli);
+    /* Destroy also abandons an unfinished write without another SSL operation. */
+    mem_handshake(alloc, sctx, cctx, "server.local", &srv, &cli);
+    assert(srv->write(srv, KL_INVALID_SOCKET, original, blocked) == 0);
+    srv->destroy(srv); cli->destroy(cli);
+    free(original); free(moved); free(got);
+    kl_tls_openssl_ctx_destroy(sctx); kl_tls_openssl_ctx_destroy(cctx);
+}
+
+/* pending() counts bytes the virtual read can currently return, including
+ * when real buffered plaintext is hidden behind a write-WANT_WRITE owner. */
+static void test_comp_pending_hint_contract(KlAllocator *alloc, PemPair *ca, PemPair *server)
+{
+    printf("== completion pending hint follows virtual read availability ==\n");
+    KlTlsCtx *sctx = kl_tls_openssl_ctx_create_from_buf(
+        (const unsigned char *)server->cert_pem, strlen(server->cert_pem),
+        (const unsigned char *)server->key_pem, strlen(server->key_pem), NULL, 0,
+        KL_MTLS_NONE, alloc);
+    KlTlsCtx *cctx = kl_tls_openssl_client_ctx_create_from_buf(
+        (const unsigned char *)ca->cert_pem, strlen(ca->cert_pem), alloc);
+    assert(sctx && cctx);
+    const size_t blocked = 512u * 1024u;
+    unsigned char *plain = malloc(blocked);
+    assert(plain); memset(plain, 'K', blocked);
+    for (int terminal = 0; terminal < 2; terminal++) {
+        KlTls *srv, *cli;
+        mem_handshake(alloc, sctx, cctx, "server.local", &srv, &cli);
+        unsigned char byte = 0, buf[16384];
+        assert(cli->read(cli, KL_INVALID_SOCKET, &byte, 1) == 0); /* remaining tickets */
+        assert(cli->write(cli, KL_INVALID_SOCKET, "AB", 2) == 2);
+        pump(cli, srv);
+        assert(srv->read(srv, KL_INVALID_SOCKET, &byte, 1) == 1 && byte == 'A');
+        A18_CHECK(srv->pending(srv) == 1, "buffered B was not reported before write pressure");
+        assert(srv->write(srv, KL_INVALID_SOCKET, plain, blocked) == 0);
+        A18_CHECK(srv->pending(srv) == 0, "pending exposed plaintext while virtual read deferred");
+        A18_CHECK(srv->read(srv, KL_INVALID_SOCKET, &byte, 1) == 0,
+                  "buffered read did not defer the write-WANT_WRITE owner");
+        if (terminal) {
+            A18_CHECK(srv->write(srv, KL_INVALID_SOCKET, plain, blocked - 1) == -1,
+                      "short retry did not establish the terminal control");
+            A18_CHECK(srv->pending(srv) == 0, "terminal write failure still reported readable bytes");
+            A18_CHECK(srv->read(srv, KL_INVALID_SOCKET, &byte, 1) == -1,
+                      "terminal read did not decline");
+            srv->reset(srv);
+            A18_CHECK(srv->pending(srv) == 0, "reset retained old buffered plaintext hint");
+        } else {
+            kl_ssize_t n = 0;
+            size_t received = 0;
+            for (unsigned turn = 0; turn < 32; turn++) {
+                pump(srv, cli);
+                for (unsigned k = 0; k < 64; k++) {
+                    kl_ssize_t got = cli->read(cli, KL_INVALID_SOCKET, buf, sizeof(buf));
+                    if (got <= 0) break;
+                    for (kl_ssize_t j = 0; j < got; j++) assert(buf[j] == 'K');
+                    received += (size_t)got;
+                }
+                n = srv->write(srv, KL_INVALID_SOCKET, plain, blocked);
+                if (n != 0) break;
+            }
+            pump(srv, cli);
+            for (unsigned k = 0; k < 64; k++) {
+                kl_ssize_t got = cli->read(cli, KL_INVALID_SOCKET, buf, sizeof(buf));
+                if (got <= 0) break;
+                for (kl_ssize_t j = 0; j < got; j++) assert(buf[j] == 'K');
+                received += (size_t)got;
+            }
+            A18_CHECK(n == (kl_ssize_t)blocked && received == blocked,
+                      "exact retry did not deliver the original application prefix");
+            A18_CHECK(srv->pending(srv) == 1, "completed retry did not expose buffered B");
+            A18_CHECK(srv->read(srv, KL_INVALID_SOCKET, &byte, 1) == 1 && byte == 'B',
+                      "buffered B was not delivered after retry");
+            A18_CHECK(srv->pending(srv) == 0 && srv->read(srv, KL_INVALID_SOCKET, &byte, 1) == 0,
+                      "buffered B was delivered twice");
+        }
+        srv->destroy(srv); cli->destroy(cli);
+    }
+    free(plain);
+    kl_tls_openssl_ctx_destroy(sctx); kl_tls_openssl_ctx_destroy(cctx);
+}
+
 static void test_drain_style_retry(KlAllocator *alloc, PemPair *ca, PemPair *server)
 {
     printf("== Audit 18 I3: drain-style write retry (moved buffer, larger length) ==\n");
@@ -2815,7 +3007,12 @@ static void sf_handler(KlHttpRequest *req, KlHttpResponse *res, void *ud)
         break;
     }
 }
-static void *sf_srv_main(void *arg) { (void)arg; kl_http_server_run(&g_sf_srv); return NULL; }
+static void *sf_srv_main(void *arg) {
+    (void)arg;
+    kl_http_server_run(&g_sf_srv);
+    kl_http_server_free(&g_sf_srv);
+    return NULL;
+}
 
 static int sf_connect(void)
 {
@@ -2960,7 +3157,6 @@ static void test_server_tls_send_failure(KlAllocator *alloc, PemPair *server)
         g_sf_scenario = 0;
         kl_http_server_stop(&g_sf_srv);
         pthread_join(tid, NULL);
-        kl_http_server_free(&g_sf_srv);
         int logged = g_sf_logged - before, failed = g_sf_failed - before_failed;
         int prefix = s == 3 ? sf_prefix_ok(buf, got, g_sf_file, SF_FILE_LEN, &whole)
                    : s == 4 ? 1 : sf_prefix_ok(buf, got, g_sf_body, sizeof g_sf_body, &whole);
@@ -3041,6 +3237,8 @@ int main(void) {
     test_error_queue_discipline(&alloc, &ca, &server);
     test_comp_large_write(&alloc, &ca, &server);
     test_comp_pending_write_abandon(&alloc, &ca, &server);
+    test_comp_pending_retry_contract(&alloc, &ca, &server);
+    test_comp_pending_hint_contract(&alloc, &ca, &server);
     test_drain_style_retry(&alloc, &ca, &server);
     test_provider_io_status_classifies(&alloc, &ca, &server);
     test_write_failure_is_terminal(&alloc, &ca, &server);

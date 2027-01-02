@@ -92,13 +92,14 @@ struct KlTls {
 
     /**
      * @brief Decrypt: read up to len bytes of plaintext into buf.
-     * @return Bytes read (>0), 0 for WANT_READ, -1 for error.
+     * @return Bytes read (>0), 0 when further protocol/transport progress is needed,
+     *         -1 for EOF or error (see at_eof).
      */
     kl_ssize_t (*read)(KlTls *self, KlSocketHandle fd, void *buf, size_t len);
 
     /**
      * @brief Encrypt: write up to len bytes of plaintext from buf.
-     * @return Bytes written (>0), 0 for WANT_WRITE, -1 for error.
+     * @return Bytes written (>0), 0 when protocol/transport progress is needed, -1 for error.
      *
      * On a readiness loop (the engine on the socket fd), a positive return means the records
      * carrying those bytes were handed to the socket. The engine may keep back only the records
@@ -119,6 +120,13 @@ struct KlTls {
      * have appended more; the engine acknowledges no more than the blocked write's length). A
      * positive return below len (one record's worth, or a partial write) is progress, and the
      * caller continues with the rest.
+     *
+     * A read() remains callable after a retryable write. The adapter respects its engine
+     * operation restrictions: it can defer an unsafe underlying read by returning 0,
+     * while permitting reads when the write needs input or buffered plaintext consumption.
+     * Reading plaintext does not acknowledge the pending write; its original prefix still
+     * belongs to the caller until write() accepts it. A zero return alone is no application
+     * byte progress and does not authorize an unbounded retry loop.
      *
      * An error (-1) is terminal for the session. The adapter latches it: every later write returns
      * -1 until reset(), whatever buffer and length it is called with, and never reports bytes
@@ -222,8 +230,10 @@ struct KlTls {
 
     /**
      * @brief Drain up to `cap` bytes of the engine's pending outgoing ciphertext
-     * into `buf` (what handshake()/write() produced). Returns bytes written (>= 0),
-     * or -1 on error. Optional: see feed_input.
+     * into `buf` (what handshake()/read()/write()/shutdown() produced). Returns bytes written (>= 0),
+     * or -1 on error. Inspect outgoing ciphertext after reads too: either a positive
+     * or zero read can produce protocol output without accepting application writes.
+     * Optional: see feed_input.
      */
     kl_ssize_t (*drain_output)(KlTls *self, void *buf, size_t cap);
 
@@ -248,7 +258,7 @@ struct KlTls {
      * @brief Did the peer cleanly close the TLS session? (optional)
      *
      * The read() contract has no distinct EOF code: a clean close and a fatal
-     * error both surface as -1 (0 means WANT_READ). That is fine for a length-
+     * error both surface as -1 (0 means further protocol/transport progress). That is fine for a length-
      * delimited body, but a *close-delimited* response (HTTP/1.0, or `Connection:
      * close` with no `Content-Length`) is finalized precisely by the peer closing,
      * so the reader must tell a clean shutdown apart from an error.

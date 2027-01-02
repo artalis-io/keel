@@ -87,10 +87,11 @@ typedef struct {
     int                 handshake_done;
     int                 eof_seen;  /* set when read() hit a clean close_notify/EOF */
     int                 reset_failed;  /* reset() could not make a fresh SSL → refuse the next handshake */
+    size_t              wpend;     /* original public length of an incomplete application write */
+    int                 wwant;     /* that write's WANT_READ/WANT_WRITE, independent of later reads */
     int                 wfail;     /* a write failed (not WANT_*): every later write fails and
                                     * shutdown sends nothing (the KlTls write contract; cleared by
                                     * reset) */
-    int                 write_retry; /* nonempty write awaits its exact retry; reset abandons it */
     int                 allow_truncation;  /* inherited from ctx (strict EOF policy) */
     /* Completion (memory-BIO) mode. Active once feed_input() is first called:
      * the BIO reads ciphertext from in_buf (fed by the caller) and appends
@@ -328,6 +329,12 @@ static kl_ssize_t tls_read(KlTls *self, KlSocketHandle fd, void *buf, size_t len
     /* at_eof() must describe THIS read, not a prior one; clear the sticky flag at
      * the start of every substantive read (it is re-set below only on a real EOF). */
     t->eof_seen = 0;
+    if (t->wfail) return -1;
+    /* KlTls.read remains callable while a write is pending. OpenSSL forbids
+     * underlying I/O other than that write's retry after WANT_WRITE; defer the
+     * virtual read instead. WANT_READ permits SSL_read and can need it to consume
+     * buffered application plaintext before the original write can continue. */
+    if (t->wpend && t->wwant == SSL_ERROR_WANT_WRITE) return 0;
 
     /* Empty the error queue before the op (see tls_handshake). This also makes the
      * empty-error-queue truncation check below reliable: a stale error would
@@ -391,18 +398,31 @@ static kl_ssize_t tls_write(KlTls *self, KlSocketHandle fd, const void *buf, siz
     if (len == 0)
         return 0;
 
+    if (t->wpend) {
+        if (len < t->wpend) {
+            /* Invalid retry: do not advance or forget the original operation.
+             * -1 is terminal by KlTls; reset/destroy abandon its retained state. */
+            t->wfail = 1;
+            return -1;
+        }
+        /* KlTls permits a moved same-prefix buffer with an appended tail;
+         * OpenSSL's retry uses the original length and acknowledges only it. */
+        len = t->wpend;
+    }
     ERR_clear_error();   /* empty the error queue before the op (see tls_handshake) */
     int want = len > INT_MAX ? INT_MAX : (int)len;
     int ret = SSL_write(t->ssl, buf, want);
     if (ret > 0) {
-        t->write_retry = 0;
+        t->wpend = 0;
+        t->wwant = 0;
         return ret;
     }
 
     int err = SSL_get_error(t->ssl, ret);
     if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
-        t->write_retry = 1;
-        return 0;   /* retain write ownership; shutdown must not replace its retry */
+        if (!t->wpend) t->wpend = len;
+        t->wwant = err;
+        return 0;
     }
     /* Anything else is fatal: after SSL_ERROR_SYSCALL or SSL_ERROR_SSL the library documents that
      * no further I/O may be performed on the connection and SSL_shutdown must not be called
@@ -417,6 +437,8 @@ static kl_ssize_t tls_write(KlTls *self, KlSocketHandle fd, const void *buf, siz
      * SSL_write with other bytes would flush that record and count it as written from the new
      * buffer. Latch it here, so every later write fails and shutdown sends nothing. */
     t->wfail = 1;
+    t->wpend = 0;
+    t->wwant = 0;
     return -1;   /* error */
 }
 
@@ -425,8 +447,9 @@ static KlTlsResult tls_shutdown(KlTls *self, KlSocketHandle fd)
     KlOpensslTls *t = (KlOpensslTls *)self;
     t->fd = fd;
 
-    if (t->wfail || t->write_retry) /* abort/reset instead of advancing an incomplete write */
-        return KL_TLS_ERROR;
+    /* Terminal failure or an unfinished application write: do not replace its
+     * retry with SSL_shutdown. Reset/destroy explicitly abandon it. */
+    if (t->wfail || t->wpend) return KL_TLS_ERROR;
 
     ERR_clear_error();   /* empty the error queue before the op (see tls_handshake) */
     int ret = SSL_shutdown(t->ssl);
@@ -443,6 +466,9 @@ static KlTlsResult tls_shutdown(KlTls *self, KlSocketHandle fd)
 static size_t tls_pending(KlTls *self)
 {
     KlOpensslTls *t = (KlOpensslTls *)self;
+    /* Report what the virtual read can yield now, not bytes hidden behind a
+     * terminal failure or the underlying write-WANT_WRITE retry owner. */
+    if (t->wfail || (t->wpend && t->wwant == SSL_ERROR_WANT_WRITE)) return 0;
     int p = SSL_pending(t->ssl);
     return p > 0 ? (size_t)p : 0;
 }
@@ -556,7 +582,8 @@ static void tls_reset(KlTls *self)
     t->handshake_done = 0;
     t->eof_seen = 0;
     t->wfail = 0;
-    t->write_retry = 0;
+    t->wpend = 0;
+    t->wwant = 0;
     t->fd = KL_INVALID_SOCKET;
     /* Drop buffered ciphertext; keep transport mode + allocated rings. */
     t->in_len = t->in_pos = t->out_len = 0;
