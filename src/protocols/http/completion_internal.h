@@ -42,6 +42,11 @@ void kl_internal_comp_close(struct KlHttpServer *s, KlHttpConn *c);
  * sending it (one overlapped send at a time, in order). Never blocks. 0, or -1 on error. */
 int  kl_internal_comp_tls_flush(KlHttpConn *c);
 
+/* Drain read-generated TLS control output with the existing queue admission limit.
+ * 0 means the provider output is empty, 1 means an accepted send owns the next
+ * bounded continuation and no new input may be posted, -1 means failure. */
+int kl_internal_comp_tls_control_flush(KlHttpConn *c);
+
 /* Close once the connection's queued TLS output is out (or now, when nothing is queued). */
 void kl_internal_comp_close_after_output(struct KlHttpServer *s, KlHttpConn *c);
 

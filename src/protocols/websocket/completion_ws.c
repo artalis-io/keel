@@ -24,22 +24,51 @@
  * symbol appears here, so the completion axis stays out of the WS layer entirely. */
 void kl_internal_comp_ws_drive(struct KlHttpServer *s, KlHttpConn *c) {
     if (c->tls) {
+        /* A parsed Close may owe its reply in the WS drain while read-generated
+         * control owns the provider. Keep the protocol alive only to flush that
+         * held reply; no further TLS input or application callbacks are wanted. */
+        if (c->comp_tlsq_then_close) {
+            if (c->comp_tls_control_pending) return;
+            unsigned gen = c->comp_gen;
+            int st = KL_HTTP_CONN_WEBSOCKET;
+            if (kl_internal_ws_server_drain_pending(c))
+                st = kl_internal_ws_server_on_writable(c);
+            if (c->comp_gen != gen || c->comp_closing) return;
+            if (st != KL_HTTP_CONN_WEBSOCKET) { kl_internal_comp_close(s, c); return; }
+            if (kl_internal_ws_server_drain_pending(c)) return;
+            kl_internal_comp_close_after_output(s, c);
+            return;
+        }
         for (;;) {
             kl_ssize_t p = c->tls->read(c->tls, c->stream.fd, c->stream.read_buf, c->stream.read_cap);
             if (p < 0) { kl_internal_comp_close(s, c); return; }
             if (p == 0) {                              /* WANT_READ: need the network */
+                int output = kl_internal_comp_tls_control_flush(c);
+                if (output < 0) { kl_internal_comp_close(s, c); return; }
+                if (output > 0) return; /* accepted send owns the next bounded drain */
                 /* ...once the queued frames are out: a client that does not read its frames is not
                  * read either, so its output cannot pile up without bound. */
                 kl_internal_comp_recv_after_output(s, c);
                 return;
             }
+            /* Positive reads can generate control output too. Admit it before a
+             * callback can write application frames or the next record is read. */
+            unsigned gen = c->comp_gen;
+            int output = kl_internal_comp_tls_control_flush(c);
+            if (output < 0) { kl_internal_comp_close(s, c); return; }
+            if (c->comp_gen != gen || c->comp_closing) return;
             KlHttpConnState st = (KlHttpConnState)kl_internal_ws_server_on_readable_data(
                                  c, (uint8_t *)c->stream.read_buf, (size_t)p);
+            if (c->comp_gen != gen || c->comp_closing) return;
             if (st == KL_HTTP_CONN_WEBSOCKET && kl_internal_ws_server_drain_pending(c))
                 st = (KlHttpConnState)kl_internal_ws_server_on_writable(c);   /* flush buffered frames */
-            if (kl_internal_comp_tls_flush(c) < 0) { kl_internal_comp_close(s, c); return; }   /* ring → queue */
+            if (c->comp_gen != gen || c->comp_closing) return;
             /* Closing (a Close frame answered or sent): close once the queued frames are out. */
-            if (st != KL_HTTP_CONN_WEBSOCKET) { kl_internal_comp_close_after_output(s, c); return; }
+            if (st != KL_HTTP_CONN_WEBSOCKET) {
+                kl_internal_comp_close_after_output(s, c);
+                return;
+            }
+            if (c->comp_tls_control_pending) return;
             /* Read again until WANT_READ (which posts the recv): pending() counts only the current
              * record's decrypted remainder, not whole records the engine holds as ciphertext. */
         }

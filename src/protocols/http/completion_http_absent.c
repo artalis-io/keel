@@ -69,6 +69,8 @@ void kl_internal_http_comp_linger(struct KlHttpServer *server, KlHttpConn *conn)
 
 /* The output queue: reached only through a completion-driven connection (comp_driven, set at a
  * completion accept) or an overlapped socket provider, neither of which a readiness loop has. */
+int kl_internal_comp_tls_control_flush(KlHttpConn *c) { (void)c; abort(); }
+
 int kl_internal_comp_tls_flush(KlHttpConn *c) { (void)c; abort(); }
 
 int kl_internal_comp_ws_queue_full(const KlHttpConn *c, size_t add) { (void)c; (void)add; abort(); }

@@ -93,6 +93,10 @@ struct KlTls {
     /**
      * @brief Decrypt: read up to len bytes of plaintext into buf.
      * @return Bytes read (>0), 0 for WANT_READ, -1 for error.
+     *
+     * A completion-mode read can generate outgoing protocol ciphertext even when
+     * it returns plaintext. Drain that output independently of application read
+     * pauses; a positive return does not imply the outgoing flight is empty.
      */
     kl_ssize_t (*read)(KlTls *self, KlSocketHandle fd, void *buf, size_t len);
 
@@ -222,7 +226,7 @@ struct KlTls {
 
     /**
      * @brief Drain up to `cap` bytes of the engine's pending outgoing ciphertext
-     * into `buf` (what handshake()/write() produced). Returns bytes written (>= 0),
+     * into `buf` (what handshake()/read()/write() produced). Returns bytes written (>= 0),
      * or -1 on error. Optional: see feed_input.
      */
     kl_ssize_t (*drain_output)(KlTls *self, void *buf, size_t cap);
