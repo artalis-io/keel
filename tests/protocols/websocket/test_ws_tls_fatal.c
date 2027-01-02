@@ -154,6 +154,7 @@ static void ws_close(KlWsServerConn *ws, uint16_t code, const char *reason, size
 static void server_run(void *ctx) {
     Probe *p = ctx;
     p->run_rc = kl_http_server_run(&p->server);
+    kl_http_server_free(&p->server);
 }
 static int completion_backend(void) {
     KlAllocator a = kl_allocator_default();
@@ -218,7 +219,6 @@ static void exercise(int *utest_result, int inject) {
     kl_test_closesock(peer);
     kl_http_server_stop(&p.server);
     kl_internal_plat_thread_join(&p.thread);
-    kl_http_server_free(&p.server);
     printf("WS_FATAL inject=%d failures=%d after_read=%d after_write=%d after_shutdown=%d raw_drain=%d fin=%d bytes=%zu made=%d destroyed=%d reset=%d live=%zu heap=%zu\n",
         inject, p.failures, p.after_read, p.after_write, p.after_shutdown, p.raw_after_failure,
         fin, received, p.made, p.destroyed, p.resets, p.live, p.bytes);
