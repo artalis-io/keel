@@ -28,6 +28,7 @@ tests/protocols/http/test_http_client_backpressure.c
 tests/protocols/http/test_http_client_eof.c
 tests/protocols/http/test_http_client_proxy.c
 tests/protocols/http/test_http_client_stream.c
+tests/protocols/http/test_http_client_upload_budget.c
 tests/protocols/http/test_http_connection.c
 tests/protocols/http/test_http_cors.c
 tests/protocols/http/test_http_dispatch_carry.c

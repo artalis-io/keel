@@ -20,6 +20,10 @@ mapping as invariants (`NoReclaimWhileAccessible == C!NoReclaimWhileAccessible`,
 own negative control. The spec's `Models:` blocks (one per module) and action maps tie each action to
 its source; every line number below is at `1ea68028` unless its section or row names another tree.
 
+The MAIN-based async upload continuation has a separate
+[scoped owner-correspondence review](upload-owner-review.md). It preserves this model's connect
+retirement seams; this model does not verify the new upload scheduling or producer-work budget.
+
 ## What `Bug = "none"` is
 
 `Bug = "none"` is the code at `26a31684`. Every other `Bug` value selects one regression (the

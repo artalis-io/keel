@@ -40,7 +40,10 @@ static void async_on_event(KlSocketHandle fd, KlEventMask ready, void *user_data
 static void async_complete_success(KlHttpClient *c);
 static void async_complete_error(KlHttpClient *c);
 static void async_handle_tls_handshake(KlHttpClient *c);
-static void async_handle_sending_stream(KlHttpClient *c);
+static void async_handle_sending(KlHttpClient *c, int *work);
+static void async_handle_sending_stream(KlHttpClient *c, int *work);
+static void async_handle_upload(KlHttpClient *c);
+static int cli_recv_yield(KlHttpClient *c);
 static void async_handle_proxy_connecting(KlHttpClient *c);
 static void async_handle_proxy_handshake(KlHttpClient *c);
 static int  start_connect(KlHttpClient *c, const KlSockAddr *addr);
@@ -232,8 +235,8 @@ static void cli_cancel_done_timer(KlHttpClient *c)
     }
 }
 
-/* Drop a scheduled pause continuation (kl_http_client_resume) and a scheduled receive continuation
- * (a spent read budget, cli_recv_yield). Every path that completes the request, cancels it or frees
+/* Drop a scheduled pause continuation (kl_http_client_resume) and a scheduled upload/receive
+ * continuation (a spent work/read budget, cli_recv_yield). Every path that completes, cancels or frees
  * the client calls this, so neither can fire after. */
 static void cli_cancel_recv_timers(KlHttpClient *c)
 {
@@ -805,9 +808,38 @@ static void async_handle_tls_handshake(KlHttpClient *c)
 
 /* ── State: SENDING ──────────────────────────────────────────────── */
 
-static void async_handle_sending(KlHttpClient *c)
+/* A writable peer and a producer with more data must not keep one dispatch sending indefinitely.
+ * Count provider write attempts and producer calls, sharing the quantum across serializer phases.
+ * A zero/error write returns to its existing wait/terminal path immediately; reaching this guard
+ * again with no work left therefore follows accepted bytes or a producer's next/EOF phase. */
+#define KL_HTTP_CLIENT_UPLOAD_WORK_BUDGET 16
+
+/* Returns 1 after handing progress to a continuation, or terminating on allocation failure.
+ * Completion may free c: every caller must return without inspecting it again. */
+static int cli_upload_work(KlHttpClient *c, int *work)
+{
+    if (*work > 0) { --*work; return 0; }
+    if (cli_recv_yield(c) < 0) {
+        c->error = KL_ERR_ALLOC;
+        async_complete_error(c);
+    }
+    return 1;
+}
+
+static void async_handle_upload(KlHttpClient *c)
+{
+    if (c->recv_timer >= 0) return;   /* the existing continuation owns this upload */
+    int work = KL_HTTP_CLIENT_UPLOAD_WORK_BUDGET;
+    if (c->state == KL_HTTP_CLIENT_SENDING)
+        async_handle_sending(c, &work);
+    else
+        async_handle_sending_stream(c, &work);
+}
+
+static void async_handle_sending(KlHttpClient *c, int *work)
 {
     while (c->request_sent < c->request_len) {
+        if (cli_upload_work(c, work)) return;
         kl_ssize_t w = kl_internal_http_client_io_write(c->sockets, c->fd, c->tls,
                               c->request_buf + c->request_sent,
                               c->request_len - c->request_sent);
@@ -837,7 +869,7 @@ static void async_handle_sending(KlHttpClient *c)
     if (c->body_read) {
         c->state = KL_HTTP_CLIENT_SENDING_STREAM;
         c->chunk_phase = 0;
-        async_handle_sending_stream(c);
+        async_handle_sending_stream(c, work);
         return;
     }
 
@@ -847,12 +879,13 @@ static void async_handle_sending(KlHttpClient *c)
 
 /* ── State: SENDING_STREAM (chunked body from body_read) ─────────── */
 
-static void async_handle_sending_stream(KlHttpClient *c)
+static void async_handle_sending_stream(KlHttpClient *c, int *work)
 {
     for (;;) {
         switch (c->chunk_phase) {
         case 0: {
             /* Read next chunk from body_read */
+            if (cli_upload_work(c, work)) return;
             kl_ssize_t nr = c->body_read(c->chunk_buf, sizeof(c->chunk_buf),
                                        c->stream_user_data);
             if (nr < 0 || (size_t)nr > sizeof(c->chunk_buf)) {   /* never send past the buffer */
@@ -887,6 +920,7 @@ static void async_handle_sending_stream(KlHttpClient *c)
         case 1:
             /* Send chunk header */
             while (c->chunk_hdr_sent < c->chunk_hdr_len) {
+                if (cli_upload_work(c, work)) return;
                 kl_ssize_t w = kl_internal_http_client_io_write(c->sockets, c->fd, c->tls,
                                       c->chunk_hdr + c->chunk_hdr_sent,
                                       c->chunk_hdr_len - c->chunk_hdr_sent);
@@ -908,6 +942,7 @@ static void async_handle_sending_stream(KlHttpClient *c)
         case 2:
             /* Send chunk data */
             while (c->chunk_sent < c->chunk_len) {
+                if (cli_upload_work(c, work)) return;
                 kl_ssize_t w = kl_internal_http_client_io_write(c->sockets, c->fd, c->tls,
                                       c->chunk_buf + c->chunk_sent,
                                       c->chunk_len - c->chunk_sent);
@@ -934,6 +969,7 @@ static void async_handle_sending_stream(KlHttpClient *c)
         case 3:
             /* Send trailing \r\n */
             while (c->chunk_hdr_sent < c->chunk_hdr_len) {
+                if (cli_upload_work(c, work)) return;
                 kl_ssize_t w = kl_internal_http_client_io_write(c->sockets, c->fd, c->tls,
                                       c->chunk_hdr + c->chunk_hdr_sent,
                                       c->chunk_hdr_len - c->chunk_hdr_sent);
@@ -956,6 +992,7 @@ static void async_handle_sending_stream(KlHttpClient *c)
         case 4:
             /* Send final chunk (0\r\n\r\n) */
             while (c->chunk_hdr_sent < c->chunk_hdr_len) {
+                if (cli_upload_work(c, work)) return;
                 kl_ssize_t w = kl_internal_http_client_io_write(c->sockets, c->fd, c->tls,
                                       c->chunk_hdr + c->chunk_hdr_sent,
                                       c->chunk_hdr_len - c->chunk_hdr_sent);
@@ -1042,16 +1079,19 @@ static void cli_response_done(KlHttpClient *c)
 
 static void async_handle_receiving(KlHttpClient *c);
 
-/* The receive continuation scheduled by cli_recv_yield. A pause in between owns the continuation
+/* The upload/receive continuation scheduled by cli_recv_yield. A pause in between owns receiving
  * (cli_on_resume reads again), and a finished request, or one whose failure is already scheduled
  * (done_timer), has nothing to read. */
 static void cli_recv_continue(void *user_data)
 {
     KlHttpClient *c = user_data;
     c->recv_timer = -1;
-    if (c->state != KL_HTTP_CLIENT_RECEIVING || c->paused || c->done_timer >= 0)
+    if (c->paused || c->done_timer >= 0)
         return;
-    async_handle_receiving(c);
+    if (c->state == KL_HTTP_CLIENT_SENDING || c->state == KL_HTTP_CLIENT_SENDING_STREAM)
+        async_handle_upload(c);
+    else if (c->state == KL_HTTP_CLIENT_RECEIVING)
+        async_handle_receiving(c);
 }
 
 /* The read budget is spent: continue on a later loop tick, after the timers and the other watchers
@@ -1059,7 +1099,7 @@ static void cli_recv_continue(void *user_data)
  * readiness report announces, and an edge-triggered engine reports no new edge for bytes that were
  * already in the socket buffer. Every byte read so far was parsed (rbuf holds no residual), so the
  * continuation reads on in byte order. Returns 0 if the continuation is scheduled (or already was),
- * -1 if it could not be (the caller then reads on: never worse than having no budget). */
+ * -1 if it could not be (receiving retains its existing fallback; uploading fails closed). */
 static int cli_recv_yield(KlHttpClient *c)
 {
     if (c->recv_timer < 0)
@@ -1321,10 +1361,10 @@ static void async_on_event(KlSocketHandle fd, KlEventMask ready, void *user_data
         async_handle_tls_handshake(c);
         break;
     case KL_HTTP_CLIENT_SENDING:
-        async_handle_sending(c);
+        async_handle_upload(c);
         break;
     case KL_HTTP_CLIENT_SENDING_STREAM:
-        async_handle_sending_stream(c);
+        async_handle_upload(c);
         break;
     case KL_HTTP_CLIENT_RECEIVING:
         async_handle_receiving(c);
