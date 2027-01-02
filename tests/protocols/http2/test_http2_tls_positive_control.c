@@ -547,7 +547,10 @@ static int exercise(size_t flight, int graceful) {
                 ++controls;
                 continue;
             }
-            assert(held < sizeof frame);
+            if (held >= sizeof frame) {
+                failed = 1;
+                break;
+            }
             frame[held++] = wire[i];
             if (held == 17) {
                 unsigned char expected[17] = {0,   0,   8,   6,   1, 0, 0, 0, 0,
@@ -559,6 +562,8 @@ static int exercise(size_t flight, int graceful) {
                 held = 0;
             }
         }
+        if (failed)
+            break;
     }
     kl_wakeup_signal(&p.wake);
     m = take(&p, 3);

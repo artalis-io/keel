@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(KEEL_NO_COMPLETION)
 static const char request[] =
     "GET /ws HTTP/1.1\r\nHost: test\r\nUpgrade: websocket\r\nConnection: "
     "Upgrade\r\nSec-WebSocket-Key: "
@@ -537,6 +538,14 @@ static int completion_backend(void) {
     }                                                                          \
     ASSERT_EQ(0, exercise(partial));                                           \
   } while (0)
+#else
+#define RUN_CLOCK(partial) \
+    do { \
+        printf("{\"test\":\"ws_terminal_clock\",\"status\":\"skip\",\"reason\":" \
+               "\"completion_axis_compiled_out\"}\n"); \
+        UTEST_SKIP("completion axis compiled out"); \
+    } while (0)
+#endif
 UTEST(ws_terminal_clock,
       inbound_only_protocol_credit_preserves_original_output_deadline) {
   RUN_CLOCK(0);

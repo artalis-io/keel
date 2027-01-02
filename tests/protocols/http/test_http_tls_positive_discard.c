@@ -17,6 +17,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#if !defined(KEEL_NO_COMPLETION)
 static const char request[] =
     "POST /up HTTP/1.1\r\nHost: test\r\nContent-Length: 4\r\nConnection: close\r\n\r\n";
 typedef struct Probe Probe;
@@ -567,6 +568,14 @@ static int completion_backend(void) {
         }                                                                                          \
         ASSERT_EQ(0, exercise((f), (d)));                                                          \
     } while (0)
+#else
+#define RUN_DISCARD(f, d) \
+    do { \
+        printf("{\"test\":\"tls_positive_discard\",\"status\":\"skip\",\"reason\":" \
+               "\"completion_axis_compiled_out\"}\n"); \
+        UTEST_SKIP("completion axis compiled out"); \
+    } while (0)
+#endif
 UTEST(tls_positive_discard, no_control_control) { RUN_DISCARD(0, 0); }
 UTEST(tls_positive_discard, small_flight_preserves_bytes_and_cap) { RUN_DISCARD(65536, 0); }
 UTEST(tls_positive_discard, large_flight_stays_bounded_and_stops_at_cap) {
