@@ -1,6 +1,32 @@
 name: CI
 
 on:
+  # Manual runs qualify a selected accepted source using this workflow revision.
+  # Checks attach to the workflow ref and do not replace required PR checks.
+  workflow_dispatch:
+    inputs:
+      qualification_commit:
+        description: Signed source commit to qualify
+        required: true
+        type: choice
+        default: c2af6f4f5ecd2e58aa21b99e2aec578308a034e4
+        options:
+          - 5f4176918d798c85afda6f68b5d45b9714e9fa56
+          - 0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d
+          - b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8
+          - db638d098f34c1649b16674d62e055c546f73e64
+          - 1998556b70cf02184807b99f9d0e8646b9f29289
+          - c2af6f4f5ecd2e58aa21b99e2aec578308a034e4
+          - 58c7e9ce1f32b8f1d49e78e39af88824c93f5161
+          - f4084e28fe48f5833604af4728e68c26c7fdd083
+          - 6403ccb803d45e7aada66ff8d13723bf8d66c129
+          - c25020b0c3916e3213464caf386a58046321c394
+          - 33bad9dc2c13d4653f5f4827add8d5b525e958f0
+          - b086b2fe2535a35c86e2cf93f3ed6e77d3856032
+          - e4de0b4b1749cd3194f8f9d9f77031333884d5f3
+          - cb9659d2db518852db252cd08edddb68f6fabe53
+          - ab8ac17989406b1312bcfaf1476b819444a2a6d1
+          - 3c00f017f66dc9af00657db25a06935d38c32918
   push:
     branches: [main, 'release/**']
   pull_request:
@@ -10,6 +36,42 @@ permissions:
   contents: read
 
 jobs:
+  qualification-source:
+    name: Manual qualification provenance
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.qualification_commit || github.sha }}
+
+      - name: Confirm selected source
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          QUALIFICATION_COMMIT: ${{ inputs.qualification_commit }}
+        run: |
+          set -euo pipefail
+          case "$QUALIFICATION_COMMIT" in
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129|c25020b0c3916e3213464caf386a58046321c394|33bad9dc2c13d4653f5f4827add8d5b525e958f0|b086b2fe2535a35c86e2cf93f3ed6e77d3856032|e4de0b4b1749cd3194f8f9d9f77031333884d5f3|cb9659d2db518852db252cd08edddb68f6fabe53|ab8ac17989406b1312bcfaf1476b819444a2a6d1|3c00f017f66dc9af00657db25a06935d38c32918) ;;
+            *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
+          esac
+          test "$(git rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
+          printf 'Source commit %s, tree %s\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Record source and workflow identities
+        shell: bash
+        run: |
+          printf '{"source_commit":"%s","source_tree":"%s","workflow_commit":"%s"}\n' \
+            "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" "$GITHUB_WORKFLOW_SHA" > qualification-source.json
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: qualification-source-${{ inputs.qualification_commit }}
+          path: qualification-source.json
+          if-no-files-found: error
+          retention-days: 14
+
   build:
     strategy:
       fail-fast: false
@@ -42,9 +104,26 @@ jobs:
 
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 90 || 360 }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.qualification_commit || github.sha }}
+
+      - name: Confirm selected source
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          QUALIFICATION_COMMIT: ${{ inputs.qualification_commit }}
+        run: |
+          set -euo pipefail
+          case "$QUALIFICATION_COMMIT" in
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129|c25020b0c3916e3213464caf386a58046321c394|33bad9dc2c13d4653f5f4827add8d5b525e958f0|b086b2fe2535a35c86e2cf93f3ed6e77d3856032|e4de0b4b1749cd3194f8f9d9f77031333884d5f3|cb9659d2db518852db252cd08edddb68f6fabe53|ab8ac17989406b1312bcfaf1476b819444a2a6d1|3c00f017f66dc9af00657db25a06935d38c32918) ;;
+            *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
+          esac
+          test "$(git rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
+          printf 'Source commit %s, tree %s\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Install deps (Linux)
         if: runner.os == 'Linux'
@@ -87,8 +166,25 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     name: Completion (poll)
     runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 90 || 360 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.qualification_commit || github.sha }}
+
+      - name: Confirm selected source
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          QUALIFICATION_COMMIT: ${{ inputs.qualification_commit }}
+        run: |
+          set -euo pipefail
+          case "$QUALIFICATION_COMMIT" in
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129|c25020b0c3916e3213464caf386a58046321c394|33bad9dc2c13d4653f5f4827add8d5b525e958f0|b086b2fe2535a35c86e2cf93f3ed6e77d3856032|e4de0b4b1749cd3194f8f9d9f77031333884d5f3|cb9659d2db518852db252cd08edddb68f6fabe53|ab8ac17989406b1312bcfaf1476b819444a2a6d1|3c00f017f66dc9af00657db25a06935d38c32918) ;;
+            *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
+          esac
+          test "$(git rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
+          printf 'Source commit %s, tree %s\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build completion backend (pollcomp)
         run: make BACKEND=pollcomp
@@ -160,8 +256,25 @@ jobs:
     # job below runs the curated regression suite. Linux-only.
     name: Completion (io_uring)
     runs-on: ubuntu-latest
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 90 || 360 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.qualification_commit || github.sha }}
+
+      - name: Confirm selected source
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          QUALIFICATION_COMMIT: ${{ inputs.qualification_commit }}
+        run: |
+          set -euo pipefail
+          case "$QUALIFICATION_COMMIT" in
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129|c25020b0c3916e3213464caf386a58046321c394|33bad9dc2c13d4653f5f4827add8d5b525e958f0|b086b2fe2535a35c86e2cf93f3ed6e77d3856032|e4de0b4b1749cd3194f8f9d9f77031333884d5f3|cb9659d2db518852db252cd08edddb68f6fabe53|ab8ac17989406b1312bcfaf1476b819444a2a6d1|3c00f017f66dc9af00657db25a06935d38c32918) ;;
+            *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
+          esac
+          test "$(git rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
+          printf 'Source commit %s, tree %s\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Install liburing
         run: |
@@ -197,8 +310,25 @@ jobs:
     # per-test overlapped-provider opt-in, not a backend fix).
     name: Completion (io_uring) unit suite
     runs-on: ubuntu-latest
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 90 || 360 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.qualification_commit || github.sha }}
+
+      - name: Confirm selected source
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          QUALIFICATION_COMMIT: ${{ inputs.qualification_commit }}
+        run: |
+          set -euo pipefail
+          case "$QUALIFICATION_COMMIT" in
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129|c25020b0c3916e3213464caf386a58046321c394|33bad9dc2c13d4653f5f4827add8d5b525e958f0|b086b2fe2535a35c86e2cf93f3ed6e77d3856032|e4de0b4b1749cd3194f8f9d9f77031333884d5f3|cb9659d2db518852db252cd08edddb68f6fabe53|ab8ac17989406b1312bcfaf1476b819444a2a6d1|3c00f017f66dc9af00657db25a06935d38c32918) ;;
+            *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
+          esac
+          test "$(git rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
+          printf 'Source commit %s, tree %s\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_STEP_SUMMARY"
       - name: Install liburing
         run: |
           sudo apt-get update
@@ -216,11 +346,28 @@ jobs:
   windows:
     name: Windows (MinGW, full core)
     runs-on: windows-latest
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 90 || 360 }}
     defaults:
       run:
         shell: msys2 {0}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.qualification_commit || github.sha }}
+
+      - name: Confirm selected source
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          QUALIFICATION_COMMIT: ${{ inputs.qualification_commit }}
+        run: |
+          set -euo pipefail
+          case "$QUALIFICATION_COMMIT" in
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129|c25020b0c3916e3213464caf386a58046321c394|33bad9dc2c13d4653f5f4827add8d5b525e958f0|b086b2fe2535a35c86e2cf93f3ed6e77d3856032|e4de0b4b1749cd3194f8f9d9f77031333884d5f3|cb9659d2db518852db252cd08edddb68f6fabe53|ab8ac17989406b1312bcfaf1476b819444a2a6d1|3c00f017f66dc9af00657db25a06935d38c32918) ;;
+            *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
+          esac
+          test "$(git rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
+          printf 'Source commit %s, tree %s\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_STEP_SUMMARY"
 
       # NOTE: SHA-pin this to match the repo's action-pinning policy.
       - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2.33.0
@@ -300,11 +447,28 @@ jobs:
   windows-msvc:
     name: Windows (native MSVC, cl.exe)
     runs-on: windows-latest
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 90 || 360 }}
     defaults:
       run:
         shell: msys2 {0}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.qualification_commit || github.sha }}
+
+      - name: Confirm selected source
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          QUALIFICATION_COMMIT: ${{ inputs.qualification_commit }}
+        run: |
+          set -euo pipefail
+          case "$QUALIFICATION_COMMIT" in
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129|c25020b0c3916e3213464caf386a58046321c394|33bad9dc2c13d4653f5f4827add8d5b525e958f0|b086b2fe2535a35c86e2cf93f3ed6e77d3856032|e4de0b4b1749cd3194f8f9d9f77031333884d5f3|cb9659d2db518852db252cd08edddb68f6fabe53|ab8ac17989406b1312bcfaf1476b819444a2a6d1|3c00f017f66dc9af00657db25a06935d38c32918) ;;
+            *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
+          esac
+          test "$(git rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
+          printf 'Source commit %s, tree %s\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_STEP_SUMMARY"
 
       # NOTE: SHA-pin this to match the repo's action-pinning policy.
       #
@@ -367,11 +531,28 @@ jobs:
   windows-iocp:
     name: Windows (IOCP)
     runs-on: windows-latest
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 90 || 360 }}
     defaults:
       run:
         shell: msys2 {0}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.qualification_commit || github.sha }}
+
+      - name: Confirm selected source
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          QUALIFICATION_COMMIT: ${{ inputs.qualification_commit }}
+        run: |
+          set -euo pipefail
+          case "$QUALIFICATION_COMMIT" in
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129|c25020b0c3916e3213464caf386a58046321c394|33bad9dc2c13d4653f5f4827add8d5b525e958f0|b086b2fe2535a35c86e2cf93f3ed6e77d3856032|e4de0b4b1749cd3194f8f9d9f77031333884d5f3|cb9659d2db518852db252cd08edddb68f6fabe53|ab8ac17989406b1312bcfaf1476b819444a2a6d1|3c00f017f66dc9af00657db25a06935d38c32918) ;;
+            *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
+          esac
+          test "$(git rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
+          printf 'Source commit %s, tree %s\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_STEP_SUMMARY"
 
       # NOTE: SHA-pin this to match the repo's action-pinning policy.
       - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2.33.0
@@ -445,9 +626,26 @@ jobs:
   sanitizers:
     name: ASan + UBSan
     runs-on: ubuntu-latest
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 90 || 360 }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.qualification_commit || github.sha }}
+
+      - name: Confirm selected source
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          QUALIFICATION_COMMIT: ${{ inputs.qualification_commit }}
+        run: |
+          set -euo pipefail
+          case "$QUALIFICATION_COMMIT" in
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129|c25020b0c3916e3213464caf386a58046321c394|33bad9dc2c13d4653f5f4827add8d5b525e958f0|b086b2fe2535a35c86e2cf93f3ed6e77d3856032|e4de0b4b1749cd3194f8f9d9f77031333884d5f3|cb9659d2db518852db252cd08edddb68f6fabe53|ab8ac17989406b1312bcfaf1476b819444a2a6d1|3c00f017f66dc9af00657db25a06935d38c32918) ;;
+            *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
+          esac
+          test "$(git rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
+          printf 'Source commit %s, tree %s\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build and test with sanitizers
         # The whole suite under ASan + UBSan: 578 s of 600 s on PR #589.
@@ -478,6 +676,22 @@ jobs:
       UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.qualification_commit || github.sha }}
+
+      - name: Confirm selected source
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          QUALIFICATION_COMMIT: ${{ inputs.qualification_commit }}
+        run: |
+          set -euo pipefail
+          case "$QUALIFICATION_COMMIT" in
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129|c25020b0c3916e3213464caf386a58046321c394|33bad9dc2c13d4653f5f4827add8d5b525e958f0|b086b2fe2535a35c86e2cf93f3ed6e77d3856032|e4de0b4b1749cd3194f8f9d9f77031333884d5f3|cb9659d2db518852db252cd08edddb68f6fabe53|ab8ac17989406b1312bcfaf1476b819444a2a6d1|3c00f017f66dc9af00657db25a06935d38c32918) ;;
+            *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
+          esac
+          test "$(git rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
+          printf 'Source commit %s, tree %s\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_STEP_SUMMARY"
 
       # Bounded so a stalled package mirror fails here, as an install failure, instead of using up
       # the suites' time; 22 minutes still admits the slowest install seen (20m42s).
@@ -514,6 +728,22 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.qualification_commit || github.sha }}
+
+      - name: Confirm selected source
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          QUALIFICATION_COMMIT: ${{ inputs.qualification_commit }}
+        run: |
+          set -euo pipefail
+          case "$QUALIFICATION_COMMIT" in
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129|c25020b0c3916e3213464caf386a58046321c394|33bad9dc2c13d4653f5f4827add8d5b525e958f0|b086b2fe2535a35c86e2cf93f3ed6e77d3856032|e4de0b4b1749cd3194f8f9d9f77031333884d5f3|cb9659d2db518852db252cd08edddb68f6fabe53|ab8ac17989406b1312bcfaf1476b819444a2a6d1|3c00f017f66dc9af00657db25a06935d38c32918) ;;
+            *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
+          esac
+          test "$(git rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
+          printf 'Source commit %s, tree %s\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_STEP_SUMMARY"
 
       # Sanitized completion coverage already existed, but only as SMOKE roundtrips
       # (smoke-pollcomp-asan, smoke-completion-inject-asan, smoke-iouring-asan). No UNIT SUITE had ever
@@ -540,6 +770,22 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.qualification_commit || github.sha }}
+
+      - name: Confirm selected source
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          QUALIFICATION_COMMIT: ${{ inputs.qualification_commit }}
+        run: |
+          set -euo pipefail
+          case "$QUALIFICATION_COMMIT" in
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129|c25020b0c3916e3213464caf386a58046321c394|33bad9dc2c13d4653f5f4827add8d5b525e958f0|b086b2fe2535a35c86e2cf93f3ed6e77d3856032|e4de0b4b1749cd3194f8f9d9f77031333884d5f3|cb9659d2db518852db252cd08edddb68f6fabe53|ab8ac17989406b1312bcfaf1476b819444a2a6d1|3c00f017f66dc9af00657db25a06935d38c32918) ;;
+            *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
+          esac
+          test "$(git rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
+          printf 'Source commit %s, tree %s\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Install liburing
         run: |
@@ -556,9 +802,26 @@ jobs:
   fuzz:
     name: Fuzz Testing
     runs-on: ubuntu-latest
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 90 || 360 }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.qualification_commit || github.sha }}
+
+      - name: Confirm selected source
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          QUALIFICATION_COMMIT: ${{ inputs.qualification_commit }}
+        run: |
+          set -euo pipefail
+          case "$QUALIFICATION_COMMIT" in
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129|c25020b0c3916e3213464caf386a58046321c394|33bad9dc2c13d4653f5f4827add8d5b525e958f0|b086b2fe2535a35c86e2cf93f3ed6e77d3856032|e4de0b4b1749cd3194f8f9d9f77031333884d5f3|cb9659d2db518852db252cd08edddb68f6fabe53|ab8ac17989406b1312bcfaf1476b819444a2a6d1|3c00f017f66dc9af00657db25a06935d38c32918) ;;
+            *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
+          esac
+          test "$(git rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
+          printf 'Source commit %s, tree %s\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Install clang
         run: |
@@ -599,9 +862,26 @@ jobs:
   analyze:
     name: Static Analysis
     runs-on: ubuntu-latest
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 90 || 360 }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.qualification_commit || github.sha }}
+
+      - name: Confirm selected source
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          QUALIFICATION_COMMIT: ${{ inputs.qualification_commit }}
+        run: |
+          set -euo pipefail
+          case "$QUALIFICATION_COMMIT" in
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129|c25020b0c3916e3213464caf386a58046321c394|33bad9dc2c13d4653f5f4827add8d5b525e958f0|b086b2fe2535a35c86e2cf93f3ed6e77d3856032|e4de0b4b1749cd3194f8f9d9f77031333884d5f3|cb9659d2db518852db252cd08edddb68f6fabe53|ab8ac17989406b1312bcfaf1476b819444a2a6d1|3c00f017f66dc9af00657db25a06935d38c32918) ;;
+            *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
+          esac
+          test "$(git rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
+          printf 'Source commit %s, tree %s\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Install tools
         # llvm provides llvm-ar / llvm-nm: the freestanding gates (freestanding-dgram / -dns /
@@ -788,13 +1068,31 @@ jobs:
   musl:
     name: Linux (musl/Alpine)
     runs-on: ubuntu-latest
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 90 || 360 }}
     container: alpine:3.19
 
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
       - name: Install deps
-        run: apk add --no-cache build-base curl
+        run: apk add --no-cache build-base curl git
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.qualification_commit || github.sha }}
+
+      - name: Confirm selected source
+        if: github.event_name == 'workflow_dispatch'
+        shell: sh
+        env:
+          QUALIFICATION_COMMIT: ${{ inputs.qualification_commit }}
+        run: |
+          set -eu
+          case "$QUALIFICATION_COMMIT" in
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129|c25020b0c3916e3213464caf386a58046321c394|33bad9dc2c13d4653f5f4827add8d5b525e958f0|b086b2fe2535a35c86e2cf93f3ed6e77d3856032|e4de0b4b1749cd3194f8f9d9f77031333884d5f3|cb9659d2db518852db252cd08edddb68f6fabe53|ab8ac17989406b1312bcfaf1476b819444a2a6d1|3c00f017f66dc9af00657db25a06935d38c32918) ;;
+            *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
+          esac
+          # checkout's safe-directory setting uses its temporary HOME; trust only this workspace here.
+          test "$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
+          printf 'Source commit %s, tree %s\n' "$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD)" "$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse 'HEAD^{tree}')" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build
         run: make
@@ -814,9 +1112,26 @@ jobs:
   cosmo:
     name: Cosmopolitan (APE)
     runs-on: ubuntu-latest
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 90 || 360 }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.qualification_commit || github.sha }}
+
+      - name: Confirm selected source
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          QUALIFICATION_COMMIT: ${{ inputs.qualification_commit }}
+        run: |
+          set -euo pipefail
+          case "$QUALIFICATION_COMMIT" in
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129|c25020b0c3916e3213464caf386a58046321c394|33bad9dc2c13d4653f5f4827add8d5b525e958f0|b086b2fe2535a35c86e2cf93f3ed6e77d3856032|e4de0b4b1749cd3194f8f9d9f77031333884d5f3|cb9659d2db518852db252cd08edddb68f6fabe53|ab8ac17989406b1312bcfaf1476b819444a2a6d1|3c00f017f66dc9af00657db25a06935d38c32918) ;;
+            *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
+          esac
+          test "$(git rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
+          printf 'Source commit %s, tree %s\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Install cosmocc
         # Pinned release, bounded download, and a SHA-256 pin. The floating
@@ -838,7 +1153,7 @@ jobs:
           echo "${COSMOCC_SHA256}  /tmp/cosmocc.zip" | sha256sum -c -
           unzip -q -d /opt/cosmo /tmp/cosmocc.zip
           rm /tmp/cosmocc.zip
-          echo "/opt/cosmo/bin" >> $GITHUB_PATH
+          echo "/opt/cosmo/bin" >> "$GITHUB_PATH"
 
       - name: Build
         run: make CC=cosmocc
@@ -856,9 +1171,26 @@ jobs:
     name: Integrations (mbedTLS + nghttp2)
     # Pinned: the miniz step uses clang-18, which ubuntu-24.04 ships; ubuntu-latest may move on.
     runs-on: ubuntu-24.04
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 90 || 360 }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.qualification_commit || github.sha }}
+
+      - name: Confirm selected source
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          QUALIFICATION_COMMIT: ${{ inputs.qualification_commit }}
+        run: |
+          set -euo pipefail
+          case "$QUALIFICATION_COMMIT" in
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129|c25020b0c3916e3213464caf386a58046321c394|33bad9dc2c13d4653f5f4827add8d5b525e958f0|b086b2fe2535a35c86e2cf93f3ed6e77d3856032|e4de0b4b1749cd3194f8f9d9f77031333884d5f3|cb9659d2db518852db252cd08edddb68f6fabe53|ab8ac17989406b1312bcfaf1476b819444a2a6d1|3c00f017f66dc9af00657db25a06935d38c32918) ;;
+            *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
+          esac
+          test "$(git rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
+          printf 'Source commit %s, tree %s\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Install deps (nghttp2, tools, mbedTLS build prereqs)
         run: |
@@ -954,9 +1286,26 @@ jobs:
   lwip:
     name: Integration (lwIP)
     runs-on: ubuntu-latest
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 90 || 360 }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.qualification_commit || github.sha }}
+
+      - name: Confirm selected source
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          QUALIFICATION_COMMIT: ${{ inputs.qualification_commit }}
+        run: |
+          set -euo pipefail
+          case "$QUALIFICATION_COMMIT" in
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129|c25020b0c3916e3213464caf386a58046321c394|33bad9dc2c13d4653f5f4827add8d5b525e958f0|b086b2fe2535a35c86e2cf93f3ed6e77d3856032|e4de0b4b1749cd3194f8f9d9f77031333884d5f3|cb9659d2db518852db252cd08edddb68f6fabe53|ab8ac17989406b1312bcfaf1476b819444a2a6d1|3c00f017f66dc9af00657db25a06935d38c32918) ;;
+            *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
+          esac
+          test "$(git rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
+          printf 'Source commit %s, tree %s\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Install deps
         run: |
@@ -1036,8 +1385,25 @@ jobs:
   release-archive:
     name: Release archive (verify + upload)
     runs-on: ubuntu-latest
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 90 || 360 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.qualification_commit || github.sha }}
+
+      - name: Confirm selected source
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          QUALIFICATION_COMMIT: ${{ inputs.qualification_commit }}
+        run: |
+          set -euo pipefail
+          case "$QUALIFICATION_COMMIT" in
+            5f4176918d798c85afda6f68b5d45b9714e9fa56|0841ae803a93416a2b5b1ce5f41c7cbeca4bce1d|b1f1c7dcd36d13be21bb2f60bad091c4fe0dd0e8|db638d098f34c1649b16674d62e055c546f73e64|1998556b70cf02184807b99f9d0e8646b9f29289|c2af6f4f5ecd2e58aa21b99e2aec578308a034e4|58c7e9ce1f32b8f1d49e78e39af88824c93f5161|f4084e28fe48f5833604af4728e68c26c7fdd083|6403ccb803d45e7aada66ff8d13723bf8d66c129|c25020b0c3916e3213464caf386a58046321c394|33bad9dc2c13d4653f5f4827add8d5b525e958f0|b086b2fe2535a35c86e2cf93f3ed6e77d3856032|e4de0b4b1749cd3194f8f9d9f77031333884d5f3|cb9659d2db518852db252cd08edddb68f6fabe53|ab8ac17989406b1312bcfaf1476b819444a2a6d1|3c00f017f66dc9af00657db25a06935d38c32918) ;;
+            *) echo "Commit is outside the accepted qualification set" >&2; exit 1 ;;
+          esac
+          test "$(git rev-parse HEAD)" = "$QUALIFICATION_COMMIT"
+          printf 'Source commit %s, tree %s\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Install deps (pkg-config required)
         run: |
@@ -1075,6 +1441,7 @@ jobs:
     name: Archive build (${{ matrix.name }})
     needs: release-archive
     runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 90 || 360 }}
     strategy:
       fail-fast: false
       matrix:
@@ -1110,6 +1477,7 @@ jobs:
     name: Archive build (Windows select)
     needs: release-archive
     runs-on: windows-latest
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 90 || 360 }}
     defaults:
       run:
         shell: msys2 {0}
