@@ -1,0 +1,104 @@
+[
+  {
+    "name": "MC_Stream22",
+    "expected": null,
+    "original_name": "fixed22",
+    "original_expected": null
+  },
+  {
+    "name": "MC_Stream36",
+    "expected": null,
+    "original_name": "fixed36",
+    "original_expected": null
+  },
+  {
+    "name": "MC_ZeroAtBudget",
+    "expected": null,
+    "original_name": "zero_boundary",
+    "original_expected": null
+  },
+  {
+    "name": "MC_WriteError",
+    "expected": null,
+    "original_name": "write_error",
+    "original_expected": null
+  },
+  {
+    "name": "MC_TimerOom",
+    "expected": null,
+    "original_name": "timer_oom",
+    "original_expected": null
+  },
+  {
+    "name": "MC_Cancel",
+    "expected": null,
+    "original_name": "cancel",
+    "original_expected": null
+  },
+  {
+    "name": "MC_Deadline",
+    "expected": null,
+    "original_name": "deadline",
+    "original_expected": null
+  },
+  {
+    "name": "MC_Buggy_NoQuantum",
+    "expected": "BoundedLogicalWork",
+    "original_name": "negative_no_quantum",
+    "original_expected": "BoundedLogicalWork"
+  },
+  {
+    "name": "MC_Buggy_NoContinuation",
+    "expected": "BudgetExhaustionOwner",
+    "original_name": "negative_no_continuation",
+    "original_expected": "BudgetExhaustionOwner"
+  },
+  {
+    "name": "MC_Buggy_NoCancel",
+    "expected": "NoStaleCallback",
+    "original_name": "negative_no_cancel",
+    "original_expected": "NoStaleCallback"
+  },
+  {
+    "name": "MC_Buggy_PendingTimerBypass",
+    "expected": "NoTimerBypass",
+    "original_name": "negative_bypass",
+    "original_expected": "NoTimerBypass"
+  },
+  {
+    "name": "MC_Buggy_NoWatermark",
+    "expected": "TimerWatermark",
+    "original_name": "negative_watermark",
+    "original_expected": "TimerWatermark"
+  },
+  {
+    "name": "MC_Witness_SameTick",
+    "expected": "W_SameTick",
+    "original_name": "witness_same_tick",
+    "original_expected": "NoSameTick"
+  },
+  {
+    "name": "MC_Witness_DeferredReplacement",
+    "expected": "W_DeferredReplacement",
+    "original_name": "witness_deferred",
+    "original_expected": "NoDeferredReplacement"
+  },
+  {
+    "name": "MC_Witness_ZeroAtBudget",
+    "expected": "W_ZeroAtBudget",
+    "original_name": "witness_zero_at_budget",
+    "original_expected": "NoZeroAtBudget"
+  },
+  {
+    "name": "MC_Witness_ExpiredActive",
+    "expected": "W_ExpiredActive",
+    "original_name": "witness_expired_active",
+    "original_expected": "NoExpiredActive"
+  },
+  {
+    "name": "MC_Witness_TimeoutRetired",
+    "expected": "W_TimeoutRetired",
+    "original_name": "witness_timeout_retired",
+    "original_expected": "NoTimeoutRetirement"
+  }
+]
