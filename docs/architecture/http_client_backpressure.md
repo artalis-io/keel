@@ -224,7 +224,17 @@ responses or SSE, so a producer cannot wait for capacity. A follow-up would expo
 on-drain notification on the response (backed by the existing `KlDrain` low-water hook) and a
 would-block result from the streaming write, so a producer can stop and resume rather than fail.
 
-**Client uploads.** Already bounded: the async upload pulls one 4 KiB chunk only when the previous one
-is fully written, and waits for writability in between. What is missing is a way for `body_read` to say
-"no data yet": it can return only >0, 0 (EOF) or -1. A future extension would add a would-block return
-plus a `kl_http_client_upload_resume()` to re-arm the pull.
+**Client uploads.** The async upload retains one 4 KiB producer chunk until it is fully written.
+Each upload dispatch has a shared quantum of 16 write attempts or producer calls across request
+headers, body, chunk framing and terminator. Positive writes and producer state changes can exhaust
+that quantum even when the socket stays writable; a coalesced zero-delay timer owns the continuation.
+The existing transport-wait path still owns blocked writes. Scheduling failure ends the upload with
+`KL_ERR_ALLOC`, rather than retrying inline without a bound. Request completion, cancellation and free
+cancel the same owned continuation as receiving.
+
+This is an operation bound, not a latency promise for a blocking user callback or provider. A timer
+created by a watcher can fire at the end of the same context step; its replacement waits for a later
+timer pass. It is not a global 16-operation limit on `kl_event_ctx_run`. The receive budget is unchanged.
+What is still missing is a way for `body_read` to say "no data yet": it can return only >0, 0 (EOF) or
+-1. A future extension would add a would-block return plus `kl_http_client_upload_resume()` to re-arm
+the pull.
