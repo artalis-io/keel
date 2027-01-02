@@ -175,10 +175,12 @@ latched, including for later substantive virtual reads. The `pending()` hint
 reports zero while the virtual read is deferred or a terminal failure is latched;
 previously buffered plaintext becomes visible again when the write completes.
 
-Fatal-read handling is a separate open correction
-([issue679](https://github.com/artalis-io/keel/issues/679)); these write guards do not
-establish safe teardown after a fatal read. A logical EOF under an opt-in
-truncation policy does not itself make further SSL I/O safe after a fatal result.
+Fatal-read handling is a separate correction tracked in
+[issue679](https://github.com/artalis-io/keel/issues/679). It preserves logical EOF
+classification while rejecting further SSL read, write and shutdown after a
+fatal result until reset. A logical EOF under an opt-in truncation policy is not
+a clean TLS close alert. Component qualification and native backend/lifecycle
+qualification remain separate; this guard does not establish full release readiness.
 
 These are transport/provider responsibilities. Algorithm selection, certificate
 policy and regulatory approval remain application/provider policy. Component
