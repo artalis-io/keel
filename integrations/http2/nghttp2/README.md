@@ -106,6 +106,20 @@ Three levels of coverage, all under [`tests/`](tests/):
    up the Keel nghttp2 server and hits it with `curl --http2-prior-knowledge`.
    Requires a curl built with HTTP2 (`curl -V`).
 
+### Graceful drain test
+
+`make e2e-tls NGHTTP2_DIR=... OPENSSL_DIR=...` includes the slow-reader drain
+case. It requests a stop after receiving 512 KiB **and** after all three server
+handlers have accepted their requests. Queuing three client requests alone does
+not establish that precondition: the adapter's shutdown sends GOAWAY naming
+`nghttp2_session_get_last_proc_stream_id()`. A higher-numbered stream that the
+server has never processed has no guaranteed response on that connection.
+
+The existing case deadline and response checks remain in force. Missing handler
+admission fails the case; the barrier does not extend its bounds or retry a
+request. Every admitted response must still arrive whole and ended before the
+clean TLS close and FIN.
+
 > **Maintainer note: client connection preface.** Keel hands the server session the
 > client's connection preface whole, the 24-byte `PRI * HTTP/2.0...` magic included, on
 > every entry path (h2c prior knowledge on readiness and completion loops, h2c Upgrade,

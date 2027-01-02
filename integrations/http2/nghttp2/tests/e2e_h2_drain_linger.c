@@ -105,6 +105,11 @@ static unsigned char pattern(int k, size_t i) { return (unsigned char)((i + 7u *
 static KlHttpServer g_srv;
 static atomic_int g_run_returned;
 static atomic_uint_fast64_t g_run_return_ms;
+/* Handler entry proves that the server processed this request. A submitted client stream above
+ * GOAWAY's last processed stream id need not receive a response, so the drain test must first
+ * admit all three requests. Published across the server/client test threads, never a barrier
+ * inside the production transport. Bits 0/1 are the streamed handlers; bit 2 is /buf. */
+static atomic_uint g_chatty_admitted;
 
 typedef struct {
     int k;
@@ -148,6 +153,7 @@ static void producer_tick(void *ud) {
 static void handle_stream(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
     (void)req;
     Producer *p = ud;
+    atomic_fetch_or(&g_chatty_admitted, 1u << (unsigned)p->k);
     KlHttpResponseWriteFn w; void *wc;
     if (kl_http_response_begin_stream(res, 200, &w, &wc) < 0) return;
     p->res = res;
@@ -156,7 +162,8 @@ static void handle_stream(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
     producer_arm(p);
 }
 static void handle_buf(KlHttpRequest *req, KlHttpResponse *res, void *ud) {
-    (void)req;
+    if (req->path_len == 4 && memcmp(req->path, "/buf", 4) == 0)
+        atomic_fetch_or(&g_chatty_admitted, 4u);
     size_t n = (size_t)(uintptr_t)ud;
     kl_http_response_status(res, 200);
     kl_http_response_body_borrow(res, (const char *)g_bigbuf, n);
@@ -171,6 +178,7 @@ static void *srv_thread(void *a) {
 static int srv_start(KlHttpServerConfig *cfg) {
     atomic_store(&g_run_returned, 0);
     atomic_store(&g_run_return_ms, 0);
+    atomic_store(&g_chatty_admitted, 0);
     memset(g_prod, 0, sizeof g_prod);
     for (int k = 0; k < 2; k++) g_prod[k].k = k;
     if (kl_http_server_init(&g_srv, cfg) < 0) return -1;
@@ -466,7 +474,9 @@ static int case_chatty(int tls, KlTlsConfig *tlscfg) {
         int r = cli_step(&c, 5);
         if (r != 0) break;                 /* the end of stream or an error before every stream ended */
         nap(1);                            /* the slow reader: the server's send queue fills */
-        if (!stopped && c.total >= STOP_AT) { stopped = 1; t_stop = now_ms(); kl_http_server_stop(&g_srv); }
+        if (!stopped && c.total >= STOP_AT && atomic_load(&g_chatty_admitted) == 7u) {
+            stopped = 1; t_stop = now_ms(); kl_http_server_stop(&g_srv);
+        }
     }
     /* Keep talking until the server's end of stream (or an error). */
     for (int i = 0; i < 3000 && !c.eof && !c.reset; i++) {
@@ -480,8 +490,9 @@ static int case_chatty(int tls, KlTlsConfig *tlscfg) {
     int64_t run_after_close = returned ? (int64_t)atomic_load(&g_run_return_ms) - (int64_t)t_close : 0;
     kl_http_server_free(&g_srv);
 
-    printf("  %s: stop after %zu bytes (+%llu ms); ", name, (size_t)STOP_AT,
-           (unsigned long long)(t_stop - t0));
+    unsigned admitted = atomic_load(&g_chatty_admitted);
+    printf("  %s: stop after %zu bytes (+%llu ms); admitted mask %u/7; ", name, (size_t)STOP_AT,
+           (unsigned long long)(t_stop - t0), admitted);
     for (int i = 0; i < c.nst; i++)
         printf("stream %d %zu/%zu ended %d bad %d; ", c.st[i].k, c.st[i].bytes, c.st[i].want,
                c.st[i].ended, c.st[i].bad);
@@ -490,6 +501,7 @@ static int case_chatty(int tls, KlTlsConfig *tlscfg) {
            goaway, eof, reset, tls_clean, atomic_load(&g_prod[0].completed),
            atomic_load(&g_prod[1].completed), atomic_load(&g_prod[0].closed),
            atomic_load(&g_prod[1].closed), returned, (long long)run_after_close);
+    if (admitted != 7u) rc = fail("all three requests were not admitted within the case bounds");
     if (!stopped) rc = fail("the stop was never issued");
     for (int i = 0; i < c.nst; i++)
         if (c.st[i].bytes != c.st[i].want || c.st[i].bad || !c.st[i].ended || c.st[i].status != 200)
