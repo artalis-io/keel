@@ -24,6 +24,7 @@
 #include <keel/allocator.h>
 #include <keel/socket.h>
 #include <keel/http_server.h>
+#include "socket.h" /* portable no-SIGPIPE setup for terminal-read controls */
 
 #include <openssl/evp.h>
 #include <openssl/x509.h>
@@ -1948,6 +1949,86 @@ static void test_comp_pending_hint_contract(KlAllocator *alloc, PemPair *ca, Pem
     kl_tls_openssl_ctx_destroy(sctx); kl_tls_openssl_ctx_destroy(cctx);
 }
 
+/* An abrupt EOF may be mapped to virtual EOF by opt-in policy, but OpenSSL's
+ * fatal state still permits no further SSL I/O. A real close_notify is healthy. */
+static void test_fatal_read_latch(KlAllocator *alloc, PemPair *ca, PemPair *server)
+{
+    printf("== fatal read latch and logical EOF metadata ==\n");
+    for (int kind = 0; kind < 3; kind++) {
+        int lenient = kind == 1, clean = kind == 2;
+        KlTlsCtx *sctx = kl_tls_openssl_ctx_create_from_buf(
+            (const unsigned char *)server->cert_pem, strlen(server->cert_pem),
+            (const unsigned char *)server->key_pem, strlen(server->key_pem),
+            NULL, 0, KL_MTLS_NONE, alloc);
+        KlTlsCtx *cctx = kl_tls_openssl_client_ctx_create_from_buf(
+            (const unsigned char *)ca->cert_pem, strlen(ca->cert_pem), alloc);
+        assert(sctx && cctx);
+        assert(!kl_tls_openssl_ctx_set_allow_truncation(cctx, lenient));
+        KlTls *srv = kl_tls_openssl_create(sctx, alloc), *cli = kl_tls_openssl_create(cctx, alloc);
+        assert(srv && cli && !cli->set_hostname(cli, "server.local"));
+        int fd[2];
+        assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
+        assert(!nonblock(fd[0]) && !nonblock(fd[1]));
+        kl_sockdef_set_nosigpipe(fd[0]); kl_sockdef_set_nosigpipe(fd[1]);
+        assert(!drive_handshake(cli, fd[0], srv, fd[1]));
+        if (clean) assert(srv->shutdown(srv, fd[1]) == KL_TLS_OK);
+        else { close(fd[1]); fd[1] = -1; srv->destroy(srv); srv = NULL; }
+        unsigned char byte = 0;
+        kl_ssize_t n = 0;
+        for (unsigned turn = 0; turn < 200 && n == 0; turn++)
+            n = cli->read(cli, fd[0], &byte, 1);
+        A18_CHECK(n == -1, "terminal read was not observed");
+        int eof = clean || lenient;
+        A18_CHECK(cli->at_eof(cli) == eof, "first read changed the truncation policy");
+        if (clean) {
+            A18_CHECK(cli->shutdown(cli, fd[0]) == KL_TLS_OK,
+                      "clean close_notify incorrectly latched a fatal read");
+            n = 0;
+            for (unsigned turn = 0; turn < 200 && n == 0; turn++)
+                n = srv->read(srv, fd[1], &byte, 1);
+            A18_CHECK(n == -1 && srv->at_eof(srv), "healthy peer did not receive close_notify");
+        } else {
+            poison_error_queue();
+            unsigned long queued = ERR_peek_last_error();
+            A18_CHECK(cli->read(cli, fd[0], &byte, 0) == 0 && cli->at_eof(cli) == eof,
+                      "zero-length read changed terminal EOF metadata");
+            for (unsigned repeat = 0; repeat < 2; repeat++) {
+                A18_CHECK(cli->read(cli, fd[0], &byte, 1) == -1 && cli->at_eof(cli) == eof,
+                          "repeated fatal read lost logical EOF metadata");
+                A18_CHECK(ERR_peek_last_error() == queued, "repeated fatal read entered SSL I/O");
+            }
+            A18_CHECK(cli->shutdown(cli, fd[0]) == KL_TLS_ERROR,
+                      "shutdown after fatal read did not decline");
+            A18_CHECK(ERR_peek_last_error() == queued, "fatal-session shutdown entered SSL I/O");
+            A18_CHECK(cli->write(cli, fd[0], "x", 1) == -1,
+                      "write after fatal read did not remain terminal");
+            A18_CHECK(ERR_peek_last_error() == queued, "fatal-session write entered SSL I/O");
+            A18_CHECK(cli->read(cli, fd[0], &byte, 1) == -1 && cli->at_eof(cli) == eof,
+                      "later terminal methods changed logical EOF");
+            ERR_clear_error();
+            close(fd[0]); cli->reset(cli);
+            srv = kl_tls_openssl_create(sctx, alloc); assert(srv);
+            assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
+            assert(!nonblock(fd[0]) && !nonblock(fd[1]));
+            assert(!drive_handshake(cli, fd[0], srv, fd[1]));
+            assert(srv->write(srv, fd[1], "R", 1) == 1);
+            n = 0;
+            for (unsigned turn = 0; turn < 200 && n == 0; turn++)
+                n = cli->read(cli, fd[0], &byte, 1);
+            A18_CHECK(n == 1 && byte == 'R' && !cli->at_eof(cli),
+                      "reset retained the fatal-read latch or old EOF metadata");
+            assert(cli->write(cli, fd[0], "C", 1) == 1);
+            n = 0;
+            for (unsigned turn = 0; turn < 200 && n == 0; turn++)
+                n = srv->read(srv, fd[1], &byte, 1);
+            A18_CHECK(n == 1 && byte == 'C', "reset did not restore fresh writes");
+        }
+        printf("  fatal-read kind=%d logical_eof=%d reset_control=%d\n", kind, eof, !clean);
+        cli->destroy(cli); srv->destroy(srv); close(fd[0]); close(fd[1]);
+        kl_tls_openssl_ctx_destroy(sctx); kl_tls_openssl_ctx_destroy(cctx);
+    }
+}
+
 static void test_drain_style_retry(KlAllocator *alloc, PemPair *ca, PemPair *server)
 {
     printf("== Audit 18 I3: drain-style write retry (moved buffer, larger length) ==\n");
@@ -3239,6 +3320,7 @@ int main(void) {
     test_comp_pending_write_abandon(&alloc, &ca, &server);
     test_comp_pending_retry_contract(&alloc, &ca, &server);
     test_comp_pending_hint_contract(&alloc, &ca, &server);
+    test_fatal_read_latch(&alloc, &ca, &server);
     test_drain_style_retry(&alloc, &ca, &server);
     test_provider_io_status_classifies(&alloc, &ca, &server);
     test_write_failure_is_terminal(&alloc, &ca, &server);

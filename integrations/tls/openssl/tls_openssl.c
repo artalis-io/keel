@@ -57,6 +57,9 @@ static void kl_secure_zero(void *ptr, size_t len) {
 
 /* ── Internal context structure ──────────────────────────────────── */
 
+/* Private terminal-cause tags retain logical EOF metadata after a fatal read. */
+enum { KL_OSSL_IO_HEALTHY = 0, KL_OSSL_WRITE_FAILED = 1, KL_OSSL_READ_FAILED = 2 };
+
 typedef struct {
     SSL_CTX               *ssl_ctx;
     BIO_METHOD            *bio_method;  /* ctx-owned custom BIO_METHOD (no global) */
@@ -89,9 +92,9 @@ typedef struct {
     int                 reset_failed;  /* reset() could not make a fresh SSL → refuse the next handshake */
     size_t              wpend;     /* original public length of an incomplete application write */
     int                 wwant;     /* that write's WANT_READ/WANT_WRITE, independent of later reads */
-    int                 wfail;     /* a write failed (not WANT_*): every later write fails and
-                                    * shutdown sends nothing (the KlTls write contract; cleared by
-                                    * reset) */
+    int                 wfail;     /* terminal read/write cause (KL_OSSL_*_FAILED): read, write and
+                                    * shutdown decline until reset; logical EOF classification
+                                    * stays available after a fatal read */
     int                 allow_truncation;  /* inherited from ctx (strict EOF policy) */
     /* Completion (memory-BIO) mode. Active once feed_input() is first called:
      * the BIO reads ciphertext from in_buf (fed by the caller) and appends
@@ -328,8 +331,11 @@ static kl_ssize_t tls_read(KlTls *self, KlSocketHandle fd, void *buf, size_t len
 
     /* at_eof() must describe THIS read, not a prior one; clear the sticky flag at
      * the start of every substantive read (it is re-set below only on a real EOF). */
+    if (t->wfail) {
+        if (t->wfail != KL_OSSL_READ_FAILED) t->eof_seen = 0;
+        return -1;
+    }
     t->eof_seen = 0;
-    if (t->wfail) return -1;
     /* KlTls.read remains callable while a write is pending. OpenSSL forbids
      * underlying I/O other than that write's retry after WANT_WRITE; defer the
      * virtual read instead. WANT_READ permits SSL_read and can need it to consume
@@ -353,6 +359,12 @@ static kl_ssize_t tls_read(KlTls *self, KlSocketHandle fd, void *buf, size_t len
     }
     if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)
         return 0;   /* retry */
+
+    /* Even an opt-in truncated EOF is terminal to OpenSSL. Its virtual EOF
+     * classification below does not permit another SSL_read/write/shutdown. */
+    t->wfail = KL_OSSL_READ_FAILED;
+    t->wpend = 0;
+    t->wwant = 0;
 
     /* A transport EOF WITHOUT a close_notify is a truncation. How it surfaces
      * depends on the library version (and timing):
@@ -402,7 +414,7 @@ static kl_ssize_t tls_write(KlTls *self, KlSocketHandle fd, const void *buf, siz
         if (len < t->wpend) {
             /* Invalid retry: do not advance or forget the original operation.
              * -1 is terminal by KlTls; reset/destroy abandon its retained state. */
-            t->wfail = 1;
+            t->wfail = KL_OSSL_WRITE_FAILED;
             return -1;
         }
         /* KlTls permits a moved same-prefix buffer with an appended tail;
@@ -436,7 +448,7 @@ static kl_ssize_t tls_write(KlTls *self, KlSocketHandle fd, const void *buf, siz
      * sending stays pending, and with SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER (set, for KlDrain) a later
      * SSL_write with other bytes would flush that record and count it as written from the new
      * buffer. Latch it here, so every later write fails and shutdown sends nothing. */
-    t->wfail = 1;
+    t->wfail = KL_OSSL_WRITE_FAILED;
     t->wpend = 0;
     t->wwant = 0;
     return -1;   /* error */
@@ -581,7 +593,7 @@ static void tls_reset(KlTls *self)
     }
     t->handshake_done = 0;
     t->eof_seen = 0;
-    t->wfail = 0;
+    t->wfail = KL_OSSL_IO_HEALTHY;
     t->wpend = 0;
     t->wwant = 0;
     t->fd = KL_INVALID_SOCKET;
