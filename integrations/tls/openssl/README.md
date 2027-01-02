@@ -151,3 +151,41 @@ proves:
 Source + static-relink only: the adapter tracks the public `KlTls` vtable in
 `include/keel/tls.h`. No OpenSSL/BoringSSL type ever appears in a Keel core
 public header.
+
+## Retrying writes and reading concurrently
+
+A zero write return accepts no application bytes. Retain the same prefix until a
+positive return acknowledges it; a moved buffer may contain an appended tail. The
+adapter remembers the original public length, clamps the underlying retry to that
+length, and acknowledges at most that prefix. Positive partial acceptance lets the
+caller continue with the remaining bytes. A shorter nonempty retry is rejected
+without new SSL I/O; zero-length calls remain no-ops on a nonfailed session.
+
+A virtual `KlTls.read` call and an underlying `SSL_read` call are distinct. After
+`SSL_write` wants write, the adapter defers the underlying read and returns zero.
+When the write wants read, it permits the underlying read: consuming already
+buffered plaintext can be necessary before the pending write can finish. Callers
+must preserve write ownership while servicing justified read/write progress, rather
+than interpreting every zero as an exclusive prohibition on virtual reads. A
+positive read is not acknowledgement of application bytes offered to write.
+
+Pending write ownership also prevents `SSL_shutdown` from replacing the unfinished
+operation. Reset or destroy explicitly abandons it. Fatal write results remain
+latched, including for later substantive virtual reads. The `pending()` hint
+reports zero while the virtual read is deferred or a terminal failure is latched;
+previously buffered plaintext becomes visible again when the write completes.
+
+Fatal-read handling is a separate open correction
+([issue679](https://github.com/artalis-io/keel/issues/679)); these write guards do not
+establish safe teardown after a fatal read. A logical EOF under an opt-in
+truncation policy does not itself make further SSL I/O safe after a fatal result.
+
+These are transport/provider responsibilities. Algorithm selection, certificate
+policy and regulatory approval remain application/provider policy. Component
+interoperability does not establish complete production or post-quantum readiness.
+
+The upstream operation rules are documented in
+[SSL_get_error](https://docs.openssl.org/3.6/man3/SSL_get_error/) and
+[SSL_write](https://docs.openssl.org/3.6/man3/SSL_write/). The bounded-memory tests
+exercise installed provider builds; they do not prove every upstream version or
+provider-family compatibility path.
