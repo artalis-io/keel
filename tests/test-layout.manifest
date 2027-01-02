@@ -54,6 +54,7 @@ tests/protocols/http/test_http_stream_begin_suspended.c
 tests/protocols/http/test_http_stream_relay.c
 tests/protocols/http/test_http_suspend_hangup.c
 tests/protocols/http/test_http_tls.c
+tests/protocols/http/test_http_tls_backend.c
 tests/protocols/http/test_peer_addr.c
 tests/protocols/http/test_peer_cert.c
 tests/protocols/http/test_read_flow_control.c
